@@ -29,6 +29,7 @@ import {
   runAutoUpdateCycle,
   timingSafeEqualStr
 } from "./api-handler.mjs";
+import { createHostLivenessGuard } from "./host-liveness.mjs";
 import { readLocalVersion, VERSION_ROUTE } from "./version-check.mjs";
 import {
   hasActiveUpdateMarker,
@@ -44,6 +45,7 @@ const WATCHED_BACKEND_FILES = [
   fileURLToPath(import.meta.url),
   path.resolve(__dirname, "../../plugin.json"),
   path.join(__dirname, "api-handler.mjs"),
+  path.join(__dirname, "host-liveness.mjs"),
   path.join(__dirname, "version-check.mjs"),
   path.join(__dirname, "update-archive.mjs"),
   path.join(__dirname, "version-update.mjs"),
@@ -450,6 +452,59 @@ function shouldUseSidecarSdk(env, hasSidecarApp) {
   );
 }
 
+export function createCleanShutdown({
+  isBusy = () => false,
+  onClose = async () => {},
+  exit = (code) => process.exit(code),
+  pollIntervalMs = 500,
+  maxWaitMs = 15_000,
+  setTimeoutFn = setTimeout,
+  now = Date.now
+} = {}) {
+  let shuttingDown = false;
+  let pendingPromise = null;
+  return function shutdownCleanly(code = 0) {
+    if (shuttingDown) return pendingPromise;
+    shuttingDown = true;
+    const deadlineMs = now() + maxWaitMs;
+    pendingPromise = (async () => {
+      while (true) {
+        let busy = false;
+        try {
+          busy = Boolean(isBusy());
+        } catch {
+          busy = false;
+        }
+        if (!busy || now() >= deadlineMs) break;
+        const waitMs = Math.max(1, Math.min(pollIntervalMs, deadlineMs - now()));
+        await new Promise((resolve) => {
+          const timer = setTimeoutFn(resolve, waitMs);
+          timer?.unref?.();
+        });
+      }
+      try {
+        await onClose();
+      } catch {}
+      exit(code);
+    })();
+    return pendingPromise;
+  };
+}
+
+export function maybeStartHostLivenessGuard({
+  env = process.env,
+  onHostGone,
+  createGuard = createHostLivenessGuard
+} = {}) {
+  if (env?.AGY_CMD_DISABLE_LIVENESS_GUARD === "1") return null;
+  const guard = createGuard({
+    lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
+    onHostGone
+  });
+  guard.start();
+  return guard;
+}
+
 async function start() {
   const stateDir = resolveStateDir(process.env);
   const csrfToken = crypto.randomBytes(24).toString("hex");
@@ -488,30 +543,57 @@ async function start() {
     }
     const bootSig = snapshotBackendMtimes();
     const updateMarkerPath = path.join(__dirname, "../..", UPDATE_MARKER_NAME);
-    const reloadTimer = setInterval(() => {
+    const app = new SidecarApp();
+    let livenessGuard = null;
+    let reloadTimer = null;
+    const shutdownCleanly = createCleanShutdown({
+      isBusy: () => isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath),
+      onClose: async () => {
+        if (reloadTimer !== null) {
+          clearInterval(reloadTimer);
+          reloadTimer = null;
+        }
+        livenessGuard?.stop?.();
+        await app.close?.();
+      }
+    });
+    process.once("SIGTERM", () => {
+      void shutdownCleanly(0);
+    });
+    process.once("SIGINT", () => {
+      void shutdownCleanly(0);
+    });
+    livenessGuard = maybeStartHostLivenessGuard({
+      env: process.env,
+      onHostGone: () => {
+        void shutdownCleanly(0);
+      }
+    });
+
+    reloadTimer = setInterval(() => {
       if (isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath)) {
         return;
       }
       const nextSig = snapshotBackendMtimes();
       if (nextSig !== bootSig && !nextSig.split("|").includes("0")) {
         clearInterval(reloadTimer);
+        reloadTimer = null;
         // sidecar.json configures `"restart_policy": "always"`, so exiting 0 lets
         // Antigravity respawn server.mjs with newly synced ESM modules automatically.
-        process.exit(0);
+        void shutdownCleanly(0);
       }
     }, 2500);
     reloadTimer.unref?.();
 
     const scheduleSidecarRestart = () => {
       const restartTimer = setTimeout(() => {
-        process.exit(0);
+        void shutdownCleanly(0);
       }, 450);
       restartTimer.unref?.();
     };
     const triggerBackgroundAutoUpdate = () =>
       runAutoUpdateCycle({ stateDir, onUpdated: scheduleSidecarRestart }).catch(() => {});
 
-    const app = new SidecarApp();
     registerSidecarRoutes(app, {
       stateDir,
       csrfToken,

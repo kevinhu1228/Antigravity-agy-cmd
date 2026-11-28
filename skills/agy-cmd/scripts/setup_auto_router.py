@@ -996,7 +996,7 @@ def validate_sidecar(plugin_dir: Path) -> list[str]:
             except OSError:
                 pass
     joined_src = "\n".join(checked_sources)
-    for dep_name in ("api-handler.mjs", "version-check.mjs", "update-archive.mjs", "version-update.mjs"):
+    for dep_name in ("api-handler.mjs", "host-liveness.mjs", "version-check.mjs", "update-archive.mjs", "version-update.mjs"):
         if dep_name in joined_src and not (panel_dir / dep_name).is_file():
             issues.append(f"缺少右侧边栏面板文件：{panel_dir / dep_name}")
     return issues
