@@ -19,12 +19,25 @@ const KNOWN_STEP_TYPES = new Set([
   "USER_INPUT",
   "PLANNER_RESPONSE",
   "SYSTEM_MESSAGE",
+  "ERROR_MESSAGE",
   "GENERIC",
   "TOOL_CALL",
   "TOOL_RESULT",
   "THINKING",
   "METADATA"
 ]);
+const HOST_RATE_LIMIT_RE =
+  /\bRESOURCE_EXHAUSTED\b|\(code 429\)|\bHTTP 429\b|No capacity available|would have ended on a model turn/i;
+
+export function isHostRateLimitErrorStep(step) {
+  if (!step || typeof step !== "object") return false;
+  return (
+    step.source === "SYSTEM" &&
+    step.type === "ERROR_MESSAGE" &&
+    typeof step.error === "string" &&
+    HOST_RATE_LIMIT_RE.test(step.error)
+  );
+}
 const STRUCTURED_PLAN_MARKER_RE = /<!--\s*agy-cmd:awaiting-(?:plan-approval|user-input)\s*-->/i;
 const INLINE_PLAN_HEADING_RE = /(?:^|\n)\s*#{1,3}\s*(?:实施计划|修改方案|变更方案|Implementation Plan|Proposed Plan)\b/i;
 
@@ -510,6 +523,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestSwarmEndStep: null,
     tailRolledOverWithoutUserInput: false,
     awaitingUserApprovalOrQuestion: false,
+    hostRateLimitStop: false,
     truncated: false,
     adapter: buildAdapter("missing")
   };
@@ -556,6 +570,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let latestSwarmEndKey = "";
   let latestSwarmEndStep = null;
   let pendingSwarmTeardownCheck = false;
+  let rateLimitCount = 0;
+  let lastRateLimitStepIdx = null;
+  let hasPlannerResponseAfterRateLimit = false;
   let unknownStepTypes = 0;
 
   for (const { step, byteOffset } of entries) {
@@ -599,12 +616,25 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       latestPlanModeDenial = null;
       lastPlannerStep = null;
       awaitingUserApprovalOrQuestion = false;
+      rateLimitCount = 0;
+      lastRateLimitStepIdx = null;
+      hasPlannerResponseAfterRateLimit = false;
+      continue;
+    }
+
+    if (isHostRateLimitErrorStep(step)) {
+      rateLimitCount += 1;
+      lastRateLimitStepIdx = idx;
+      hasPlannerResponseAfterRateLimit = false;
       continue;
     }
 
     if (step.type === "PLANNER_RESPONSE") {
       lastPlannerStep = step;
       hasPlannerResponseSinceUserInput = true;
+      if (rateLimitCount > 0 && (idx === null || lastRateLimitStepIdx === null || idx > lastRateLimitStepIdx)) {
+        hasPlannerResponseAfterRateLimit = true;
+      }
       pendingSwarmTeardownCheck = false;
       const pContent = typeof step.content === "string" ? step.content : "";
       const pCalls = Array.isArray(step.tool_calls)
@@ -787,6 +817,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
         ? "confirmed"
         : "not_applicable";
 
+  const hostRateLimitStop =
+    rateLimitCount >= 2 || (rateLimitCount >= 1 && !hasPlannerResponseAfterRateLimit);
+
   return {
     stepsByIndex,
     taskResultsByStepIdx,
@@ -807,6 +840,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestSwarmEndStep,
     tailRolledOverWithoutUserInput,
     awaitingUserApprovalOrQuestion,
+    hostRateLimitStop,
     truncated: Boolean(truncated),
     adapter: buildAdapter(
       allUnknownTypes ? "malformed" : readStatus,

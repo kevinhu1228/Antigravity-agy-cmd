@@ -1185,6 +1185,21 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     );
   }
 
+  // Safety Brake 1B (#1646): host-side 429 / capacity / runaway error ended the turn.
+  if (transcriptTail?.hostRateLimitStop === true) {
+    return finalizeStop(
+      {
+        decision: "allow",
+        reason: "",
+        reasonCode: "host_rate_limit_or_runaway",
+        nextState: prevState,
+        stateChanged: false,
+        metrics: null
+      },
+      "insufficient_evidence"
+    );
+  }
+
   // Safety Brake 2: Wait for running background tasks instead of forcing premature loops
   if (payload.fullyIdle === false || payload.fully_idle === false) {
     return finalizeStop(

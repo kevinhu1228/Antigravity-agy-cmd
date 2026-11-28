@@ -355,7 +355,7 @@ function collectIgnoredSourceFiles(args, cwd, findRoot, recorded) {
   return ignored;
 }
 
-function resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd = false } = {}) {
+export function resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd = false } = {}) {
   const hostCwd = location(payload.cwd);
   const rawRoots = payload.workspacePaths ?? payload.workspace_paths;
   const roots =
@@ -368,9 +368,11 @@ function resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd = false 
   const workspace = roots.map(r => location(r)).filter(Boolean);
   if (!workspace.length) return null;
   const fallbackCwd = hostCwd || workspace[0] || "";
+  const explicitCwd = location(args.Cwd ?? args.cwd ?? "", "");
+  const cwdAmbiguous = !hostCwd && !explicitCwd && workspace.length > 1;
   const cwd = location(args.Cwd ?? args.cwd ?? fallbackCwd, fallbackCwd);
   const findRoot = f => workspace.filter(r => inside(r, f)).sort((a, b) => b.length - a.length)[0];
-  return { workspace, cwd, findRoot };
+  return { workspace, cwd, findRoot, cwdAmbiguous };
 }
 
 function extractToolCommandEntries(tool, args, command, cwd) {
@@ -403,13 +405,14 @@ export function planToolEvidence(plan, tool, args, payload, command) {
   if (!plan?.key) return null;
   const ctx = resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd: false });
   if (!ctx) return null;
-  const { cwd, findRoot } = ctx;
+  const { cwd, findRoot, cwdAmbiguous } = ctx;
+  const effectiveCwd = cwdAmbiguous ? "" : cwd;
   const packages = new Map();
   let wroteSource = false;
   const edited = new Map();
   const files = [];
   for (const edit of codePaths(tool, args, Boolean(plan.requested))) {
-    const file = location(edit.file, cwd);
+    const file = location(edit.file, effectiveCwd);
     const root = file && findRoot(file);
     if (!root || EXAMPLE.test(path.relative(root, file))) continue;
     const detected = projectFor(path.dirname(file), root, packages);
@@ -421,7 +424,7 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     if (tool === "apply_edits") recordEditedFile(files, file, edit.file, pkg?.scope || root, edit.canRequireCheck ? pkg : null);
   }
 
-  const rawEntries = extractToolCommandEntries(tool, args, command, cwd);
+  const rawEntries = extractToolCommandEntries(tool, args, command, effectiveCwd);
 
   let checked = null;
   const checkedSegments = [];
@@ -460,7 +463,7 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     checked = { scope: checkedSegments[0].scope, command: checkedSegments[0].command };
   }
 
-  const ignored = tool === "apply_edits" && wroteSource ? collectIgnoredSourceFiles(args, cwd, findRoot, files) : [];
+  const ignored = tool === "apply_edits" && wroteSource ? collectIgnoredSourceFiles(args, effectiveCwd, findRoot, files) : [];
   return wroteSource || checked || checkedSegments.length > 0
     ? {
         key: plan.key,
@@ -1054,7 +1057,8 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
   if (!gate?.key) return null;
   const ctx = resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd: true });
   if (!ctx) return null;
-  const { cwd, findRoot } = ctx;
+  const { cwd, findRoot, cwdAmbiguous } = ctx;
+  const effectiveCwd = cwdAmbiguous ? "" : cwd;
   const packages = new Map();
   const customCheck = inspectCustomCheckCommand(customCommand);
   const hasValidCustom = customCheck.ok && !customCheck.empty;
@@ -1066,7 +1070,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
   const edited = new Map();
   const files = [];
   for (const edit of codePaths(tool, args, true, { delivery: true })) {
-    const file = location(edit.file, cwd);
+    const file = location(edit.file, effectiveCwd);
     const root = file && findRoot(file);
     if (!root || EXAMPLE.test(path.relative(root, file))) continue;
     const pkg = detectDeliveryProject(path.dirname(file), root, packages, file);
@@ -1078,7 +1082,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
     if (tool === "apply_edits") recordEditedFile(files, file, edit.file, pkg.scope, pkg);
   }
 
-  const rawEntries = extractToolCommandEntries(tool, args, command, cwd);
+  const rawEntries = extractToolCommandEntries(tool, args, command, effectiveCwd);
 
   const checked = [];
   const multiEntry = rawEntries.length > 1;
@@ -1120,7 +1124,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
   }
 
   if (!wroteSource && checked.length === 0) return null;
-  const ignored = tool === "apply_edits" && wroteSource ? collectIgnoredSourceFiles(args, cwd, findRoot, files) : [];
+  const ignored = tool === "apply_edits" && wroteSource ? collectIgnoredSourceFiles(args, effectiveCwd, findRoot, files) : [];
   return {
     key: gate.key,
     wroteSource,

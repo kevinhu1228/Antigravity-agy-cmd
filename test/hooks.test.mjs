@@ -42,6 +42,7 @@ import {
   findTranscriptStep,
   inspectSubagentTranscript,
   inspectTranscriptTail,
+  isHostRateLimitErrorStep,
   isSubagentTranscript,
   resolveWorkerTranscriptIdentity
 } from "../hooks/lib/transcript.mjs";
@@ -66,13 +67,16 @@ import {
   advancePlan,
   allowsTestWeakening,
   compareDeliveryOrder,
+  deliveryGateToolEvidence,
   detectTestAssertionWeakening,
   evaluateDeliveryGateStatus,
   inspectCustomCheckCommand,
   isTestFilePath,
   pendingPlanChecks,
   planPreferences,
-  requestedProjectCheck
+  planToolEvidence,
+  requestedProjectCheck,
+  resolveToolWorkspaceContext
 } from "../hooks/lib/plan-verification.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -5703,4 +5707,232 @@ test("Phase 3 optimization · PostToolUse zero-I/O prefilter, preloaded findTran
   writeFileAtomic(targetFile, '{"v":1}\n');
   assert.equal(fs.readFileSync(targetFile, "utf8"), '{"v":1}\n');
   assert.equal(fs.readdirSync(dir).some((f) => f.endsWith(".tmp")), false);
+});
+
+test("v2.8.3 (#1646): transcript tail detects host 429 / capacity / runaway ERROR_MESSAGE and Stop Brake 1B allows stop in count & infinite modes", (t) => {
+  const dir = makeTmpDir("agy-cmd-1646-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const writeTx = (name, steps) => {
+    const fp = path.join(dir, name);
+    fs.writeFileSync(fp, steps.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+    return fp;
+  };
+
+  const unresolvedFailEvents = [
+    { ts: 1000, kind: "edit", files: ["src/app.js"], applied: true },
+    { ts: 1010, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true }
+  ];
+
+  // 1. Tail ends with SYSTEM ERROR_MESSAGE (RESOURCE_EXHAUSTED code 429) and no following PLANNER_RESPONSE
+  const tx429 = writeTx("tail-429.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修好所有测试\n</USER_REQUEST>" },
+    { step_index: 1, type: "PLANNER_RESPONSE", content: "运行测试中" },
+    {
+      step_index: 2,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "API error (attempt 1): RESOURCE_EXHAUSTED (code 429) quota exceeded"
+    }
+  ]);
+  const tail429 = inspectTranscriptTail(tx429);
+  assert.equal(tail429.hostRateLimitStop, true);
+  assert.equal(tail429.adapter.unknownStepTypes, 0);
+
+  for (const mode of ["count", "infinite"]) {
+    const res = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修好所有测试" },
+      unresolvedFailEvents,
+      { lastTurnStartTs: 990 },
+      {
+        nowMs: 1050,
+        transcriptTail: tail429,
+        settings: { autoRetryMode: mode, autoRetryMax: 3, autoRetryScope: "all_failures", deliveryTestGateEnabled: false }
+      }
+    );
+    assert.equal(res.decision, "allow", `mode=${mode} must allow stop on Brake 1B`);
+    assert.equal(res.reasonCode, "host_rate_limit_or_runaway");
+    assert.equal(res.verificationStatus, "insufficient_evidence");
+  }
+
+  // 2. Single 429 followed by a successful PLANNER_RESPONSE -> hostRateLimitStop === false
+  const txRecovered = writeTx("single-429-recovered.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修好所有测试\n</USER_REQUEST>" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "API error (attempt 1): RESOURCE_EXHAUSTED (code 429)"
+    },
+    { step_index: 2, type: "PLANNER_RESPONSE", content: "重试后继续执行" }
+  ]);
+  const tailRecovered = inspectTranscriptTail(txRecovered);
+  assert.equal(tailRecovered.hostRateLimitStop, false);
+  assert.equal(tailRecovered.adapter.unknownStepTypes, 0);
+
+  // 3. Two 429 errors with PLANNER_RESPONSE in between -> hostRateLimitStop === true
+  const txTwo429 = writeTx("two-429.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修好所有测试\n</USER_REQUEST>" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "API error (attempt 1): RESOURCE_EXHAUSTED (code 429)"
+    },
+    { step_index: 2, type: "PLANNER_RESPONSE", content: "尝试恢复" },
+    {
+      step_index: 3,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "HTTP 429 Too Many Requests"
+    },
+    { step_index: 4, type: "PLANNER_RESPONSE", content: "再次受限" }
+  ]);
+  assert.equal(inspectTranscriptTail(txTwo429).hostRateLimitStop, true);
+
+  // 4. Anti-false-positive: USER_INPUT and PLANNER_RESPONSE prose mention "429 RESOURCE_EXHAUSTED" without ERROR_MESSAGE
+  const txProseOnly = writeTx("prose-only.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n分析 429 RESOURCE_EXHAUSTED 报错\n</USER_REQUEST>" },
+    { step_index: 1, type: "PLANNER_RESPONSE", content: "遇到 429 RESOURCE_EXHAUSTED 时应退避" }
+  ]);
+  assert.equal(inspectTranscriptTail(txProseOnly).hostRateLimitStop, false);
+  assert.equal(
+    isHostRateLimitErrorStep({ source: "SYSTEM", type: "ERROR_MESSAGE", content: "RESOURCE_EXHAUSTED (code 429)" }),
+    false
+  );
+  assert.equal(
+    isHostRateLimitErrorStep({ source: "USER", type: "ERROR_MESSAGE", error: "RESOURCE_EXHAUSTED (code 429)" }),
+    false
+  );
+
+  // 5. Anti-false-positive: transient network ERROR_MESSAGE steps must not trip hostRateLimitStop
+  const networkErrors = [
+    "request failed: unexpected EOF",
+    "Post https://example.test: dial tcp: i/o timeout",
+    "stream idle timeout after 30s",
+    "read tcp 127.0.0.1: wsarecv: connection reset by peer",
+    "The stream was interrupted before completion"
+  ];
+  for (let i = 0; i < networkErrors.length; i += 1) {
+    const txNet = writeTx(`net-err-${i}.jsonl`, [
+      { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" },
+      { step_index: 1, source: "SYSTEM", type: "ERROR_MESSAGE", error: networkErrors[i] }
+    ]);
+    const tailNet = inspectTranscriptTail(txNet);
+    assert.equal(tailNet.hostRateLimitStop, false, `network error must not match: ${networkErrors[i]}`);
+    assert.equal(tailNet.adapter.unknownStepTypes, 0);
+  }
+
+  // 6. 429 occurring BEFORE the most recent USER_INPUT does not carry over
+  const txPriorTurn = writeTx("prior-turn-429.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n上一轮\n</USER_REQUEST>" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "API error: RESOURCE_EXHAUSTED (code 429)"
+    },
+    {
+      step_index: 2,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "API error: RESOURCE_EXHAUSTED (code 429)"
+    },
+    { step_index: 3, type: "USER_INPUT", content: "<USER_REQUEST>\n新一轮继续修\n</USER_REQUEST>" },
+    { step_index: 4, type: "PLANNER_RESPONSE", content: "开始新回合" }
+  ]);
+  assert.equal(inspectTranscriptTail(txPriorTurn).hostRateLimitStop, false);
+
+  // 7. UNAVAILABLE / No capacity available & runaway model turn errors trigger hostRateLimitStop
+  const txCapacity = writeTx("capacity.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "UNAVAILABLE: No capacity available for model gemini-4-neon"
+    }
+  ]);
+  assert.equal(inspectTranscriptTail(txCapacity).hostRateLimitStop, true);
+
+  const txRunaway = writeTx("runaway.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n继续\n</USER_REQUEST>" },
+    {
+      step_index: 1,
+      source: "SYSTEM",
+      type: "ERROR_MESSAGE",
+      error: "conversation would have ended on a model turn"
+    }
+  ]);
+  assert.equal(inspectTranscriptTail(txRunaway).hostRateLimitStop, true);
+});
+
+test("v2.8.3 (#1657): multi-workspace cwdAmbiguous preserves absolute attribution and fails open on relative paths / cwd-less commands", (t) => {
+  const dir = makeTmpDir("agy-cmd-1657-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const repoA = path.join(dir, "a-repo");
+  const repoZ = path.join(dir, "z-repo");
+  fs.mkdirSync(path.join(repoA, "src"), { recursive: true });
+  fs.mkdirSync(path.join(repoZ, "src"), { recursive: true });
+  const pkgJson = JSON.stringify({ name: "pkg", scripts: { test: "node --test" } });
+  fs.writeFileSync(path.join(repoA, "package.json"), pkgJson);
+  fs.writeFileSync(path.join(repoZ, "package.json"), pkgJson);
+
+  const multiPayload = { workspacePaths: [repoA, repoZ] };
+  const gate = { key: "turn:1", requested: null };
+  const plan = { key: "plan:1", requested: null };
+
+  // 1. Multi-workspace, empty payload.cwd, absolute edit in z-repo -> attributed to z-repo
+  const zApp = path.join(repoZ, "src", "app.js");
+  const absArgs = { Path: zApp, Target: "const x = 1;", Replacement: "const x = 2;" };
+  const absDelivery = deliveryGateToolEvidence(gate, "edit_file", absArgs, multiPayload, "");
+  assert.ok(absDelivery);
+  assert.equal(absDelivery.wroteSource, true);
+  assert.equal(absDelivery.edited.length, 1);
+  assert.equal(absDelivery.edited[0].scope, path.resolve(repoZ));
+
+  const absPlan = planToolEvidence(plan, "edit_file", absArgs, multiPayload, "");
+  assert.ok(absPlan);
+  assert.equal(absPlan.wroteSource, true);
+  assert.equal(absPlan.edited[0].scope, path.resolve(repoZ));
+
+  // 2. Multi-workspace, empty payload.cwd, relative edit `src/app.js` without cwd -> cwdAmbiguous === true, NOT attributed to a-repo
+  const relArgs = { Path: "src/app.js", Target: "const x = 1;", Replacement: "const x = 2;" };
+  const ambCtx = resolveToolWorkspaceContext(relArgs, multiPayload, { fallbackToHostCwd: true });
+  assert.ok(ambCtx);
+  assert.equal(ambCtx.cwdAmbiguous, true);
+  assert.equal(deliveryGateToolEvidence(gate, "edit_file", relArgs, multiPayload, ""), null);
+  assert.equal(planToolEvidence(plan, "edit_file", relArgs, multiPayload, ""), null);
+
+  // Command without cwd in ambiguous multi-workspace also fails open (does not credit a-repo)
+  assert.equal(deliveryGateToolEvidence(gate, "run_command", { CommandLine: "npm test" }, multiPayload, "npm test"), null);
+  assert.equal(planToolEvidence(plan, "run_command", { CommandLine: "npm test" }, multiPayload, "npm test"), null);
+
+  // Absolute `cd <repoZ> && npm test` still resolves to z-repo cleanly
+  const absCdCmd = `cd "${repoZ}" && npm test`;
+  const absCdDelivery = deliveryGateToolEvidence(gate, "run_command", { CommandLine: absCdCmd }, multiPayload, absCdCmd);
+  assert.ok(absCdDelivery);
+  assert.equal(absCdDelivery.checked.length, 1);
+  assert.equal(absCdDelivery.checked[0].runDir, path.resolve(repoZ));
+
+  // 3. Single workspace with empty payload.cwd -> cwdAmbiguous === false, behavior unchanged
+  const singlePayload = { workspacePaths: [repoA] };
+  const singleCtx = resolveToolWorkspaceContext(relArgs, singlePayload, { fallbackToHostCwd: true });
+  assert.ok(singleCtx);
+  assert.equal(singleCtx.cwdAmbiguous, false);
+
+  const singleDelivery = deliveryGateToolEvidence(gate, "edit_file", relArgs, singlePayload, "");
+  assert.ok(singleDelivery);
+  assert.equal(singleDelivery.wroteSource, true);
+  assert.equal(singleDelivery.edited[0].scope, path.resolve(repoA));
+
+  const singlePlan = planToolEvidence(plan, "edit_file", relArgs, singlePayload, "");
+  assert.ok(singlePlan);
+  assert.equal(singlePlan.wroteSource, true);
+  assert.equal(singlePlan.edited[0].scope, path.resolve(repoA));
+
+  const singleCmdDelivery = deliveryGateToolEvidence(gate, "run_command", { CommandLine: "npm test" }, singlePayload, "npm test");
+  assert.ok(singleCmdDelivery);
+  assert.equal(singleCmdDelivery.checked.length, 1);
+  assert.equal(singleCmdDelivery.checked[0].runDir, path.resolve(repoA));
 });
