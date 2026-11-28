@@ -126,6 +126,15 @@ const IMPERATIVE_FIX_INTENT_RE =
 const DIRECT_TASK_MUTATE_RE =
   /(?:^(?:修|改|修复|修改|解决|重构|实现|新增|加上?|补上?)|(?:修复|修好|修一下|修掉|改一下|改好|解决掉?|重构|实现|新增|加上|补上|跑通)|\b(?:fix|resolve|repair|refactor|implement)\b)/i;
 
+const FEASIBILITY_QUESTION_RE =
+  /(?:能不能|可不可以|能否|是否(?:可以|支持|能够)|有没有办法|行不行|支不支持|\b(?:can\s+(?:we|you|it)|could\s+(?:we|you)|is\s+it\s+possible|does\s+it\s+support)\b)/i;
+
+const SUBSTANTIVE_EXEC_INTENT_RE =
+  /(?:(?:帮我|请|直接|立即|马上|开始|顺手|一起)?\s*(?:修复|修好|修掉|修一下|修改|改动|改一下|改好|实现|开发|编写|重写|重构|优化|迁移|升级|改造|替换|删除|移除|清理|新增|添加|增加|集成|接入|补齐|补全|补上|加上|做成|跑通|解决)|\b(?:fix|resolve|repair|patch|implement|build|create|add|integrate|refactor|rewrite|migrate|upgrade|update|modify|edit|change|remove|delete|extract|wire\s+up|hook\s+up)\b)/i;
+
+const GLOBAL_SETTINGS_ONLY_RE =
+  /(?:把\s*(?:cmd|agy[-_]?cmd)?\s*(?:自动)?(?:重试|轻执行|门禁)(?:次数|模式|档位)?\s*(?:改成|设为|调成|调到|设置为)|修改\s*(?:自动)?(?:重试|轻执行|门禁)配置)/i;
+
 const TEAMWORK_MIGRATION_RE =
   /(?:跨天(?:重构|迁移|开发)|仓库级(?:重构|迁移|重写)|全仓库(?:重写|迁移|重构)|整个项目(?:重写|迁移)|大规模框架迁移|\b(?:repo[- ]?wide\s+(?:migration|rewrite|refactor)|multi[- ]?day\s+(?:migration|rewrite|refactor)|full\s+codebase\s+(?:migration|rewrite))\b)/i;
 
@@ -929,6 +938,26 @@ function hasDirectFixOrChangeIntent(intentProse) {
   return DIRECT_TASK_MUTATE_RE.test(intentProse);
 }
 
+function hasSubstantiveExecutionIntent(intentProse) {
+  if (!intentProse) return false;
+  if (
+    NEGATED_EDIT_INTENT_RE.test(intentProse) ||
+    DEFERRED_EDIT_INTENT_RE.test(intentProse) ||
+    DEBUG_DISCUSSION_RE.test(intentProse) ||
+    GLOBAL_SETTINGS_ONLY_RE.test(intentProse) ||
+    FEASIBILITY_QUESTION_RE.test(intentProse)
+  ) {
+    return false;
+  }
+  if (hasDirectFixOrChangeIntent(intentProse)) {
+    return true;
+  }
+  if (DIAGNOSTIC_OR_CHECK_INQUIRY_RE.test(intentProse)) {
+    return false;
+  }
+  return SUBSTANTIVE_EXEC_INTENT_RE.test(intentProse);
+}
+
 export {
   BG_RUNNING_RE,
   classifyCommandOutcome,
@@ -945,6 +974,7 @@ export {
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
   hasFreshTranscriptSwarmActivity,
+  hasSubstantiveExecutionIntent,
   hashText,
   hashUserInput,
   isHostSwarmEndedPayload,

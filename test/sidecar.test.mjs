@@ -547,6 +547,14 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.ok(html.includes('id="inp-delivery-cmd"'));
     assert.ok(html.includes('id="btn-save-delivery-cmd"'));
     assert.ok(html.includes('id="btn-clear-delivery-cmd"'));
+    assert.ok(html.includes('data-light-exec-mode="off"'));
+    assert.ok(html.includes('data-light-exec-mode="plan_approved"'));
+    assert.ok(html.includes('data-light-exec-mode="auto"'));
+    assert.ok(html.includes('data-light-exec-model="flash"'));
+    assert.ok(html.includes('data-light-exec-model="flash_lite"'));
+    assert.ok(html.includes('id="light-exec-box"'));
+    assert.ok(html.includes('id="light-exec-boost-warn"'));
+    assert.ok(html.includes('id="lbl-light-exec-status"'));
 
     // 2. Security: GET /api/state -> 405; missing CSRF -> 401; cross-site -> 403
     const getApi = await fetch(`${base}/api/state`);
@@ -1517,4 +1525,130 @@ test("v2.8.4 (#1663): host-liveness guard state machine, parseLoopbackPort, env 
     assert.equal(exits.length, 1);
     assert.deepEqual(exits[0], { code: 0, atMs: 3000 });
   }
+});
+
+test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, model selector, Boost conflict notice, and 1x self validation", async (t) => {
+  const dir = makeTmpDir("agy-cmd-light-exec-ui-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. API rejects invalid modes and non-1x models (including 'pro' and custom agent names)
+  const badMode = dispatchPanelApi("/api/settings", { lightExecutorMode: "always" }, { stateDir: dir });
+  assert.equal(badMode.status, 400);
+  const badPro = dispatchPanelApi("/api/settings", { lightExecutorModel: "pro" }, { stateDir: dir });
+  assert.equal(badPro.status, 400);
+  const badCustom = dispatchPanelApi("/api/settings", { lightExecutorModel: "cmd-verifier" }, { stateDir: dir });
+  assert.equal(badCustom.status, 400);
+  assert.equal(readSettings(dir).lightExecutorMode, "off");
+  assert.equal(readSettings(dir).lightExecutorModel, "flash");
+
+  // 2. VM UI test of Card 2 light-executor controls & Card 3 status line
+  const htmlSource = renderPanelHtml("vm-csrf-light");
+  const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+
+  const elements = new Map();
+  const makeEl = (id, dataset = {}) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "light-exec-box" || id === "light-exec-boost-warn" || id === "delivery-gate-box",
+      value: id === "inp-max" ? "3" : "",
+      checked: false,
+      disabled: false,
+      textContent: "",
+      style: { getPropertyValue: () => "" },
+      dataset,
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._s.has(c) : Boolean(force);
+          if (on) this._s.add(c);
+          else this._s.delete(c);
+          return on;
+        },
+        contains(c) { return this._s.has(c); }
+      },
+      setAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        for (const fn of listeners.get(type) || []) {
+          await fn(ev);
+        }
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const modeBtns = ["off", "plan_approved", "auto"].map((m) => makeEl(`btn-mode-${m}`, { lightExecMode: m }));
+  const modelBtns = ["flash", "flash_lite"].map((m) => makeEl(`btn-model-${m}`, { lightExecModel: m }));
+
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: (sel) => {
+        if (sel === "[data-light-exec-mode]") return modeBtns;
+        if (sel === "[data-light-exec-model]") return modelBtns;
+        return [];
+      }
+    },
+    window: {
+      addEventListener() {},
+      fetch: async (urlPath, opts = {}) => {
+        const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+        return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Initial render: OFF, sub-box hidden, warning hidden
+  assert.equal(modeBtns[0].classList.contains("active"), true);
+  assert.equal(getEl("light-exec-box").hidden, true);
+  assert.equal(getEl("light-exec-boost-warn").hidden, true);
+  assert.match(getEl("lbl-light-exec-status").textContent, /强规划 · 轻执行：关闭/);
+
+  // Click "plan_approved" -> sub-box opens, flash active
+  await modeBtns[1].trigger("click");
+  assert.equal(readSettings(dir).lightExecutorMode, "plan_approved");
+  assert.equal(modeBtns[1].classList.contains("active"), true);
+  assert.equal(modelBtns[0].classList.contains("active"), true);
+  assert.equal(getEl("light-exec-box").hidden, false);
+  assert.equal(getEl("light-exec-boost-warn").hidden, true);
+  assert.match(getEl("lbl-light-exec-status").textContent, /仅计划获批后派工.*self（flash，1× 原价）/);
+
+  // Switch to "flash_lite" & "auto"
+  await modelBtns[1].trigger("click");
+  assert.equal(readSettings(dir).lightExecutorModel, "flash_lite");
+  assert.equal(modelBtns[1].classList.contains("active"), true);
+  await modeBtns[2].trigger("click");
+  assert.equal(readSettings(dir).lightExecutorMode, "auto");
+  assert.match(getEl("lbl-light-exec-status").textContent, /全自动一条龙.*self（flash_lite，1× 原价）/);
+
+  // Enable paid + boostEnabled + boostAfterPlanApproval -> Boost priority warning appears
+  updateSettings(dir, { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true });
+  await modeBtns[1].trigger("click");
+  assert.equal(getEl("light-exec-boost-warn").hidden, false);
+
+  // Switch back to "off" -> sub-box and warning hide cleanly
+  await modeBtns[0].trigger("click");
+  assert.equal(readSettings(dir).lightExecutorMode, "off");
+  assert.equal(getEl("light-exec-box").hidden, true);
+  assert.equal(getEl("light-exec-boost-warn").hidden, true);
 });

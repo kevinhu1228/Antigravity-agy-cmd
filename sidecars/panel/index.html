@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.8.4</span>
+        <span class="ver-pill">v2.9.0</span>
       </div>
     </div>
 
@@ -995,6 +995,45 @@
           <input id="chk-plan-fb" type="checkbox">
         </label>
       </div>
+
+      <div class="gate-section">
+        <div class="row-text">
+          <b>强规划 · 轻执行（内置 <code>self</code>，1× 原价）</b>
+          <small>高思考主会话定方案后，自动委派官方内置 <code>self</code> 落地改码并跑测，最后主会话验收（绝不调用自定义 Agent，防 4× 配额坑）</small>
+        </div>
+
+        <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
+          <button class="seg-btn" data-light-exec-mode="off" type="button">
+            <strong>关闭</strong>
+            <span>主会话直执</span>
+          </button>
+          <button class="seg-btn" data-light-exec-mode="plan_approved" type="button">
+            <strong>获批后派工</strong>
+            <span>先审方案再轻执</span>
+          </button>
+          <button class="seg-btn" data-light-exec-mode="auto" type="button">
+            <strong>全自动一条龙</strong>
+            <span>定完方案直派</span>
+          </button>
+        </div>
+
+        <div id="light-exec-box" class="gate-box" hidden>
+          <div class="gate-cmd-label">执行档位（仅限官方内置 <code>self</code> 1× 原价）</div>
+          <div class="seg-grid-2" role="radiogroup" aria-label="轻执行模型档位">
+            <button class="seg-btn" data-light-exec-model="flash" type="button">
+              <strong>flash（推荐）</strong>
+              <span>写码与测试更稳</span>
+            </button>
+            <button class="seg-btn" data-light-exec-model="flash_lite" type="button">
+              <strong>flash_lite</strong>
+              <span>极速更省额度</span>
+            </button>
+          </div>
+          <div id="light-exec-boost-warn" class="gate-warn-note" hidden>
+            当前已开启「计划获批后自动使用 Boost」：计划获批节点将优先走 DeepCoder；如需改用轻量 self 执行，请关闭上方该开关。
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- 卡片 3：实时生效概览 -->
@@ -1008,6 +1047,9 @@
         </div>
         <div class="status-line">
           <span class="status-muted" id="lbl-gate-status">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-muted" id="lbl-light-exec-status">—</span>
         </div>
         <div class="status-line" id="row-swarm-resume" hidden>
           <span class="status-muted">当前会话处于 Swarm 协调器豁免模式</span>
@@ -1161,6 +1203,9 @@
       const lblSummary = $("lbl-summary");
       const lblBoostStatus = $("lbl-boost-status");
       const lblGateStatus = $("lbl-gate-status");
+      const lblLightExecStatus = $("lbl-light-exec-status");
+      const lightExecBox = $("light-exec-box");
+      const lightExecBoostWarn = $("light-exec-boost-warn");
       const rowSwarmResume = $("row-swarm-resume");
       const btnResumeNormal = $("btn-resume-normal");
       const rowStopOutcome = $("row-stop-outcome");
@@ -1191,6 +1236,8 @@
       const retryModeBtns = Array.from(document.querySelectorAll("[data-retry-mode]"));
       const presetBtns = Array.from(document.querySelectorAll("[data-preset]"));
       const tierBtns = Array.from(document.querySelectorAll("[data-tier]"));
+      const lightExecModeBtns = Array.from(document.querySelectorAll("[data-light-exec-mode]"));
+      const lightExecModelBtns = Array.from(document.querySelectorAll("[data-light-exec-model]"));
       const scopeRadios = Array.from(document.querySelectorAll('input[name="retry-scope"]'));
 
       function setElementHidden(el, isHidden) {
@@ -1826,6 +1873,18 @@
 
         chkFreeFb.checked = Boolean(s.freeFallbackEnabled);
         chkPlanFb.checked = Boolean(s.planFallbackEnabled);
+        const lightMode = typeof s.lightExecutorMode === "string" ? s.lightExecutorMode : "off";
+        const lightModel = s.lightExecutorModel === "flash_lite" ? "flash_lite" : "flash";
+        lightExecModeBtns.forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.lightExecMode === lightMode);
+        });
+        lightExecModelBtns.forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.lightExecModel === lightModel);
+        });
+        setElementHidden(lightExecBox, lightMode === "off");
+        const paidBoostPlanConflict =
+          !isFree && Boolean(s.boostEnabled) && s.boostAfterPlanApproval === true && lightMode !== "off";
+        setElementHidden(lightExecBoostWarn, !paidBoostPlanConflict);
         if (chkAutoUpdateCheck) chkAutoUpdateCheck.checked = s.autoUpdateCheck !== false;
         autoUpdateInstallEnabled = s.autoUpdateInstall === true;
         if (autoUpdateInstallBtn) {
@@ -1884,6 +1943,7 @@
         lblSummary.textContent = data.summaryZh || "";
         lblBoostStatus.textContent = data.boostStatusZh || "";
         if (lblGateStatus) lblGateStatus.textContent = data.deliveryGateStatusZh || "";
+        if (lblLightExecStatus) lblLightExecStatus.textContent = data.lightExecutorStatusZh || "";
         lblTotalRetries.textContent = String(s.stats?.totalAutoRetries ?? 0);
         renderStarMilestoneBanner(data.starPrompt || s.starPrompt);
       }
@@ -1970,6 +2030,29 @@
 
       chkPlanFb.addEventListener("change", () => {
         return savePatch({ planFallbackEnabled: chkPlanFb.checked });
+      });
+
+      lightExecModeBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const mode = btn.dataset.lightExecMode;
+          const msg =
+            mode === "auto"
+              ? "已开启全自动「强规划·轻执行」（内置 self，1× 原价）"
+              : mode === "plan_approved"
+                ? "已设为计划获批后派内置 self 执行（1× 原价）"
+                : "已关闭轻模型执行（恢复主会话直接执行）";
+          return savePatch({ lightExecutorMode: mode }, msg);
+        });
+      });
+
+      lightExecModelBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const model = btn.dataset.lightExecModel;
+          return savePatch(
+            { lightExecutorModel: model },
+            `已切换内置 self 执行档位：${model}（1× 原价）`
+          );
+        });
       });
 
       if (chkAutoUpdateCheck) {

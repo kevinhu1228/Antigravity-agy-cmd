@@ -46,6 +46,7 @@ import {
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
   hasFreshTranscriptSwarmActivity,
+  hasSubstantiveExecutionIntent,
   hashText,
   hashUserInput,
   isHostSwarmEndedPayload,
@@ -85,6 +86,37 @@ function buildInjectStep({ userMarkdown, systemMessage, uiOnly = false }) {
       systemMessage: text
     }
   };
+}
+
+function buildLightExecutorInjectStep({
+  uiOnly = false,
+  mode = "plan_approved",
+  model = "flash",
+  deliveryTestGateEnabled = false,
+  deliveryTestCommand = ""
+}) {
+  const safeModel = model === "flash_lite" ? "flash_lite" : "flash";
+  const gateClause = deliveryTestGateEnabled
+    ? deliveryTestCommand
+      ? ` Because the Delivery Test Gate is enabled with custom command ${JSON.stringify(deliveryTestCommand)}, run that verification command yourself on the main thread during final acceptance so the Stop hook records an authoritative receipt.`
+      : " Because the Delivery Test Gate is enabled, run the project's final verification command yourself once on the main thread during final acceptance so the Stop hook records an authoritative receipt."
+    : "";
+
+  if (mode === "auto") {
+    return buildInjectStep({
+      uiOnly,
+      userMarkdown: `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`,
+      systemMessage:
+        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode is active for this turn. Start line 1 of your reply with "[agy-cmd → 强规划·轻执行]". First inspect the codebase read-only on the main thread to produce a precise internal execution plan (exact file paths, edit specs, edge cases, and concrete verification commands). For clear implementation tasks, proceed directly from planning to execution without pausing for plan approval—HOWEVER, you MUST still pause and ask the user if there is unresolved product ambiguity, a destructive/irreversible change, an external contract break, or active read-only Plan Mode. Skip delegation for trivial 1-2 line edits or pure read-only queries (finish directly in the main session). Otherwise, call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). Because subagents start with a clean context, pass a self-contained brief containing: (1) exact target files and planned edits, (2) constraints and non-goals, (3) concrete verification commands to run, and (4) a requirement to return changed file paths and raw terminal command outputs. After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, complete the task in the main session and briefly note the fallback reason.`
+    });
+  }
+
+  return buildInjectStep({
+    uiOnly,
+    userMarkdown: `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，正在委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`,
+    systemMessage:
+      `[agy-cmd → 轻模型执行] The implementation plan is approved and light-executor delegation is active. Start line 1 of your reply with "[agy-cmd → 轻模型执行]". If still in read-only Plan Mode, transition out of Plan Mode using the host's approved transition first. Call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). Because subagents start with a clean context, pass a self-contained brief containing: (1) exact target files and planned edits from the approved plan, (2) constraints and non-goals, (3) concrete verification commands to run, and (4) a requirement to return changed file paths and raw terminal command outputs. After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, fall back to executing the approved plan in the main session and briefly note the fallback reason.`
+  });
 }
 
 /**
@@ -355,6 +387,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastPlanBoostKey = "";
       nextState.lastPlanBoostNoticeHash = "";
       nextState.lastPlanBoostPromptKey = "";
+      nextState.lastLightExecKey = "";
+      nextState.lastLightExecTurn = 0;
       nextState.lastTurnUserInputKey = "";
       nextState.lastUserInputHash = "";
       nextState.lastTurnSignals = null;
@@ -559,13 +593,16 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   }
 
   const paidBoostActive = effSettings.planTier === "paid" && effSettings.boostEnabled === true;
+  const lightExecEnabledForPlan =
+    effSettings.lightExecutorMode === "plan_approved" || effSettings.lightExecutorMode === "auto";
   const noticeHash = isPlanApprovalNotice(inputEnvelope) ? hashText(inputEnvelope) : "";
   const planBoostKey = isDirectUnflushedNotice
     ? `notice:${noticeHash}:${initialNumSteps ?? nextState.userTurnCount}`
     : latestTxUserKey || `turn:${nextState.userTurnCount}`;
   const alreadyTriggeredPlanBoost =
     planBoostKey === (nextState.lastPlanBoostKey || "") ||
-    (effSettings.planTier === "free" && latestPlanPromptKey !== "" &&
+    ((effSettings.planTier === "free" || lightExecEnabledForPlan) &&
+      latestPlanPromptKey !== "" &&
       latestPlanPromptKey === nextState.lastPlanBoostPromptKey) ||
     (isDirectUnflushedNotice &&
       noticeHash !== "" &&
@@ -577,18 +614,24 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const inheritedDeclinesDelegation = txPlanRequest
     ? DECLINES_DELEGATION_RE.test(extractProseForIntent(txPlanRequest))
     : Boolean(prevSavedSignals?.declinesDelegation);
+  const declinesPlanDelegation = DECLINES_DELEGATION_RE.test(intentProse) || inheritedDeclinesDelegation;
+  const paidPlanBoostEligible =
+    paidBoostActive && effSettings.boostAfterPlanApproval && !declinesPlanDelegation;
+  const lightPlanExecEligible =
+    !paidPlanBoostEligible && lightExecEnabledForPlan && !declinesPlanDelegation;
   if (
-    ((paidBoostActive && effSettings.boostAfterPlanApproval &&
-      !DECLINES_DELEGATION_RE.test(intentProse) &&
-      !inheritedDeclinesDelegation) ||
-      effSettings.planTier === "free") &&
+    (paidPlanBoostEligible || lightPlanExecEligible || effSettings.planTier === "free") &&
     isNewUserTurn &&
     activeSlash.size === 0 &&
     !alreadyTriggeredPlanBoost &&
     !blockedByTailState
   ) {
     if (approval.isApproved) {
-      if (effSettings.planTier === "free" && transcriptTail?.awaitingUserApprovalOrQuestion && !approvedNotice) {
+      if (
+        (effSettings.planTier === "free" || lightPlanExecEligible) &&
+        transcriptTail?.awaitingUserApprovalOrQuestion &&
+        !approvedNotice
+      ) {
         return { nextState, injectStep: null, shouldResetEvents, reasonCode: "awaiting_approval", stateChanged, metrics };
       }
       nextState.lastPlanBoostKey = planBoostKey;
@@ -620,6 +663,36 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           reviewRequested: false,
           scopes: {}
         };
+      }
+      if (lightPlanExecEligible && planBoostKey !== (nextState.lastLightExecKey || "")) {
+        nextState.lastLightExecKey = planBoostKey;
+        nextState.lastLightExecTurn = nextState.userTurnCount;
+        if (uiOnly) {
+          return {
+            nextState,
+            injectStep: null,
+            shouldResetEvents,
+            reasonCode: effSettings.planTier === "free" ? "approved_free_plan" : "approved_plan_light_executor_ui_only",
+            stateChanged,
+            metrics
+          };
+        }
+        return {
+          nextState,
+          injectStep: buildLightExecutorInjectStep({
+            uiOnly,
+            mode: "plan_approved",
+            model: effSettings.lightExecutorModel,
+            deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
+            deliveryTestCommand: effSettings.deliveryTestCommand
+          }),
+          shouldResetEvents,
+          reasonCode: "approved_plan_light_executor",
+          stateChanged,
+          metrics
+        };
+      }
+      if (effSettings.planTier === "free") {
         return { nextState, injectStep: null, shouldResetEvents, reasonCode: "approved_free_plan", stateChanged, metrics };
       }
       nextState.lastPaidBoostTurn = nextState.userTurnCount;
@@ -955,6 +1028,43 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       }),
       shouldResetEvents,
       reasonCode: "free_migration_fallback",
+      stateChanged,
+      metrics
+    };
+  }
+
+  // 6B. Priority 4.5: Unattended Plan-High / Execute-Light mode (opt-in via lightExecutorMode === "auto")
+  const explicitNoEditAtEntry = hasFreshInput
+    ? NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)
+    : Boolean(midTurnSignals?.explicitNoEdit);
+  if (
+    effSettings.lightExecutorMode === "auto" &&
+    isNewUserTurn &&
+    !isBgTaskWakeup &&
+    !uiOnly &&
+    activeSlash.size === 0 &&
+    !declinesDelegation &&
+    !isDebugDiscussion &&
+    !explicitNoEditAtEntry &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion &&
+    !approval.isApproved &&
+    nextState.lastLightExecTurn !== nextState.userTurnCount &&
+    hasSubstantiveExecutionIntent(intentProse)
+  ) {
+    nextState.lastLightExecTurn = nextState.userTurnCount;
+    stateChanged = true;
+    return {
+      nextState,
+      injectStep: buildLightExecutorInjectStep({
+        uiOnly,
+        mode: "auto",
+        model: effSettings.lightExecutorModel,
+        deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
+        deliveryTestCommand: effSettings.deliveryTestCommand
+      }),
+      shouldResetEvents,
+      reasonCode: "light_executor_auto",
       stateChanged,
       metrics
     };

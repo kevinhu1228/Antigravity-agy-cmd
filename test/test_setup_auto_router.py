@@ -1183,6 +1183,46 @@ class TestStarFollowupCliAndState(unittest.TestCase):
         self.assertIn("sys.version_info >= (3, 8)", ps_text)
         self.assertIn("-TimeoutSec", ps_text)
 
+    def test_light_executor_cli_and_legacy_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = state / "settings.json"
+            for legacy in (
+                {"version": 1},
+                {"version": 3, "lightExecutorMode": "invalid", "lightExecutorModel": "pro"},
+                {"version": 3, "lightExecutorMode": True, "lightExecutorModel": 123},
+            ):
+                path.write_text(json.dumps(legacy), encoding="utf-8")
+                loaded = router.load_settings(state)
+                self.assertEqual(loaded["lightExecutorMode"], "off")
+                self.assertEqual(loaded["lightExecutorModel"], "flash")
+
+            def set_option(*args: str) -> dict:
+                result = run_cli(*args, "--state-dir", tmp, "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)["settings"]
+
+            plan_on = set_option("--light-executor", "plan_approved", "--light-executor-model", "flash_lite")
+            self.assertEqual(plan_on["lightExecutorMode"], "plan_approved")
+            self.assertEqual(plan_on["lightExecutorModel"], "flash_lite")
+            self.assertEqual(plan_on["planTier"], "free")
+            self.assertIn("获批后派工·内置 self(flash_lite, 1x)", router.format_settings_summary(plan_on))
+
+            auto_on = set_option("--light-executor", "auto", "--light-executor-model", "flash")
+            self.assertEqual(auto_on["lightExecutorMode"], "auto")
+            self.assertEqual(auto_on["lightExecutorModel"], "flash")
+            self.assertIn("全自动一条龙·内置 self(flash, 1x)", router.format_settings_summary(auto_on))
+
+            off = set_option("--light-executor", "off")
+            self.assertEqual(off["lightExecutorMode"], "off")
+            self.assertEqual(off["lightExecutorModel"], "flash")
+            self.assertIn("轻执行=关闭", router.format_settings_summary(off))
+
+            bad_pro = run_cli("--light-executor-model", "pro", "--state-dir", tmp)
+            self.assertNotEqual(bad_pro.returncode, 0)
+            bad_mode = run_cli("--light-executor", "always", "--state-dir", tmp)
+            self.assertNotEqual(bad_mode.returncode, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

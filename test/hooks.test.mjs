@@ -27,7 +27,7 @@ import {
   reconcileEventsWithTranscript,
   unwrapCliFilterCommand
 } from "../hooks/lib/detector.mjs";
-import { isTrackableToolPayload } from "../hooks/lib/detector-facts.mjs";
+import { hasSubstantiveExecutionIntent, isTrackableToolPayload } from "../hooks/lib/detector-facts.mjs";
 import { withFileLock, writeFileAtomic } from "../hooks/lib/fs-atomic.mjs";
 import {
   appendEvents,
@@ -5935,4 +5935,211 @@ test("v2.8.3 (#1657): multi-workspace cwdAmbiguous preserves absolute attributio
   assert.ok(singleCmdDelivery);
   assert.equal(singleCmdDelivery.checked.length, 1);
   assert.equal(singleCmdDelivery.checked[0].runDir, path.resolve(repoA));
+});
+
+test("Plan-High / Execute-Light (built-in 1x self): settings validation, intent filter, plan_approved, auto, Boost priority, gate closure, and subagent isolation", async (t) => {
+  const dir = makeTmpDir("agy-cmd-light-exec-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Settings defaults, 1x-only validation (rejects 'pro' / custom names), and disk normalization
+  const defaults = readSettings(dir);
+  assert.equal(defaults.lightExecutorMode, "off");
+  assert.equal(defaults.lightExecutorModel, "flash");
+
+  assert.throws(() => updateSettings(dir, { lightExecutorMode: "always" }), { statusCode: 400 });
+  assert.throws(() => updateSettings(dir, { lightExecutorModel: "pro" }), { statusCode: 400 });
+  assert.throws(() => updateSettings(dir, { lightExecutorModel: "cmd-verifier" }), { statusCode: 400 });
+
+  fs.writeFileSync(
+    path.join(dir, "settings.json"),
+    JSON.stringify({ version: 3, lightExecutorMode: "bad", lightExecutorModel: "pro" }) + "\n"
+  );
+  const normalized = readSettings(dir);
+  assert.equal(normalized.lightExecutorMode, "off");
+  assert.equal(normalized.lightExecutorModel, "flash");
+
+  // 2. Intent filter distinguishes substantive execution from chat, feasibility questions, read-only & deferred-plan requests
+  for (const yes of [
+    "给订单接口加上幂等锁并补齐单测",
+    "把强规划轻执行开关集成到 agy-cmd 面板和钩子里",
+    "Refactor src/auth.ts to support token rotation and add unit tests",
+    "分析一下报错原因并顺便修好"
+  ]) {
+    assert.equal(hasSubstantiveExecutionIntent(yes), true, `expected true for: ${yes}`);
+  }
+  for (const no of [
+    "你好",
+    "这功能能不能集成到我的CmD里面去开关？",
+    "为什么测试挂了？",
+    "帮我分析一下登录接口报错原因",
+    "先别改代码，只查一下缓存失效的位置",
+    "先出方案给我看，确认后再改代码",
+    "请问如何优化这个 SQL 查询？",
+    "把 agy-cmd 自动重试改成 5 次"
+  ]) {
+    assert.equal(hasSubstantiveExecutionIntent(no), false, `expected false for: ${no}`);
+  }
+
+  // 3. plan_approved mode on Free tier: injects built-in 1x self (flash), initializes freePlan, dedupes replays
+  const approvalNotice =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.\n<USER_REQUEST>\n\n</USER_REQUEST>";
+  const freePlanOn = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: approvalNotice },
+    [],
+    null,
+    {
+      nowMs: 1000,
+      settings: {
+        planTier: "free",
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: "npm test"
+      }
+    }
+  );
+  assert.equal(freePlanOn.reasonCode, "approved_plan_light_executor");
+  assert.ok(freePlanOn.nextState.freePlan, "freePlan ledger must still be initialized");
+  const freePlanMsg = freePlanOn.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(freePlanMsg, /\[agy-cmd → 轻模型执行\]/);
+  assert.match(freePlanMsg, /TypeName='self', Model='flash', and Workspace='inherit'/);
+  assert.match(freePlanMsg, /NEVER invoke custom\/plugin agents and NEVER pass Model='pro'/);
+  assert.match(freePlanMsg, /"npm test".*Stop hook records an authoritative receipt/);
+
+  // Same approval replay must not re-fire
+  const replay = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: approvalNotice },
+    [],
+    freePlanOn.nextState,
+    { nowMs: 1020, settings: { planTier: "free", lightExecutorMode: "plan_approved", lightExecutorModel: "flash" } }
+  );
+  assert.equal(replay.reasonCode, "steady_state");
+  assert.equal(replay.injectStep, null);
+
+  // Declining delegation falls back cleanly without injecting self
+  const declinedApproval = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput:
+        "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.\n<USER_REQUEST>\n仅在主会话做，不用子智能体\n</USER_REQUEST>"
+    },
+    [],
+    null,
+    { nowMs: 1050, settings: { planTier: "free", lightExecutorMode: "plan_approved", lightExecutorModel: "flash" } }
+  );
+  assert.equal(declinedApproval.injectStep, null);
+
+  // 4. plan_approved on Paid tier: fires flash_lite when boostAfterPlanApproval is off; defers to DeepCoder when Boost-on-approval is enabled
+  const paidLight = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 6, lastUserInput: approvalNotice },
+    [],
+    null,
+    {
+      nowMs: 1100,
+      settings: {
+        planTier: "paid",
+        boostEnabled: true,
+        boostAfterPlanApproval: false,
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash_lite"
+      }
+    }
+  );
+  assert.equal(paidLight.reasonCode, "approved_plan_light_executor");
+  assert.match(paidLight.injectStep?.systemMessage?.systemMessage || "", /TypeName='self', Model='flash_lite'/);
+
+  const paidBoostWins = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 6, lastUserInput: approvalNotice },
+    [],
+    null,
+    {
+      nowMs: 1200,
+      settings: {
+        planTier: "paid",
+        boostEnabled: true,
+        boostAfterPlanApproval: true,
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash"
+      }
+    }
+  );
+  assert.equal(paidBoostWins.reasonCode, "approved_plan_boost");
+  assert.match(paidBoostWins.injectStep?.systemMessage?.systemMessage || "", /TypeName='DeepCoder'/);
+
+  // 5. auto mode: fires on substantive coding task, skips mid-turn/wakeup/chat/questions/slash/subagent, and resets on /compact
+  const autoSettings = {
+    planTier: "free",
+    lightExecutorMode: "auto",
+    lightExecutorModel: "flash",
+    deliveryTestGateEnabled: true
+  };
+  const autoHit = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "帮我给支付模块加上幂等重试并补全单测" },
+    [],
+    null,
+    { nowMs: 2000, settings: autoSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(autoHit.reasonCode, "light_executor_auto");
+  const autoMsg = autoHit.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(autoMsg, /\[agy-cmd → 强规划·轻执行\]/);
+  assert.match(autoMsg, /TypeName='self', Model='flash', and Workspace='inherit'/);
+  assert.match(autoMsg, /NEVER invoke custom\/plugin agents and NEVER pass Model='pro'/);
+  assert.match(autoMsg, /Delivery Test Gate is enabled/);
+
+  // Mid-turn and background task wakeup must NOT re-inject
+  const midTurn = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 3, lastUserInput: "帮我给支付模块加上幂等重试并补全单测" },
+    [],
+    autoHit.nextState,
+    { nowMs: 2050, settings: autoSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(midTurn.reasonCode, "steady_state");
+  assert.equal(midTurn.injectStep, null);
+
+  const bgWakeup = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "帮我给支付模块加上幂等重试并补全单测" },
+    [],
+    autoHit.nextState,
+    { nowMs: 2100, settings: autoSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(bgWakeup.reasonCode, "steady_state");
+  assert.equal(bgWakeup.injectStep, null);
+
+  // Feasibility question, slash command, deferred plan, declined delegation, and subagent all skip cleanly
+  for (const skippedInput of [
+    "这功能能不能集成到我的CmD里面去开关？",
+    "先出方案给我看，确认后再改代码",
+    "帮我修一下，但这次不用子智能体，只在主会话改",
+    "/plan 重构支付模块",
+    "/swarm 并行重构两个目录"
+  ]) {
+    const res = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: skippedInput },
+      [],
+      null,
+      { nowMs: 2200, settings: autoSettings }
+    );
+    assert.equal(res.injectStep, null, `expected no injection for: ${skippedInput}`);
+  }
+
+  const subRes = evaluatePreInvocation(
+    { isSubagent: true, invocationNum: 0, initialNumSteps: 1, lastUserInput: "帮我给支付模块加上幂等重试并补全单测" },
+    [],
+    null,
+    { nowMs: 2300, settings: autoSettings }
+  );
+  assert.equal(subRes.reasonCode, "subagent_skip");
+  assert.equal(subRes.injectStep, null);
+
+  // /compact resets lastLightExecKey and lastLightExecTurn
+  const compacted = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 8, lastUserInput: "/compact" },
+    [],
+    autoHit.nextState,
+    { nowMs: 2400, settings: autoSettings }
+  );
+  assert.equal(compacted.reasonCode, "compact_reset");
+  assert.equal(compacted.nextState.lastLightExecKey, "");
+  assert.equal(compacted.nextState.lastLightExecTurn, 0);
 });

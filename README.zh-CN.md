@@ -30,7 +30,8 @@
 - **卡壳自动换视角**：连改两轮还红，立刻叫停盲改。免费版派只读角色查根因，会员版可自动调度 Boost 子智能体。
 - **审批锁死防偷跑**：只读 Plan Mode 写不了方案文件时，强制在聊天正文列出方案等你点头，硬拦截 `exit_plan_mode`。
 - **免费账号零误触**：出厂默认关闭付费口令，单会话顺序落地，保住周配额也保住不报错。
-- **侧栏面板随时调**：重试次数、测试门禁、会员档位和在线自更新，都在右侧面板点完即生效。
+- **强规划 · 轻执行三档切换**：高思考主会话定细方案，按需在「获批后派工 / 全自动一条龙」下委派官方内置 `self`（`flash` / `flash_lite`，1× 原价）落地改码跑测，避开自定义 Agent 4× 配额坑。
+- **侧栏面板随时调**：重试次数、测试门禁、强规划轻执行、会员档位和在线自更新，都在右侧面板点完即生效。
 
 ## 快速安装
 
@@ -41,19 +42,19 @@
 **Windows（PowerShell 一行直装）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.8.4/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.9.0/install.ps1 | iex
 ```
 
 **macOS / Linux（一行直装）：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.8.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.9.0/install.sh | sh
 ```
 
 ### 其他安装方式
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.8.4.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.8.4.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.9.0.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.9.0.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -157,6 +158,11 @@ python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate off
 
 # 免费档计划实施后开启一次独立复核
 python skills/agy-cmd/scripts/setup_auto_router.py --free-plan-review on
+
+# 强规划 · 轻执行三档（off / plan_approved / auto）与内置 self 档位（1x 原价：flash / flash_lite）
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approved --light-executor-model flash
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 
 # 开关打开面板时自动检查新版本（默认开启）
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off

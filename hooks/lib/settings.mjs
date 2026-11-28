@@ -18,6 +18,8 @@ export const STAR_PROMPT_MIN_AUTO_RETRIES = 3;
 export const VALID_RETRY_MODES = new Set(["off", "count", "infinite"]);
 export const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]);
 export const VALID_PLAN_TIERS = new Set(["free", "paid"]);
+export const VALID_LIGHT_EXECUTOR_MODES = new Set(["off", "plan_approved", "auto"]);
+export const VALID_LIGHT_EXECUTOR_MODELS = new Set(["flash", "flash_lite"]);
 
 const CN_DIGIT_MAP = {
   零: 0,
@@ -56,6 +58,8 @@ export function createDefaultSettings() {
     boostEnabled: false,
     boostAfterPlanApproval: false,
     freePlanReviewEnabled: false,
+    lightExecutorMode: "off",
+    lightExecutorModel: "flash",
     autoRetryMode: "count",
     autoRetryMax: DEFAULT_RETRY_MAX,
     autoRetryScope: "smart",
@@ -276,6 +280,12 @@ export function normalizeSettings(raw = {}) {
     typeof src.freeFallbackEnabled === "boolean" ? src.freeFallbackEnabled : def.freeFallbackEnabled;
   const planFallbackEnabled =
     typeof src.planFallbackEnabled === "boolean" ? src.planFallbackEnabled : def.planFallbackEnabled;
+  const lightExecutorMode = VALID_LIGHT_EXECUTOR_MODES.has(src.lightExecutorMode)
+    ? src.lightExecutorMode
+    : def.lightExecutorMode;
+  const lightExecutorModel = VALID_LIGHT_EXECUTOR_MODELS.has(src.lightExecutorModel)
+    ? src.lightExecutorModel
+    : def.lightExecutorModel;
   const autoUpdateCheck =
     typeof src.autoUpdateCheck === "boolean" ? src.autoUpdateCheck : def.autoUpdateCheck;
   const autoUpdateInstall = src.autoUpdateInstall === true;
@@ -309,6 +319,8 @@ export function normalizeSettings(raw = {}) {
         ? src.boostAfterPlanApproval
         : def.boostAfterPlanApproval,
     freePlanReviewEnabled: src.freePlanReviewEnabled === true,
+    lightExecutorMode,
+    lightExecutorModel,
     autoRetryMode,
     autoRetryMax,
     autoRetryScope,
@@ -494,6 +506,28 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         throw err;
       }
       next.freePlanReviewEnabled = patch.freePlanReviewEnabled;
+    }
+
+    if ("lightExecutorMode" in patch) {
+      if (typeof patch.lightExecutorMode !== "string" || !VALID_LIGHT_EXECUTOR_MODES.has(patch.lightExecutorMode)) {
+        const err = new Error(
+          `Invalid lightExecutorMode '${patch.lightExecutorMode}'. Expected 'off', 'plan_approved', or 'auto'.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      next.lightExecutorMode = patch.lightExecutorMode;
+    }
+
+    if ("lightExecutorModel" in patch) {
+      if (typeof patch.lightExecutorModel !== "string" || !VALID_LIGHT_EXECUTOR_MODELS.has(patch.lightExecutorModel)) {
+        const err = new Error(
+          `Invalid lightExecutorModel '${patch.lightExecutorModel}'. Expected 'flash' or 'flash_lite' (built-in self 1x quota only).`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      next.lightExecutorModel = patch.lightExecutorModel;
     }
 
     if ("freeFallbackEnabled" in patch) {
@@ -790,4 +824,13 @@ export function formatDeliveryGateSummaryZh(settings = {}) {
     return `交付测试门禁：已开启 · 自定义命令：${s.deliveryTestCommand}`;
   }
   return "交付测试门禁：已开启 · 自动探测项目测试（无测项保守放行并说明）";
+}
+
+export function formatLightExecutorSummaryZh(settings = {}) {
+  const s = normalizeSettings(settings);
+  if (s.lightExecutorMode === "off") {
+    return "强规划 · 轻执行：关闭（主会话直接执行）";
+  }
+  const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "仅计划获批后派工";
+  return `强规划 · 轻执行：${modeLabel} · 内置 self（${s.lightExecutorModel}，1× 原价）`;
 }

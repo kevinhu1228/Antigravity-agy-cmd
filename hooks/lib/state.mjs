@@ -56,6 +56,8 @@ export function createDefaultState() {
     lastPlanBoostKey: "",
     lastPlanBoostNoticeHash: "",
     lastPlanBoostPromptKey: "",
+    lastLightExecKey: "",
+    lastLightExecTurn: 0,
     freePlan: null,
     deliveryGate: null,
     swarmActive: false,

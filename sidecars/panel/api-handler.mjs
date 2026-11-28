@@ -7,6 +7,7 @@ import { readHostDiagnostics, resetHostDiagnostics } from "../../hooks/lib/diagn
 import {
   evaluateStarPrompt,
   formatDeliveryGateSummaryZh,
+  formatLightExecutorSummaryZh,
   formatRetrySummaryZh,
   getDeliveryCommandValidationError,
   readSettings,
@@ -285,6 +286,7 @@ export function buildPanelStatePayload(
     starPrompt,
     summaryZh: formatRetrySummaryZh(settings),
     deliveryGateStatusZh: formatDeliveryGateSummaryZh(settings),
+    lightExecutorStatusZh: formatLightExecutorSummaryZh(settings),
     deliveryCommandError: getDeliveryCommandValidationError(settings),
     boostStatusZh:
       settings.planTier === "paid" && settings.boostEnabled

@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow 等内置指令（禁混 CLI 专属命令）。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v2.8.4）
+# agy-cmd：高阶能力自动路由与指令参谋（v2.9.0）
 
 四项能力：**常驻精简规则**（`rules/AGENTS.md`）、**零稳态开销钩子**（`hooks.json`：`SessionStart` / `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop`）、**右侧 Sidecar 面板**（`sidecar://agy-cmd/panel/`）与**按需指令参谋**。
 
@@ -37,6 +37,9 @@ python3 scripts/setup_auto_router.py --delivery-test-cmd "npm run typecheck && n
 
 # 免费计划获批后的可选只读复核（开关可选：on / off，默认关，最多派 1 次内置只读 research）
 python3 scripts/setup_auto_router.py --free-plan-review on
+
+# 强规划 · 轻执行三档（off 关 / plan_approved 获批后派内置 self / auto 定完方案直派内置 self）与档位（仅内置 self 1x 原价：flash / flash_lite）
+python3 scripts/setup_auto_router.py --light-executor auto --light-executor-model flash
 
 # 极速查套餐 / 完整状态 / 同步安装 / 零漂移校验 / 停用
 python3 scripts/setup_auto_router.py --tier --json

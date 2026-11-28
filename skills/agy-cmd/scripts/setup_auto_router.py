@@ -31,6 +31,8 @@ MAX_DELIVERY_CMD_LEN = 240
 MAX_CUSTOM_SEGMENTS = 8
 MAX_CHAIN_PARTS = 32
 SETTINGS_VERSION = 3
+VALID_LIGHT_EXECUTOR_MODES = ("off", "plan_approved", "auto")
+VALID_LIGHT_EXECUTOR_MODELS = ("flash", "flash_lite")
 SETTINGS_LOCK_STALE_SEC = 2.0
 SETTINGS_LOCK_DEAD_PID_GRACE_SEC = 0.1
 SETTINGS_LOCK_DEFAULT_WAIT_SEC = 1.0
@@ -618,6 +620,8 @@ def default_settings() -> dict:
         "boostEnabled": False,
         "boostAfterPlanApproval": False,
         "freePlanReviewEnabled": False,
+        "lightExecutorMode": "off",
+        "lightExecutorModel": "flash",
         "autoRetryMode": "count",
         "autoRetryMax": DEFAULT_RETRY_MAX,
         "autoRetryScope": "smart",
@@ -718,6 +722,10 @@ def load_settings(state_dir: Path) -> dict:
         base["boostEnabled"] = base.get("boostEnabled") is True
     base["boostAfterPlanApproval"] = base.get("boostAfterPlanApproval") is True
     base["freePlanReviewEnabled"] = base.get("freePlanReviewEnabled") is True
+    if not isinstance(base.get("lightExecutorMode"), str) or base["lightExecutorMode"] not in VALID_LIGHT_EXECUTOR_MODES:
+        base["lightExecutorMode"] = "off"
+    if not isinstance(base.get("lightExecutorModel"), str) or base["lightExecutorModel"] not in VALID_LIGHT_EXECUTOR_MODELS:
+        base["lightExecutorModel"] = "flash"
     base["deliveryTestGateEnabled"] = base.get("deliveryTestGateEnabled") is True
     base["deliveryTestCommand"] = sanitize_delivery_test_command(base.get("deliveryTestCommand"), strict=False)
     base["freeFallbackEnabled"] = (
@@ -790,7 +798,15 @@ def format_settings_summary(settings: dict) -> str:
             gate_str = "开启（自动探测）"
     else:
         gate_str = "关闭"
-    return f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str}"
+    light_mode = settings.get("lightExecutorMode", "off")
+    light_model = settings.get("lightExecutorModel", "flash")
+    if light_mode == "auto":
+        light_str = f"全自动一条龙·内置 self({light_model}, 1x)"
+    elif light_mode == "plan_approved":
+        light_str = f"获批后派工·内置 self({light_model}, 1x)"
+    else:
+        light_str = "关闭"
+    return f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} | 轻执行={light_str}"
 
 
 def compute_settings_revision(settings: dict) -> str:
@@ -824,6 +840,8 @@ def apply_settings_cli(
     plan_tier: str | None,
     boost_flag: str | None,
     free_plan_review: str | None = None,
+    light_executor: str | None = None,
+    light_executor_model: str | None = None,
     delivery_test_gate: str | None = None,
     delivery_test_cmd: str | None = None,
     auto_update_check: str | None = None,
@@ -862,6 +880,18 @@ def apply_settings_cli(
             current["boostAfterPlanApproval"] = boost_after_plan_approval == "on"
         if free_plan_review is not None:
             current["freePlanReviewEnabled"] = free_plan_review == "on"
+        if light_executor is not None:
+            if light_executor not in VALID_LIGHT_EXECUTOR_MODES:
+                raise SystemExit(
+                    f"ERROR：无效的 --light-executor 值 '{light_executor}'（可选：off / plan_approved / auto）"
+                )
+            current["lightExecutorMode"] = light_executor
+        if light_executor_model is not None:
+            if light_executor_model not in VALID_LIGHT_EXECUTOR_MODELS:
+                raise SystemExit(
+                    f"ERROR：无效的 --light-executor-model 值 '{light_executor_model}'（仅限内置 self 1x 原价：flash / flash_lite）"
+                )
+            current["lightExecutorModel"] = light_executor_model
         if delivery_test_gate is not None:
             current["deliveryTestGateEnabled"] = delivery_test_gate == "on"
         if delivery_test_cmd is not None:
@@ -1799,6 +1829,18 @@ def main(argv: list[str] | None = None) -> int:
         help="开启或关闭免费档计划实施后的单次独立复核",
     )
     parser.add_argument(
+        "--light-executor",
+        choices=list(VALID_LIGHT_EXECUTOR_MODES),
+        default=None,
+        help="设置「强规划 · 轻执行」三档：off（关闭）/ plan_approved（计划获批后派内置 self）/ auto（定完方案直接派内置 self）",
+    )
+    parser.add_argument(
+        "--light-executor-model",
+        choices=list(VALID_LIGHT_EXECUTOR_MODELS),
+        default=None,
+        help="设置轻执行内置 self 子智能体模型档位（仅限 1x 原价档：flash 默认 / flash_lite）",
+    )
+    parser.add_argument(
         "--delivery-test-gate",
         choices=["on", "off"],
         default=None,
@@ -1869,6 +1911,8 @@ def main(argv: list[str] | None = None) -> int:
             args.boost,
             args.boost_after_plan_approval,
             args.free_plan_review,
+            args.light_executor,
+            args.light_executor_model,
             args.delivery_test_gate,
             args.delivery_test_cmd,
             args.free_fallback,
@@ -1900,6 +1944,8 @@ def main(argv: list[str] | None = None) -> int:
                 plan_tier=args.plan_tier,
                 boost_flag=args.boost,
                 free_plan_review=args.free_plan_review,
+                light_executor=args.light_executor,
+                light_executor_model=args.light_executor_model,
                 delivery_test_gate=args.delivery_test_gate,
                 delivery_test_cmd=args.delivery_test_cmd,
                 auto_update_check=args.auto_update_check,

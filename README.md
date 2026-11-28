@@ -30,7 +30,8 @@ Three patch attempts make the same bug worse, yet it keeps guessing in circles.
 - **Fresh-perspective recovery**: repeated failures stop blind edits immediately. Free accounts dispatch a read-only investigator; Pro / Ultra accounts can auto-dispatch Boost subagents.
 - **Hard approval guard**: when read-only Plan Mode blocks writing a plan file, the hook forces an inline plan in chat and blocks `exit_plan_mode` until you approve.
 - **Free-tier protection**: paid-only commands stay off by default, and work runs sequentially in the main session to protect weekly quota.
-- **Live Sidecar panel**: adjust retry caps, test gates, account tier, and SHA-256 self-updates anytime from the right-hand panel.
+- **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning main session for architecture and planning, then optionally delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—never custom 4× agents) either after plan approval or end-to-end automatically.
+- **Live Sidecar panel**: adjust retry caps, test gates, light-executor mode, account tier, and SHA-256 self-updates anytime from the right-hand panel.
 
 ## Quick Install
 
@@ -41,19 +42,19 @@ Run the pinned one-line installer for your OS (downloads the official release ZI
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.8.4/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.9.0/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.8.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.9.0/install.sh | sh
 ```
 
 ### Other Install Options
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.8.4.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.8.4.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.9.0.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.9.0.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 
@@ -157,6 +158,11 @@ python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate off
 
 # Enable one independent review after implementing an approved plan in free mode
 python skills/agy-cmd/scripts/setup_auto_router.py --free-plan-review on
+
+# Configure Plan-High / Execute-Light mode (off / plan_approved / auto) and built-in 1x self tier (flash / flash_lite)
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approved --light-executor-model flash
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
+python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 
 # Toggle automatic GitHub Releases check on panel open (on by default)
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
