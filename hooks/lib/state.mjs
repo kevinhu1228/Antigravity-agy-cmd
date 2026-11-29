@@ -58,6 +58,8 @@ export function createDefaultState() {
     lastPlanBoostPromptKey: "",
     lastLightExecKey: "",
     lastLightExecTurn: 0,
+    lastActiveModel: "",
+    lastContextTokens: 0,
     freePlan: null,
     deliveryGate: null,
     swarmActive: false,

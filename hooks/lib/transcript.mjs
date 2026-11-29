@@ -56,6 +56,20 @@ const PLAN_MODE_OFF_RE = /^Plan mode is off\.?$/i;
 const PLAN_WRITE_TOOL_RE = /\b(?:write_file|write_to_file)\b/i;
 const PLAN_ARTIFACT_PATH_RE = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i;
 const IMPLEMENTATION_PLAN_FILE_RE = /(?:^|[\\/])(?:implementation[_ -]plan(?:[_ -][^\\/]*)?|plan)\.md$/i;
+const USER_SETTINGS_MODEL_RE =
+  /<USER_SETTINGS_CHANGE>[\s\S]*?setting\s+`?Model Selection`?\s+from\s+[^\r\n]+?\s+to\s+([^\r\n<]+?)(?:\.(?:\s|$)|<\/USER_SETTINGS_CHANGE>|\r?\n|$)/gi;
+
+export function extractModelFromSettingsChange(text) {
+  if (typeof text !== "string" || !text.includes("USER_SETTINGS_CHANGE")) return "";
+  let latest = "";
+  USER_SETTINGS_MODEL_RE.lastIndex = 0;
+  let match;
+  while ((match = USER_SETTINGS_MODEL_RE.exec(text)) !== null) {
+    const candidate = nonEmptyString(match[1]).replace(/[.。]+$/, "").trim();
+    if (candidate) latest = candidate;
+  }
+  return latest;
+}
 
 function isSwarmTeardownToolOutput(body) {
   if (typeof body !== "string" || !body.trim()) return false;
@@ -524,6 +538,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     tailRolledOverWithoutUserInput: false,
     awaitingUserApprovalOrQuestion: false,
     hostRateLimitStop: false,
+    latestModel: "",
+    latestSettingsModel: "",
+    latestContextTokens: 0,
+    sawCompactInTail: false,
     truncated: false,
     adapter: buildAdapter("missing")
   };
@@ -573,6 +591,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let rateLimitCount = 0;
   let lastRateLimitStepIdx = null;
   let hasPlannerResponseAfterRateLimit = false;
+  let latestModel = "";
+  let latestSettingsModel = "";
+  let latestContextTokens = 0;
+  let sawCompactInTail = false;
   let unknownStepTypes = 0;
 
   for (const { step, byteOffset } of entries) {
@@ -597,11 +619,18 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       hasBgTaskCompletionSinceUserInput = false;
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
+        const settingsModel = extractModelFromSettingsChange(step.content);
+        if (settingsModel) {
+          latestSettingsModel = settingsModel;
+          latestModel = settingsModel;
+        }
         const unwrapped = unwrapUserRequestText(step.content);
         if (extractActiveSlashCommands(unwrapped).has("compact")) {
           swarmLifecycle = "none";
           latestSwarmEndKey = stepKey;
           latestSwarmEndStep = idx;
+          latestContextTokens = 0;
+          sawCompactInTail = true;
         } else if (LEADING_SWARM_SLASH_RE.test(unwrapped)) {
           swarmLifecycle = "active";
           latestSwarmActivityKey = stepKey;
@@ -632,6 +661,15 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     if (step.type === "PLANNER_RESPONSE") {
       lastPlannerStep = step;
       hasPlannerResponseSinceUserInput = true;
+      const stepModel = nonEmptyString(step.model ?? step.metadata?.model);
+      if (stepModel) {
+        latestModel = stepModel;
+      }
+      const inTok = parseNonNegStepIdx(step.input_tokens ?? step.usage?.input_tokens);
+      const cacheTok = parseNonNegStepIdx(step.cache_read_tokens ?? step.usage?.cache_read_tokens);
+      if (inTok !== null || cacheTok !== null) {
+        latestContextTokens = (inTok ?? 0) + (cacheTok ?? 0);
+      }
       if (rateLimitCount > 0 && (idx === null || lastRateLimitStepIdx === null || idx > lastRateLimitStepIdx)) {
         hasPlannerResponseAfterRateLimit = true;
       }
@@ -841,6 +879,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     tailRolledOverWithoutUserInput,
     awaitingUserApprovalOrQuestion,
     hostRateLimitStop,
+    latestModel,
+    latestSettingsModel,
+    latestContextTokens,
+    sawCompactInTail,
     truncated: Boolean(truncated),
     adapter: buildAdapter(
       allUnknownTypes ? "malformed" : readStatus,

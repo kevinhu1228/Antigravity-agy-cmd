@@ -135,6 +135,31 @@ const SUBSTANTIVE_EXEC_INTENT_RE =
 const GLOBAL_SETTINGS_ONLY_RE =
   /(?:把\s*(?:cmd|agy[-_]?cmd)?\s*(?:自动)?(?:重试|轻执行|门禁)(?:次数|模式|档位)?\s*(?:改成|设为|调成|调到|设置为)|修改\s*(?:自动)?(?:重试|轻执行|门禁)配置)/i;
 
+const LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS = 80000;
+const LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS = 100000;
+
+const MODEL_TIER_LITE_RE =
+  /\bflash[-_\s]*lite\b|\bhelix\b|\bhaiku\b|\b(?:gpt|o\d)[^\s]*mini\b|\bmini\b/i;
+const MODEL_TIER_MID_FLASH_RE =
+  /\bhydrogen\b|\bgemini[-_\s]*flash[-_\s]*worker\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?)[-_/\s]*)?flash\b/i;
+const MODEL_TIER_PREMIUM_RE =
+  /\b(?:carbon|argon|neon)\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)[-_/\s]*pro|gemini[-_\s]*pro)\b|\b(?:opus|fable|sonnet)\b|\bgpt[-_\s]*(?:5(?:\.\d+)?|4\.1|4o(?!-mini))\b|\bo[134](?:\b|-pro|-high)/i;
+
+const TRIVIAL_MICRO_EDIT_RE =
+  /(?:(?:改|修|调整|换|加|删|去掉)(?:一下|一个|个|掉)?\s*(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)|把[^\n，。；！？,;!?]{0,32}(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)[^\n，。；！？,;!?]{0,8}(?:改|修|调整|换|加|删|去掉|微调)|(?:微调|小改|顺手改)(?:一下|一点)?|\b(?:fix\s+(?:a\s+)?typo|typo|rename\s+(?:a|this|the)\s+(?:var|variable|label|title|constant)|tweak\s+(?:the\s+)?(?:copy|text|color|font|padding|margin|spacing|label|style)|one[- ]line\s+(?:fix|change|edit)|quick\s+(?:tweak|fix)|small\s+(?:tweak|edit|fix)|minor\s+(?:tweak|edit|fix|change)|update\s+(?:the\s+)?(?:comment|version|constant|label|copy|color))\b)/i;
+
+const CONTEXT_COUPLED_FOLLOWUP_RE =
+  /(?:(?:按|照|沿着|继续按)(?:刚才|刚刚|上面|前面|上次|之前)(?:说的|聊的|那套|那个)?|(?:把|将)(?:刚才|刚刚|上面|前面|那个|这个)(?:再|继续)?(?:改|调|优化|修|完善)|(?:再|继续)(?:改|调|优化|顺)(?:一下|一点|顺一点|顺些)|\b(?:as\s+discussed|like\s+we\s+talked\s+about|continue\s+(?:tweaking|adjusting|polishing)\s+(?:that|this|it)|polish\s+(?:that|this|it)\s+(?:a\s+bit|further))\b)/i;
+
+const MULTI_SCOPE_RE =
+  /(?:多(?:个)?(?:文件|模块|组件|页面|接口|服务|目录|测试)|[2-9两三四五六七八九十]\s*个?(?:文件|模块|组件|页面|能力|功能|接口|测试)|(?:全部|所有|批量|全量|跨模块|跨文件|前后端|端到端|脚手架|重构|迁移|重写)|\b(?:multiple\s+(?:files?|modules?|components?|endpoints?)|across\s+(?:files?|modules?|the\s+codebase)|batch|refactor|rewrite|migrate|scaffold|end[- ]to[- ]end|all\s+\S+\s+files?)\b)/i;
+
+const SUBSTANTIAL_BUILD_WITH_VERIFY_RE =
+  /(?:(?:补齐|补全|补充|加上|新增|实现|编写|跑通|通过|集成|接入).{0,24}(?:单测|单元测试|测试|测试用例|验证|覆盖率|校验|门禁|接口|重试|幂等|鉴权|权限|路由|缓存|面板)|(?:单测|单元测试|测试用例|集成测试).{0,16}(?:补齐|补全|补充|覆盖|通过|跑通)|\b(?:unit\s+tests?|integration\s+tests?|test\s+suite|with\s+tests?|and\s+tests?|idempoten|retry|middleware|authentication|authorization|routing|caching)\b)/i;
+
+const CODE_FILE_TOKEN_RE =
+  /(?:^|[\s"'`(\[（，,、:：;；])((?:[A-Za-z]:[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|rb|php|cs|cpp|cc|c|h|hpp|swift|vue|svelte|html|css|scss|less|json|ya?ml|toml|sql|sh|ps1|md))(?=$|[\s"'`)\]），,、。:：;；!?！？])/gi;
+
 const TEAMWORK_MIGRATION_RE =
   /(?:跨天(?:重构|迁移|开发)|仓库级(?:重构|迁移|重写)|全仓库(?:重写|迁移|重构)|整个项目(?:重写|迁移)|大规模框架迁移|\b(?:repo[- ]?wide\s+(?:migration|rewrite|refactor)|multi[- ]?day\s+(?:migration|rewrite|refactor)|full\s+codebase\s+(?:migration|rewrite))\b)/i;
 
@@ -958,17 +983,140 @@ function hasSubstantiveExecutionIntent(intentProse) {
   return SUBSTANTIVE_EXEC_INTENT_RE.test(intentProse);
 }
 
+function classifyModelTier(modelName) {
+  const raw = nonEmptyString(modelName);
+  if (!raw) return { tier: "unknown", rank: 0 };
+  if (MODEL_TIER_LITE_RE.test(raw)) return { tier: "lite", rank: 1 };
+  if (MODEL_TIER_MID_FLASH_RE.test(raw)) return { tier: "mid_flash", rank: 2 };
+  if (MODEL_TIER_PREMIUM_RE.test(raw)) return { tier: "premium", rank: 3 };
+  return { tier: "unknown", rank: 0 };
+}
+
+function countDistinctFileRefs(rawText) {
+  if (typeof rawText !== "string" || !rawText) return 0;
+  const cleaned = rawText.replace(/```[\s\S]*?```/g, " ").replace(/https?:\/\/\S+/gi, " ");
+  const seen = new Set();
+  CODE_FILE_TOKEN_RE.lastIndex = 0;
+  let match;
+  while ((match = CODE_FILE_TOKEN_RE.exec(cleaned)) !== null) {
+    const token = match[1].replace(/\\/g, "/").toLowerCase();
+    if (token) seen.add(token);
+  }
+  return seen.size;
+}
+
+/**
+ * Community-backed 5-dimension ROI & context-isolation gate for built-in `self` light execution:
+ *   G1: Tight iterative debug loops stay in main thread (auto mode)
+ *   G2: Trivial micro-edits stay in main thread
+ *   G3: Context-coupled vague short follow-ups stay in main thread (auto mode)
+ *   G4: Same-tier / lower-tier main model requires bloated context (>=80k) to justify cold-start tax
+ *   G5: Auto mode requires substantial task scope or high context (>=100k)
+ */
+function evaluateLightExecutorGate({
+  mode = "plan_approved",
+  targetModel = "flash",
+  activeModel = "",
+  contextTokens = 0,
+  prevDebugTurnStreak = 0,
+  debugTurnStreak = 0,
+  metrics = null,
+  intentProse = "",
+  rawText = "",
+  planCheckText = ""
+} = {}) {
+  const prose = nonEmptyString(intentProse);
+  const raw = typeof rawText === "string" ? rawText : prose;
+  const ctxTok = Number.isFinite(Number(contextTokens)) && Number(contextTokens) > 0 ? Math.floor(Number(contextTokens)) : 0;
+  const distinctFileCount = countDistinctFileRefs(mode === "plan_approved" ? `${raw}\n${planCheckText || ""}` : raw);
+  const hasMultiScope = MULTI_SCOPE_RE.test(prose);
+  const hasSubstantialBuild = SUBSTANTIAL_BUILD_WITH_VERIFY_RE.test(prose);
+  const hasHeavyScope = distinctFileCount >= 2 || hasMultiScope || hasSubstantialBuild;
+
+  // G1: Tight iterative debug loops stay in main thread (or escalate via Boost / research)
+  if (mode === "auto") {
+    const hasActiveFailures =
+      (metrics?.consecutiveCmdFailures || 0) >= 1 || (metrics?.editFailOscillations || 0) >= 1;
+    const isOngoingDebugLoop =
+      (prevDebugTurnStreak || 0) >= 1 ||
+      (debugTurnStreak || 0) >= 2 ||
+      hasActiveFailures ||
+      EXPLICIT_ERROR_CONTINUATION_RE.test(prose) ||
+      SOFT_CONTINUATION_RE.test(prose);
+    if (isOngoingDebugLoop) {
+      return { eligible: false, reasonCode: "light_executor_skip_tight_debug", distinctFileCount, contextTokens: ctxTok };
+    }
+  }
+
+  // G2: Explicit trivial micro-edits stay in main thread unless paired with broad/multi-target scope
+  if (prose && TRIVIAL_MICRO_EDIT_RE.test(prose) && !hasHeavyScope) {
+    return { eligible: false, reasonCode: "light_executor_skip_trivial", distinctFileCount, contextTokens: ctxTok };
+  }
+
+  // G3: Context-coupled vague short follow-ups without concrete scope stay in main thread (auto mode)
+  if (
+    mode === "auto" &&
+    prose &&
+    CONTEXT_COUPLED_FOLLOWUP_RE.test(prose) &&
+    distinctFileCount === 0 &&
+    !hasMultiScope &&
+    !hasSubstantialBuild &&
+    prose.length < 80
+  ) {
+    return { eligible: false, reasonCode: "light_executor_skip_context_coupled", distinctFileCount, contextTokens: ctxTok };
+  }
+
+  // G4: Model price spread OR context-bloat isolation gate
+  const mainTier = classifyModelTier(activeModel);
+  const targetRank = targetModel === "flash_lite" ? 1 : 2;
+  const hasPositiveSpread = mainTier.tier === "unknown" ? null : mainTier.rank > targetRank;
+  const contextIsolationNeeded = ctxTok >= LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS;
+  if (hasPositiveSpread === false && !contextIsolationNeeded) {
+    return {
+      eligible: false,
+      reasonCode: "light_executor_skip_no_spread",
+      mainTier: mainTier.tier,
+      distinctFileCount,
+      contextTokens: ctxTok
+    };
+  }
+
+  // G5: Auto mode requires substantial scope or high context (>=100k) to beat subagent cold-start overhead
+  if (mode === "auto" && !hasHeavyScope && ctxTok < LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS) {
+    return {
+      eligible: false,
+      reasonCode: "light_executor_skip_small_scope",
+      mainTier: mainTier.tier,
+      distinctFileCount,
+      contextTokens: ctxTok
+    };
+  }
+
+  return {
+    eligible: true,
+    reasonCode: "eligible",
+    mainTier: mainTier.tier,
+    hasPositiveSpread,
+    contextIsolationNeeded,
+    distinctFileCount,
+    contextTokens: ctxTok
+  };
+}
+
 export {
   BG_RUNNING_RE,
   classifyCommandOutcome,
   classifyEditOutcome,
+  classifyModelTier,
   confirmsPlan,
+  countDistinctFileRefs,
   DEBUG_ACTION_RE,
   DEBUG_DISCUSSION_RE,
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
   DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
+  evaluateLightExecutorGate,
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
@@ -981,6 +1129,8 @@ export {
   isTranscriptUserTurnAfterSwarmEnd,
   LEADING_AUTONOMY_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
+  LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
+  LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
   NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
   requestsMigration,

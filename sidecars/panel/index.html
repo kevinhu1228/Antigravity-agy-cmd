@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.9.0</span>
+        <span class="ver-pill">v2.10.0</span>
       </div>
     </div>
 
@@ -999,7 +999,7 @@
       <div class="gate-section">
         <div class="row-text">
           <b>强规划 · 轻执行（内置 <code>self</code>，1× 原价）</b>
-          <small>高思考主会话定方案后，自动委派官方内置 <code>self</code> 落地改码并跑测，最后主会话验收（绝不调用自定义 Agent，防 4× 配额坑）</small>
+          <small>高思考主会话定方案后，内置智能成本门控按模型价差、上下文体量（≥80k/100k 隔离）与任务规模放行，仅划算时委派官方内置 <code>self</code> 落地改码并跑测（小改、同价短窗口与紧耦合排错留主会话；绝不调自定义 Agent 防 4× 坑）</small>
         </div>
 
         <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
@@ -1026,7 +1026,7 @@
             </button>
             <button class="seg-btn" data-light-exec-model="flash_lite" type="button">
               <strong>flash_lite</strong>
-              <span>极速更省额度</span>
+              <span>仅限简单机械活</span>
             </button>
           </div>
           <div id="light-exec-boost-warn" class="gate-warn-note" hidden>
