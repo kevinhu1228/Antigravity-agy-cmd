@@ -8,6 +8,7 @@ import {
   evaluateStarPrompt,
   formatDeliveryGateSummaryZh,
   formatLightExecutorSummaryZh,
+  formatPlanReviewSummaryZh,
   formatRetrySummaryZh,
   getDeliveryCommandValidationError,
   readSettings,
@@ -287,6 +288,7 @@ export function buildPanelStatePayload(
     summaryZh: formatRetrySummaryZh(settings),
     deliveryGateStatusZh: formatDeliveryGateSummaryZh(settings),
     lightExecutorStatusZh: formatLightExecutorSummaryZh(settings),
+    planReviewStatusZh: formatPlanReviewSummaryZh(settings),
     deliveryCommandError: getDeliveryCommandValidationError(settings),
     boostStatusZh:
       settings.planTier === "paid" && settings.boostEnabled

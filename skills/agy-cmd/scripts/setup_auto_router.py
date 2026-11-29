@@ -787,8 +787,8 @@ def format_settings_summary(settings: dict) -> str:
     elif tier == "paid":
         tier_str = "Pro/Ultra 会员（已关闭 /boost 自动接入）"
     else:
-        review = "开启" if settings.get("freePlanReviewEnabled") is True else "关闭"
-        tier_str = f"免费版默认（独立复核{review}）"
+        tier_str = "免费版默认"
+    review_str = "开启（1x research）" if settings.get("freePlanReviewEnabled") is True else "关闭"
     if settings.get("deliveryTestGateEnabled") is True:
         custom_cmd = sanitize_delivery_test_command(settings.get("deliveryTestCommand"), strict=False)
         if custom_cmd:
@@ -806,7 +806,7 @@ def format_settings_summary(settings: dict) -> str:
         light_str = f"获批后派工·内置 self({light_model}, 1x)"
     else:
         light_str = "关闭"
-    return f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} | 轻执行={light_str}"
+    return f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} | 独立盲审={review_str} | 轻执行={light_str}"
 
 
 def compute_settings_revision(settings: dict) -> str:
@@ -1826,7 +1826,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--free-plan-review",
         choices=["on", "off"],
-        help="开启或关闭免费档计划实施后的单次独立复核",
+        help="开启或关闭全套餐计划或轻执行完工后的单次独立盲审（内置只读 1x research）",
     )
     parser.add_argument(
         "--light-executor",

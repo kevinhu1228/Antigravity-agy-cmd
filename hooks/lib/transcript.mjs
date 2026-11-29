@@ -529,6 +529,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestInputFollowsPlan: false,
     hasPlannerResponseSinceUserInput: false,
     hasBgTaskCompletionSinceUserInput: false,
+    invokedSelfSubagentSinceUserInput: false,
+    hasSubagentReplySinceUserInput: false,
     hasSwarmActivity: false,
     swarmLifecycle: "none",
     latestSwarmActivityKey: "",
@@ -582,6 +584,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let latestInputFollowsPlan = false;
   let hasPlannerResponseSinceUserInput = false;
   let hasBgTaskCompletionSinceUserInput = false;
+  let invokedSelfSubagentSinceUserInput = false;
+  let hasSubagentReplySinceUserInput = false;
   let swarmLifecycle = "none";
   let latestSwarmActivityKey = "";
   let latestSwarmActivityStep = null;
@@ -617,6 +621,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
             : `byte:${byteOffset}`;
       hasPlannerResponseSinceUserInput = false;
       hasBgTaskCompletionSinceUserInput = false;
+      invokedSelfSubagentSinceUserInput = false;
+      hasSubagentReplySinceUserInput = false;
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
         const settingsModel = extractModelFromSettingsChange(step.content);
@@ -684,6 +690,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       let sawTeardownProbeCall = false;
       for (const c of pCalls) {
         const name = nonEmptyString(c?.name);
+        if (name === "invoke_subagent") {
+          const cArgs = parseToolCallArgs(c?.args);
+          if (nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase() === "self") {
+            invokedSelfSubagentSinceUserInput = true;
+            hasSubagentReplySinceUserInput = false;
+          }
+          continue;
+        }
         if (SWARM_TOOL_NAME_RE.test(name)) {
           sawSwarmCall = true;
           if (name.toLowerCase() === "swarm") {
@@ -774,6 +788,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
             text: stripTranscriptStepHeaders(body)
           });
         }
+      }
+      if (invokedSelfSubagentSinceUserInput && SUBAGENT_MSG_RE.test(content) && !BG_TASK_SENDER_RE.test(content)) {
+        hasSubagentReplySinceUserInput = true;
       }
       continue;
     }
@@ -870,6 +887,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,
     hasBgTaskCompletionSinceUserInput,
+    invokedSelfSubagentSinceUserInput,
+    hasSubagentReplySinceUserInput,
     hasSwarmActivity: swarmLifecycle === "active",
     swarmLifecycle,
     latestSwarmActivityKey,

@@ -24,14 +24,14 @@
 
 ## 二、Gemini 4 三层选模与角色边界
 
-| Swarm 角色 | 推荐模型（按账户可选） | 职责与经济性 |
-| --- | --- | --- |
-| **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
-| **Workers / Executors** | `Gemini 4 Hydrogen` | 并行读写、构建与跑测；单价约 Neon 一半，共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
-| **Verifier / Auditor** | `Gemini 4 Carbon`（或与 Worker 不同的模型） | 跨模型审 Diff、重跑测试、打回缺证据的 `[done]` 声明，消除自审盲区 |
+| Swarm 角色 | 推荐模型（按账户可选） | 推荐思考深度 | 职责与经济性 |
+| --- | --- | --- | --- |
+| **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 默认 **`High`** 起步；仅架构攻坚 / 终审切 **`XHigh`**（单人旗舰 `XHigh` 写机械码最易烧干配额，轻执行门控已对 `XHigh` 下调上下文放行门槛至 `≥40k`） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
+| **Workers / Executors** | `Gemini 4 Hydrogen` | **`Medium` / `High`**（机械批改可降 `Low`） | 并行读写、构建与跑测；单价约 Neon 一半，共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
+| **Verifier / Auditor** | `Gemini 4 Carbon`（或与 Worker 不同的模型） | **`High`**（高危安全 / 架构终审可切 **`XHigh`**） | 跨模型审 Diff、重跑测试、打回缺证据的 `[done]` 声明，消除自审盲区 |
 
 - **自定义 Subagent 4× 配额与 `model` 限制（#1890）**：自 Antigravity `1.5.17+` 起，自定义/插件 Agent（`.agents/agents/*.md`、`plugins/*/agents/*.md`）及其子智能体按约 **4× 配额**扣费，且其 `model` frontmatter 仅支持档位（`inherit`、`flash`、`pro`）。需要子代理与主模型同级精度时，用 `inherit`（或省略 `Model`），不要显式传 `pro`：上游 #1652 曾把 `pro` 路由到 Flash 级模型。上游修复后可删除本句。日常单点调查、计划独立复核统一改派官方内置只读 **`research`**（编码用内置 **`self`**）以维持 **1× 原价**；按角色锁模型优先在 `/swarm` 中指定并在侧栏 `Members` 标签核对。
-- **计划独立复核边界**：免费计划获批后的可选独立复核现已改派内置只读 **`research`** 执行（严格上下文脱敏、显式传入适用规则路径、限制只读不扩范围，维持 1× 原价），尚未跨模型；需要严格跨模型对抗验收优先用 `/swarm` 锁定异构模型。
+- **计划独立复核边界**：全套餐（免费与付费）计划获批实施或轻执行 `self` 完工后的可选独立盲审现已统一改派内置只读 **`research`** 执行（严格上下文脱敏、严禁传主会话与 Worker 推理过程、显式传入适用规则路径、限制只读不扩范围，维持 1× 原价），尚未跨模型；需要严格跨模型对抗验收优先用 `/swarm` 锁定异构模型。
 
 ---
 
@@ -170,7 +170,29 @@ Teamwork 范围访谈按允许范围选完整性模式：日常工程用 `develo
 
 ---
 
-## 五、Swarm 启动前自检清单（Pre-launch Checklist）
+## 五、Team Harness 实战短模板（护缓存与视觉验收）
+
+**(a) 新仓 Team Harness 初始化（保 Gemini 4 95% 隐式前缀缓存 + 首次只读体检）**
+
+```text
+先为当前仓库生成精简稳定的 AGENTS.md（<= 400 tokens）：仅保留目录边界、核心验证命令与硬红线，严禁写入当前日期、任务进度、临时状态或易变清单（确保跨轮与多 Worker 共享前缀，守住 Gemini 4 95% 隐式前缀缓存命中率）。完成后再执行一次只读 /swarm 体检：派 @arch、@tests、@risk 三名只读调查员对照 AGENTS.md 检查仓内薄弱点并由 @verifier 交叉核验路径与行号（严禁改文件）。
+```
+
+**(b) UI / 多模态视觉验收（隔离大图防上下文爆炸）**
+
+```text
+启动或打开待验页面后，委派独立 browser 子智能体（或 Swarm @verifier）执行交互路径核验、截图比对与控制台检查，验收条件为关键状态可达且 0 console errors。强制要求：子智能体/验证者仅在本地核验截图与 DOM，最终只向主会话回传结构化文字断言、DOM/CSS 定位路径及失败堆栈，严禁将高分辨率截图或全量 DOM 塞回主会话上下文。
+```
+
+**(c) 中段纠偏护缓存法则（改需求不杀 Worker）**
+
+```text
+需求变更或发现局部偏差时，直接 @coordinator 向已处于 waiting 休眠态的对应 Worker 派发增量新 brief（写明 OWNS / DONE_WHEN）；若遇配额耗尽用 swarm(action:"model") 原位切模续跑。严禁无故 kill 重建 Worker，避免丢失既有会话状态与前缀缓存。
+```
+
+---
+
+## 六、Swarm 启动前自检清单（Pre-launch Checklist）
 
 - [ ] **假边测试通过**：各 Lane 间无真数据前后依赖（步骤 B 无需读取步骤 A 的输出）；强依赖或紧耦合改动留在主会话 / Orchestrator 或走 `/boost`。
 - [ ] **隐式资源边清零**：核对共享文件、公共配置/锁、测试端口、GPU/内存与限流 API；有共享可变资源就隔离 worktree/端口或加边串行。

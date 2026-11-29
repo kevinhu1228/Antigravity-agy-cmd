@@ -152,9 +152,18 @@ class TestSetupAutoRouterCLI(unittest.TestCase):
             self.assertTrue(enabled["freePlanReviewEnabled"])
             self.assertEqual(enabled["planTier"], "free")
             self.assertFalse(enabled["boostEnabled"])
-            self.assertTrue(set_option("--plan-tier", "paid")["freePlanReviewEnabled"])
-            self.assertTrue(set_option("--plan-tier", "free")["freePlanReviewEnabled"])
-            self.assertFalse(set_option("--free-plan-review", "off")["freePlanReviewEnabled"])
+            self.assertIn("独立盲审=开启（1x research）", router.format_settings_summary(enabled))
+            self.assertIn("免费版默认", router.format_settings_summary(enabled))
+            paid_enabled = set_option("--plan-tier", "paid")
+            self.assertTrue(paid_enabled["freePlanReviewEnabled"])
+            self.assertIn("独立盲审=开启（1x research）", router.format_settings_summary(paid_enabled))
+            free_enabled = set_option("--plan-tier", "free")
+            self.assertTrue(free_enabled["freePlanReviewEnabled"])
+            free_disabled = set_option("--free-plan-review", "off")
+            self.assertFalse(free_disabled["freePlanReviewEnabled"])
+            self.assertIn("独立盲审=关闭", router.format_settings_summary(free_disabled))
+            paid_disabled = set_option("--plan-tier", "paid")
+            self.assertIn("独立盲审=关闭", router.format_settings_summary(paid_disabled))
 
     def test_delivery_test_gate_and_custom_cmd_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

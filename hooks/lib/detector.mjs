@@ -97,10 +97,8 @@ function buildLightExecutorInjectStep({
   deliveryTestCommand = ""
 }) {
   const safeModel = model === "flash_lite" ? "flash_lite" : "flash";
-  const liteGuardClause =
-    safeModel === "flash_lite"
-      ? " Because flash_lite is optimized for straightforward mechanical edits, instruct the subagent to stop and return raw failures immediately if the same test or assertion fails 2 times in a row so the main thread can take over without retry churn."
-      : "";
+  const briefContract = (editContractLabel) =>
+    `Because subagents start with a clean context, pass a concise, self-contained brief (do NOT paste full source files into the brief) containing: (1) OWNS / MUST NOT TOUCH: exact target file paths, line ranges/symbols, ${editContractLabel}, and forbidden files/non-goals, (2) DONE_WHEN: concrete machine-checkable verification commands and acceptance criteria, (3) MAX_RETRIES=2 circuit breaker: instruct the subagent to stop immediately and hand back raw terminal output to the main thread to revise the plan if the same verification command or assertion fails 2 times in a row, and (4) raw evidence receipt: return changed repo-relative file paths and verbatim terminal command outputs.`;
   const gateClause = deliveryTestGateEnabled
     ? deliveryTestCommand
       ? ` Because the Delivery Test Gate is enabled with custom command ${JSON.stringify(deliveryTestCommand)}, run that verification command yourself on the main thread during final acceptance so the Stop hook records an authoritative receipt.`
@@ -112,7 +110,7 @@ function buildLightExecutorInjectStep({
       uiOnly,
       userMarkdown: `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`,
       systemMessage:
-        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode is active for this turn. Start line 1 of your reply with "[agy-cmd → 强规划·轻执行]". First inspect the codebase read-only on the main thread to produce a precise internal execution plan (exact file paths, edit specs, edge cases, and concrete verification commands). For clear implementation tasks, proceed directly from planning to execution without pausing for plan approval—HOWEVER, you MUST still pause and ask the user if there is unresolved product ambiguity, a destructive/irreversible change, an external contract break, or active read-only Plan Mode. After read-only inspection, if the actual change turns out to be trivial (1-2 files and <30 lines), pure read-only, or tightly coupled step-by-step debugging, skip delegation and complete it directly in the main session to avoid subagent cold-start overhead. Otherwise, call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). Because subagents start with a clean context, pass a concise, self-contained brief (do NOT paste full source files into the brief) containing: (1) exact target file paths, line ranges/symbols, and planned edit contract, (2) constraints and non-goals, (3) concrete verification commands to run, and (4) a requirement to return changed file paths and raw terminal command outputs.${liteGuardClause} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, complete the task in the main session and briefly note the fallback reason.`
+        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode is active for this turn. Start line 1 of your reply with "[agy-cmd → 强规划·轻执行]". First inspect the codebase read-only on the main thread to produce a precise internal execution plan (exact file paths, edit specs, edge cases, and concrete verification commands). For clear implementation tasks, proceed directly from planning to execution without pausing for plan approval—HOWEVER, you MUST still pause and ask the user if there is unresolved product ambiguity, a destructive/irreversible change, an external contract break, or active read-only Plan Mode. After read-only inspection, if the actual change turns out to be trivial (1-2 files and <30 lines), pure read-only, or tightly coupled step-by-step debugging, skip delegation and complete it directly in the main session to avoid subagent cold-start overhead. Otherwise, call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, complete the task in the main session and briefly note the fallback reason.`
     });
   }
 
@@ -120,7 +118,7 @@ function buildLightExecutorInjectStep({
     uiOnly,
     userMarkdown: `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，正在委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`,
     systemMessage:
-      `[agy-cmd → 轻模型执行] The implementation plan is approved and light-executor delegation is active. Start line 1 of your reply with "[agy-cmd → 轻模型执行]". If still in read-only Plan Mode, transition out of Plan Mode using the host's approved transition first. If the approved change turns out to be trivial (1-2 files and <30 lines), you may finish it directly in the main session to avoid subagent cold-start overhead; otherwise call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). Because subagents start with a clean context, pass a concise, self-contained brief (do NOT paste full source files into the brief) containing: (1) exact target file paths, line ranges/symbols, and planned edits from the approved plan, (2) constraints and non-goals, (3) concrete verification commands to run, and (4) a requirement to return changed file paths and raw terminal command outputs.${liteGuardClause} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, fall back to executing the approved plan in the main session and briefly note the fallback reason.`
+      `[agy-cmd → 轻模型执行] The implementation plan is approved and light-executor delegation is active. Start line 1 of your reply with "[agy-cmd → 轻模型执行]". If still in read-only Plan Mode, transition out of Plan Mode using the host's approved transition first. If the approved change turns out to be trivial (1-2 files and <30 lines), you may finish it directly in the main session to avoid subagent cold-start overhead; otherwise call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract from the approved plan")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, fall back to executing the approved plan in the main session and briefly note the fallback reason.`
   });
 }
 
@@ -461,7 +459,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
   // A fresh user task ends the preceding plan. A replay of the same approval
   // or a background wakeup retains its one-shot budgets.
-  if (nextState.freePlan && (effSettings.planTier !== "free" || (isNewUserTurn &&
+  const planLedgerActive = effSettings.planTier === "free" || effSettings.freePlanReviewEnabled;
+  if (nextState.freePlan && (!planLedgerActive || (isNewUserTurn &&
       !approvedNotice && (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))) {
     nextState.freePlan = null;
     stateChanged = true;
@@ -630,7 +629,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     : latestTxUserKey || `turn:${nextState.userTurnCount}`;
   const alreadyTriggeredPlanBoost =
     planBoostKey === (nextState.lastPlanBoostKey || "") ||
-    ((effSettings.planTier === "free" || lightExecEnabledForPlan) &&
+    ((planLedgerActive || lightExecEnabledForPlan) &&
       latestPlanPromptKey !== "" &&
       latestPlanPromptKey === nextState.lastPlanBoostPromptKey) ||
     (isDirectUnflushedNotice &&
@@ -649,7 +648,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const lightPlanExecEligible =
     !paidPlanBoostEligible && lightExecEnabledForPlan && !declinesPlanDelegation;
   if (
-    (paidPlanBoostEligible || lightPlanExecEligible || effSettings.planTier === "free") &&
+    (paidPlanBoostEligible || lightPlanExecEligible || planLedgerActive) &&
     isNewUserTurn &&
     activeSlash.size === 0 &&
     !alreadyTriggeredPlanBoost &&
@@ -657,7 +656,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   ) {
     if (approval.isApproved) {
       if (
-        (effSettings.planTier === "free" || lightPlanExecEligible) &&
+        (planLedgerActive || lightPlanExecEligible) &&
         transcriptTail?.awaitingUserApprovalOrQuestion &&
         !approvedNotice
       ) {
@@ -667,7 +666,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastPlanBoostNoticeHash = noticeHash;
       nextState.lastPlanBoostPromptKey = latestPlanPromptKey;
       stateChanged = true;
-      if (effSettings.planTier === "free") {
+      if (planLedgerActive) {
         const prefs = txPlanRequest
           ? planPreferences(txPlanRequest)
           : {
@@ -728,6 +727,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         }
         nextState.lastLightExecKey = planBoostKey;
         nextState.lastLightExecTurn = nextState.userTurnCount;
+        if (nextState.freePlan) {
+          nextState.freePlan = { ...nextState.freePlan, lightExecutorDispatched: true };
+        }
         if (uiOnly) {
           return {
             nextState,
@@ -753,8 +755,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           metrics
         };
       }
-      if (effSettings.planTier === "free") {
-        return { nextState, injectStep: null, shouldResetEvents, reasonCode: "approved_free_plan", stateChanged, metrics };
+      if (!paidPlanBoostEligible) {
+        return {
+          nextState,
+          injectStep: null,
+          shouldResetEvents,
+          reasonCode: effSettings.planTier === "free" ? "approved_free_plan" : "approved_plan_review_armed",
+          stateChanged,
+          metrics
+        };
       }
       nextState.lastPaidBoostTurn = nextState.userTurnCount;
       return {
@@ -792,7 +801,13 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     : null;
 
   const plan = nextState.freePlan;
-  if (plan?.wroteSource && effSettings.freePlanReviewEnabled && !uiOnly && !plan.reviewRequested &&
+  const lightExecutorCompleted = Boolean(
+    plan?.lightExecutorDispatched &&
+      transcriptTail?.invokedSelfSubagentSinceUserInput &&
+      (transcriptTail?.hasSubagentReplySinceUserInput ||
+        (isBgTaskWakeup && !transcriptTail?.hasBgTaskCompletionSinceUserInput))
+  );
+  if ((plan?.wroteSource || lightExecutorCompleted) && effSettings.freePlanReviewEnabled && !uiOnly && !plan.reviewRequested &&
       !plan.skipReview && !activeSlash.size && !activePlanBlock && !transcriptTail?.awaitingUserApprovalOrQuestion) {
     nextState.freePlan = { ...plan, reviewRequested: true };
     let auditExtra = "";
@@ -801,10 +816,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       auditExtra =
         ` Also flag these audited test edits for strict assertion-integrity review: ${activeTestWeakening.files.join(", ")} (${formatTestWeakeningDetailZh(activeTestWeakening)}).`;
     }
+    const reviewPrefix = plan.lightExecutorDispatched
+      ? "[agy-cmd] Light-executor implementation finished; this task has one optional independent blind review. Verify the worker's diff and run relevant project checks on the main thread first (honor any user skip). Before final delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'"
+      : "[agy-cmd] This approved implementation has one optional independent review. Finish all planned edits yourself and run relevant project checks first (honor any user skip). Before final delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'";
     return {
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
       injectStep: buildInjectStep({ systemMessage:
-        "[agy-cmd] This approved implementation has one optional independent review. Finish all planned edits yourself and run relevant project checks first (honor any user skip). Before final delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit' (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history. Send ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run)." +
+        reviewPrefix +
+        " (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run)." +
         auditExtra +
         " Instruct the reviewer to audit three mandatory dimensions: (1) correctness & concrete edge-case counterexamples against every acceptance criterion and scope boundary, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). Require the reply to start with: Verdict: 通过 | 需修复 | 证据不足, Blocking: (each item citing repo-relative path:line 1-based line number, or None), and Missing Evidence: (smallest additional check, or None). Address blockers and verify the final changes yourself. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review." })
     };
@@ -1128,6 +1147,22 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     });
     if (autoGate.eligible) {
       nextState.lastLightExecTurn = nextState.userTurnCount;
+      const autoPrefs = planPreferences(rawLastUserInput.replace(/```[\s\S]*?```/g, " "));
+      if (effSettings.freePlanReviewEnabled && !autoPrefs.skipReview) {
+        nextState.freePlan = {
+          key: `light_auto:${nextState.userTurnCount}`,
+          skipCheck: Boolean(autoPrefs.skipCheck),
+          skipReview: false,
+          reviewOnly: true,
+          lightExecutorDispatched: true,
+          ...(allowsTestWeakening(rawLastUserInput) ? { allowTestWeakening: true } : {}),
+          requested: null,
+          wroteSource: false,
+          reminded: false,
+          reviewRequested: false,
+          scopes: {}
+        };
+      }
       stateChanged = true;
       return {
         nextState,
@@ -1538,7 +1573,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   // - If AI has NOT edited any code (`!hasTurnEdit`), natural inquiries ("为什么挂了？", "分析报错原因",
   //   "排查哪里有问题", "跑一下测试", env probes) automatically stop cleanly; only explicit fix/repair
   //   requests ("帮我修一下报错", "分析原因并修好") push past a lazy pre-edit test failure.
-  const plan = effSettings.planTier === "free" ? advancePlan(nextState.freePlan, effectiveEvents) : null;
+  const plan = (effSettings.planTier === "free" || effSettings.freePlanReviewEnabled) ? advancePlan(nextState.freePlan, effectiveEvents) : null;
   if (plan !== nextState.freePlan) {
     nextState.freePlan = plan;
     stateChanged = true;
@@ -1596,7 +1631,8 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
 
   // A scope outside this plan, another package's green test or arbitrary
   // successful command cannot clear a known failed project check.
-  const skipPlanChecks = plan && (plan.skipCheck || inputSkipCheck);
+  const userSkippedPlanChecks = Boolean(plan && (plan.skipCheck || inputSkipCheck));
+  const skipPlanChecks = Boolean(userSkippedPlanChecks || plan?.reviewOnly);
   const checks = plan && !skipPlanChecks &&
     !transcriptTail?.latestPlanModeDenial ? pendingPlanChecks(plan) : [];
   const scopedFailure = gateFailedCheck || checks.find(check => check.failed);
@@ -1670,7 +1706,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const hasUnresolvedTurnFailure = Boolean(scopedFailure) ||
     (metrics.consecutiveCmdFailures >= 1 && metrics.latestFailureTs >= turnFloorTs &&
      !stalePlanFailure && !staleGateFailure &&
-     !((skipPlanChecks || (effSettings.deliveryTestGateEnabled && userSkipTests)) && metrics.lastFailureIsVerify));
+     !((userSkippedPlanChecks || (effSettings.deliveryTestGateEnabled && userSkipTests)) && metrics.lastFailureIsVerify));
   const explicitNoEditInput = hasFreshInput
     ? NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)
     : Boolean(savedSignals?.explicitNoEdit);

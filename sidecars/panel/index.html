@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.10.0</span>
+        <span class="ver-pill">v2.11.0</span>
       </div>
     </div>
 
@@ -955,10 +955,10 @@
       </div>
 
       <div class="toggle-list">
-        <label class="toggle-row" id="row-free-plan-review" hidden>
+        <label class="toggle-row" id="row-free-plan-review">
           <div class="row-text">
-            <b id="free-plan-review-label">计划实施后独立复核</b>
-            <small id="free-plan-review-help">每份已批准的实施计划最多调用一位只读审阅者，会额外消耗配额。</small>
+            <b id="free-plan-review-label">计划 / 轻执行后独立盲审（全套餐 · 1× research）</b>
+            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做独立盲审（严禁传入主会话与 Worker 推理过程），消耗 1× 配额。</small>
           </div>
           <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
         </label>
@@ -999,7 +999,7 @@
       <div class="gate-section">
         <div class="row-text">
           <b>强规划 · 轻执行（内置 <code>self</code>，1× 原价）</b>
-          <small>高思考主会话定方案后，内置智能成本门控按模型价差、上下文体量（≥80k/100k 隔离）与任务规模放行，仅划算时委派官方内置 <code>self</code> 落地改码并跑测（小改、同价短窗口与紧耦合排错留主会话；绝不调自定义 Agent 防 4× 坑）</small>
+          <small>高思考主会话定方案后，内置智能成本门控按模型价差、上下文体量（XHigh ≥40k / 常规 ≥100k，同价 ≥80k 隔离）与任务规模放行，仅划算时委派官方内置 <code>self</code> 落地改码并附带 <code>OWNS / DONE_WHEN</code> 与同错 2 次熔断（小改、同价短窗口与紧耦合排错留主会话；绝不调自定义 Agent 防 4× 坑）</small>
         </div>
 
         <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
@@ -1050,6 +1050,9 @@
         </div>
         <div class="status-line">
           <span class="status-muted" id="lbl-light-exec-status">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-muted" id="lbl-plan-review-status">—</span>
         </div>
         <div class="status-line" id="row-swarm-resume" hidden>
           <span class="status-muted">当前会话处于 Swarm 协调器豁免模式</span>
@@ -1204,6 +1207,7 @@
       const lblBoostStatus = $("lbl-boost-status");
       const lblGateStatus = $("lbl-gate-status");
       const lblLightExecStatus = $("lbl-light-exec-status");
+      const lblPlanReviewStatus = $("lbl-plan-review-status");
       const lightExecBox = $("light-exec-box");
       const lightExecBoostWarn = $("light-exec-boost-warn");
       const rowSwarmResume = $("row-swarm-resume");
@@ -1863,7 +1867,6 @@
         });
         const isFree = s.planTier === "free";
         freeNote.hidden = !isFree;
-        $("row-free-plan-review").hidden = !isFree;
         $("row-boost").hidden = isFree;
         $("row-plan-boost").hidden = isFree;
         chkFreePlanReview.checked = s.freePlanReviewEnabled === true;
@@ -1944,6 +1947,7 @@
         lblBoostStatus.textContent = data.boostStatusZh || "";
         if (lblGateStatus) lblGateStatus.textContent = data.deliveryGateStatusZh || "";
         if (lblLightExecStatus) lblLightExecStatus.textContent = data.lightExecutorStatusZh || "";
+        if (lblPlanReviewStatus) lblPlanReviewStatus.textContent = data.planReviewStatusZh || "";
         lblTotalRetries.textContent = String(s.stats?.totalAutoRetries ?? 0);
         renderStarMilestoneBanner(data.starPrompt || s.starPrompt);
       }

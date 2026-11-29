@@ -834,3 +834,11 @@ export function formatLightExecutorSummaryZh(settings = {}) {
   const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "仅计划获批后派工";
   return `强规划 · 轻执行：${modeLabel} · 内置 self（${s.lightExecutorModel}，1× 原价）`;
 }
+
+export function formatPlanReviewSummaryZh(settings = {}) {
+  const s = normalizeSettings(settings);
+  if (s.freePlanReviewEnabled) {
+    return "独立盲审（1× research）：已开启（全套餐 · 计划/轻执行完工后触发）";
+  }
+  return "独立盲审（1× research）：关闭";
+}

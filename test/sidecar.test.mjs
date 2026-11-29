@@ -593,6 +593,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal(stData.settings.deliveryTestGateEnabled, false);
     assert.equal(stData.settings.deliveryTestCommand, "");
     assert.match(stData.deliveryGateStatusZh, /交付测试门禁：关闭/);
+    assert.match(stData.planReviewStatusZh, /独立盲审（1× research）：关闭/);
     assert.equal(stData.settings.configuredByUser, false);
 
     const reviewPatch = (value) => fetch(`${base}/api/settings`, {
@@ -603,10 +604,12 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal((await reviewPatch("true")).status, 400);
     const enabledReview = await reviewPatch(true);
     assert.equal(enabledReview.status, 200);
-    const { settings: reviewed } = await enabledReview.json();
+    const enabledReviewBody = await enabledReview.json();
+    const { settings: reviewed } = enabledReviewBody;
     assert.equal(reviewed.freePlanReviewEnabled, true);
     assert.equal(reviewed.planTier, "free");
     assert.equal(reviewed.boostEnabled, false);
+    assert.match(enabledReviewBody.planReviewStatusZh, /独立盲审（1× research）：已开启/);
     assert.equal(readSettings(dir).freePlanReviewEnabled, true);
     // 4. Invalid autoRetryMax rejected with 400
     const badPatch = await fetch(`${base}/api/settings`, {
@@ -1618,11 +1621,21 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   vm.runInNewContext(mainScript, ctx);
   await new Promise((r) => setTimeout(r, 15));
 
-  // Initial render: OFF, sub-box hidden, warning hidden
+  // Initial render: OFF, sub-box hidden, warning hidden, plan-review visible on free tier
   assert.equal(modeBtns[0].classList.contains("active"), true);
   assert.equal(getEl("light-exec-box").hidden, true);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
   assert.match(getEl("lbl-light-exec-status").textContent, /强规划 · 轻执行：关闭/);
+  assert.equal(getEl("row-free-plan-review").hidden, false);
+  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：关闭/);
+
+  // Toggle chk-free-plan-review on free tier -> updates lbl-plan-review-status without changing tier/boost
+  getEl("chk-free-plan-review").checked = true;
+  await getEl("chk-free-plan-review").trigger("change");
+  assert.equal(readSettings(dir).freePlanReviewEnabled, true);
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.equal(readSettings(dir).boostEnabled, false);
+  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：已开启/);
 
   // Click "plan_approved" -> sub-box opens, flash active
   await modeBtns[1].trigger("click");
@@ -1641,10 +1654,20 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).lightExecutorMode, "auto");
   assert.match(getEl("lbl-light-exec-status").textContent, /全自动一条龙.*self（flash_lite，1× 原价）/);
 
-  // Enable paid + boostEnabled + boostAfterPlanApproval -> Boost priority warning appears
+  // Enable paid + boostEnabled + boostAfterPlanApproval -> Boost priority warning appears, row-free-plan-review STAYS visible
   updateSettings(dir, { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true });
   await modeBtns[1].trigger("click");
   assert.equal(getEl("light-exec-boost-warn").hidden, false);
+  assert.equal(getEl("row-free-plan-review").hidden, false);
+  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：已开启/);
+
+  // Toggle chk-free-plan-review off on paid tier -> updates status without changing paid/boost
+  getEl("chk-free-plan-review").checked = false;
+  await getEl("chk-free-plan-review").trigger("change");
+  assert.equal(readSettings(dir).freePlanReviewEnabled, false);
+  assert.equal(readSettings(dir).planTier, "paid");
+  assert.equal(readSettings(dir).boostEnabled, true);
+  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：关闭/);
 
   // Switch back to "off" -> sub-box and warning hide cleanly
   await modeBtns[0].trigger("click");

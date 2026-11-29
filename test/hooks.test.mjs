@@ -31,7 +31,8 @@ import {
   classifyModelTier,
   evaluateLightExecutorGate,
   hasSubstantiveExecutionIntent,
-  isTrackableToolPayload
+  isTrackableToolPayload,
+  LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS
 } from "../hooks/lib/detector-facts.mjs";
 import { withFileLock, writeFileAtomic } from "../hooks/lib/fs-atomic.mjs";
 import {
@@ -6444,4 +6445,388 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.equal(afterCompact.reasonCode, "compact_reset");
   assert.equal(afterCompact.nextState.lastContextTokens, 0);
   assert.equal(afterCompact.nextState.lastActiveModel, "gemini-4-neon-xhigh");
+});
+
+test("XHigh effort awareness: classifyModelTier effort parsing matrix and 40k G5 gate", () => {
+  assert.equal(LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS, 40000);
+
+  // Effort parsing matrix (xhigh / high / medium / low / unknown + negative word-boundary checks)
+  assert.deepEqual(classifyModelTier("Gemini 4 Neon (XHigh)"), { tier: "premium", rank: 3, effort: "xhigh" });
+  assert.deepEqual(classifyModelTier("gemini-4-neon-xhigh"), { tier: "premium", rank: 3, effort: "xhigh" });
+  assert.deepEqual(classifyModelTier("gemini-4-neon-extra_high"), { tier: "premium", rank: 3, effort: "xhigh" });
+  assert.equal(classifyModelTier("gemini_4_neon_extra_high").effort, "xhigh");
+  assert.deepEqual(classifyModelTier("Claude Opus 5.5 (High)"), { tier: "premium", rank: 3, effort: "high" });
+  assert.deepEqual(classifyModelTier("o3-high"), { tier: "premium", rank: 3, effort: "high" });
+  assert.deepEqual(classifyModelTier("Gemini 4 Hydrogen (Medium)"), { tier: "mid_flash", rank: 2, effort: "medium" });
+  assert.deepEqual(classifyModelTier("gemini-4-hydrogen-med"), { tier: "mid_flash", rank: 2, effort: "medium" });
+  assert.deepEqual(classifyModelTier("Gemini 4 Neon (Low)"), { tier: "premium", rank: 3, effort: "low" });
+  assert.deepEqual(classifyModelTier("future-model-z (XHigh)"), { tier: "unknown", rank: 0, effort: "xhigh" });
+  assert.deepEqual(classifyModelTier(""), { tier: "unknown", rank: 0, effort: "unknown" });
+
+  // Negative checks: workflow / slow / highlight must not falsely match low/high
+  assert.equal(classifyModelTier("workflow-v2").effort, "unknown");
+  assert.equal(classifyModelTier("slow-model").effort, "unknown");
+  assert.equal(classifyModelTier("highlight-model").effort, "unknown");
+
+  // G5 gate: Neon (XHigh) @ 25k skipped vs @ 45k eligible; Neon (High) @ 45k skipped
+  const xhigh25k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "Gemini 4 Neon (XHigh)",
+    contextTokens: 25000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(xhigh25k.eligible, false);
+  assert.equal(xhigh25k.reasonCode, "light_executor_skip_small_scope");
+  assert.equal(xhigh25k.mainEffort, "xhigh");
+
+  const xhigh45k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "Gemini 4 Neon (XHigh)",
+    contextTokens: 45000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(xhigh45k.eligible, true);
+  assert.equal(xhigh45k.reasonCode, "eligible");
+  assert.equal(xhigh45k.mainEffort, "xhigh");
+
+  const high45k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "Gemini 4 Neon (High)",
+    contextTokens: 45000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(high45k.eligible, false);
+  assert.equal(high45k.reasonCode, "light_executor_skip_small_scope");
+  assert.equal(high45k.mainEffort, "high");
+
+  // G2 trivial edit still skipped even at 50k on XHigh
+  const xhigh50kTrivial = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "Gemini 4 Neon (XHigh)",
+    contextTokens: 50000,
+    intentProse: "fix a typo in README.md"
+  });
+  assert.equal(xhigh50kTrivial.eligible, false);
+  assert.equal(xhigh50kTrivial.reasonCode, "light_executor_skip_trivial");
+
+  // G4: Hydrogen (XHigh) @ 45k skips flash (same tier, <80k) but passes flash_lite
+  const hydroFlash45k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "Gemini 4 Hydrogen (XHigh)",
+    contextTokens: 45000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(hydroFlash45k.eligible, false);
+  assert.equal(hydroFlash45k.reasonCode, "light_executor_skip_no_spread");
+  assert.equal(hydroFlash45k.mainEffort, "xhigh");
+
+  const hydroLite45k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash_lite",
+    activeModel: "Gemini 4 Hydrogen (XHigh)",
+    contextTokens: 45000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(hydroLite45k.eligible, true);
+  assert.equal(hydroLite45k.reasonCode, "eligible");
+  assert.equal(hydroLite45k.mainEffort, "xhigh");
+});
+
+test("Light executor unified brief contract: flash & flash_lite in both plan_approved & auto require OWNS/MUST NOT TOUCH, DONE_WHEN, MAX_RETRIES=2, and raw evidence", () => {
+  const approvalNotice =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+  for (const model of ["flash", "flash_lite"]) {
+    const planRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: approvalNotice },
+      [],
+      null,
+      {
+        nowMs: 5000,
+        settings: { planTier: "paid", boostEnabled: false, lightExecutorMode: "plan_approved", lightExecutorModel: model },
+        transcriptTail: {
+          latestPlanPromptKey: "step:4",
+          planRequest: "重构 src/a.mjs 和 src/b.mjs",
+          latestModel: "Gemini 4 Neon (High)"
+        }
+      }
+    );
+    assert.equal(planRes.reasonCode, "approved_plan_light_executor");
+    const planMsg = planRes.injectStep?.systemMessage?.systemMessage || "";
+    assert.match(planMsg, /OWNS \/ MUST NOT TOUCH/);
+    assert.match(planMsg, /DONE_WHEN/);
+    assert.match(planMsg, /MAX_RETRIES=2/);
+    assert.match(planMsg, /fails 2 times in a row/);
+    assert.match(planMsg, /verbatim terminal command outputs/);
+
+    const autoRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs 和 src/b.mjs 并跑通测试" },
+      [],
+      null,
+      {
+        nowMs: 5100,
+        settings: { planTier: "paid", boostEnabled: false, lightExecutorMode: "auto", lightExecutorModel: model },
+        transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(autoRes.reasonCode, "light_executor_auto");
+    const autoMsg = autoRes.injectStep?.systemMessage?.systemMessage || "";
+    assert.match(autoMsg, /OWNS \/ MUST NOT TOUCH/);
+    assert.match(autoMsg, /DONE_WHEN/);
+    assert.match(autoMsg, /MAX_RETRIES=2/);
+    assert.match(autoMsg, /fails 2 times in a row/);
+    assert.match(autoMsg, /verbatim terminal command outputs/);
+  }
+});
+
+test("All-tier 1x research blind review: paid approved plan, plan_approved light-exec, auto light-exec, and silent opt-out/skip cases", async (t) => {
+  // 1. Paid tier approved plan (Boost off) + freePlanReviewEnabled: true -> no DeepCoder, single 1x research review after source write
+  {
+    const f = await freePlanFixture(t, {
+      settings: { planTier: "paid", boostEnabled: false, freePlanReviewEnabled: true }
+    });
+    await f.edit(3);
+    const reviewRes = await f.pre();
+    const msg = reviewRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.match(msg, /TypeName='research'.*Workspace='inherit'/);
+    assert.doesNotMatch(msg, /DeepCoder|cmd-verifier/);
+    assert.match(msg, /Do NOT pass main-session reasoning, self-justifications, summaries, or chat history \(nor any subagent\/worker reasoning or thought traces\)/);
+    // Replay does not re-trigger
+    assert.deepEqual(await f.pre(), {});
+  }
+
+  // 2. Paid & Free lightExecutorMode="plan_approved" + freePlanReviewEnabled: true
+  for (const tier of ["paid", "free"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agy-cmd-blind-plan-${tier}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "transcript.jsonl");
+    const approvalNotice =
+      "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+    const settings = {
+      planTier: tier,
+      boostEnabled: false,
+      lightExecutorMode: "plan_approved",
+      lightExecutorModel: "flash",
+      freePlanReviewEnabled: true
+    };
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "重构 src/a.mjs 和 src/b.mjs" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", content: "[agy-cmd → /plan 审批]\n请审阅。" }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
+    // Step A: approval dispatches self
+    const dispatchRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      null,
+      { nowMs: 6000, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(dispatchRes.reasonCode, "approved_plan_light_executor");
+    assert.equal(dispatchRes.nextState.freePlan?.lightExecutorDispatched, true);
+
+    // Step B: main session invokes self, mid-turn (before reply) must NOT trigger review prematurely
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit" } }]
+      }) + "\n",
+      "utf8"
+    );
+    const midTurnRes = evaluatePreInvocation(
+      { invocationNum: 1, initialNumSteps: 4, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      dispatchRes.nextState,
+      { nowMs: 6010, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(midTurnRes.injectStep, null);
+
+    // Step C: background shell task completion must NOT trigger self completion
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] timestamp=2026-01-01 sender=scope/task-2 finished with result: ok"
+      }) + "\n",
+      "utf8"
+    );
+    const bgShellWakeup = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      midTurnRes.nextState,
+      { nowMs: 6020, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(bgShellWakeup.injectStep, null);
+
+    // Step D: self reply arrives -> triggers 1x research once
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({
+        step_index: 5,
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] timestamp=2026-01-01 sender=subagent-self-1 finished"
+      }) + "\n",
+      "utf8"
+    );
+    const reviewRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 6, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      bgShellWakeup.nextState,
+      { nowMs: 6030, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(reviewRes.reasonCode, "approved_free_plan_review");
+    const reviewMsg = reviewRes.injectStep?.systemMessage?.systemMessage || "";
+    assert.match(reviewMsg, /Light-executor implementation finished/);
+    assert.match(reviewMsg, /TypeName='research' and Workspace='inherit'/);
+    assert.match(reviewMsg, /nor any subagent\/worker reasoning or thought traces/);
+
+    // Second wakeup must NOT re-trigger
+    const secondWakeup = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 7, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      reviewRes.nextState,
+      { nowMs: 6040, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(secondWakeup.injectStep, null);
+  }
+
+  // 3. Paid & Free lightExecutorMode="auto" + freePlanReviewEnabled: true (including unflushed wakeup, Stop skips 计划补验, next turn clears ledger)
+  for (const tier of ["paid", "free"]) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `agy-cmd-blind-auto-${tier}-`));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "transcript.jsonl");
+    const userPrompt = "重构 src/a.mjs 和 src/b.mjs 并跑通测试";
+    const settings = {
+      planTier: tier,
+      boostEnabled: false,
+      lightExecutorMode: "auto",
+      lightExecutorModel: "flash",
+      freePlanReviewEnabled: true,
+      deliveryTestGateEnabled: false
+    };
+    fs.writeFileSync(
+      txPath,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: userPrompt }) + "\n",
+      "utf8"
+    );
+    const autoRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: userPrompt, transcriptPath: txPath },
+      [],
+      null,
+      {
+        nowMs: 7000,
+        settings,
+        transcriptTail: { ...inspectTranscriptTail(txPath), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(autoRes.reasonCode, "light_executor_auto");
+    assert.equal(autoRes.nextState.freePlan?.reviewOnly, true);
+    assert.equal(autoRes.nextState.freePlan?.lightExecutorDispatched, true);
+
+    // self invoked, host wakes up BEFORE flushing [Message] to transcript
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit" } }]
+      }) + "\n",
+      "utf8"
+    );
+    const unflushedWakeup = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: userPrompt, transcriptPath: txPath },
+      [],
+      autoRes.nextState,
+      { nowMs: 7010, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(unflushedWakeup.reasonCode, "approved_free_plan_review");
+    assert.match(unflushedWakeup.injectStep?.systemMessage?.systemMessage || "", /Light-executor implementation finished/);
+
+    // Second wakeup does not re-trigger
+    const secondAutoWakeup = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: userPrompt, transcriptPath: txPath },
+      [],
+      unflushedWakeup.nextState,
+      { nowMs: 7020, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(secondAutoWakeup.injectStep, null);
+
+    // Stop does NOT emit 计划补验 even if source was written (reviewOnly + delivery gate off)
+    const editWithScope = {
+      ts: 7015,
+      stepIdx: 2,
+      kind: "edit",
+      applied: true,
+      failed: false,
+      path: "src/a.mjs",
+      planEvidence: {
+        key: unflushedWakeup.nextState.freePlan.key,
+        wroteSource: true,
+        edited: [{ scope: dir, command: "npm test" }]
+      }
+    };
+    const stopRes = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: userPrompt, transcriptPath: txPath },
+      [editWithScope],
+      unflushedWakeup.nextState,
+      { nowMs: 7030, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(stopRes.decision, "allow");
+
+    // However, a real verify failure MUST still trigger Stop auto-retry (reviewOnly must NOT suppress failures)
+    const stopFailRes = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: userPrompt, transcriptPath: txPath },
+      [
+        editWithScope,
+        { ts: 7025, stepIdx: 3, kind: "cmd", failed: true, isVerify: true, cmd: "npm test", errSig: "AssertionError" }
+      ],
+      unflushedWakeup.nextState,
+      { nowMs: 7035, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(stopFailRes.decision, "continue");
+    assert.equal(stopFailRes.reasonCode, "auto_continue");
+
+    // Next user turn clears ledger cleanly
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({ step_index: 4, type: "USER_INPUT", content: "解释下刚才改了什么" }) + "\n",
+      "utf8"
+    );
+    const nextTurn = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: "解释下刚才改了什么", transcriptPath: txPath },
+      [],
+      stopRes.nextState,
+      { nowMs: 7040, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(nextTurn.nextState.freePlan, null);
+    assert.equal(nextTurn.injectStep, null);
+  }
+
+  // 4. Paid tier with freePlanReviewEnabled: false and explicit user skipReview both stay silent
+  {
+    const fOff = await freePlanFixture(t, {
+      settings: { planTier: "paid", boostEnabled: false, freePlanReviewEnabled: false }
+    });
+    await fOff.edit(3);
+    assert.deepEqual(await fOff.pre(), {});
+
+    const fSkip = await freePlanFixture(t, {
+      task: "重构入口，这次跳过复核",
+      settings: { planTier: "paid", boostEnabled: false, freePlanReviewEnabled: true }
+    });
+    await fSkip.edit(3);
+    assert.deepEqual(await fSkip.pre(), {});
+  }
 });

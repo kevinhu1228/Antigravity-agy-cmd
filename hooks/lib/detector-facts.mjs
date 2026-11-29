@@ -136,6 +136,7 @@ const GLOBAL_SETTINGS_ONLY_RE =
   /(?:把\s*(?:cmd|agy[-_]?cmd)?\s*(?:自动)?(?:重试|轻执行|门禁)(?:次数|模式|档位)?\s*(?:改成|设为|调成|调到|设置为)|修改\s*(?:自动)?(?:重试|轻执行|门禁)配置)/i;
 
 const LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS = 80000;
+const LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS = 40000;
 const LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS = 100000;
 
 const MODEL_TIER_LITE_RE =
@@ -983,13 +984,24 @@ function hasSubstantiveExecutionIntent(intentProse) {
   return SUBSTANTIVE_EXEC_INTENT_RE.test(intentProse);
 }
 
+function extractModelEffort(modelName) {
+  const raw = nonEmptyString(modelName);
+  if (!raw) return "unknown";
+  if (/(?:^|[^a-z])(?:x[-_\s]?high|extra[-_\s]?high)(?=$|[^a-z])/i.test(raw)) return "xhigh";
+  if (/(?:^|[^a-z])high(?=$|[^a-z])/i.test(raw)) return "high";
+  if (/(?:^|[^a-z])(?:medium|med)(?=$|[^a-z])/i.test(raw)) return "medium";
+  if (/(?:^|[^a-z])low(?=$|[^a-z])/i.test(raw)) return "low";
+  return "unknown";
+}
+
 function classifyModelTier(modelName) {
   const raw = nonEmptyString(modelName);
-  if (!raw) return { tier: "unknown", rank: 0 };
-  if (MODEL_TIER_LITE_RE.test(raw)) return { tier: "lite", rank: 1 };
-  if (MODEL_TIER_MID_FLASH_RE.test(raw)) return { tier: "mid_flash", rank: 2 };
-  if (MODEL_TIER_PREMIUM_RE.test(raw)) return { tier: "premium", rank: 3 };
-  return { tier: "unknown", rank: 0 };
+  if (!raw) return { tier: "unknown", rank: 0, effort: "unknown" };
+  const effort = extractModelEffort(raw);
+  if (MODEL_TIER_LITE_RE.test(raw)) return { tier: "lite", rank: 1, effort };
+  if (MODEL_TIER_MID_FLASH_RE.test(raw)) return { tier: "mid_flash", rank: 2, effort };
+  if (MODEL_TIER_PREMIUM_RE.test(raw)) return { tier: "premium", rank: 3, effort };
+  return { tier: "unknown", rank: 0, effort };
 }
 
 function countDistinctFileRefs(rawText) {
@@ -1076,17 +1088,20 @@ function evaluateLightExecutorGate({
       eligible: false,
       reasonCode: "light_executor_skip_no_spread",
       mainTier: mainTier.tier,
+      mainEffort: mainTier.effort,
       distinctFileCount,
       contextTokens: ctxTok
     };
   }
 
-  // G5: Auto mode requires substantial scope or high context (>=100k) to beat subagent cold-start overhead
-  if (mode === "auto" && !hasHeavyScope && ctxTok < LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS) {
+  // G5: Auto mode requires substantial scope or high context (>=40k for XHigh, >=100k otherwise) to beat subagent cold-start overhead
+  const g5Threshold = mainTier.effort === "xhigh" ? LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS : LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS;
+  if (mode === "auto" && !hasHeavyScope && ctxTok < g5Threshold) {
     return {
       eligible: false,
       reasonCode: "light_executor_skip_small_scope",
       mainTier: mainTier.tier,
+      mainEffort: mainTier.effort,
       distinctFileCount,
       contextTokens: ctxTok
     };
@@ -1096,6 +1111,7 @@ function evaluateLightExecutorGate({
     eligible: true,
     reasonCode: "eligible",
     mainTier: mainTier.tier,
+    mainEffort: mainTier.effort,
     hasPositiveSpread,
     contextIsolationNeeded,
     distinctFileCount,
@@ -1130,6 +1146,7 @@ export {
   LEADING_AUTONOMY_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
   LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
+  LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
   NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
