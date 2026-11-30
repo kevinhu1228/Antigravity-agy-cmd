@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.12.0</span>
+        <span class="ver-pill">v2.13.0</span>
       </div>
     </div>
 
@@ -955,10 +955,18 @@
       </div>
 
       <div class="toggle-list">
+        <label class="toggle-row" id="row-pre-plan-review">
+          <div class="row-text">
+            <b id="pre-plan-review-label">写码前计划冷审（全套餐 · 1× research）</b>
+            <small id="pre-plan-review-help">默认关闭。≥3 文件/高风险方案等待审批前，或「强规划·轻执行」派发轻模型前，先调用 1 轮内置只读 <code>research</code> 零聊天历史盲审（排查隐含假设、遗漏需求与边界矛盾）；单轮说「跳过计划审查」可豁免。</small>
+          </div>
+          <input id="chk-pre-plan-review" type="checkbox" role="switch" aria-labelledby="pre-plan-review-label" aria-describedby="pre-plan-review-help">
+        </label>
+
         <label class="toggle-row" id="row-free-plan-review">
           <div class="row-text">
             <b id="free-plan-review-label">计划 / 轻执行后独立盲审（全套餐 · 1× research）</b>
-            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做独立盲审（严禁传入主会话与 Worker 推理过程），消耗 1× 配额。</small>
+            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做零历史盲审（存在已批准方案时按计划条款 vs Diff 逐条核销「已实现 / 遗漏 / 偏离原方案」，并保留测试断言弱化审计与原始终端证据核验），消耗 1× 配额。</small>
           </div>
           <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
         </label>
@@ -1052,6 +1060,9 @@
           <span class="status-muted" id="lbl-light-exec-status">—</span>
         </div>
         <div class="status-line">
+          <span class="status-muted" id="lbl-pre-plan-review-status">—</span>
+        </div>
+        <div class="status-line">
           <span class="status-muted" id="lbl-plan-review-status">—</span>
         </div>
         <div class="status-line" id="row-swarm-resume" hidden>
@@ -1078,7 +1089,7 @@
         <input id="chk-auto-update-check" type="checkbox" role="switch" checked aria-labelledby="auto-update-check-label" aria-describedby="auto-update-check-help">
       </label>
       <div class="hint-foot">
-        💡 单轮临时口令：在任意提问里顺带说 <code>这次最多重试 5 次</code>、<code>这次一直重试</code>、<code>这次不用重试</code> 或 <code>这次跳过测试</code> 即可仅对当轮生效。
+        💡 单轮临时口令：在任意提问里顺带说 <code>这次最多重试 5 次</code>、<code>这次一直重试</code>、<code>这次不用重试</code>、<code>这次跳过测试</code> 或 <code>跳过计划审查</code> 即可仅对当轮生效。
       </div>
     </section>
   </div>
@@ -1191,6 +1202,7 @@
       const freeNote = $("free-note");
       const chkBoost = $("chk-boost");
       const chkPlanBoost = $("chk-plan-boost");
+      const chkPrePlanReview = $("chk-pre-plan-review");
       const chkFreePlanReview = $("chk-free-plan-review");
       const chkFreeFb = $("chk-free-fb");
       const chkPlanFb = $("chk-plan-fb");
@@ -1207,6 +1219,7 @@
       const lblBoostStatus = $("lbl-boost-status");
       const lblGateStatus = $("lbl-gate-status");
       const lblLightExecStatus = $("lbl-light-exec-status");
+      const lblPrePlanReviewStatus = $("lbl-pre-plan-review-status");
       const lblPlanReviewStatus = $("lbl-plan-review-status");
       const lightExecBox = $("light-exec-box");
       const lightExecBoostWarn = $("light-exec-boost-warn");
@@ -1869,6 +1882,7 @@
         freeNote.hidden = !isFree;
         $("row-boost").hidden = isFree;
         $("row-plan-boost").hidden = isFree;
+        if (chkPrePlanReview) chkPrePlanReview.checked = s.prePlanReviewEnabled === true;
         chkFreePlanReview.checked = s.freePlanReviewEnabled === true;
         chkBoost.checked = !isFree && Boolean(s.boostEnabled);
         chkBoost.disabled = isFree;
@@ -1947,6 +1961,7 @@
         lblBoostStatus.textContent = data.boostStatusZh || "";
         if (lblGateStatus) lblGateStatus.textContent = data.deliveryGateStatusZh || "";
         if (lblLightExecStatus) lblLightExecStatus.textContent = data.lightExecutorStatusZh || "";
+        if (lblPrePlanReviewStatus) lblPrePlanReviewStatus.textContent = data.prePlanReviewStatusZh || "";
         if (lblPlanReviewStatus) lblPlanReviewStatus.textContent = data.planReviewStatusZh || "";
         lblTotalRetries.textContent = String(s.stats?.totalAutoRetries ?? 0);
         renderStarMilestoneBanner(data.starPrompt || s.starPrompt);
@@ -2023,6 +2038,16 @@
       chkPlanBoost.addEventListener("change", () => {
         return savePatch({ boostAfterPlanApproval: chkPlanBoost.checked });
       });
+
+      if (chkPrePlanReview) {
+        chkPrePlanReview.addEventListener("change", () => {
+          const on = chkPrePlanReview.checked;
+          return savePatch(
+            { prePlanReviewEnabled: on },
+            on ? "已开启写码前计划冷审（1× research，最多 1 轮）" : "已关闭写码前计划冷审"
+          );
+        });
+      }
 
       chkFreePlanReview.addEventListener("change", () => {
         return savePatch({ freePlanReviewEnabled: chkFreePlanReview.checked });

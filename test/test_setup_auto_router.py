@@ -1240,6 +1240,48 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             bad_mode = run_cli("--light-executor", "always", "--state-dir", tmp)
             self.assertNotEqual(bad_mode.returncode, 0)
 
+    def test_pre_plan_review_cli_and_legacy_normalization(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            path = state / "settings.json"
+            for legacy in (
+                {"version": 1},
+                {"version": 2, "prePlanReviewEnabled": "true"},
+                {"version": 3, "prePlanReviewEnabled": 1},
+            ):
+                path.write_text(json.dumps(legacy), encoding="utf-8")
+                self.assertFalse(router.load_settings(state)["prePlanReviewEnabled"])
+
+            def set_option(*args: str) -> dict:
+                result = run_cli(*args, "--state-dir", tmp, "--json")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return json.loads(result.stdout)["settings"]
+
+            enabled = set_option("--pre-plan-review", "on")
+            self.assertTrue(enabled["prePlanReviewEnabled"])
+            self.assertEqual(enabled["planTier"], "free")
+            self.assertFalse(enabled["boostEnabled"])
+            self.assertIn("写前计划冷审=开启（1x research）", router.format_settings_summary(enabled))
+
+            paid_enabled = set_option("--plan-tier", "paid")
+            self.assertTrue(paid_enabled["prePlanReviewEnabled"])
+            self.assertIn("写前计划冷审=开启（1x research）", router.format_settings_summary(paid_enabled))
+
+            disabled = set_option("--pre-plan-review", "off")
+            self.assertFalse(disabled["prePlanReviewEnabled"])
+            self.assertEqual(disabled["planTier"], "paid")
+            self.assertIn("写前计划冷审=关闭", router.format_settings_summary(disabled))
+
+            bad_val = run_cli("--pre-plan-review", "always", "--state-dir", tmp)
+            self.assertNotEqual(bad_val.returncode, 0)
+
+            detector_src = (PLUGIN_ROOT / "hooks/lib/detector.mjs").read_text(encoding="utf-8")
+            self.assertIn("Plan Reconciliation:", detector_src)
+            self.assertIn("已实现 / 遗漏 / 偏离原方案", detector_src)
+            self.assertIn("pre_plan_cold_review", detector_src)
+            self.assertNotIn("TypeName='cmd-verifier'", detector_src)
+            self.assertNotIn('"dart-reviewer"', detector_src)
+
 
 if __name__ == "__main__":
     unittest.main()

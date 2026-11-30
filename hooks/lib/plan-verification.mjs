@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { redactBasicSecrets } from "./common.mjs";
+import { redactBasicSecrets, unwrapUserRequestText } from "./common.mjs";
 import {
   allowsTestWeakening,
   canonicalTestFileKey,
@@ -39,7 +39,31 @@ const GO_FULL_TEST = /^go(?:\.exe)?\s+test(?:\s+(?:-v|-race|-count=1|-short))*\s
 const RUST_FULL_TEST = /^cargo(?:\.exe)?\s+test(?:\s+(?:--workspace|--all-targets|--all-features|--quiet|-q|--verbose|-v))*$/i;
 const RUNTIME_CONFIG = /(?:^|[\\/])(?:package\.json|tsconfig(?:\.[\w-]+)?\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/i;
 const SKIP_CHECK = /(?:跳过|不用|不要|别|不必|无需|免)(?:再|运行|跑|执行|做|进行|补跑|补)?(?:任何|相关|这些|自动)?(?:测试|验证|检查)|(?:skip|without|do not run|don.t run|no)\s+(?:(?:the|any|running|automated)\s+)*(?:tests?|verification|checks?)\b/i;
-const SKIP_REVIEW = /(?:跳过|不用|不要|别|不必|无需)(?:再|调用|安排|启动|做|进行)?(?:独立|额外|子智能体|只读)?(?:复核|审查|审阅|子智能体)|(?:skip|without|no)\s+(?:(?:the|independent|extra)\s+)*(?:review|subagents?)\b/i;
+const SKIP_REVIEW = /(?:跳过|不用|不要|别|不必|无需)(?:再|调用|安排|启动|做|进行)?(?:独立|额外|子智能体|只读)?(?:复核|审查|审阅|盲审|子智能体)|(?:skip|without|no)\s+(?:(?:the|independent|extra|blind)\s+)*(?:review|subagents?)\b/i;
+const SKIP_PRE_PLAN_REVIEW =
+  /(?:(?:跳过|不用|不要|别|不必|无需|(?<![回避防减])免)(?:再|调用|安排|启动|做|进行)?(?:(?:这[次轮]?|本[次轮]?)(?:的)?)?(?:(?:写(?:码)?前|事前)(?:的)?)?(?:独立|额外|只读|子智能体)?(?:的)?(?:(?:计划|方案)(?:的)?(?:冷审|盲审|预审|审查|审阅|复核)|冷审|预审))|(?:别|不用|不要|无需|不必)审(?:计划|方案)|\b(?:skip|without|omit)\s+(?:(?:the|this|any|independent|extra|pre[- ]?code|pre[- ]?plan|cold)\s+)*(?:(?:pre[- ]?)?plan|cold)\s*(?:review|audit|check)\b|\bno\s+(?:(?:independent|extra|pre[- ]?code|pre[- ]?plan|cold)\s+)*(?:(?:pre[- ]?)?plan\s+(?:review|audit)|cold\s+(?:review|audit|check))\b|\b(?:do\s+not|don['’]t)\s+(?:cold[- ]?)?review\s+(?:the\s+)?plan\b/i;
+const IMPLEMENTATION_PLAN_URI_PREFIX_RE = /^Comments on artifact URI: (file:\/\/[^\r\n]+)/i;
+const IMPLEMENTATION_PLAN_URI_CLEAN_APPROVAL_RE =
+  /^Comments on artifact URI: (file:\/\/[^\r\n]+)\r?\n\s*The user has approved this document\.(?:\s*<USER_REQUEST>|\s*$)/i;
+const PLAN_URI_BASENAME_RE = /(?:^|[\\/])(?:implementation[_ -]plan(?:[_ -][^\\/]*)?|plan)\.md$/i;
+const PLANNOTATOR_HARD_DENIAL_RE =
+  /\b(?:your\s+plan\s+was\s+not\s+approved|plan\s+(?:was\s+)?(?:not\s+approved|rejected|denied)|changes\s+requested\s+(?:on|for)\s+(?:the\s+|this\s+)?plan)\b/i;
+const STRUCTURED_PLAN_FEEDBACK_HEADING_RE =
+  /(?:^|\n)\s*#{1,4}\s*(?:plan\s+feedback|plan\s+review(?:\s+comments?)?|review\s+annotations?|计划批注|方案批注|计划修订(?:意见|反馈)?|方案修订(?:意见|反馈)?|计划评审批注|方案评审批注)\s*(?:\r?\n|$)/i;
+const STRUCTURED_PLAN_FEEDBACK_TAG_RE = /<\/?(?:plan_feedback|plannotator(?:_feedback)?)\b|\[plannotator\]/i;
+const STRONG_PLAN_ANNOTATION_ITEM_RE =
+  /(?:^|\n)\s*(?:#{1,4}\s+(?:\d+[.)]\s*)?|\d+[.)]\s+|[-*]\s+)(?:\*\*)?(?:remove\s+this(?=\s*(?:[:：]|$|\r?\n))|delete\s+this(?=\s*(?:[:：]|$|\r?\n))|replace\s+(?:this\s+)?with(?=\s*(?:[:：]|$|\r?\n))|feedback\s+on\s*:|comment\s+on\s*:|suggestion\s+on\s*:|(?:global\s+comment|general\s+feedback|inline\s+comment|deletion|replacement)(?:\s*[:：]|(?=\s*(?:$|\r?\n)))|删除此(?:处|段|行)(?=\s*(?:[:：]|$|\r?\n))|替换为\s*[:：]|(?:批注(?:内容)?|划选批注|修改意见|修订意见|打回原因|全局批注)\s*[:：])/gim;
+const CONTEXTUAL_PLAN_ANNOTATION_ITEM_RE =
+  /(?:^|\n)\s*(?:#{1,4}\s+(?:\d+[.)]\s*)?|\d+[.)]\s+|[-*]\s+)(?:\*\*)?针对\s*[「“"『]/gm;
+const BLOCKQUOTE_LINE_RE = /(?:^|\n)\s*>\s*\S/;
+const PLAN_REVIEW_CONTEXT_CUE_RE =
+  /(?:(?:计划|方案|implementation[_ -]?plan|plan\.md).{0,24}(?:批注|划选|打回|退回|驳回|修订|修改意见|红线|评审)|(?:批注|划选|打回|退回|驳回|修订意见).{0,24}(?:计划|方案|implementation[_ -]?plan|plan\.md)|\b(?:plannotator|plan\s+feedback|plan\s+annotations?|revise\s+(?:your\s+|the\s+)?(?:plan|approach)|address\s+the\s+following\s+annotations?)\b)/i;
+const EXPLICIT_ZH_PLAN_REJECT_ANNOTATION_RE =
+  /(?:打回(?:修订|重做|修改)|划选批注|按(?:以下|下列)?批注(?:修改|修订)(?:计划|方案))/;
+const CONTEXTUAL_PLAN_REVISION_ZH_RE =
+  /(?:打回|退回|驳回|不通过|不同意|不批准|暂不(?:通过|批准|执行|实施)|先别(?:执行|改代码|写代码|写|动|实施)|别急着(?:执行|改|写|实施)|(?:先|请)?(?:修改|修订|调整|重写|更新|补充|完善)(?:一下)?(?:这[份个]?|该|原)?(?:计划|方案)|(?:计划|方案).{0,10}(?:改一下|再改|重改|修订|修改|调整|重写|不合理|有误|遗漏|不对|冲突)|批注|划选|红线|(?:删掉?|去掉|移除|修改|调整|改一下|换掉|重写)第\s*[0-9一二三四五六七八九十]+\s*(?:步|条|点|项|节)|(?:把)?第\s*[0-9一二三四五六七八九十]+\s*(?:步|条|点|项|节)[^\n。；！？]{0,16}(?:改|删|去|换|调|修|补|拆|合|移|重写|不要|别)|(?:但(?:是)?|不过|前提是|除了)[^\n。；！？]{0,20}(?:(?:先|请)?(?:改|修改|修订|调整|重写|更新|删|去掉|补|不要改|别改)(?:一下)?[^\n。；！？]{0,12}(?:计划|方案|第\s*[0-9一二三四五六七八九十]+\s*(?:步|条|点|项|节)|接口|schema|步骤|条款)|先别(?:执行|改|写|实施)|按(?:以下|下列|上面)?批注))/i;
+const CONTEXTUAL_PLAN_REVISION_EN_RE =
+  /\b(?:not\s+approved|reject(?:ed)?|den(?:y|ied)|changes\s+requested|request(?:ing)?\s+changes|revise|revision|rework|(?:update|modify|change|adjust|edit|fix|rewrite)\s+(?:the\s+|this\s+|your\s+)?plan|address\s+(?:the\s+)?(?:following\s+)?(?:annotations?|comments?|feedback)|annotations?|redline|line\s+\d+\s*:|do\s+not\s+(?:proceed|implement|execute)|don['’]t\s+(?:proceed|implement|execute)|hold\s+off|before\s+(?:implementing|executing|coding))\b|\b(?:but|however|except)\b[^\n.!?;]{0,48}\b(?:revise|update|modify|change|adjust|rewrite|remove|drop|keep\s+backwards|fix\s+(?:the\s+)?plan|step\s+\d+|section\s+\d+|before\s+(?:implementing|executing|proceeding))\b/i;
 const LEADING_CD_CMD_RE = /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
 const CD_SEGMENT_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
 const PURE_COMMENT_LINE_RE = /^\s*(?:$|\/\/|\/\*|\*\/|\*(?:\s|$)|<!--|-->|'''|"""|#(?!\[|(?:include|define|ifdef|ifndef|endif|pragma|else|elif|undef)\b|[A-Za-z_$][\w$]*\s*(?:[=;(])))/;
@@ -160,11 +184,127 @@ function receiptStatus(receipt, edits) {
   return passed && !pendingFailure ? "passed" : "pending";
 }
 
-export function planPreferences(text) {
-  const normalized = String(text || "").replace(
-    /(?:别|不要|请勿|不应|不可|不能|不许)\s*(?:跳过|省略)|\b(?:do\s+not|don['’]t|never|must\s+not)\s+(?:skip|omit)\b/gi, "执行"
+function normalizeSkipNegations(text) {
+  return String(text || "").replace(
+    /(?:别|不要|请勿|不应|不可|不能|不许)\s*(?:跳过|省略)|\b(?:do\s+not|don['’]t|never|must\s+not)\s+(?:skip|omit)\b/gi,
+    "执行"
   );
+}
+
+export function planPreferences(text) {
+  const normalized = normalizeSkipNegations(text);
   return { skipCheck: SKIP_CHECK.test(normalized), skipReview: SKIP_REVIEW.test(normalized) };
+}
+
+export function skipsPrePlanReview(text) {
+  const stripped = String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\r\n]+`/g, " ");
+  const normalized = normalizeSkipNegations(stripped);
+  return SKIP_PRE_PLAN_REVIEW.test(normalized) || SKIP_REVIEW.test(normalized);
+}
+
+function isPlanArtifactCommentPreamble(rawInput) {
+  if (typeof rawInput !== "string" || !rawInput) return false;
+  const m = IMPLEMENTATION_PLAN_URI_PREFIX_RE.exec(rawInput);
+  if (!m) return false;
+  let isPlanUri = false;
+  try {
+    isPlanUri = PLAN_URI_BASENAME_RE.test(decodeURIComponent(new URL(m[1]).pathname));
+  } catch {
+    return false;
+  }
+  if (!isPlanUri) return false;
+  return !IMPLEMENTATION_PLAN_URI_CLEAN_APPROVAL_RE.test(rawInput);
+}
+
+function stripCodeForPlanIntent(text) {
+  return String(text || "")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\r\n]+`/g, " ");
+}
+
+function countPatternMatches(text, re) {
+  re.lastIndex = 0;
+  const matches = text.match(re);
+  return matches ? matches.length : 0;
+}
+
+function hasStructuredPlanRevisionMarkers(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  const stripped = stripCodeForPlanIntent(text);
+  if (
+    PLANNOTATOR_HARD_DENIAL_RE.test(stripped) ||
+    STRUCTURED_PLAN_FEEDBACK_HEADING_RE.test(stripped) ||
+    STRUCTURED_PLAN_FEEDBACK_TAG_RE.test(stripped) ||
+    EXPLICIT_ZH_PLAN_REJECT_ANNOTATION_RE.test(stripped)
+  ) {
+    return true;
+  }
+  const strongCount = countPatternMatches(stripped, STRONG_PLAN_ANNOTATION_ITEM_RE);
+  const hasBlockquote = BLOCKQUOTE_LINE_RE.test(stripped);
+  const hasPlanCue = PLAN_REVIEW_CONTEXT_CUE_RE.test(stripped);
+  if (strongCount >= 2) return true;
+  if (strongCount >= 1 && (hasBlockquote || hasPlanCue)) return true;
+  if (hasBlockquote && hasPlanCue) return true;
+  return false;
+}
+
+/**
+ * Detect structured external-tool (e.g. Plannotator) or inline artifact/chat plan
+ * revision annotations so feedback on a plan is never misclassified as approval.
+ */
+export function isPlanRevisionFeedback(inputEnvelope, { followsPlan = false } = {}) {
+  const raw = typeof inputEnvelope === "string" ? inputEnvelope : "";
+  if (!raw.trim()) return false;
+  if (isPlanArtifactCommentPreamble(raw)) return true;
+  const request = unwrapUserRequestText(raw);
+  if (!request) return false;
+  if (hasStructuredPlanRevisionMarkers(request)) return true;
+  if (!followsPlan) return false;
+  const stripped = stripCodeForPlanIntent(request).trim();
+  if (!stripped) return false;
+  if (CONTEXTUAL_PLAN_REVISION_ZH_RE.test(stripped) || CONTEXTUAL_PLAN_REVISION_EN_RE.test(stripped)) {
+    return true;
+  }
+  if (
+    BLOCKQUOTE_LINE_RE.test(stripped) ||
+    countPatternMatches(stripped, STRONG_PLAN_ANNOTATION_ITEM_RE) >= 1 ||
+    countPatternMatches(stripped, CONTEXTUAL_PLAN_ANNOTATION_ITEM_RE) >= 1
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function confirmsPlanReply(reply) {
+  const raw = typeof reply === "string" ? reply.trim() : "";
+  if (!raw) return false;
+  if (/[\r\n]/.test(raw) || /^\s*(?:#|>|[-*]\s|\d+[.)]\s)/.test(raw)) return false;
+  if (isPlanRevisionFeedback(raw, { followsPlan: true })) return false;
+  const text = raw.replace(/[。.!！\s]+$/, "");
+  if (!text) return false;
+  if (/^(?:ok(?:ay)?|yes|approved?|proceed|go ahead|implement (?:the|this) plan)$/i.test(text)) return true;
+  const approval = /^(?:确认|同意|批准|通过|可以|好的?|没问题)(?:该?(?:方案|计划))?/.exec(text);
+  if (approval?.[0] === text) return true;
+  const action = text.slice(approval?.[0].length ?? 0).replace(/^[，,、\s]+/, "");
+  return /^(?:请|先)?(?:按(?:照)?(?:此|该|这个|上面|上述)?(?:计划|方案)(?:执行|实施)|继续(?:执行|实施|推进)?|开始(?:执行|实施)|执行|实施)$/.test(action);
+}
+
+export function classifyPlanReply(inputEnvelope, { followsPlan = false, hasApprovedNotice = false } = {}) {
+  const raw = typeof inputEnvelope === "string" ? inputEnvelope : "";
+  const request = unwrapUserRequestText(raw);
+  if (isPlanRevisionFeedback(raw, { followsPlan: Boolean(followsPlan || hasApprovedNotice) })) {
+    return { decision: "revision_requested", reason: "plan_revision_feedback" };
+  }
+  const confirmed = confirmsPlanReply(request);
+  if (hasApprovedNotice && (!request || confirmed)) {
+    return { decision: "approved", reason: "approved_notice" };
+  }
+  if (followsPlan && confirmed) {
+    return { decision: "approved", reason: "chat_approval" };
+  }
+  return { decision: "none", reason: "" };
 }
 
 function location(raw, cwd) {

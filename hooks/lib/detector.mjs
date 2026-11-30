@@ -17,7 +17,7 @@ import {
 } from "./common.mjs";
 import { createDefaultState } from "./state.mjs";
 import { normalizeSettings, parseTurnRetryOverride } from "./settings.mjs";
-import { extractModelFromSettingsChange, isPlanApprovalNotice } from "./transcript.mjs";
+import { extractApprovedPlanArtifactLabel, extractModelFromSettingsChange, isPlanApprovalNotice } from "./transcript.mjs";
 import {
   advanceDeliveryGate,
   advancePlan,
@@ -30,7 +30,8 @@ import {
   pathKey,
   pendingPlanChecks,
   planPreferences,
-  requestedProjectCheck
+  requestedProjectCheck,
+  skipsPrePlanReview
 } from "./plan-verification.mjs";
 import {
   classifyToolEvents,
@@ -58,6 +59,7 @@ import {
   parseNonNegInt,
   requestsMigration,
   resolvePendingPlanApprovalState,
+  shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,
   UNATTENDED_GOAL_RE,
   unwrapCliFilterCommand
@@ -109,12 +111,29 @@ function buildInjectStep({ userMarkdown, systemMessage, uiOnly = false }) {
   };
 }
 
+function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}) {
+  const nextAction =
+    targetStage === "before_light_exec"
+      ? "then proceed directly to dispatching TypeName='self'"
+      : "then proceed directly to normal user plan approval (RequestFeedback: true or inline plan)";
+  return (
+    "call invoke_subagent once (strictly at most 1 round; NEVER loop for a second review round) with TypeName='research' and Workspace='inherit' (built-in 1x read-only sandbox; NEVER invoke custom/plugin agents). " +
+    "Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history. " +
+    "Send ONLY: (1) the user's original requirements & constraints, (2) the draft implementation plan document/body (exact file paths, edit specs, edge cases, and verification commands), and (3) relevant repo-relative source file paths for read-only cross-checking. " +
+    "Instruct the reviewer to perform a strictly read-only cold audit checking three dimensions: (1) hidden or unverified assumptions against real source files & configs, (2) missing requirements or unaddressed edge cases, and (3) boundary contradictions, interface/file-ownership conflicts, or regression risks. " +
+    "Require the reply to start with: Verdict: 通过 | 需修订, Blocking: (each item citing the plan item & repo-relative path:line 1-based line number or missing requirement, or None), and Assumptions & Edge Cases: (concise list or None). " +
+    `Revise the draft plan once for any valid blocking issues (do NOT run a second review round), ${nextAction}. ` +
+    "If 'research' is unavailable, over quota, or fails, briefly note that pre-plan cold review was skipped and proceed normally without blocking approval or execution. Respect any later user request to skip review."
+  );
+}
+
 function buildLightExecutorInjectStep({
   uiOnly = false,
   mode = "plan_approved",
   model = "flash",
   deliveryTestGateEnabled = false,
-  deliveryTestCommand = ""
+  deliveryTestCommand = "",
+  prePlanReviewEnabled = false
 }) {
   const safeModel = model === "flash_lite" ? "flash_lite" : "flash";
   const briefContract = (editContractLabel) =>
@@ -124,21 +143,28 @@ function buildLightExecutorInjectStep({
       ? ` Because the Delivery Test Gate is enabled with custom command ${JSON.stringify(deliveryTestCommand)}, run that verification command yourself on the main thread during final acceptance so the Stop hook records an authoritative receipt.`
       : " Because the Delivery Test Gate is enabled, run the project's final verification command yourself once on the main thread during final acceptance so the Stop hook records an authoritative receipt."
     : "";
+  const preReviewClause = prePlanReviewEnabled
+    ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_light_exec" })}`
+    : "";
 
   if (mode === "auto") {
     return buildInjectStep({
       uiOnly,
-      userMarkdown: `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`,
+      userMarkdown: prePlanReviewEnabled
+        ? `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 1 轮内置只读 \`research\` 写前冷审 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`
+        : `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`,
       systemMessage:
-        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode is active for this turn. Start line 1 of your reply with "[agy-cmd → 强规划·轻执行]". First inspect the codebase read-only on the main thread to produce a precise internal execution plan (exact file paths, edit specs, edge cases, and concrete verification commands). For clear implementation tasks, proceed directly from planning to execution without pausing for plan approval—HOWEVER, you MUST still pause and ask the user if there is unresolved product ambiguity, a destructive/irreversible change, an external contract break, or active read-only Plan Mode. After read-only inspection, if the actual change turns out to be trivial (1-2 files and <30 lines), pure read-only, or tightly coupled step-by-step debugging, skip delegation and complete it directly in the main session to avoid subagent cold-start overhead. Otherwise, call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, complete the task in the main session and briefly note the fallback reason.`
+        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode is active for this turn. Start line 1 of your reply with "[agy-cmd → 强规划·轻执行]". First inspect the codebase read-only on the main thread to produce a precise internal execution plan (exact file paths, edit specs, edge cases, and concrete verification commands). For clear implementation tasks, proceed directly from planning to execution without pausing for plan approval—HOWEVER, you MUST still pause and ask the user if there is unresolved product ambiguity, a destructive/irreversible change, an external contract break, or active read-only Plan Mode. After read-only inspection, if the actual change turns out to be trivial (1-2 files and <30 lines), pure read-only, or tightly coupled step-by-step debugging, skip delegation and complete it directly in the main session to avoid subagent cold-start overhead.${preReviewClause} Otherwise, call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, complete the task in the main session and briefly note the fallback reason.`
     });
   }
 
   return buildInjectStep({
     uiOnly,
-    userMarkdown: `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，正在委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`,
+    userMarkdown: prePlanReviewEnabled
+      ? `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，将先完成 1 轮内置只读 \`research\` 写前冷审，再委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`
+      : `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，正在委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`,
     systemMessage:
-      `[agy-cmd → 轻模型执行] The implementation plan is approved and light-executor delegation is active. Start line 1 of your reply with "[agy-cmd → 轻模型执行]". If still in read-only Plan Mode, transition out of Plan Mode using the host's approved transition first. If the approved change turns out to be trivial (1-2 files and <30 lines), you may finish it directly in the main session to avoid subagent cold-start overhead; otherwise call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract from the approved plan")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, fall back to executing the approved plan in the main session and briefly note the fallback reason.`
+      `[agy-cmd → 轻模型执行] The implementation plan is approved and light-executor delegation is active. Start line 1 of your reply with "[agy-cmd → 轻模型执行]". If still in read-only Plan Mode, transition out of Plan Mode using the host's approved transition first. If the approved change turns out to be trivial (1-2 files and <30 lines), you may finish it directly in the main session to avoid subagent cold-start overhead; otherwise,${preReviewClause} call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (strictly built-in 1x quota; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract from the approved plan")} After the subagent completes, review the returned diff/evidence and verify acceptance criteria on the main thread.${gateClause} If invoke_subagent returns an error or is unavailable, fall back to executing the approved plan in the main session and briefly note the fallback reason.`
   });
 }
 
@@ -433,6 +459,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastPlanBoostKey = "";
       nextState.lastPlanBoostNoticeHash = "";
       nextState.lastPlanBoostPromptKey = "";
+      nextState.lastPrePlanReviewTurn = 0;
+      nextState.lastPrePlanReviewedPromptKey = "";
       nextState.lastLightExecKey = "";
       nextState.lastLightExecTurn = 0;
       nextState.lastContextTokens = 0;
@@ -477,11 +505,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
   }
 
-  // A fresh user task ends the preceding plan. A replay of the same approval
+  // A fresh user task or plan revision ends the preceding plan. A replay of the same approval
   // or a background wakeup retains its one-shot budgets.
   const planLedgerActive = effSettings.planTier === "free" || effSettings.freePlanReviewEnabled;
-  if (nextState.freePlan && (!planLedgerActive || (isNewUserTurn &&
-      !approvedNotice && (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))) {
+  if (
+    nextState.freePlan &&
+    (!planLedgerActive ||
+      approval.isRevisionRequested ||
+      (isNewUserTurn && !approvedNotice && (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))
+  ) {
     nextState.freePlan = null;
     stateChanged = true;
   }
@@ -540,12 +572,33 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     stateChanged = true;
   }
 
+  const skipPrePlanReview = hasFreshInput
+    ? skipsPrePlanReview(rawLastUserInput)
+    : Boolean(midTurnSignals?.skipPrePlanReview);
+  const declinesDelegation = hasFreshInput
+    ? DECLINES_DELEGATION_RE.test(intentProse)
+    : Boolean(midTurnSignals?.declinesDelegation);
+
   // 3. Priority 1: Read-only Plan Mode blocked artifact write_file
   // Sources: (a) real Antigravity PreToolUse denial in transcript.jsonl, (b) PostToolUse event fallback.
   const activePlanBlock = approval.requiresConfirmation ? approval.activePlanBlock : null;
 
   if (activePlanBlock && activePlanBlock.key !== (nextState.lastPlanBlockAlertKey || "")) {
     nextState.lastPlanBlockAlertKey = activePlanBlock.key;
+    const includePlanBlockColdReview = Boolean(
+      effSettings.prePlanReviewEnabled &&
+        !uiOnly &&
+        !skipPrePlanReview &&
+        !declinesDelegation &&
+        !approval.isRevisionRequested &&
+        nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
+    );
+    if (includePlanBlockColdReview) {
+      nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
+    }
+    const planBlockColdReviewAddendum = includePlanBlockColdReview
+      ? ` Before outputting the final inline plan for user approval, run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_approval" })}`
+      : "";
     stateChanged = true;
     return {
       nextState,
@@ -554,7 +607,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         userMarkdown:
           "> **[agy-cmd → /plan 审批]** 检测到当前只读 Plan Mode 拦截了方案产物写入，已切换为正文直接输出方案并等待确认（禁止自动调用 `exit_plan_mode` 绕过审批）。",
         systemMessage:
-          '[agy-cmd] Plan Mode denied write_file for the plan artifact. Override the tool denial\'s exit_plan_mode suggestion: Do NOT call exit_plan_mode yet (calling it bypasses user approval and switches straight to execution). Start your response with "[agy-cmd → /plan 审批]", output a concise structured plan directly in the response body, and stop to wait for explicit user confirmation.'
+          '[agy-cmd] Plan Mode denied write_file for the plan artifact. Override the tool denial\'s exit_plan_mode suggestion: Do NOT call exit_plan_mode yet (calling it bypasses user approval and switches straight to execution). Start your response with "[agy-cmd → /plan 审批]", output a concise structured plan directly in the response body, and stop to wait for explicit user confirmation.' +
+          planBlockColdReviewAddendum
       }),
       shouldResetEvents,
       reasonCode: "plan_mode_fallback",
@@ -701,10 +755,25 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           : requestedProjectCheck(transcriptTail?.planCheckText || "", wsRoots) ||
             inheritedPlanSignals?.requestedCheck ||
             null;
+        const matchesTranscript =
+          inputEnvelope === latestTranscriptInput ||
+          inputEnvelope === unwrapUserRequestText(latestTranscriptInput);
+        const noticePlanLabel =
+          extractApprovedPlanArtifactLabel(inputEnvelope) ||
+          (matchesTranscript ? extractApprovedPlanArtifactLabel(latestTranscriptInput) : "");
+        const planArtifactLabel = noticePlanLabel || nonEmptyString(transcriptTail?.planArtifactLabel);
+        const hasApprovedPlanSpec = Boolean(
+          planArtifactLabel ||
+            transcriptTail?.hasPlanSpec ||
+            nonEmptyString(transcriptTail?.planCheckText) ||
+            approvedNotice
+        );
         nextState.freePlan = {
           key: planBoostKey,
           ...prefs,
           ...(planAllowTestWeakening ? { allowTestWeakening: true } : {}),
+          ...(hasApprovedPlanSpec ? { hasApprovedPlanSpec: true } : {}),
+          ...(planArtifactLabel ? { planArtifactLabel } : {}),
           requested,
           wroteSource: false,
           reminded: false,
@@ -775,6 +844,36 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             metrics
           };
         }
+        const inheritedSkipPrePlanReview = txPlanRequest
+          ? skipsPrePlanReview(txPlanRequest)
+          : Boolean(prevSavedSignals?.skipPrePlanReview);
+        const prevTurnWasLightExecAuto =
+          (prevState.lastLightExecTurn || 0) > 0 &&
+          prevState.lastLightExecTurn === (prevState.userTurnCount || 0);
+        const prevTurnWasPrePlanReviewed =
+          !prevTurnWasLightExecAuto &&
+          (prevState.lastPrePlanReviewTurn || 0) > 0 &&
+          prevState.lastPrePlanReviewTurn === (prevState.userTurnCount || 0);
+        const alreadyPrePlanReviewed = Boolean(
+          prevTurnWasPrePlanReviewed ||
+            transcriptTail?.invokedResearchBeforePlan ||
+            (latestPlanPromptKey && latestPlanPromptKey === (nextState.lastPrePlanReviewedPromptKey || ""))
+        );
+        if (alreadyPrePlanReviewed && latestPlanPromptKey) {
+          nextState.lastPrePlanReviewedPromptKey = latestPlanPromptKey;
+        }
+        const runPrePlanReviewBeforeLightExec = Boolean(
+          effSettings.prePlanReviewEnabled &&
+            !skipPrePlanReview &&
+            !inheritedSkipPrePlanReview &&
+            !alreadyPrePlanReviewed
+        );
+        if (runPrePlanReviewBeforeLightExec) {
+          nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
+          if (latestPlanPromptKey) {
+            nextState.lastPrePlanReviewedPromptKey = latestPlanPromptKey;
+          }
+        }
         return {
           nextState,
           injectStep: buildLightExecutorInjectStep({
@@ -782,7 +881,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             mode: "plan_approved",
             model: effSettings.lightExecutorModel,
             deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
-            deliveryTestCommand: effSettings.deliveryTestCommand
+            deliveryTestCommand: effSettings.deliveryTestCommand,
+            prePlanReviewEnabled: runPrePlanReviewBeforeLightExec
           }),
           shouldResetEvents,
           reasonCode: "approved_plan_light_executor",
@@ -854,13 +954,24 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const reviewPrefix = plan.lightExecutorDispatched
       ? "[agy-cmd] Light-executor implementation finished; this task has one optional independent blind review. Verify the worker's diff and run relevant project checks on the main thread first (honor any user skip). Before final delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'"
       : "[agy-cmd] This approved implementation has one optional independent review. Finish all planned edits yourself and run relevant project checks first (honor any user skip). Before final delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'";
+    const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
+    const planSpecLabel = plan.planArtifactLabel || "implementation_plan.md";
+    const isolatedItem1 = hasApprovedSpec
+      ? `the approved implementation plan (${planSpecLabel} / approved plan clauses verbatim) and acceptance criteria`
+      : "the acceptance criteria";
+    const dimension1 = hasApprovedSpec
+      ? "(1) plan-to-diff anti-drift reconciliation & correctness: reconcile EVERY approved plan clause/item one by one against the actual diff and mark each as 已实现 / 遗漏 / 偏离原方案 (flagging silent omissions, unapproved deviations, or scope creep as blockers), plus concrete edge-case counterexamples against every acceptance criterion and scope boundary"
+      : "(1) correctness & concrete edge-case counterexamples against every acceptance criterion and scope boundary";
+    const replyFormat = hasApprovedSpec
+      ? "Require the reply to start with: Verdict: 通过 | 需修复 | 证据不足, Plan Reconciliation: (clause-by-clause checklist marking each approved plan item as 已实现 | 遗漏 | 偏离原方案 with repo-relative path:line evidence), Blocking: (each item citing repo-relative path:line 1-based line number, or None; treat any 遗漏 or unjustified 偏离原方案 as Blocking), and Missing Evidence: (smallest additional check, or None)."
+      : "Require the reply to start with: Verdict: 通过 | 需修复 | 证据不足, Blocking: (each item citing repo-relative path:line 1-based line number, or None), and Missing Evidence: (smallest additional check, or None).";
     return {
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
       injectStep: buildInjectStep({ systemMessage:
         reviewPrefix +
-        " (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run)." +
+        ` (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run).` +
         auditExtra +
-        " Instruct the reviewer to audit three mandatory dimensions: (1) correctness & concrete edge-case counterexamples against every acceptance criterion and scope boundary, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). Require the reply to start with: Verdict: 通过 | 需修复 | 证据不足, Blocking: (each item citing repo-relative path:line 1-based line number, or None), and Missing Evidence: (smallest additional check, or None). Address blockers and verify the final changes yourself. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review." })
+        ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). ${replyFormat} Address blockers and verify the final changes yourself. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
     };
   }
 
@@ -893,9 +1004,6 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const hardTaskHit = (isNewUserTurn && matchesHardTask) || pendingTurnHardDetect;
   const stuck = oscHit || failStreakHit || multiTurnDebugHit;
 
-  const declinesDelegation = hasFreshInput
-    ? DECLINES_DELEGATION_RE.test(intentProse)
-    : Boolean(midTurnSignals?.declinesDelegation);
   const isDebugDiscussion = hasFreshInput
     ? DEBUG_DISCUSSION_RE.test(intentProse)
     : Boolean(midTurnSignals?.debugDiscussion);
@@ -906,6 +1014,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !declinesDelegation &&
     !isBgTaskWakeup &&
     !activePlanBlock &&
+    !approval.isRevisionRequested &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
     !isDebugDiscussion &&
     !(isNewUserTurn && (nextState.turnUnattendedGoal || requestsMigration(intentProse)));
@@ -1012,6 +1121,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   if (
     isNewUserTurn &&
     activeSlash.size === 0 &&
+    !approval.isRevisionRequested &&
     nextState.lastGoalAlertTurn !== nextState.userTurnCount &&
     nextState.turnUnattendedGoal
   ) {
@@ -1067,6 +1177,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   if (
     isNewUserTurn &&
     activeSlash.size === 0 &&
+    !approval.isRevisionRequested &&
     nextState.lastTeamworkAlertTurn !== nextState.userTurnCount &&
     requestsMigration(intentProse)
   ) {
@@ -1098,7 +1209,20 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       };
     }
 
+    const includeMigrationColdReview = Boolean(
+      effSettings.prePlanReviewEnabled &&
+        !uiOnly &&
+        !skipPrePlanReview &&
+        !declinesDelegation &&
+        !approval.isRevisionRequested &&
+        nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
+    );
+    const migrationColdReviewAddendum = includeMigrationColdReview
+      ? ` Before presenting the phased plan for user approval, run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_approval" })}`
+      : "";
+
     if (effSettings.planTier === "paid" && surface !== "app") {
+      if (includeMigrationColdReview) nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
       const surfaceLabel = surface === "ide" ? "IDE" : surface === "cli" ? "CLI" : "未确认表面";
       return {
         nextState,
@@ -1106,7 +1230,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           uiOnly,
           userMarkdown: `> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（当前为 ${surfaceLabel}，非 Antigravity App 表面，按默认分里程碑方案推进，不推荐 \`/teamwork\`）。`,
           systemMessage:
-            '[agy-cmd] Repo-wide migration detected on a non-App or unconfirmed host surface (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.'
+            '[agy-cmd] Repo-wide migration detected on a non-App or unconfirmed host surface (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.' +
+            migrationColdReviewAddendum
         }),
         shouldResetEvents,
         reasonCode: "migration_surface_fallback",
@@ -1116,6 +1241,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
 
     if (effSettings.planTier === "paid" && teamworkCap === "unavailable") {
+      if (includeMigrationColdReview) nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
       return {
         nextState,
         injectStep: buildInjectStep({
@@ -1123,7 +1249,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           userMarkdown:
             "> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（当前宿主未开放 `/teamwork`，按默认分里程碑方案推进，不亮重型徽标）。",
           systemMessage:
-            '[agy-cmd] Repo-wide migration detected while /teamwork is unavailable in this host (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.'
+            '[agy-cmd] Repo-wide migration detected while /teamwork is unavailable in this host (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.' +
+            migrationColdReviewAddendum
         }),
         shouldResetEvents,
         reasonCode: "migration_capability_fallback",
@@ -1132,6 +1259,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       };
     }
 
+    if (includeMigrationColdReview) nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
     return {
       nextState,
       injectStep: buildInjectStep({
@@ -1139,7 +1267,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         userMarkdown:
           "> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（免费安全模式已屏蔽 `/teamwork` 防报错，自动切换分里程碑方案审批）。",
         systemMessage:
-          '[agy-cmd] Repo-wide migration detected in Free-Tier Safe Mode (do NOT suggest /teamwork). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into verifiable milestones.'
+          '[agy-cmd] Repo-wide migration detected in Free-Tier Safe Mode (do NOT suggest /teamwork). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into verifiable milestones.' +
+          migrationColdReviewAddendum
       }),
       shouldResetEvents,
       reasonCode: "free_migration_fallback",
@@ -1165,6 +1294,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !activePlanBlock &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
     !approval.isApproved &&
+    !approval.isRevisionRequested &&
     nextState.lastLightExecTurn !== nextState.userTurnCount &&
     hasSubstantiveExecutionIntent(intentProse)
   ) {
@@ -1182,6 +1312,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     });
     if (autoGate.eligible) {
       nextState.lastLightExecTurn = nextState.userTurnCount;
+      const runAutoPrePlanReview = Boolean(
+        effSettings.prePlanReviewEnabled &&
+          !skipPrePlanReview &&
+          nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
+      );
+      if (runAutoPrePlanReview) {
+        nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
+      }
       const autoPrefs = planPreferences(rawLastUserInput.replace(/```[\s\S]*?```/g, " "));
       if (effSettings.freePlanReviewEnabled && !autoPrefs.skipReview) {
         nextState.freePlan = {
@@ -1206,7 +1344,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           mode: "auto",
           model: effSettings.lightExecutorModel,
           deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
-          deliveryTestCommand: effSettings.deliveryTestCommand
+          deliveryTestCommand: effSettings.deliveryTestCommand,
+          prePlanReviewEnabled: runAutoPrePlanReview
         }),
         shouldResetEvents,
         reasonCode: "light_executor_auto",
@@ -1215,6 +1354,40 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       };
     }
     lightExecAutoSkipReason = autoGate.reasonCode;
+  }
+
+  // 6C. Priority 4.6: Opt-in pre-code plan cold review (1 round, built-in 1x research, strict context isolation)
+  if (
+    effSettings.prePlanReviewEnabled &&
+    isNewUserTurn &&
+    !isBgTaskWakeup &&
+    !uiOnly &&
+    !declinesDelegation &&
+    !skipPrePlanReview &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion &&
+    !approval.isApproved &&
+    !approval.isRevisionRequested &&
+    nextState.lastPrePlanReviewTurn !== nextState.userTurnCount &&
+    shouldTriggerPrePlanColdReview({ rawText: rawLastUserInput, intentProse, activeSlash })
+  ) {
+    nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
+    stateChanged = true;
+    return {
+      nextState,
+      injectStep: buildInjectStep({
+        uiOnly,
+        userMarkdown:
+          "> **[agy-cmd → 写码前计划冷审]** 已开启写前计划冷审：提交方案审批前，将先调度 1 轮内置只读 `research`（1× 原价）零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾。",
+        systemMessage:
+          "[agy-cmd → 写码前计划冷审] Pre-code plan cold review is enabled for this turn. First inspect the codebase read-only and draft your implementation plan. If read-only inspection confirms the actual change is a trivial 1-2 file low-risk edit that does not require /plan approval, skip cold review and proceed directly. Otherwise, BEFORE presenting the plan for user approval (RequestFeedback: true or inline plan), " +
+          buildPrePlanColdReviewContract({ targetStage: "before_approval" })
+      }),
+      shouldResetEvents,
+      reasonCode: "pre_plan_cold_review",
+      stateChanged,
+      metrics
+    };
   }
 
   // 7. Priority 5: Delivery Test Gate invalid custom command or conservative missing-test disclosure (once per turn)
@@ -1288,8 +1461,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const hasPendingFreePlanReview = Boolean(
       plan?.reviewRequested && effSettings.freePlanReviewEnabled && !plan.skipReview
     );
+    const planReconcileNote = plan?.hasApprovedPlanSpec
+      ? ` Retain the approved implementation plan (${plan.planArtifactLabel || "implementation_plan.md"} / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).`
+      : "";
     const verifierSupplement = hasPendingFreePlanReview
-      ? ` For this approved plan's single TypeName='research' (Workspace='inherit') independent review dispatch, also include these newly flagged test edits for strict assertion-integrity review (do NOT start a second reviewer): ${activeTestWeakening.files.join(", ")} (${detail}). Keep context isolation mandatory — pass ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts, (3) applicable root/nested AGENTS.md or GEMINI.md paths, and (4) actual check commands with raw terminal results (do NOT pass main-session reasoning, self-justifications, summaries, or chat history).`
+      ? ` For this approved plan's single TypeName='research' (Workspace='inherit') independent review dispatch, also include these newly flagged test edits for strict assertion-integrity review (do NOT start a second reviewer): ${activeTestWeakening.files.join(", ")} (${detail}). Keep context isolation mandatory — pass ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts, (3) applicable root/nested AGENTS.md or GEMINI.md paths, and (4) actual check commands with raw terminal results (do NOT pass main-session reasoning, self-justifications, summaries, or chat history).${planReconcileNote}`
       : "";
     return {
       nextState,
@@ -1362,6 +1538,15 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     prevState.lastTurnStartTs, effSettings.planFallbackEnabled);
   if (approval.isApproved) {
     return { decision: "allow", reason: "", reasonCode: "plan_already_approved" };
+  }
+
+  if (approval.isRevisionRequested) {
+    return {
+      decision: "force_ask",
+      reason:
+        "[agy-cmd → /plan 审批] 检测到用户发回了计划批注或打回修订意见，当前方案尚未获批。请先按修订意见更新计划并等待用户明确批准后再调用 exit_plan_mode。",
+      reasonCode: "plan_revision_exit_guard"
+    };
   }
 
   if (!approval.requiresConfirmation) {

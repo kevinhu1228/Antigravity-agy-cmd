@@ -16,13 +16,17 @@ import { isPlanApprovalNotice, stripTranscriptStepHeaders } from "./transcript.m
 import {
   allowsTestWeakening,
   applyEditReceipt,
+  classifyPlanReply,
+  confirmsPlanReply,
   deliveryGateToolEvidence,
   detectTestAssertionWeakeningDetails,
   filterTestWeakeningByAppliedFiles,
+  isPlanRevisionFeedback,
   matchesCustomCheckCommand,
   planPreferences,
   planToolEvidence,
-  requestedProjectCheck
+  requestedProjectCheck,
+  skipsPrePlanReview
 } from "./plan-verification.mjs";
 
 const EDIT_TOOL_NAMES = new Set([
@@ -38,23 +42,46 @@ const WRITE_ONLY_TOOLS = new Set(["write_file", "write_to_file"]);
 
 // Match the whole reply so a question, rejection, or request to revise the plan stays with the main agent.
 function confirmsPlan(reply) {
-  const text = reply.replace(/[。.!！\s]+$/, "");
-  if (/^(?:ok(?:ay)?|yes|approved?|proceed|go ahead|implement (?:the|this) plan)$/i.test(text)) return true;
-  const approval = /^(?:确认|同意|批准|通过|可以|好的?|没问题)(?:该?(?:方案|计划))?/.exec(text);
-  if (approval?.[0] === text) return true;
-  const action = text.slice(approval?.[0].length ?? 0).replace(/^[，,、\s]+/, "");
-  return /^(?:请)?(?:按(?:照)?(?:此|该)?(?:计划|方案)(?:执行|实施)|继续(?:执行|实施|推进)?|开始(?:执行|实施)|执行|实施)$/.test(action);
+  return confirmsPlanReply(reply);
 }
 
 function resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, eventBlock, turnStartedAt, enabled) {
   const request = unwrapUserRequestText(inputEnvelope);
   const transcriptInput = nonEmptyString(transcriptTail?.latestUserInput);
   const matchesTranscript = inputEnvelope === transcriptInput || inputEnvelope === unwrapUserRequestText(transcriptInput);
-  const confirmed = confirmsPlan(request);
-  const approvedNotice = (isPlanApprovalNotice(inputEnvelope) || (matchesTranscript && isPlanApprovalNotice(transcriptInput))) &&
-    (!request || confirmed);
+  const rawApprovedNotice =
+    isPlanApprovalNotice(inputEnvelope) || (matchesTranscript && isPlanApprovalNotice(transcriptInput));
   const planAdapterUnknown = transcriptTail?.adapter?.states?.planApproval === "unknown";
-  const chatApproval = !planAdapterUnknown && confirmed && transcriptTail?.latestInputFollowsPlan && (!transcriptInput || matchesTranscript);
+  const followsPlan = Boolean(
+    !planAdapterUnknown && transcriptTail?.latestInputFollowsPlan && (!transcriptInput || matchesTranscript)
+  );
+  // When BeforeAgent fires before the host flushes the user's reply into transcript.jsonl,
+  // transcriptTail still shows the prior turn ending in a pending plan (awaitingPlanReply).
+  // Treat that unflushed reply as following the plan for revision detection only (chatApproval
+  // still requires flushed followsPlan so approval heuristics never relax).
+  const unflushedReplyAfterPlan = Boolean(
+    !planAdapterUnknown && transcriptTail?.awaitingPlanReply && Boolean(inputEnvelope) && !matchesTranscript
+  );
+  const revisionFollowsPlan = Boolean(followsPlan || unflushedReplyAfterPlan || rawApprovedNotice);
+  const primaryReply = classifyPlanReply(inputEnvelope, {
+    followsPlan,
+    hasApprovedNotice: rawApprovedNotice
+  });
+  const unflushedRevision = Boolean(
+    unflushedReplyAfterPlan && isPlanRevisionFeedback(inputEnvelope, { followsPlan: true })
+  );
+  const transcriptRevision = Boolean(
+    matchesTranscript &&
+      transcriptInput &&
+      transcriptInput !== inputEnvelope &&
+      isPlanRevisionFeedback(transcriptInput, { followsPlan: revisionFollowsPlan })
+  );
+  const isRevisionRequested = Boolean(
+    primaryReply.decision === "revision_requested" || unflushedRevision || transcriptRevision
+  );
+  const confirmed = !isRevisionRequested && confirmsPlan(request);
+  const approvedNotice = Boolean(rawApprovedNotice && !isRevisionRequested && (!request || confirmed));
+  const chatApproval = Boolean(!isRevisionRequested && followsPlan && confirmed);
   const recentEvent = eventBlock && eventBlock.ts >= turnStartedAt - 5000 ? eventBlock : null;
   const txDenial = transcriptTail?.latestPlanModeDenial;
   const block = enabled ? txDenial || recentEvent : null;
@@ -63,8 +90,16 @@ function resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, eventBlo
   const laterTxDenial = txDenial && (!inputStep || txDenial.stepIdx == null || txDenial.stepIdx > Number(inputStep[1]));
   const laterEvent = recentEvent && inputStep && recentEvent.stepIdx != null && recentEvent.stepIdx > Number(inputStep[1]);
   const laterDenial = matchesTranscript && (laterTxDenial || laterEvent);
-  const isApproved = Boolean((approvedNotice || chatApproval) && !laterDenial);
-  return { approvedNotice, isApproved, activePlanBlock: block, requiresConfirmation: Boolean(block && !isApproved) };
+  const isApproved = Boolean(!isRevisionRequested && (approvedNotice || chatApproval) && !laterDenial);
+  const planDecision = isRevisionRequested ? "revision_requested" : isApproved ? "approved" : "none";
+  return {
+    approvedNotice,
+    isApproved,
+    isRevisionRequested,
+    planDecision,
+    activePlanBlock: block,
+    requiresConfirmation: Boolean(block && !isApproved)
+  };
 }
 
 // Note: ctx_execute is intentionally excluded (it is a read/analysis sandbox, not a build/test runner)
@@ -163,6 +198,30 @@ const CODE_FILE_TOKEN_RE =
 
 const TEAMWORK_MIGRATION_RE =
   /(?:跨天(?:重构|迁移|开发)|仓库级(?:重构|迁移|重写)|全仓库(?:重写|迁移|重构)|整个项目(?:重写|迁移)|大规模框架迁移|\b(?:repo[- ]?wide\s+(?:migration|rewrite|refactor)|multi[- ]?day\s+(?:migration|rewrite|refactor)|full\s+codebase\s+(?:migration|rewrite))\b)/i;
+
+const PRE_PLAN_CONFLICTING_SLASHES = new Set([
+  "swarm",
+  "teamwork",
+  "boost",
+  "run-workflow",
+  "goal",
+  "compact",
+  "browser",
+  "generative_ui",
+  "btw"
+]);
+
+const EXPLICIT_PLAN_DRAFT_RE =
+  /(?:(?:先|帮我|请)?(?:只读)?(?:调研|分析|排查)?[^\n。；！？.;!?]{0,16}(?:出|给|写|制定|起草|生成|整理)(?:一份|一个)?(?:详细|完整)?(?:的)?(?:实施|修改|变更|重构|改造|技术)?(?:计划|方案)|(?:实施计划|修改方案|变更方案)(?:等我|待我|先给我)|(?:write|draft|create|propose|produce)\s+(?:an?\s+)?(?:detailed\s+)?(?:implementation\s+)?plan\b)/i;
+
+const PRE_PLAN_HIGH_RISK_OR_MULTI_RE =
+  /(?:(?:(?<![0-9.])(?:[3-9]|[1-9]\d+)|(?:十[一二三四五六七八九]?|[二三四五六七八九]十[一二三四五六七八九]?|[三四五六七八九]))\s*个?(?:以上)?(?:文件|模块|组件|页面|接口|服务|目录|钩子)|(?:多(?:个)?(?:模块|服务|目录)|跨模块|跨文件|前后端|端到端|全链路|架构(?:重构|调整|升级)|重构|重写|迁移|公共接口|公开\s*API|外部契约|数据(?:库)?(?:结构|表|schema|迁移)|鉴权|认证|权限|支付|安全(?:边界|审计|加固)|高风险|破坏性)|\b(?:(?:[3-9]|[1-9]\d+)\+?\s+(?:files?|modules?|components?|services?|endpoints?)|multiple\s+(?:modules?|services?)|across\s+(?:files?|modules?)|refactor(?:ing)?|rewrite|migrat(?:e|ion)|architectur(?:e|al)|public\s+api|breaking\s+change|database\s+schema|auth(?:entication|orization)?|payment|security|high[- ]risk)\b)/i;
+
+const PLAN_COMMAND_USAGE_QUERY_RE =
+  /(?:(?:介绍|解释|说明|讲讲|聊聊|对比|比较|查询|查一下|看看)(?:一下|下)?[^\n。；！？]{0,16}\/plan\b|\/plan\b[^\n。；！？]{0,16}(?:和|与|跟|vs\.?)[^\n。；！？]{0,16}\/[a-z][\w-]*[^\n。；！？]{0,16}(?:区别|对比|差异|不同|怎么选)|\/plan\b[^\n。；！？]{0,16}(?:是什么|是干嘛的|干什么用|有什么用|怎么用|如何用|啥意思|什么意思|的作用|的用法)|\b(?:what\s+(?:is|does)|how\s+does|explain|compare|describe)\s+[^\n.!?;]{0,24}\/plan\b)/i;
+
+const PLAN_COMMAND_DECLINED_OR_TOGGLE_RE =
+  /(?:(?:不要|不用|别|无需|不必|关闭|关掉|禁用|跳过)\s*(?:用|使用|开启|启用|触发|走)?\s*\/plan\b|把\s*\/plan\b[^\n。；！？]{0,16}(?:关掉|关闭|禁用|去掉|取消)|\b(?:don['’]t|do\s+not|no|without|skip|disable|turn\s+off)\s+(?:use\s+|using\s+)?\/plan\b)/i;
 
 const LEADING_SWARM_SLASH_RE = /^\s*\/swarm(?=$|\s)/i;
 const LEADING_AUTONOMY_SLASH_RE = /^\s*\/(swarm|teamwork|boost|run-workflow)(?=$|\s)/i;
@@ -945,6 +1004,7 @@ function deriveTurnSignals(rawText, wsRoots) {
     matchesHardTask: DEBUG_ACTION_RE.test(prose) && HARD_DEBUG_TASK_RE.test(prose),
     skipCheck: Boolean(prefs.skipCheck),
     skipReview: Boolean(prefs.skipReview),
+    skipPrePlanReview: Boolean(skipsPrePlanReview(cleaned)),
     allowTestWeakening: Boolean(allowsTestWeakening(cleaned)),
     requestedCheck: requestedProjectCheck(cleaned, wsRoots)
   };
@@ -1119,6 +1179,57 @@ function evaluateLightExecutorGate({
   };
 }
 
+function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", activeSlash = new Set() } = {}) {
+  const prose = nonEmptyString(intentProse);
+  const hasRawText = typeof rawText === "string" && rawText.trim().length > 0;
+  const raw = hasRawText ? rawText : prose;
+  if (!prose && !raw) return false;
+
+  const slashSet =
+    activeSlash instanceof Set ? activeSlash : new Set(Array.isArray(activeSlash) ? activeSlash : []);
+  const proseWithoutCode = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\r\n]+`/g, " ");
+  const proseSlashes = extractActiveSlashCommands(proseWithoutCode);
+  for (const cmd of slashSet) {
+    if (PRE_PLAN_CONFLICTING_SLASHES.has(cmd)) return false;
+  }
+  for (const cmd of proseSlashes) {
+    if (PRE_PLAN_CONFLICTING_SLASHES.has(cmd)) return false;
+  }
+
+  if (GLOBAL_SETTINGS_ONLY_RE.test(prose)) return false;
+  if (
+    DEBUG_DISCUSSION_RE.test(prose) ||
+    PLAN_COMMAND_USAGE_QUERY_RE.test(proseWithoutCode) ||
+    PLAN_COMMAND_DECLINED_OR_TOGGLE_RE.test(proseWithoutCode)
+  ) {
+    return false;
+  }
+
+  const hasExecutionIntent = hasSubstantiveExecutionIntent(prose);
+  const hasActivePlanSlash = hasRawText
+    ? proseSlashes.has("plan")
+    : proseSlashes.has("plan") || slashSet.has("plan");
+  if (hasActivePlanSlash) {
+    if (FEASIBILITY_QUESTION_RE.test(prose) && !hasExecutionIntent) return false;
+    return true;
+  }
+  if (DEFERRED_EDIT_INTENT_RE.test(prose) || EXPLICIT_PLAN_DRAFT_RE.test(prose)) {
+    if (FEASIBILITY_QUESTION_RE.test(prose) && !hasExecutionIntent) {
+      return false;
+    }
+    return true;
+  }
+
+  if (!hasExecutionIntent) return false;
+  const distinctFileCount = countDistinctFileRefs(raw);
+  const hasHighRiskOrMulti = distinctFileCount >= 3 || PRE_PLAN_HIGH_RISK_OR_MULTI_RE.test(prose);
+  if (!hasHighRiskOrMulti) return false;
+  if (TRIVIAL_MICRO_EDIT_RE.test(prose) && distinctFileCount < 3) return false;
+  return true;
+}
+
 export {
   BG_RUNNING_RE,
   classifyCommandOutcome,
@@ -1152,6 +1263,7 @@ export {
   parseNonNegInt,
   requestsMigration,
   resolvePendingPlanApprovalState,
+  shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,
   UNATTENDED_GOAL_RE
 };

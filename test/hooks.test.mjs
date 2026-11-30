@@ -32,7 +32,9 @@ import {
   evaluateLightExecutorGate,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
-  LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS
+  LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
+  resolvePendingPlanApprovalState,
+  shouldTriggerPrePlanColdReview
 } from "../hooks/lib/detector-facts.mjs";
 import { withFileLock, writeFileAtomic } from "../hooks/lib/fs-atomic.mjs";
 import {
@@ -45,6 +47,7 @@ import {
   writeState
 } from "../hooks/lib/state.mjs";
 import {
+  extractApprovedPlanArtifactLabel,
   extractModelFromSettingsChange,
   findTranscriptStep,
   inspectSubagentTranscript,
@@ -73,17 +76,21 @@ import {
   advanceDeliveryGate,
   advancePlan,
   allowsTestWeakening,
+  classifyPlanReply,
   compareDeliveryOrder,
+  confirmsPlanReply,
   deliveryGateToolEvidence,
   detectTestAssertionWeakening,
   evaluateDeliveryGateStatus,
   inspectCustomCheckCommand,
+  isPlanRevisionFeedback,
   isTestFilePath,
   pendingPlanChecks,
   planPreferences,
   planToolEvidence,
   requestedProjectCheck,
-  resolveToolWorkspaceContext
+  resolveToolWorkspaceContext,
+  skipsPrePlanReview
 } from "../hooks/lib/plan-verification.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -6910,4 +6917,1215 @@ test("v2.12.0 approved multi-agent plan yields lightExecutor and boostAfterPlanA
   });
   assert.equal(ideNoYield.reasonCode, "approved_plan_boost");
   assert.ok(ideNoYield.injectStep);
+});
+
+test("Pre-code plan cold review (prePlanReviewEnabled): default off, >=3 files / /plan / light-exec dedup, strict isolation, verbal skip, and non-blocking Stop", async (t) => {
+  // 1. Verbal skip helper & double negation safety (without breaking planPreferences 2-key contract)
+  for (const yes of [
+    "帮我重构 src/a.mjs、src/b.mjs 和 src/c.mjs，这次跳过计划审查",
+    "先出实施计划，跳过写前冷审",
+    "跳过方案审查，直接给我出计划",
+    "Refactor auth across 4 files, skip plan review",
+    "Draft an implementation plan (skip cold review)",
+    "重构三模块，跳过独立盲审"
+  ]) {
+    assert.equal(skipsPrePlanReview(yes), true, `expected skipsPrePlanReview=true for: ${yes}`);
+  }
+  for (const no of [
+    "帮我重构 src/a.mjs、src/b.mjs 和 src/c.mjs",
+    "不要跳过计划审查，请严格排查边界矛盾",
+    "请勿跳过写前冷审",
+    "Do not skip plan review on this refactor",
+    "把下面代码里的 `skip plan review` 文案改一下\n```\nskip plan review\n```"
+  ]) {
+    assert.equal(skipsPrePlanReview(no), false, `expected skipsPrePlanReview=false for: ${no}`);
+  }
+  assert.deepEqual(planPreferences("不要跳过测试，但跳过计划审查"), { skipCheck: false, skipReview: false });
+
+  // 2. Scope/trigger classifier precision
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "请先只读调研仓库，然后出实施计划（/plan 等我批准后再改代码），不要直接写代码",
+      intentProse: "请先只读调研仓库，然后出实施计划（/plan 等我批准后再改代码），不要直接写代码",
+      activeSlash: new Set(["plan"])
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "修改 src/a.mjs、src/b.mjs 和 src/c.mjs 增加重试上限",
+      intentProse: "修改 src/a.mjs、src/b.mjs 和 src/c.mjs 增加重试上限",
+      activeSlash: new Set()
+    }),
+    true
+  );
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "改一下 src/a.mjs 的 typo",
+      intentProse: "改一下 src/a.mjs 的 typo",
+      activeSlash: new Set()
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "为什么这个架构会有死锁？",
+      intentProse: "为什么这个架构会有死锁？",
+      activeSlash: new Set()
+    }),
+    false
+  );
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "/swarm 并行改造三个模块",
+      intentProse: "/swarm 并行改造三个模块",
+      activeSlash: new Set(["swarm"])
+    }),
+    false
+  );
+
+  // 3. Default OFF: zero injection on >=3 files, /plan, and no research clause in light_executor_auto
+  const offPrompt = "修改 src/a.mjs、src/b.mjs 和 src/c.mjs 接入新鉴权接口";
+  const offRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: offPrompt },
+    [],
+    null,
+    { nowMs: 1000, settings: { planTier: "free" } }
+  );
+  assert.equal(offRes.injectStep, null);
+  assert.equal(offRes.reasonCode, "steady_state");
+
+  const autoOffRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs 和 src/b.mjs 并补全单测" },
+    [],
+    null,
+    {
+      nowMs: 1010,
+      settings: { planTier: "paid", lightExecutorMode: "auto", lightExecutorModel: "flash", prePlanReviewEnabled: false },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+    }
+  );
+  assert.equal(autoOffRes.reasonCode, "light_executor_auto");
+  assert.doesNotMatch(autoOffRes.injectStep?.systemMessage?.systemMessage || "", /TypeName='research'/);
+
+  // 4. Enabled: fires once at turn entry with built-in 1x research & strict isolation; mid-turn does not repeat
+  const onSettings = { planTier: "free", prePlanReviewEnabled: true };
+  const preHit = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: offPrompt },
+    [],
+    null,
+    { nowMs: 1100, settings: onSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(preHit.reasonCode, "pre_plan_cold_review");
+  const preMsg = preHit.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(preMsg, /\[agy-cmd → 写码前计划冷审\]/);
+  assert.match(preMsg, /TypeName='research' and Workspace='inherit'/);
+  assert.match(preMsg, /NEVER invoke custom\/plugin agents/);
+  assert.match(preMsg, /Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history/);
+  assert.match(preMsg, /strictly at most 1 round; NEVER loop for a second review round/);
+  assert.match(preMsg, /proceed normally without blocking approval or execution/);
+  assert.doesNotMatch(preMsg, /cmd-verifier|DeepCoder/);
+
+  const midTurnNoLoop = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 3, lastUserInput: offPrompt },
+    [],
+    preHit.nextState,
+    { nowMs: 1110, settings: onSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(midTurnNoLoop.injectStep, null);
+
+  // Verbal skip suppresses pre_plan_cold_review cleanly without blocking
+  const skippedPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: `${offPrompt}，这次跳过计划审查` },
+    [],
+    null,
+    { nowMs: 1120, settings: onSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(skippedPre.injectStep, null);
+
+  // Stop hook allows waiting for approval cleanly after pre_plan_cold_review
+  const stopWaiting = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: offPrompt },
+    [],
+    preHit.nextState,
+    { nowMs: 1130, settings: onSettings, transcriptTail: { awaitingUserApprovalOrQuestion: true } }
+  );
+  assert.equal(stopWaiting.decision, "allow");
+  assert.equal(stopWaiting.reasonCode, "awaiting_user_input");
+
+  // 5. lightExecutorMode="auto" + BOTH prePlanReviewEnabled & freePlanReviewEnabled:
+  //    pre-plan research reply must NOT prematurely trigger post-code approved_free_plan_review!
+  {
+    const dir = makeTmpDir("agy-cmd-pre-auto-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "transcript.jsonl");
+    const prompt = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 并补齐单测";
+    const bothSettings = {
+      planTier: "free",
+      lightExecutorMode: "auto",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true,
+      freePlanReviewEnabled: true
+    };
+    fs.writeFileSync(txPath, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: prompt }) + "\n", "utf8");
+    const autoPre = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      null,
+      {
+        nowMs: 2000,
+        settings: bothSettings,
+        transcriptTail: { ...inspectTranscriptTail(txPath), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(autoPre.reasonCode, "light_executor_auto");
+    const autoPreMsg = autoPre.injectStep?.systemMessage?.systemMessage || "";
+    assert.match(autoPreMsg, /Before dispatching TypeName='self', run one pre-code plan cold review/);
+    assert.match(autoPreMsg, /TypeName='research' and Workspace='inherit'/);
+
+    // Main agent runs pre-plan research and receives research reply -> MUST NOT trigger post-code review yet!
+    fs.appendFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "SYSTEM_MESSAGE",
+          content: "[Message] timestamp=2026-01-01 sender=subagent-research-1 finished"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const afterResearch = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      autoPre.nextState,
+      { nowMs: 2020, settings: bothSettings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(afterResearch.injectStep, null);
+
+    // Main agent now dispatches self and self completes -> NOW post-code blind review fires once!
+    fs.appendFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 4,
+          type: "SYSTEM_MESSAGE",
+          content: "[Message] timestamp=2026-01-01 sender=subagent-self-1 finished"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const afterSelf = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      afterResearch.nextState,
+      { nowMs: 2040, settings: bothSettings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(afterSelf.reasonCode, "approved_free_plan_review");
+    assert.match(afterSelf.injectStep?.systemMessage?.systemMessage || "", /Light-executor implementation finished/);
+
+    // Verbal skip on auto mode skips pre-plan cold review while still dispatching light_executor_auto
+    const autoSkipRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: `${prompt}，跳过计划审查` },
+      [],
+      null,
+      {
+        nowMs: 2060,
+        settings: bothSettings,
+        transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(autoSkipRes.reasonCode, "light_executor_auto");
+    assert.doesNotMatch(autoSkipRes.injectStep?.systemMessage?.systemMessage || "", /pre-code plan cold review/);
+  }
+
+  // 6. lightExecutorMode="plan_approved" deduplication:
+  //    (a) Plan already cold-reviewed on Turn 1 must NOT run a 2nd cold review on Turn 2 approval
+  //    (b) Plan drafted WITHOUT prior cold review runs 1 cold review before dispatching self
+  {
+    const dir = makeTmpDir("agy-cmd-pre-dedup-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "transcript.jsonl");
+    const planSettings = {
+      planTier: "paid",
+      boostEnabled: false,
+      lightExecutorMode: "plan_approved",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true
+    };
+    const draftPrompt = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，先出方案给我审批";
+    const approvalNotice =
+      "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+    // (a) Turn 1 triggers pre_plan_cold_review -> research runs -> plan written -> Turn 2 approves
+    fs.writeFileSync(txPath, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: draftPrompt }) + "\n", "utf8");
+    const turn1 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: draftPrompt, transcriptPath: txPath },
+      [],
+      null,
+      { nowMs: 3000, settings: planSettings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(turn1.reasonCode, "pre_plan_cold_review");
+    fs.appendFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n请审阅实施计划。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: {
+                Path: "/tmp/implementation_plan.md",
+                ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "Plan" },
+                Content: "# Plan\n1. Update src/a.mjs\n2. Update src/b.mjs\n3. Update src/c.mjs\n"
+              }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const turn2Dedup = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 4, lastUserInput: approvalNotice, transcriptPath: txPath },
+      [],
+      turn1.nextState,
+      {
+        nowMs: 3020,
+        settings: planSettings,
+        transcriptTail: { ...inspectTranscriptTail(txPath), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(turn2Dedup.reasonCode, "approved_plan_light_executor");
+    assert.doesNotMatch(
+      turn2Dedup.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+
+    // (b) Fresh conversation where Turn 1 had NO pre-plan review -> Turn 2 approval runs 1 round before self
+    const txPath2 = path.join(dir, "transcript2.jsonl");
+    fs.writeFileSync(
+      txPath2,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "优化 src/a.mjs 和 src/b.mjs" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n请审阅。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: {
+                Path: "/tmp/implementation_plan.md",
+                ArtifactMetadata: { RequestFeedback: true },
+                Content: "# Plan\n- src/a.mjs\n- src/b.mjs\n"
+              }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const turn2Fresh = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: approvalNotice, transcriptPath: txPath2 },
+      [],
+      null,
+      {
+        nowMs: 3100,
+        settings: planSettings,
+        transcriptTail: { ...inspectTranscriptTail(txPath2), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(turn2Fresh.reasonCode, "approved_plan_light_executor");
+    assert.match(
+      turn2Fresh.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+
+    // /compact resets pre-plan review counters
+    const afterCompact = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: "/compact" },
+      [],
+      turn2Fresh.nextState,
+      { nowMs: 3120, settings: planSettings }
+    );
+    assert.equal(afterCompact.reasonCode, "compact_reset");
+    assert.equal(afterCompact.nextState.lastPrePlanReviewTurn, 0);
+    assert.equal(afterCompact.nextState.lastPrePlanReviewedPromptKey, "");
+  }
+});
+
+test("Post-code blind review anti-drift reconciliation: approved plan clauses vs diff (已实现 / 遗漏 / 偏离原方案) + test-audit & raw evidence preserved", async (t) => {
+  // 1. Safe plan basename extraction (never leaks host user path)
+  assert.equal(
+    extractApprovedPlanArtifactLabel(
+      "Comments on artifact URI: file:///c%3A/Users/secretuser/brain/implementation_plan_v2.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>"
+    ),
+    "implementation_plan_v2.md"
+  );
+  assert.equal(
+    extractApprovedPlanArtifactLabel(
+      "Comments on artifact URI: file:///tmp/walkthrough.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>"
+    ),
+    ""
+  );
+
+  // 2. Approved implementation_plan.md + source edit + test assertion weakening -> reconciliation + test-audit + raw evidence
+  const dir = makeTmpDir("agy-cmd-reconcile-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = makeEnv(path.join(dir, "data"));
+  const workspace = path.join(dir, "project");
+  fs.mkdirSync(workspace);
+  fs.writeFileSync(path.join(workspace, "package.json"), JSON.stringify({ scripts: { test: "node --test" } }));
+  updateSettings(env.AGY_CMD_STATE_DIR, { planTier: "free", freePlanReviewEnabled: true, deliveryTestGateEnabled: true });
+
+  const txPath = path.join(dir, "transcript.jsonl");
+  const secretPlanMarker = "PLAN_SECRET_BODY_DO_NOT_PERSIST_9911";
+  const approvalNotice =
+    "Comments on artifact URI: file:///c%3A/Users/alice/brain/implementation_plan_v2.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+  fs.writeFileSync(
+    txPath,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "按计划重构入口并补齐单测" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        content: "[agy-cmd → /plan 审批]\n请确认计划。",
+        tool_calls: [
+          {
+            name: "write_file",
+            args: {
+              Path: "C:\\Users\\alice\\brain\\implementation_plan_v2.md",
+              ArtifactMetadata: { RequestFeedback: true },
+              Content: `# Plan\n1. Update src/app.ts (${secretPlanMarker})\n2. Run npm test\n`
+            }
+          }
+        ]
+      }),
+      JSON.stringify({ step_index: 2, type: "USER_INPUT", content: approvalNotice })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const base = { conversationId: "reconcile-1", cwd: workspace, workspacePaths: [workspace], transcriptPath: txPath };
+  assert.deepEqual(await runPreInvocation({ ...base, invocationNum: 0, initialNumSteps: 3, lastUserInput: approvalNotice }, env, 4000), {});
+
+  // Verify persisted state records only safe metadata (never raw plan prose or username path)
+  const rawStateDisk = fs.readFileSync(path.join(env.AGY_CMD_STATE_DIR, "sessions", "reconcile-1.state.json"), "utf8");
+  assert.equal(rawStateDisk.includes(secretPlanMarker), false, "Raw plan content must never be persisted to state.json");
+  assert.equal(rawStateDisk.includes("alice"), false, "Host user directory must never be persisted in planArtifactLabel");
+  const parsedState = JSON.parse(rawStateDisk);
+  assert.equal(parsedState.freePlan?.hasApprovedPlanSpec, true);
+  assert.equal(parsedState.freePlan?.planArtifactLabel, "implementation_plan_v2.md");
+
+  // Edit source file + weaken an existing test assertion
+  await runPostToolUse(
+    {
+      ...base,
+      stepIdx: 3,
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(workspace, "app.ts"), Target: "return 1;", Replacement: "return 2;" }
+      },
+      toolResponse: "Made 1 replacement in app.ts at line 2."
+    },
+    env,
+    4010
+  );
+  await runPostToolUse(
+    {
+      ...base,
+      stepIdx: 4,
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: path.join(workspace, "app.test.ts"),
+          Target: 'test("core", () => { assert.equal(run(), 2); });',
+          Replacement: 'test.skip("core", () => { assert.equal(run(), 2); });'
+        }
+      },
+      toolResponse: "Made 1 replacement in app.test.ts at line 1."
+    },
+    env,
+    4020
+  );
+
+  const reviewOut = await runPreInvocation({ ...base, invocationNum: 1, initialNumSteps: 5, lastUserInput: approvalNotice }, env, 4030);
+  const reviewMsg = reviewOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(reviewMsg, /TypeName='research' and Workspace='inherit'/);
+  assert.match(reviewMsg, /implementation_plan_v2\.md \/ approved plan clauses verbatim/);
+  assert.match(reviewMsg, /已实现 \/ 遗漏 \/ 偏离原方案/);
+  assert.match(reviewMsg, /Plan Reconciliation:/);
+  assert.match(reviewMsg, /app\.test\.ts/);
+  assert.match(reviewMsg, /strict assertion-integrity review/);
+  assert.match(reviewMsg, /证据不足/);
+  assert.match(reviewMsg, /1-based line number/);
+  assert.doesNotMatch(reviewMsg, /cmd-verifier/);
+
+  // 3. light_executor_auto (no user-approved implementation_plan.md) does NOT fabricate implementation_plan.md clause reconciliation
+  const autoState = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs 和 src/b.mjs 并补齐单测" },
+    [],
+    null,
+    {
+      nowMs: 5000,
+      settings: { planTier: "free", lightExecutorMode: "auto", lightExecutorModel: "flash", freePlanReviewEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+    }
+  );
+  assert.equal(autoState.nextState.freePlan?.hasApprovedPlanSpec, undefined);
+  const autoReview = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: "重构 src/a.mjs 和 src/b.mjs 并补齐单测" },
+    [],
+    autoState.nextState,
+    {
+      nowMs: 5020,
+      settings: { planTier: "free", lightExecutorMode: "auto", lightExecutorModel: "flash", freePlanReviewEnabled: true },
+      transcriptTail: {
+        latestUserInputKey: "step:0",
+        invokedSelfSubagentSinceUserInput: true,
+        hasSubagentReplySinceUserInput: true
+      }
+    }
+  );
+  assert.equal(autoReview.reasonCode, "approved_free_plan_review");
+  assert.doesNotMatch(autoReview.injectStep?.systemMessage?.systemMessage || "", /implementation_plan\.md/);
+});
+
+test("Hardened plan approval vs Plannotator & external annotation rejections: blocks false approval, light_executor_auto, auto_boost, pre-plan re-loop, and exit_plan_mode bypass", (t) => {
+  const plannotatorDefaultDenied =
+    "YOUR PLAN WAS NOT APPROVED. Please address the following annotations and revise your approach:\n\n" +
+    "# Plan Feedback\n\n" +
+    "## 1. Remove this\n> Delete legacy migration in src/db.mjs\n\n" +
+    '## 2. Feedback on: "Implement token refresh in src/auth.mjs and src/billing.mjs"\n' +
+    "> Fix race condition in refresh lock and add unit tests";
+
+  const plannotatorNoHeader =
+    "# Plan Feedback\n\n" +
+    '## 1. Feedback on: "Step 2"\n> 改为异步队列处理，不要同步阻塞\n\n' +
+    "## 2. Remove this\n> 第 4 步多余改动";
+
+  const plannotatorRedlineOnly =
+    '1. Feedback on: "database migration"\n> Do not drop column directly\n' +
+    "2. Replace with:\n> Two-phase expand/contract migration";
+
+  const zhStructuredAnnotation =
+    "## 计划批注\n" +
+    "1. 划选批注：「重写 hooks/lib/detector.mjs」\n" +
+    "> 不要重写整个文件，只扩展盲审契约并兼容旧版 settings.json";
+
+  const artifactCommentsNoApproval =
+    "Comments on artifact URI: file:///c%3A/brain/implementation_plan.md\n\n" +
+    "Line 14: 去掉这个开关，默认关闭\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+  const artifactApprovalWithExtraPreambleComments =
+    "Comments on artifact URI: file:///c%3A/brain/implementation_plan.md\n" +
+    "The user has approved this document.\n" +
+    "The user left comments:\n- Line 5: revise step 2\n" +
+    "<USER_REQUEST>\n\n</USER_REQUEST>";
+
+  const artifactApprovalWithInlineFeedback =
+    "Comments on artifact URI: file:///c%3A/brain/implementation_plan.md\n\n" +
+    "The user has approved this document.\n\n" +
+    "<USER_REQUEST>\n# Plan Feedback\n## 1. Feedback on: \"step 2\"\n> 请先按批注修改计划\n</USER_REQUEST>";
+
+  // 1. Direct classifier assertions: all structured external rejections & contextual revisions -> revision_requested
+  for (const sample of [
+    plannotatorDefaultDenied,
+    plannotatorNoHeader,
+    plannotatorRedlineOnly,
+    zhStructuredAnnotation,
+    artifactCommentsNoApproval,
+    artifactApprovalWithExtraPreambleComments,
+    artifactApprovalWithInlineFeedback
+  ]) {
+    assert.equal(isPlanRevisionFeedback(sample, { followsPlan: false }), true, `expected revision feedback: ${sample.slice(0, 60)}`);
+    assert.equal(classifyPlanReply(sample, { followsPlan: true, hasApprovedNotice: true }).decision, "revision_requested");
+    assert.equal(confirmsPlanReply(sample), false);
+  }
+
+  for (const conditionalFollowup of [
+    "同意整体方向，但请先按以下批注修改计划：\n> 第2步不要改 schema",
+    "批准，不过把第3步的接口签名改一下再出新版计划",
+    "OK, but update the plan to keep backwards compatibility first",
+    "好的，先根据划选意见修订一下方案",
+    "打回修订：遗漏了旧版 settings.json 兼容测试"
+  ]) {
+    assert.equal(classifyPlanReply(conditionalFollowup, { followsPlan: true }).decision, "revision_requested", conditionalFollowup);
+    assert.equal(confirmsPlanReply(conditionalFollowup), false, conditionalFollowup);
+  }
+
+  // Clean approvals remain strictly approved
+  for (const okReply of ["按计划执行", "好的，按计划执行", "同意", "批准该方案", "approved", "proceed", "implement this plan"]) {
+    assert.equal(confirmsPlanReply(okReply), true, okReply);
+    assert.equal(classifyPlanReply(okReply, { followsPlan: true }).decision, "approved", okReply);
+  }
+
+  // Ordinary non-plan coding prompts must NOT false-positive as plan revision
+  for (const normalPrompt of [
+    "Refactor src/a.mjs and src/b.mjs and replace this Map with Set",
+    "给评论区组件加上 Feedback on 提交按钮并补单测",
+    "帮我排查并修复并发竞态死锁问题",
+    "Delete this unused helper in src/util.mjs and run tests"
+  ]) {
+    assert.equal(isPlanRevisionFeedback(normalPrompt, { followsPlan: false }), false, normalPrompt);
+    assert.equal(classifyPlanReply(normalPrompt, { followsPlan: false }).decision, "none", normalPrompt);
+  }
+
+  // 2. End-to-end hook behavior: Plannotator rejection MUST NOT trigger light_executor_auto, approved_plan_light_executor,
+  //    approved_plan_boost, auto_boost, or pre_plan_cold_review; and PreToolUse guards exit_plan_mode!
+  const dir = makeTmpDir("agy-cmd-plannotator-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const txPath = path.join(dir, "transcript.jsonl");
+  fs.writeFileSync(
+    txPath,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "重构 src/auth.mjs、src/billing.mjs 和 src/db.mjs" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        content: "[agy-cmd → /plan 审批]\n请审阅实施计划。",
+        tool_calls: [
+          {
+            name: "write_file",
+            args: {
+              Path: "/tmp/implementation_plan.md",
+              ArtifactMetadata: { RequestFeedback: true },
+              Content: "# Plan\n1. src/auth.mjs\n2. src/billing.mjs\n3. src/db.mjs\n"
+            }
+          }
+        ]
+      }),
+      JSON.stringify({ step_index: 2, type: "USER_INPUT", content: plannotatorDefaultDenied })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const tail = { ...inspectTranscriptTail(txPath), latestModel: "Gemini 4 Neon (High)" };
+
+  const approvalState = resolvePendingPlanApprovalState(plannotatorDefaultDenied, tail, null, 1000, true);
+  assert.equal(approvalState.isApproved, false);
+  assert.equal(approvalState.isRevisionRequested, true);
+  assert.equal(approvalState.planDecision, "revision_requested");
+
+  // (a) lightExecutorMode="auto" + prePlanReviewEnabled=true -> zero injection (must NOT launch self or loop cold review)
+  const autoBlocked = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: plannotatorDefaultDenied, transcriptPath: txPath },
+    [],
+    null,
+    {
+      nowMs: 1000,
+      settings: { planTier: "free", lightExecutorMode: "auto", lightExecutorModel: "flash", prePlanReviewEnabled: true },
+      transcriptTail: tail
+    }
+  );
+  assert.equal(autoBlocked.injectStep, null);
+  assert.equal(autoBlocked.nextState.freePlan, null);
+
+  // (b) Paid + boostEnabled + boostAfterPlanApproval -> zero injection (must NOT fire approved_plan_boost or auto_boost on "Fix race condition")
+  const boostBlocked = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: plannotatorDefaultDenied, transcriptPath: txPath },
+    [],
+    null,
+    {
+      nowMs: 1010,
+      settings: { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true },
+      transcriptTail: tail
+    }
+  );
+  assert.equal(boostBlocked.injectStep, null);
+
+  // (c) PreToolUse blocks premature exit_plan_mode on a rejected/annotated plan
+  const preToolGuard = evaluatePreToolUse(
+    { toolCall: { name: "exit_plan_mode", args: {} }, lastUserInput: plannotatorDefaultDenied, transcriptPath: txPath },
+    [],
+    boostBlocked.nextState,
+    { settings: { planFallbackEnabled: true }, transcriptTail: tail }
+  );
+  assert.equal(preToolGuard.decision, "force_ask");
+  assert.equal(preToolGuard.reasonCode, "plan_revision_exit_guard");
+
+  // (d) After revising the plan and receiving clean approval, exit_plan_mode & plan_approved light executor proceed cleanly
+  fs.appendFileSync(
+    txPath,
+    [
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        content: "[agy-cmd → /plan 审批]\n已按批注修订方案，请确认。",
+        tool_calls: [
+          {
+            name: "write_file",
+            args: {
+              Path: "/tmp/implementation_plan.md",
+              ArtifactMetadata: { RequestFeedback: true },
+              Content: "# Revised Plan\n1. Update src/auth.mjs\n2. Update src/billing.mjs\n"
+            }
+          }
+        ]
+      }),
+      JSON.stringify({ step_index: 4, type: "USER_INPUT", content: "按计划执行" })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const approvedTail = { ...inspectTranscriptTail(txPath), latestModel: "Gemini 4 Neon (High)" };
+  const exitAllowed = evaluatePreToolUse(
+    { toolCall: { name: "exit_plan_mode", args: {} }, lastUserInput: "按计划执行", transcriptPath: txPath },
+    [],
+    boostBlocked.nextState,
+    { settings: { planFallbackEnabled: true }, transcriptTail: approvedTail }
+  );
+  assert.equal(exitAllowed.decision, "allow");
+  assert.equal(exitAllowed.reasonCode, "plan_already_approved");
+
+  const execAfterRevision = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "按计划执行", transcriptPath: txPath },
+    [],
+    boostBlocked.nextState,
+    {
+      nowMs: 1050,
+      settings: { planTier: "free", lightExecutorMode: "plan_approved", lightExecutorModel: "flash" },
+      transcriptTail: approvedTail
+    }
+  );
+  assert.equal(execAfterRevision.reasonCode, "approved_plan_light_executor");
+});
+
+test("Audit regression suite (10 bugs + unflushed revision): Plannotator headings, false-positive guards, /plan Q&A, light_executor_auto pause-then-approve, revision dedup, transcript preservation, mid-turn delegation decline, skip/multi-digit regex, and Priority 3/4/unflushed guards", (t) => {
+  // #1: Plannotator numbered headings without `# Plan Feedback` header (followsPlan: false)
+  const plannotatorNumberedNoHeader =
+    "## 1. Remove this\n> Legacy migration step\n\n## 2. Feedback on: \"auth\"\n> Fix lock race";
+  const zhNumberedNoHeader =
+    "## 1. 修改意见：\n> 保留旧配置兼容\n\n## 2. 替换为：\n> 增量迁移方案";
+  for (const sample of [plannotatorNumberedNoHeader, zhNumberedNoHeader]) {
+    assert.equal(isPlanRevisionFeedback(sample, { followsPlan: false }), true, sample);
+    const autoRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: sample },
+      [],
+      null,
+      {
+        nowMs: 6000,
+        settings: { planTier: "free", lightExecutorMode: "auto", lightExecutorModel: "flash", prePlanReviewEnabled: true },
+        transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(autoRes.injectStep, null);
+    const boostRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: sample },
+      [],
+      null,
+      {
+        nowMs: 6005,
+        settings: { planTier: "paid", boostEnabled: true },
+        transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(boostRes.injectStep, null);
+  }
+
+  // #2: Normal Turn-1 coding prompts & inline backtick mentions must NOT false-positive as plan revision
+  for (const normalTurn1 of [
+    "帮我改 src/a.mjs、src/b.mjs、src/c.mjs：\n1. 针对「超时重试」增加上限\n2. 针对「并发加锁」补充单测",
+    "Clean up src/a.mjs, src/b.mjs, src/c.mjs:\n1. Remove this deprecated helper\n2. Delete this unused branch",
+    "帮我兼容 `[plannotator]` 和 `YOUR PLAN WAS NOT APPROVED` 两种导出格式，修改 hooks/lib/a.mjs、hooks/lib/b.mjs 和 hooks/lib/c.mjs"
+  ]) {
+    assert.equal(isPlanRevisionFeedback(normalTurn1, { followsPlan: false }), false, normalTurn1);
+    const preRes = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: normalTurn1 },
+      [],
+      null,
+      {
+        nowMs: 6010,
+        settings: { planTier: "free", prePlanReviewEnabled: true },
+        transcriptTail: { latestUserInputKey: "step:0" }
+      }
+    );
+    assert.equal(preRes.reasonCode, "pre_plan_cold_review", `should not suppress pre_plan_cold_review: ${normalTurn1}`);
+  }
+
+  // #3: Positive approvals with 先按/按上面 + benign preferences + task pivots must NOT be misclassified as revision_requested
+  for (const positive of ["先按计划执行", "按上面方案执行", "好的，先按上述方案执行"]) {
+    assert.equal(confirmsPlanReply(positive), true, positive);
+    assert.equal(classifyPlanReply(positive, { followsPlan: true }).decision, "approved", positive);
+  }
+  for (const benignAfterPlan of [
+    "按计划执行，但这次跳过测试",
+    "OK, proceed, but skip tests",
+    "同意，不过仅在主会话做，不用子智能体",
+    "算了，先把 server.mjs 的超时问题修一下，但不要改测试"
+  ]) {
+    assert.equal(isPlanRevisionFeedback(benignAfterPlan, { followsPlan: true }), false, benignAfterPlan);
+    const preTool = evaluatePreToolUse(
+      { toolCall: { name: "exit_plan_mode", args: {} }, lastUserInput: benignAfterPlan },
+      [],
+      null,
+      {
+        settings: { planFallbackEnabled: true },
+        transcriptTail: { latestInputFollowsPlan: true, latestUserInput: benignAfterPlan }
+      }
+    );
+    assert.equal(preTool.decision, "allow", `exit_plan_mode must not be blocked for: ${benignAfterPlan}`);
+  }
+  // Real conditional plan revisions still trigger revision_requested
+  for (const realCond of [
+    "同意，但第 2 步改一下",
+    "OK, but change step 2",
+    "同意，但不要改外部接口"
+  ]) {
+    assert.equal(classifyPlanReply(realCond, { followsPlan: true }).decision, "revision_requested", realCond);
+  }
+
+  // #4: /plan Q&A, negation, toggle, and backticked mentions must NOT trigger pre_plan_cold_review
+  for (const nonPlan of [
+    "请问 /plan 和 /grill-me 有什么区别？",
+    "What does /plan do in Antigravity?",
+    "是否支持 /plan 模式？",
+    "不要用 /plan，直接改一下 src/a.mjs 的 typo",
+    "把 /plan 审批兜底关掉",
+    "帮我看看 `/plan` 源码里怎么检测审批的"
+  ]) {
+    assert.equal(
+      shouldTriggerPrePlanColdReview({
+        rawText: nonPlan,
+        intentProse: nonPlan,
+        activeSlash: extractActiveSlashCommands(nonPlan)
+      }),
+      false,
+      `should not trigger cold review for /plan non-workflow prompt: ${nonPlan}`
+    );
+  }
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "请先只读调研当前仓库，然后出一份详细的实施计划（/plan 等我批准后再改代码），不要直接写代码",
+      intentProse: "请先只读调研当前仓库，然后出一份详细的实施计划（/plan 等我批准后再改代码），不要直接写代码",
+      activeSlash: new Set(["plan"])
+    }),
+    true
+  );
+
+  // #5A: lightExecutorMode="auto" + prePlanReviewEnabled pauses on Turn 1 without running research ->
+  //      Turn 2 approval MUST run 1 cold review before dispatching self (not 0 rounds!);
+  //      if Turn 1 DID run research before pausing, Turn 2 MUST NOT run a 2nd cold review.
+  {
+    const dir = makeTmpDir("agy-cmd-audit-5a-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const autoSettings = {
+      planTier: "free",
+      lightExecutorMode: "auto",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true
+    };
+    const prompt = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 并补齐单测";
+    const approvalNotice =
+      "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+    // Case (i): Turn 1 pauses for plan WITHOUT calling research -> Turn 2 runs 1 round of cold review
+    const txNoRes = path.join(dir, "tx_no_research.jsonl");
+    fs.writeFileSync(txNoRes, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: prompt }) + "\n", "utf8");
+    const t1 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: prompt, transcriptPath: txNoRes },
+      [],
+      null,
+      {
+        nowMs: 6100,
+        settings: autoSettings,
+        transcriptTail: { ...inspectTranscriptTail(txNoRes), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(t1.reasonCode, "light_executor_auto");
+    fs.appendFileSync(
+      txNoRes,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n高风险变更，先呈交计划审批。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: {
+                Path: "/tmp/implementation_plan.md",
+                ArtifactMetadata: { RequestFeedback: true },
+                Content: "# Plan\n1. src/a.mjs\n2. src/b.mjs\n3. src/c.mjs\n"
+              }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const t2NeedsColdReview = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: approvalNotice, transcriptPath: txNoRes },
+      [],
+      t1.nextState,
+      {
+        nowMs: 6120,
+        settings: autoSettings,
+        transcriptTail: { ...inspectTranscriptTail(txNoRes), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(t2NeedsColdReview.reasonCode, "approved_plan_light_executor");
+    assert.match(
+      t2NeedsColdReview.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+
+    // Case (ii): Turn 1 DID run research before pausing -> Turn 2 does NOT repeat cold review
+    const txWithRes = path.join(dir, "tx_with_research.jsonl");
+    fs.writeFileSync(
+      txWithRes,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: prompt }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n冷审后呈交计划审批。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: {
+                Path: "/tmp/implementation_plan.md",
+                ArtifactMetadata: { RequestFeedback: true },
+                Content: "# Plan\n1. src/a.mjs\n2. src/b.mjs\n3. src/c.mjs\n"
+              }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const t2Deduped = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 4, lastUserInput: approvalNotice, transcriptPath: txWithRes },
+      [],
+      t1.nextState,
+      {
+        nowMs: 6140,
+        settings: autoSettings,
+        transcriptTail: { ...inspectTranscriptTail(txWithRes), latestModel: "Gemini 4 Neon (High)" }
+      }
+    );
+    assert.equal(t2Deduped.reasonCode, "approved_plan_light_executor");
+    assert.doesNotMatch(
+      t2Deduped.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+  }
+
+  // #5B: Multi-turn plan revision preserves Turn-1 cold-review completion AND Turn-1 verbal skip
+  {
+    const dir = makeTmpDir("agy-cmd-audit-5b-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const planSettings = {
+      planTier: "free",
+      lightExecutorMode: "plan_approved",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true
+    };
+    const revisionInput = "## 1. Remove this\n> Remove unused step 4\n\n## 2. Feedback on: \"auth\"\n> Keep legacy config";
+    const approveInput = "按计划执行";
+
+    // (i) Turn 1 ran research -> Turn 2 Plannotator revision -> Turn 3 approval must NOT run a 2nd cold review
+    const txRevDedup = path.join(dir, "tx_rev_dedup.jsonl");
+    fs.writeFileSync(
+      txRevDedup,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，先出计划" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n计划 v1。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Plan v1" }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", content: revisionInput }),
+        JSON.stringify({
+          step_index: 4,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n已修订计划 v2。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Plan v2\n- src/a.mjs\n- src/b.mjs" }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 5, type: "USER_INPUT", content: approveInput })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailRev = { ...inspectTranscriptTail(txRevDedup), latestModel: "Gemini 4 Neon (High)" };
+    assert.equal(tailRev.invokedResearchBeforePlan, true);
+    assert.match(tailRev.planRequest, /重构 src\/a\.mjs/);
+    const t3NoRepeat = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 6, lastUserInput: approveInput, transcriptPath: txRevDedup },
+      [],
+      { userTurnCount: 2, lastPrePlanReviewTurn: 1 },
+      { nowMs: 6200, settings: planSettings, transcriptTail: tailRev }
+    );
+    assert.equal(t3NoRepeat.reasonCode, "approved_plan_light_executor");
+    assert.doesNotMatch(
+      t3NoRepeat.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+
+    // (ii) Turn 1 verbal skip -> Turn 2 Plannotator revision -> Turn 3 approval still honors Turn-1 skip
+    const txRevSkip = path.join(dir, "tx_rev_skip.jsonl");
+    fs.writeFileSync(
+      txRevSkip,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，跳过计划审查" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n计划 v1。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Plan v1" }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: revisionInput }),
+        JSON.stringify({
+          step_index: 3,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n已修订计划 v2。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Plan v2\n- src/a.mjs\n- src/b.mjs" }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 4, type: "USER_INPUT", content: approveInput })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailSkip = { ...inspectTranscriptTail(txRevSkip), latestModel: "Gemini 4 Neon (High)" };
+    assert.match(tailSkip.planRequest, /跳过计划审查/);
+    const t3HonorsSkip = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: approveInput, transcriptPath: txRevSkip },
+      [],
+      null,
+      { nowMs: 6220, settings: planSettings, transcriptTail: tailSkip }
+    );
+    assert.equal(t3HonorsSkip.reasonCode, "approved_plan_light_executor");
+    assert.doesNotMatch(
+      t3HonorsSkip.injectStep?.systemMessage?.systemMessage || "",
+      /Before dispatching TypeName='self', run one pre-code plan cold review/
+    );
+  }
+
+  // #6: Two-step write_file + same-turn summary preserves planArtifactLabel & planCheckText;
+  //     write_to_file CodeContent populates planCheckText; unrelated later turn clears stale research flag
+  {
+    const dir = makeTmpDir("agy-cmd-audit-6-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txTwoStep = path.join(dir, "two_step.jsonl");
+    fs.writeFileSync(
+      txTwoStep,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "先出方案" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [
+            {
+              name: "write_to_file",
+              args: {
+                TargetFile: "C:\\Users\\alice\\brain\\implementation_plan_v2.md",
+                ArtifactMetadata: { RequestFeedback: true },
+                CodeContent: "# Detailed Plan\nRun npm test after editing src/a.mjs"
+              }
+            }
+          ]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n计划已写入，请审阅。"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailTwo = inspectTranscriptTail(txTwoStep);
+    assert.equal(tailTwo.awaitingPlanReply, true);
+    assert.equal(tailTwo.planArtifactLabel, "implementation_plan_v2.md");
+    assert.match(tailTwo.planCheckText, /Run npm test/);
+    assert.equal(tailTwo.hasPlanSpec, true);
+
+    // Abandoned plan followed by a normal reply + another unrelated turn clears stale invokedResearchBeforePlan
+    const txAbandoned = path.join(dir, "abandoned.jsonl");
+    fs.writeFileSync(
+      txAbandoned,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "先出计划" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n请审阅。",
+          tool_calls: [{ name: "write_file", args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Old" } }]
+        }),
+        JSON.stringify({ step_index: 3, type: "USER_INPUT", content: "算了，问个别的问题" }),
+        JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", content: "好的，请问。" }),
+        JSON.stringify({ step_index: 5, type: "USER_INPUT", content: "现在开始新任务" })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailAbandoned = inspectTranscriptTail(txAbandoned);
+    assert.equal(tailAbandoned.invokedResearchBeforePlan, false);
+    assert.equal(tailAbandoned.planArtifactLabel, "");
+    assert.equal(tailAbandoned.hasPlanSpec, false);
+  }
+
+  // #7: Mid-turn plan_mode_fallback honors saved declinesDelegation from turn start
+  {
+    const turnStart = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: "仅用主会话，不要调用子智能体，重构 src/a.mjs、src/b.mjs 和 src/c.mjs" },
+      [],
+      null,
+      { nowMs: 6300, settings: { planTier: "free", prePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+    );
+    assert.equal(turnStart.injectStep, null);
+    assert.equal(turnStart.nextState.lastTurnSignals?.declinesDelegation, true);
+    const midTurnFallback = evaluatePreInvocation(
+      { invocationNum: 1, initialNumSteps: 2, lastUserInput: "" },
+      [],
+      turnStart.nextState,
+      {
+        nowMs: 6310,
+        settings: { planTier: "free", prePlanReviewEnabled: true, planFallbackEnabled: true },
+        transcriptTail: {
+          latestUserInputKey: "step:0",
+          latestPlanModeDenial: { key: "denial:step:2", stepIdx: 2, path: "/tmp/implementation_plan.md" }
+        }
+      }
+    );
+    assert.equal(midTurnFallback.reasonCode, "plan_mode_fallback");
+    assert.doesNotMatch(midTurnFallback.injectStep?.systemMessage?.systemMessage || "", /TypeName='research'/);
+  }
+
+  // #8: skipsPrePlanReview precision (no false positive on 避免.../no plan check; supports 的)
+  for (const falsePos of ["避免计划审查遗漏边界", "避免冷审超时", "no plan check for empty input"]) {
+    assert.equal(skipsPrePlanReview(falsePos), false, falsePos);
+  }
+  for (const truePos of ["跳过这次的计划审查", "跳过写码前的计划冷审", "免计划冷审", "no cold check"]) {
+    assert.equal(skipsPrePlanReview(truePos), true, truePos);
+  }
+
+  // #9: Multi-digit file counts (10-29, 100+, 中文两位数) trigger pre_plan_cold_review while 1-2 & versions do not
+  for (const multi of ["Update 10 files for auth", "Update 15 files", "修改 10 个文件", "修改 12 个文件", "改造二十个模块"]) {
+    assert.equal(
+      shouldTriggerPrePlanColdReview({ rawText: multi, intentProse: multi, activeSlash: new Set() }),
+      true,
+      multi
+    );
+  }
+  for (const small of ["Update 2 files", "修改 2 个文件", "升级 v2.12.0 文件"]) {
+    assert.equal(
+      shouldTriggerPrePlanColdReview({ rawText: small, intentProse: small, activeSlash: new Set() }),
+      false,
+      small
+    );
+  }
+
+  // #10 & #10b: Priority 3/4 blocked on plan revision feedback + unflushed contextual revision right after pending plan
+  {
+    const dir = makeTmpDir("agy-cmd-audit-10-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPending = path.join(dir, "pending.jsonl");
+    fs.writeFileSync(
+      txPending,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "先写一份实施计划" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n请审阅。",
+          tool_calls: [{ name: "write_file", args: { Path: "/tmp/implementation_plan.md", ArtifactMetadata: { RequestFeedback: true }, Content: "# Plan\n1. Step 1\n2. Step 2" } }]
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const pendingTail = inspectTranscriptTail(txPending);
+    assert.equal(pendingTail.awaitingPlanReply, true);
+
+    // #10: Plannotator rejection containing goal/migration keywords must NOT fire Priority 3 or Priority 4
+    const plannotatorWithGoal =
+      "# Plan Feedback\n\n## 1. Feedback on: \"tests\"\n> Fix all tests until green; do not skip edge cases";
+    const p3Blocked = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: plannotatorWithGoal, transcriptPath: txPending },
+      [],
+      null,
+      { nowMs: 6400, settings: { planTier: "free", autoRetryMode: "5" }, transcriptTail: pendingTail }
+    );
+    assert.equal(p3Blocked.injectStep, null);
+
+    const plannotatorWithMigration =
+      "# Plan Feedback\n\n## 1. Feedback on: \"scope\"\n> 这不是仓库级迁移，请缩小改动范围";
+    const p4Blocked = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: plannotatorWithMigration, transcriptPath: txPending },
+      [],
+      null,
+      { nowMs: 6410, settings: { planTier: "paid" }, transcriptTail: pendingTail }
+    );
+    assert.equal(p4Blocked.injectStep, null);
+
+    // #10b: Unflushed contextual revision right after pending plan (lastUserInput not yet in transcript)
+    const unflushedRev = "把第 2 步改一下，先别写代码，一直修到全绿";
+    const unflushedApproval = resolvePendingPlanApprovalState(unflushedRev, pendingTail, null, 6420, true);
+    assert.equal(unflushedApproval.isRevisionRequested, true);
+    assert.equal(unflushedApproval.isApproved, false);
+    const unflushedPreTool = evaluatePreToolUse(
+      { toolCall: { name: "exit_plan_mode", args: {} }, lastUserInput: unflushedRev, transcriptPath: txPending },
+      [],
+      null,
+      { settings: { planFallbackEnabled: true }, transcriptTail: pendingTail }
+    );
+    assert.equal(unflushedPreTool.decision, "force_ask");
+    assert.equal(unflushedPreTool.reasonCode, "plan_revision_exit_guard");
+
+    // Unflushed chat approval must STILL NOT relax into isApproved=true before flushing
+    const unflushedApprove = resolvePendingPlanApprovalState("按计划执行", pendingTail, null, 6430, true);
+    assert.equal(unflushedApprove.isRevisionRequested, false);
+    assert.equal(unflushedApprove.isApproved, false);
+  }
 });

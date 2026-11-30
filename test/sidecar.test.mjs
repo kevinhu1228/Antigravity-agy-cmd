@@ -55,6 +55,7 @@ test("defaults: strictly starts in Free-Tier Safe Mode (boostEnabled=false) with
   assert.equal(s.planTier, "free");
   assert.equal(s.boostEnabled, false);
   assert.equal(s.boostAfterPlanApproval, false);
+  assert.equal(s.prePlanReviewEnabled, false);
   assert.equal(s.freePlanReviewEnabled, false);
   assert.equal(s.autoRetryMode, "count");
   assert.equal(s.autoRetryMax, 3);
@@ -71,6 +72,7 @@ test("defaults: strictly starts in Free-Tier Safe Mode (boostEnabled=false) with
     JSON.stringify({ version: 1, planTier: "free", autoRetryScope: "goal_only", configuredByUser: false }) + "\n"
   );
   assert.equal(readSettings(dirLegacy).autoRetryScope, "smart");
+  assert.equal(readSettings(dirLegacy).prePlanReviewEnabled, false);
   assert.equal(readSettings(dirLegacy).freePlanReviewEnabled, false);
 
   const dirExplicit = makeTmpDir();
@@ -1674,4 +1676,129 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).lightExecutorMode, "off");
   assert.equal(getEl("light-exec-box").hidden, true);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
+});
+
+test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy normalization, 400 validation, all-tier toggle & status line", async (t) => {
+  const dir = makeTmpDir("agy-cmd-pre-plan-ui-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Legacy/corrupt settings normalize strictly to false
+  for (const legacy of [
+    { version: 1 },
+    { version: 2, prePlanReviewEnabled: "true" },
+    { version: 3, prePlanReviewEnabled: 1 }
+  ]) {
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(legacy) + "\n");
+    assert.equal(readSettings(dir).prePlanReviewEnabled, false);
+  }
+
+  // 2. API rejects non-boolean values with 400 and persists valid boolean without altering planTier/boostEnabled
+  const badRes = dispatchPanelApi("/api/settings", { prePlanReviewEnabled: "yes" }, { stateDir: dir });
+  assert.equal(badRes.status, 400);
+  assert.equal(readSettings(dir).prePlanReviewEnabled, false);
+
+  const okRes = dispatchPanelApi("/api/settings", { prePlanReviewEnabled: true }, { stateDir: dir });
+  assert.equal(okRes.status, 200);
+  assert.equal(okRes.body.settings.prePlanReviewEnabled, true);
+  assert.equal(okRes.body.settings.planTier, "free");
+  assert.equal(okRes.body.settings.boostEnabled, false);
+  assert.match(okRes.body.prePlanReviewStatusZh, /写码前计划冷审（1× research）：已开启/);
+
+  // Reset to default off for VM UI interaction test
+  updateSettings(dir, { prePlanReviewEnabled: false });
+
+  // 3. VM DOM test: #chk-pre-plan-review toggle & #lbl-pre-plan-review-status across free and paid tiers
+  const htmlSource = renderPanelHtml("vm-csrf-preplan");
+  assert.match(htmlSource, /id="chk-pre-plan-review"/);
+  assert.match(htmlSource, /id="lbl-pre-plan-review-status"/);
+  assert.match(htmlSource, /已实现 \/ 遗漏 \/ 偏离原方案/);
+
+  const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+  const elements = new Map();
+  const makeEl = (id, dataset = {}) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "light-exec-box" || id === "light-exec-boost-warn" || id === "delivery-gate-box",
+      value: id === "inp-max" ? "3" : "",
+      checked: false,
+      disabled: false,
+      textContent: "",
+      style: { getPropertyValue: () => "" },
+      dataset,
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._s.has(c) : Boolean(force);
+          if (on) this._s.add(c);
+          else this._s.delete(c);
+          return on;
+        },
+        contains(c) { return this._s.has(c); }
+      },
+      setAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        for (const fn of listeners.get(type) || []) {
+          await fn(ev);
+        }
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: () => []
+    },
+    window: {
+      addEventListener() {},
+      fetch: async (urlPath, opts = {}) => {
+        const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+        return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(getEl("row-pre-plan-review").hidden, false);
+  assert.equal(getEl("chk-pre-plan-review").checked, false);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：关闭/);
+
+  // Toggle ON on free tier
+  getEl("chk-pre-plan-review").checked = true;
+  await getEl("chk-pre-plan-review").trigger("change");
+  assert.equal(readSettings(dir).prePlanReviewEnabled, true);
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.equal(readSettings(dir).boostEnabled, false);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：已开启/);
+  assert.match(getEl("toast").textContent, /写码前计划冷审/);
+
+  // Switch to paid tier and toggle OFF without affecting paid/boost
+  updateSettings(dir, { planTier: "paid", boostEnabled: true });
+  getEl("chk-pre-plan-review").checked = false;
+  await getEl("chk-pre-plan-review").trigger("change");
+  assert.equal(readSettings(dir).prePlanReviewEnabled, false);
+  assert.equal(readSettings(dir).planTier, "paid");
+  assert.equal(readSettings(dir).boostEnabled, true);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：关闭/);
 });

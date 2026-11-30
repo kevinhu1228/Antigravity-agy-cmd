@@ -619,6 +619,7 @@ def default_settings() -> dict:
         "planTier": "free",
         "boostEnabled": False,
         "boostAfterPlanApproval": False,
+        "prePlanReviewEnabled": False,
         "freePlanReviewEnabled": False,
         "lightExecutorMode": "off",
         "lightExecutorModel": "flash",
@@ -721,6 +722,7 @@ def load_settings(state_dir: Path) -> dict:
     else:
         base["boostEnabled"] = base.get("boostEnabled") is True
     base["boostAfterPlanApproval"] = base.get("boostAfterPlanApproval") is True
+    base["prePlanReviewEnabled"] = base.get("prePlanReviewEnabled") is True
     base["freePlanReviewEnabled"] = base.get("freePlanReviewEnabled") is True
     if not isinstance(base.get("lightExecutorMode"), str) or base["lightExecutorMode"] not in VALID_LIGHT_EXECUTOR_MODES:
         base["lightExecutorMode"] = "off"
@@ -788,6 +790,7 @@ def format_settings_summary(settings: dict) -> str:
         tier_str = "Pro/Ultra 会员（已关闭 /boost 自动接入）"
     else:
         tier_str = "免费版默认"
+    pre_review_str = "开启（1x research）" if settings.get("prePlanReviewEnabled") is True else "关闭"
     review_str = "开启（1x research）" if settings.get("freePlanReviewEnabled") is True else "关闭"
     if settings.get("deliveryTestGateEnabled") is True:
         custom_cmd = sanitize_delivery_test_command(settings.get("deliveryTestCommand"), strict=False)
@@ -806,7 +809,10 @@ def format_settings_summary(settings: dict) -> str:
         light_str = f"获批后派工·内置 self({light_model}, 1x)"
     else:
         light_str = "关闭"
-    return f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} | 独立盲审={review_str} | 轻执行={light_str}"
+    return (
+        f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} "
+        f"| 写前计划冷审={pre_review_str} | 独立盲审={review_str} | 轻执行={light_str}"
+    )
 
 
 def compute_settings_revision(settings: dict) -> str:
@@ -839,6 +845,7 @@ def apply_settings_cli(
     retry_scope: str | None,
     plan_tier: str | None,
     boost_flag: str | None,
+    pre_plan_review: str | None = None,
     free_plan_review: str | None = None,
     light_executor: str | None = None,
     light_executor_model: str | None = None,
@@ -878,6 +885,8 @@ def apply_settings_cli(
             current["boostEnabled"] = want_on
         if boost_after_plan_approval is not None:
             current["boostAfterPlanApproval"] = boost_after_plan_approval == "on"
+        if pre_plan_review is not None:
+            current["prePlanReviewEnabled"] = pre_plan_review == "on"
         if free_plan_review is not None:
             current["freePlanReviewEnabled"] = free_plan_review == "on"
         if light_executor is not None:
@@ -1824,6 +1833,12 @@ def main(argv: list[str] | None = None) -> int:
         help="开启或关闭计划获批后自动单次调度 Boost 子智能体（默认关闭，仅 paid+Boost 生效）",
     )
     parser.add_argument(
+        "--pre-plan-review",
+        choices=["on", "off"],
+        default=None,
+        help="开启或关闭全套餐写码前计划冷审（默认关闭，审批或派发轻执行前最多 1 轮内置只读 1x research）",
+    )
+    parser.add_argument(
         "--free-plan-review",
         choices=["on", "off"],
         help="开启或关闭全套餐计划或轻执行完工后的单次独立盲审（内置只读 1x research）",
@@ -1910,6 +1925,7 @@ def main(argv: list[str] | None = None) -> int:
             args.plan_tier,
             args.boost,
             args.boost_after_plan_approval,
+            args.pre_plan_review,
             args.free_plan_review,
             args.light_executor,
             args.light_executor_model,
@@ -1943,6 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
                 retry_scope=args.retry_scope,
                 plan_tier=args.plan_tier,
                 boost_flag=args.boost,
+                pre_plan_review=args.pre_plan_review,
                 free_plan_review=args.free_plan_review,
                 light_executor=args.light_executor,
                 light_executor_model=args.light_executor_model,

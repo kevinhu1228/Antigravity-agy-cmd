@@ -56,6 +56,8 @@ export function createDefaultState() {
     lastPlanBoostKey: "",
     lastPlanBoostNoticeHash: "",
     lastPlanBoostPromptKey: "",
+    lastPrePlanReviewTurn: 0,
+    lastPrePlanReviewedPromptKey: "",
     lastLightExecKey: "",
     lastLightExecTurn: 0,
     lastActiveModel: "",

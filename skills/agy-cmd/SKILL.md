@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow 等内置指令（禁混 CLI 专属命令）。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v2.12.0）
+# agy-cmd：高阶能力自动路由与指令参谋（v2.13.0）
 
 四项能力：**常驻精简规则**（`rules/AGENTS.md`）、**零稳态开销钩子**（`hooks.json`：`SessionStart` / `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop`）、**右侧 Sidecar 面板**（`sidecar://agy-cmd/panel/`）与**按需指令参谋**。
 
@@ -35,7 +35,10 @@ python3 scripts/setup_auto_router.py --reset-stats
 python3 scripts/setup_auto_router.py --delivery-test-gate on
 python3 scripts/setup_auto_router.py --delivery-test-cmd "npm run typecheck && npm test"
 
-# 全套餐计划获批或轻执行完工后的可选独立盲审（开关可选：on / off，默认关，最多派 1 次内置只读 research）
+# 全套餐写码前计划冷审（默认关，审批或派发轻执行前最多 1 轮内置只读 1x research；单轮「跳过计划审查」豁免）
+python3 scripts/setup_auto_router.py --pre-plan-review on
+
+# 全套餐计划获批或轻执行完工后的可选独立盲审（默认关，最多派 1 次内置只读 1x research；有已批准方案时按计划条款 vs Diff 逐条核销「已实现 / 遗漏 / 偏离原方案」）
 python3 scripts/setup_auto_router.py --free-plan-review on
 
 # 强规划 · 轻执行三档（off 关 / plan_approved 获批后派内置 self / auto 定完方案直派内置 self）与档位（仅内置 self 1x 原价：flash / flash_lite）

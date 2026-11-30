@@ -57,6 +57,7 @@ export function createDefaultSettings() {
     planTier: "free",
     boostEnabled: false,
     boostAfterPlanApproval: false,
+    prePlanReviewEnabled: false,
     freePlanReviewEnabled: false,
     lightExecutorMode: "off",
     lightExecutorModel: "flash",
@@ -318,6 +319,7 @@ export function normalizeSettings(raw = {}) {
       !isLegacyPlanBoost && typeof src.boostAfterPlanApproval === "boolean"
         ? src.boostAfterPlanApproval
         : def.boostAfterPlanApproval,
+    prePlanReviewEnabled: src.prePlanReviewEnabled === true,
     freePlanReviewEnabled: src.freePlanReviewEnabled === true,
     lightExecutorMode,
     lightExecutorModel,
@@ -497,6 +499,15 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         throw err;
       }
       next.boostAfterPlanApproval = patch.boostAfterPlanApproval;
+    }
+
+    if ("prePlanReviewEnabled" in patch) {
+      if (typeof patch.prePlanReviewEnabled !== "boolean") {
+        const err = new Error("prePlanReviewEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.prePlanReviewEnabled = patch.prePlanReviewEnabled;
     }
 
     if ("freePlanReviewEnabled" in patch) {
@@ -833,6 +844,14 @@ export function formatLightExecutorSummaryZh(settings = {}) {
   }
   const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "仅计划获批后派工";
   return `强规划 · 轻执行：${modeLabel} · 内置 self（${s.lightExecutorModel}，1× 原价）`;
+}
+
+export function formatPrePlanReviewSummaryZh(settings = {}) {
+  const s = normalizeSettings(settings);
+  if (s.prePlanReviewEnabled) {
+    return "写码前计划冷审（1× research）：已开启（全套餐 · 审批/轻执行前 1 轮）";
+  }
+  return "写码前计划冷审（1× research）：关闭";
 }
 
 export function formatPlanReviewSummaryZh(settings = {}) {

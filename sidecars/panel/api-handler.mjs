@@ -9,6 +9,7 @@ import {
   formatDeliveryGateSummaryZh,
   formatLightExecutorSummaryZh,
   formatPlanReviewSummaryZh,
+  formatPrePlanReviewSummaryZh,
   formatRetrySummaryZh,
   getDeliveryCommandValidationError,
   readSettings,
@@ -288,6 +289,7 @@ export function buildPanelStatePayload(
     summaryZh: formatRetrySummaryZh(settings),
     deliveryGateStatusZh: formatDeliveryGateSummaryZh(settings),
     lightExecutorStatusZh: formatLightExecutorSummaryZh(settings),
+    prePlanReviewStatusZh: formatPrePlanReviewSummaryZh(settings),
     planReviewStatusZh: formatPlanReviewSummaryZh(settings),
     deliveryCommandError: getDeliveryCommandValidationError(settings),
     boostStatusZh:

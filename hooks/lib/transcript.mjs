@@ -11,6 +11,7 @@ import {
   lookupConfirmedWorkerIdentity,
   recordConfirmedWorkerIdentity
 } from "./diagnostics.mjs";
+import { isPlanRevisionFeedback } from "./plan-verification.mjs";
 
 const HEAD_READ_BYTES = 64 * 1024;
 const TAIL_READ_BYTES = 256 * 1024;
@@ -126,6 +127,24 @@ function isSwarmTeardownToolOutput(body) {
   return killedLines > 0 && liveLines === 0 && /\b(?:status|members?|workers?|swarm)\b/i.test(trimmed);
 }
 
+function sanitizePlanArtifactLabel(rawPath, { allowAnyMarkdown = false } = {}) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return "";
+  let cleaned = rawPath.trim().replace(/^["']|["']$/g, "");
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      cleaned = decodeURIComponent(new URL(cleaned).pathname);
+    } catch {
+      return "";
+    }
+  }
+  cleaned = cleaned.replace(/[\x00-\x1f\x7f`]+/g, "").replace(/\\/g, "/").replace(/\/+$/, "");
+  if (!cleaned) return "";
+  const base = cleaned.split("/").filter(Boolean).pop() || "";
+  if (!base || base.length > 96) return "";
+  if (IMPLEMENTATION_PLAN_FILE_RE.test(base)) return base;
+  return allowAnyMarkdown && /^[A-Za-z0-9._-]+\.md$/i.test(base) ? base : "";
+}
+
 // The desktop approval button sends a preamble outside the (usually empty) USER_REQUEST.
 export function isPlanApprovalNotice(input) {
   const preamble = /^Comments on artifact URI: (file:\/\/[^\r\n]+)\r?\n\s*The user has approved this document\.\s*<USER_REQUEST>/i.exec(input);
@@ -135,6 +154,13 @@ export function isPlanApprovalNotice(input) {
   } catch {
     return false;
   }
+}
+
+export function extractApprovedPlanArtifactLabel(input) {
+  if (typeof input !== "string" || !input) return "";
+  const preamble = /^Comments on artifact URI: (file:\/\/[^\r\n]+)\r?\n\s*The user has approved this document\.\s*<USER_REQUEST>/i.exec(input);
+  if (!preamble) return "";
+  return sanitizePlanArtifactLabel(preamble[1]);
 }
 
 function parseJsonLines(text) {
@@ -526,6 +552,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestPlanPromptKey: "",
     planRequest: "",
     planCheckText: "",
+    planArtifactLabel: "",
+    hasPlanSpec: false,
+    invokedResearchBeforePlan: false,
+    awaitingPlanReply: false,
     latestInputFollowsPlan: false,
     hasPlannerResponseSinceUserInput: false,
     hasBgTaskCompletionSinceUserInput: false,
@@ -578,6 +608,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let latestPlanPromptKey = "";
   let planRequest = "";
   let planCheckText = "";
+  let planArtifactLabel = "";
+  let hasPlanSpec = false;
+  let sawResearchSinceUserInput = false;
+  let invokedResearchBeforePlan = false;
+  let wrotePlanArtifactInTurn = false;
+  let isPlanRevisionTurn = false;
   let lastPlannerStep = null;
   let awaitingUserApprovalOrQuestion = false;
   let waitingForPlanReply = false;
@@ -609,9 +645,21 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     }
 
     if (step.type === "USER_INPUT") {
-      latestInputFollowsPlan = waitingForPlanReply;
+      const prevWasWaitingForPlan = waitingForPlanReply;
+      latestInputFollowsPlan = prevWasWaitingForPlan;
       waitingForPlanReply = false;
+      wrotePlanArtifactInTurn = false;
       pendingSwarmTeardownCheck = false;
+      const stepContent = typeof step.content === "string" ? step.content : "";
+      isPlanRevisionTurn = Boolean(
+        prevWasWaitingForPlan && isPlanRevisionFeedback(stepContent, { followsPlan: true })
+      );
+      if (!prevWasWaitingForPlan) {
+        // Previous turn did not end with a pending plan; clear stale plan-cycle research/artifact state.
+        invokedResearchBeforePlan = false;
+        planArtifactLabel = "";
+        hasPlanSpec = false;
+      }
       const createdAt = nonEmptyString(step.created_at);
       latestUserInputKey =
         idx !== null
@@ -623,6 +671,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       hasBgTaskCompletionSinceUserInput = false;
       invokedSelfSubagentSinceUserInput = false;
       hasSubagentReplySinceUserInput = false;
+      sawResearchSinceUserInput = false;
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
         const settingsModel = extractModelFromSettingsChange(step.content);
@@ -692,9 +741,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
         const name = nonEmptyString(c?.name);
         if (name === "invoke_subagent") {
           const cArgs = parseToolCallArgs(c?.args);
-          if (nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase() === "self") {
+          const subType = nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase();
+          if (subType === "self") {
             invokedSelfSubagentSinceUserInput = true;
             hasSubagentReplySinceUserInput = false;
+          } else if (subType === "research") {
+            sawResearchSinceUserInput = true;
           }
           continue;
         }
@@ -744,13 +796,36 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
         waitingForPlanReply = !calledAskQuestion && (showsPlan || pCalls.some(requestsPlanFeedback));
         if (waitingForPlanReply) {
           latestPlanPromptKey = stepKey;
-          planRequest = latestUserInput;
+          if (!isPlanRevisionTurn || !planRequest) {
+            planRequest = latestUserInput;
+          }
+          invokedResearchBeforePlan = isPlanRevisionTurn
+            ? Boolean(invokedResearchBeforePlan || sawResearchSinceUserInput)
+            : sawResearchSinceUserInput;
           const artifact = pCalls.find(requestsPlanFeedback);
-          const args = parseToolCallArgs(artifact?.args);
-          // The validation section usually closes the plan. Use only visible
-          // bounded text, without opening an arbitrary artifact URI.
-          const planText = args.Content ?? args.content ?? pContent;
-          planCheckText = typeof planText === "string" ? planText.slice(-4096) : "";
+          if (artifact) {
+            const args = parseToolCallArgs(artifact.args);
+            const rawPlanTarget = String(
+              args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? ""
+            ).replace(/^["']|["']$/g, "");
+            planArtifactLabel = sanitizePlanArtifactLabel(rawPlanTarget, { allowAnyMarkdown: true });
+            // The validation section usually closes the plan. Use only visible
+            // bounded text, without opening an arbitrary artifact URI.
+            const planText = args.Content ?? args.content ?? args.CodeContent ?? args.codeContent ?? pContent;
+            planCheckText = typeof planText === "string" ? planText.slice(-4096) : "";
+            hasPlanSpec = Boolean(planArtifactLabel || (typeof planText === "string" && planText.trim()));
+            wrotePlanArtifactInTurn = true;
+          } else if (!wrotePlanArtifactInTurn) {
+            planArtifactLabel = "";
+            planCheckText = typeof pContent === "string" ? pContent.slice(-4096) : "";
+            hasPlanSpec = Boolean(typeof pContent === "string" && pContent.trim());
+          } else {
+            // Same-turn summary message after write_file(RequestFeedback: true): preserve artifact label & content.
+            if (!planCheckText && typeof pContent === "string" && pContent.trim()) {
+              planCheckText = pContent.slice(-4096);
+            }
+            hasPlanSpec = Boolean(planArtifactLabel || planCheckText.trim());
+          }
         }
       }
       const calledPlanWrite = pCalls.some((c) => isPlanWriteToolCall(c));
@@ -884,6 +959,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestPlanPromptKey,
     planRequest,
     planCheckText,
+    planArtifactLabel,
+    hasPlanSpec,
+    invokedResearchBeforePlan,
+    awaitingPlanReply: waitingForPlanReply,
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,
     hasBgTaskCompletionSinceUserInput,
