@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow 等内置指令（禁混 CLI 专属命令）。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v2.13.0）
+# agy-cmd：高阶能力自动路由与指令参谋（v2.13.1）
 
 四项能力：**常驻精简规则**（`rules/AGENTS.md`）、**零稳态开销钩子**（`hooks.json`：`SessionStart` / `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop`）、**右侧 Sidecar 面板**（`sidecar://agy-cmd/panel/`）与**按需指令参谋**。
 
@@ -64,11 +64,11 @@ python3 scripts/setup_auto_router.py --remove
 
 | 任务特征 | 调度徽标 / 轨道 | 执行动作 |
 | --- | --- | --- |
-| 需求模糊、边界未定 | `[agy-cmd → /grill-me 追问]` | `ask_question` 只问阻碍下一步的问题，独立问题可合问，推荐项置顶 `(Recommended)` |
-| 改 ≥3 文件、改公共接口或高风险 | `[agy-cmd → /plan 审批]` | 只读定范围（`apply_edits` 按文件计），交 `RequestFeedback: true` 计划；只读拒写时正文交方案等待。若属无冲突多模块或 ≥5 项批量写入，提交计划时即完成重型准入与车道/分片拆分，并标注 `获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`——获批后直接启动（亦支持手动 `/swarm execute our plan`）；普通计划开「计划获批自动 Boost」则按钩子单次派工 |
+| 需求模糊、边界未定 | `[agy-cmd → /grill-me 追问]` | 遵循**两类未知二分法**：可从代码/配置查实的事实**先只读查完、严禁问用户**；仅把不可推导的产品偏好与关键取舍合进 `ask_question`（只问阻碍下一步的问题，独立问题可合问，推荐项置顶 `(Recommended)`） |
+| 改 ≥3 文件、改公共接口或高风险 | `[agy-cmd → /plan 审批]` | 只读定范围（`apply_edits` 按文件计），交 `RequestFeedback: true` 计划（交付给轻执行 `self` 或实施阶段的方案应尽量达到 `decision-complete`，消除实现期自由发挥）；只读拒写时正文交方案等待。若属无冲突多模块或 ≥5 项批量写入，提交计划时即完成重型准入与车道/分片拆分，并标注 `获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`——获批后直接启动（亦支持手动 `/swarm execute our plan`）；普通计划开「计划获批自动 Boost」则按钩子单次派工 |
 | 单项独立旁支调查 | Subagents | 主线程有余量时 `invoke_subagent` 派 1 个可用角色，写清范围与证据，主线程核对 |
 | ≥5 同质对象同规则检查 | 默认顺序分批；准入后 `[agy-cmd → /run-workflow]` | 纯匹配用本地命令；纯只读准入后直接启动，写入类在 `/plan` 获批后直接启动。进 Workflow 先读 `run-workflow`，按菱形骨架（便宜并发 Fan-out→纯代码 Reduce→独立 Verify→单节点 Synthesize）执行，强制首轮 `CAP` 上限、Fan-in 完整性校验（核对 `total/dispatched/returned/remaining`）与超 30～40 项分层汇聚（模板见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md)）。编码选内置 `self`，只读选内置 `research`（均为 1× 原价，避免自定义/插件 Agent 的 4× 配额倍率）；高精度用 `model="inherit"`（接口靠省略继承则省略） |
-| 独立 Lane（多模块写码、多视角只读评审/排障、Best-of-N） | 默认单写手；准入后 `[agy-cmd → /swarm]` | **负向否决门**：先过假边测试与隐式资源边检查，前后强依赖或紧耦合改动禁止强行并行（留主会话/Orchestrator 或 `/boost`）。准入后完成 Pre-flight（接口、`OWNS`/`MUST NOT TOUCH`/`DONE MEANS` 与验证命令）。**显式工具调用授权（Explicit Skill Authorization for `swarm`）**：当且仅当同时满足 ① 已核实 `planTier=paid`、② 当前为 Antigravity App 且 `swarm` 工具可用、③ 已通过负向否决门与 Pre-flight、④ 属于纯只读多视角任务或写入任务已获 `/plan` 批准时，**本技能明确指示你先读取 `swarm_pane`，再直接调用 `swarm` 工具（`title` + `add`，多写手并发改码用 `workspace:"share"`）启动 Swarm 协作**（无需再让用户复制 `/swarm` 提示词；若处于免费档、IDE、未通过负向否决门或未读本技能，严禁私调 `swarm`）。6 套模板、三层选模与自检见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md) |
+| 独立 Lane（多模块写码、多视角只读评审/排障、Best-of-N） | 默认单写手；准入后 `[agy-cmd → /swarm]` | **负向否决门**：先过假边测试与隐式资源边检查，前后强依赖或紧耦合改动禁止强行并行（留主会话/Orchestrator 或 `/boost`）。准入后完成 Pre-flight（接口、`OWNS`/`MUST NOT TOUCH`/`DONE MEANS` 与验证命令）。**显式工具调用授权（Explicit Skill Authorization for `swarm`）**：当且仅当同时满足 ① 已核实 `planTier=paid`、② 当前为 Antigravity App 且 `swarm` 工具可用、③ 已通过负向否决门与 Pre-flight、④ 属于纯只读多视角任务或写入任务已获 `/plan` 批准时，**本技能明确指示你先读取 `swarm_pane`，再直接调用 `swarm` 工具（`title` + `add`，多写手并发改码用 `workspace:"share"`）启动 Swarm 协作**（默认省略 `model` 沿用当前模型，按 `swarm_pane` 与官方伴生角色 `narrator`/`monitor`（若技能列表存在）同轮启动并在首轮末行原样输出 `open_board`，无需再让用户复制 `/swarm` 提示词；若处于免费档、IDE、未通过负向否决门或未读本技能，严禁私调 `swarm`）。6 套模板、三层选模与自检见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md) |
 | 长程 `/goal` 治理或重构（用户点名并授权连续执行） | 跟随原生 `/goal` | `/grill-me`、`/plan` 门禁改为写入待确认清单并继续独立任务；产品决策、破坏性迁移、改外部合同或只读 Plan Mode 仍停下。锁定单仓库范围、独立 worktree 每批 commit、写硬停止条件，模板见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md) 的「Goal · 长程治理闭环」 |
 | 动态网页 / 交互图表 | `[agy-cmd → /browser]` / `[agy-cmd → /generative_ui]` | 委派 `browser`；App 支持时读 `generative_ui` |
 | 疑难或反复卡壳（免费 ≥2 次 / 付费 ≥3 次震荡，连败 ≥3 次或跨 ≥2 轮） | 套餐感知自动派工 | 按钩子提示：会员 `[agy-cmd → 自动 Boost]` 派 `DeepInvestigator`（只读/待审）或 `DeepCoder`（已授权），主会话验收、失败接手；免费 `[agy-cmd → 自动换视角排查]` 派内置只读 `research`（1× 原价）。活跃 Swarm 及 Worker 由钩子豁免 |

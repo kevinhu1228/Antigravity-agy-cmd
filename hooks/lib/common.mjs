@@ -172,15 +172,15 @@ export function resolveStateDir(env = process.env) {
 const VALID_HOST_SURFACES = new Set(["app", "ide", "cli"]);
 
 const RESUME_NORMAL_SESSION_ZH_RE =
-  /(?:恢复(?:普通|正常)(?:会话|模式|护栏)|退出\s*(?:\/?swarm|协作模式|协调器模式)|结束\s*(?:\/?swarm|协作模式|协调器模式)|关闭\s*(?:\/?swarm|协作模式)\s*豁免)/i;
+  /(?:恢复(?:普通|正常)(?:会话|模式|护栏)|退出\s*(?:\/?swarm|\/?goal|协作模式|协调器模式)|结束\s*(?:\/?swarm|\/?goal|协作模式|协调器模式)|关闭\s*(?:\/?swarm|\/?goal|协作模式)\s*豁免)/i;
 const RESUME_NORMAL_SESSION_EN_RE =
-  /\b(?:resume\s+normal\s+(?:session|mode|guardrails?)|(?:exit|end|leave)\s+\/?swarm(?:\s+(?:session|mode))?)\b/i;
+  /\b(?:resume\s+normal\s+(?:session|mode|guardrails?)|(?:exit|end|leave)\s+\/?(?:swarm|goal)(?:\s+(?:session|mode))?)\b/i;
 const RESUME_NEGATION_RE =
   /(?:别|不要|不用|不必|勿|请勿|暂不|先不|不(?:想|要))(?:\s*(?:现在|立刻|马上))?\s*$|(?:\b(?:do\s+not|don['’]t|never|avoid|not)\s+(?:want\s+to\s+)?)$/i;
 const RESUME_INQUIRY_RE =
   /^(?:请问|什么是|(?:请|帮我)?(?:解释|介绍|说明)|如何|怎么|为什么|(?:what\s+is|how\s+(?:do|can|to)|explain)\b)|(?:是什么意思|什么意思)/i;
 const BARE_RESUME_NORMAL_RE =
-  /^(?:(?:请|帮我|麻烦|现在|直接|先|立即|马上|please|now)\s*)*(?:恢复(?:普通|正常)(?:会话|模式|护栏)|退出\s*(?:\/?swarm|协作模式|协调器模式)|结束\s*(?:\/?swarm|协作模式|协调器模式)|关闭\s*(?:\/?swarm|协作模式)\s*豁免|resume\s+normal\s+(?:session|mode|guardrails?)|(?:exit|end|leave)\s+\/?swarm(?:\s+(?:session|mode))?)(?:\s*(?:吧|一下|了))?[。.!！\s]*$/i;
+  /^(?:(?:请|帮我|麻烦|现在|直接|先|立即|马上|please|now)\s*)*(?:恢复(?:普通|正常)(?:会话|模式|护栏)|退出\s*(?:\/?swarm|\/?goal|协作模式|协调器模式)|结束\s*(?:\/?swarm|\/?goal|协作模式|协调器模式)|关闭\s*(?:\/?swarm|\/?goal|协作模式)\s*豁免|resume\s+normal\s+(?:session|mode|guardrails?)|(?:exit|end|leave)\s+\/?(?:swarm|goal)(?:\s+(?:session|mode))?)(?:\s*(?:吧|一下|了))?[。.!！\s]*$/i;
 
 export function isResumeNormalSessionRequest(rawText) {
   const s = nonEmptyString(rawText);

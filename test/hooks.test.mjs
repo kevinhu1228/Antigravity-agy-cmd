@@ -48,6 +48,7 @@ import {
 } from "../hooks/lib/state.mjs";
 import {
   extractApprovedPlanArtifactLabel,
+  extractGoalEndReason,
   extractModelFromSettingsChange,
   findTranscriptStep,
   inspectSubagentTranscript,
@@ -8127,5 +8128,643 @@ test("Audit regression suite (10 bugs + unflushed revision): Plannotator heading
     const unflushedApprove = resolvePendingPlanApprovalState("按计划执行", pendingTail, null, 6430, true);
     assert.equal(unflushedApprove.isRevisionRequested, false);
     assert.equal(unflushedApprove.isApproved, false);
+  }
+});
+
+test("Optimization P0/P1 contracts: Boost verbatim/reuse, cold & blind review hard adjudication, and orthogonal stuck fallback", async (t) => {
+  // 1. auto_boost: verbatim Task + anti-contamination + Additional Context objective facts + send_message reuse
+  const paidSettings = { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true };
+  const autoBoost = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "修复两个消费者并发取消时的竞态" },
+    [],
+    null,
+    { nowMs: 1000, settings: paidSettings }
+  );
+  assert.equal(autoBoost.reasonCode, "auto_boost");
+  const autoBoostMsg = autoBoost.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(autoBoostMsg, /original request verbatim into Task:/i);
+  assert.match(autoBoostMsg, /without contaminating Task with the main session's prior failed hypotheses/i);
+  assert.match(autoBoostMsg, /Additional Context.*summary of attempted edits that failed/i);
+  assert.match(autoBoostMsg, /send_message to the SAME worker's conversationId/i);
+  assert.match(autoBoostMsg, /NEVER spawn a second DeepCoder\/DeepInvestigator instance/i);
+
+  // 2. approved_plan_boost: verbatim plan fidelity + anti-contamination + send_message reuse
+  const approvedBoost = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 4,
+      lastUserInput: "按计划执行",
+      transcriptPath: "/home/u/.gemini/antigravity/brain/b1/transcript.jsonl"
+    },
+    [],
+    null,
+    {
+      nowMs: 1100,
+      settings: paidSettings,
+      transcriptTail: {
+        latestUserInput: "按计划执行",
+        latestUserInputKey: "step:3",
+        latestPlanPromptKey: "step:2",
+        latestInputFollowsPlan: true,
+        planArtifactLabel: "implementation_plan.md",
+        hasPlanSpec: true
+      }
+    }
+  );
+  assert.equal(approvedBoost.reasonCode, "approved_plan_boost");
+  const approvedBoostMsg = approvedBoost.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(approvedBoostMsg, /preserve the approved plan path\/clauses verbatim/i);
+  assert.match(approvedBoostMsg, /do NOT contaminate the task prompt with unverified main-session guesses/i);
+  assert.match(approvedBoostMsg, /send_message to the SAME worker's conversationId/i);
+  assert.match(approvedBoostMsg, /NEVER spawn a second DeepCoder\/DeepInvestigator instance/i);
+
+  // 3. buildPrePlanColdReviewContract (pre_plan_cold_review): hard adjudication clause
+  const preCold = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，先出方案" },
+    [],
+    null,
+    { nowMs: 1200, settings: { planTier: "free", prePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(preCold.reasonCode, "pre_plan_cold_review");
+  const preColdMsg = preCold.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(preColdMsg, /explicitly classified either under Blocking or explicitly marked as non-blocking \/ does not change the verdict/i);
+  assert.match(preColdMsg, /NEVER leave ambiguous hedging/i);
+
+  // 4. approved_free_plan_review: hard adjudication clause + anti-self-test-blindspot clause
+  const f = await freePlanFixture(t, { settings: { freePlanReviewEnabled: true } });
+  await f.edit(3);
+  const reviewRes = await f.pre();
+  const reviewMsg = reviewRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+  assert.match(reviewMsg, /explicitly classified either under Blocking or explicitly marked as non-blocking \/ does not change the verdict/i);
+  assert.match(
+    reviewMsg,
+    /A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary\./
+  );
+
+  // 5. free_stuck_fallback: failed-attempt exclusion list + 2-3 orthogonal hypotheses + minimal reproduction command
+  const twoOsc = [
+    { ts: 2000, kind: "edit", files: ["src/pay.ts"], applied: true },
+    { ts: 2010, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true },
+    { ts: 2020, kind: "edit", files: ["src/pay.ts"], applied: true },
+    { ts: 2030, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true }
+  ];
+  const stuckRes = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 10, lastUserInput: "修一下 pay 测试" },
+    twoOsc,
+    null,
+    { nowMs: 2100, settings: { planTier: "free", boostEnabled: false, freeFallbackEnabled: true } }
+  );
+  assert.equal(stuckRes.reasonCode, "free_stuck_fallback");
+  const stuckMsg = stuckRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(stuckMsg, /already-attempted fixes that failed/i);
+  assert.match(stuckMsg, /2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried/i);
+  assert.match(stuckMsg, /NEVER propose minor tweaks of already-failed approaches/i);
+  assert.match(stuckMsg, /repo-relative path and 1-based line number/i);
+  assert.match(stuckMsg, /minimal runtime observation or reproduction command/i);
+});
+
+test("Optimization P2 /goal lifecycle: detects real GOAL_COMPLETE / GOAL_CANCELLED markers, ignores code blocks, and resumes Stop & routing on next ordinary turn", (t) => {
+  // 1. Direct marker parser checks (bare vs inline backtick, fenced ``` / ~~~, escaped)
+  assert.equal(extractGoalEndReason("All green!\n<!-- GOAL_COMPLETE -->"), "complete");
+  assert.equal(extractGoalEndReason("Stopping due to missing secrets.\n<!--   GOAL_CANCELLED   -->"), "cancelled");
+  assert.equal(extractGoalEndReason("Use `<!-- GOAL_COMPLETE -->` or ``<!-- GOAL_CANCELLED -->`` in docs."), "");
+  assert.equal(
+    extractGoalEndReason("Example:\n```html\n<!-- GOAL_COMPLETE -->\n```\nAnd tilde:\n~~~\n<!-- GOAL_CANCELLED -->\n~~~"),
+    ""
+  );
+  assert.equal(extractGoalEndReason("Escaped \\<!-- GOAL_COMPLETE --> should be ignored."), "");
+  assert.equal(
+    extractGoalEndReason("Docs example:\n```md\n<!-- GOAL_CANCELLED -->\n```\nFinal signal:\n<!-- GOAL_COMPLETE -->"),
+    "complete"
+  );
+
+  // 2. Transcript + PreInvocation + Stop end-to-end lifecycle
+  const dir = makeTmpDir("agy-cmd-goal-end-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const txPath = path.join(dir, "transcript.jsonl");
+  const appendSteps = (rows) => {
+    fs.appendFileSync(txPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+  };
+  const failEvs = [
+    { ts: 1000, kind: "edit", files: ["src/a.ts"] },
+    { ts: 1010, kind: "cmd", cmd: "npm test", failed: true, isVerify: true }
+  ];
+  const retrySettings = { planTier: "paid", boostEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+
+  // Step 0: User starts /goal
+  appendSteps([{ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n/goal fix all tests\n</USER_REQUEST>" }]);
+  let tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.goalLifecycle, "active");
+  assert.equal(tail.latestGoalStartKey, "step:0");
+  assert.equal(tail.latestGoalStartStep, 0);
+  assert.equal(tail.latestGoalEndKey, "");
+  assert.equal(tail.latestGoalEndStep, null);
+  assert.equal(tail.latestGoalEndReason, "");
+
+  const preStart = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "/goal fix all tests", transcriptPath: txPath },
+    [],
+    null,
+    { nowMs: 1000, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preStart.reasonCode, "goal_active_skip");
+  assert.equal(preStart.nextState.goalActive, true);
+
+  // Step 1: Model cites marker inside code blocks/backticks -> must NOT end /goal!
+  appendSteps([
+    {
+      step_index: 1,
+      type: "PLANNER_RESPONSE",
+      content: "Still fixing. Only emit `<!-- GOAL_COMPLETE -->` after green:\n```html\n<!-- GOAL_CANCELLED -->\n```"
+    }
+  ]);
+  tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.goalLifecycle, "active");
+  assert.equal(tail.latestGoalEndStep, null);
+  assert.equal(tail.latestGoalEndReason, "");
+  const stopCodeBlock = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal fix all tests" },
+    failEvs,
+    preStart.nextState,
+    { nowMs: 1020, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopCodeBlock.decision, "allow");
+  assert.equal(stopCodeBlock.reasonCode, "native_goal_active");
+
+  // Step 2: Mid-goal steering message without end marker stays protected as native_goal_active
+  appendSteps([{ step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>\n优先修 auth 模块\n</USER_REQUEST>" }]);
+  tail = inspectTranscriptTail(txPath);
+  const preMidGoal = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: "优先修 auth 模块", transcriptPath: txPath },
+    failEvs,
+    stopCodeBlock.nextState,
+    { nowMs: 1030, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preMidGoal.reasonCode, "goal_active_skip");
+  const stopMidGoal = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "优先修 auth 模块" },
+    failEvs,
+    preMidGoal.nextState,
+    { nowMs: 1040, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopMidGoal.decision, "allow");
+  assert.equal(stopMidGoal.reasonCode, "native_goal_active");
+
+  // Step 3: Real <!-- GOAL_COMPLETE --> ends /goal cleanly on terminal Stop
+  appendSteps([{ step_index: 3, type: "PLANNER_RESPONSE", content: "All tests pass!\n\n<!-- GOAL_COMPLETE -->" }]);
+  tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.goalLifecycle, "ended");
+  assert.equal(tail.latestGoalEndKey, "step:3");
+  assert.equal(tail.latestGoalEndStep, 3);
+  assert.equal(tail.latestGoalEndReason, "complete");
+
+  const stopGoalComplete = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal fix all tests" },
+    failEvs,
+    stopMidGoal.nextState,
+    { nowMs: 1050, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopGoalComplete.decision, "allow");
+  assert.equal(stopGoalComplete.reasonCode, "native_goal_ended");
+  assert.equal(stopGoalComplete.nextState.goalActive, false);
+
+  // Step 4: Next ordinary user turn (even mentioning completed /goal in prose & even if prior state still had goalActive=true)
+  // cleanly clears native_goal_active and restores normal routing & Stop supervision!
+  appendSteps([
+    {
+      step_index: 4,
+      type: "USER_INPUT",
+      content: "<USER_REQUEST>\n刚才那个 /goal 跑完了，帮我排查队列的死锁\n</USER_REQUEST>"
+    }
+  ]);
+  tail = inspectTranscriptTail(txPath);
+  const preAfterGoal = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput: "刚才那个 /goal 跑完了，帮我排查队列的死锁",
+      transcriptPath: txPath
+    },
+    [],
+    stopMidGoal.nextState, // deliberately pass stale goalActive=true state
+    { nowMs: 2000, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preAfterGoal.nextState.goalActive, false);
+  assert.equal(preAfterGoal.reasonCode, "auto_boost");
+
+  const nextFailEvs = [
+    { ts: 2010, kind: "edit", files: ["src/queue.ts"] },
+    { ts: 2020, kind: "cmd", cmd: "npm test", failed: true, isVerify: true }
+  ];
+  const stopAfterGoal = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "刚才那个 /goal 跑完了，帮我排查队列的死锁" },
+    nextFailEvs,
+    stopMidGoal.nextState, // deliberately pass stale goalActive=true + savedSignals.activeSlash=['goal']
+    { nowMs: 2030, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopAfterGoal.decision, "continue");
+  assert.equal(stopAfterGoal.reasonCode, "auto_continue");
+  assert.equal(stopAfterGoal.nextState.goalActive, false);
+
+  // Step 5-7: New /goal re-engages native_goal_active, <!-- GOAL_CANCELLED --> stops without double-continuing,
+  // and subsequent ordinary turn resumes Stop auto-continue cleanly.
+  appendSteps([{ step_index: 5, type: "USER_INPUT", content: "<USER_REQUEST>\n/goal 清理剩余编译警告\n</USER_REQUEST>" }]);
+  tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.goalLifecycle, "active");
+  assert.equal(tail.latestGoalStartStep, 5);
+  const preGoal2 = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 6, lastUserInput: "/goal 清理剩余编译警告", transcriptPath: txPath },
+    [],
+    stopAfterGoal.nextState,
+    { nowMs: 3000, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preGoal2.reasonCode, "goal_active_skip");
+  assert.equal(preGoal2.nextState.goalActive, true);
+
+  appendSteps([{ step_index: 6, type: "PLANNER_RESPONSE", content: "Blocked by missing credentials.\n<!-- GOAL_CANCELLED -->" }]);
+  tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.goalLifecycle, "ended");
+  assert.equal(tail.latestGoalEndStep, 6);
+  assert.equal(tail.latestGoalEndReason, "cancelled");
+  const stopCancelled = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal 清理剩余编译警告" },
+    nextFailEvs,
+    preGoal2.nextState,
+    { nowMs: 3010, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopCancelled.decision, "allow");
+  assert.equal(stopCancelled.reasonCode, "native_goal_ended");
+  assert.equal(stopCancelled.nextState.goalActive, false);
+
+  appendSteps([{ step_index: 7, type: "USER_INPUT", content: "<USER_REQUEST>\n修一下 src/lint.ts 的报错\n</USER_REQUEST>" }]);
+  tail = inspectTranscriptTail(txPath);
+  const stopAfterCancelled = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修一下 src/lint.ts 的报错" },
+    [
+      { ts: 3020, kind: "edit", files: ["src/lint.ts"] },
+      { ts: 3030, kind: "cmd", cmd: "npm test", failed: true, isVerify: true }
+    ],
+    stopCancelled.nextState,
+    { nowMs: 3040, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(stopAfterCancelled.decision, "continue");
+  assert.equal(stopAfterCancelled.reasonCode, "auto_continue");
+
+  // Step 8-9: USER_CANCELED during an active /goal clears goalActive & supersedes old start step
+  appendSteps([{ step_index: 8, type: "USER_INPUT", content: "<USER_REQUEST>\n/goal 第三轮长程任务\n</USER_REQUEST>" }]);
+  tail = inspectTranscriptTail(txPath);
+  const preGoal3 = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 9, lastUserInput: "/goal 第三轮长程任务", transcriptPath: txPath },
+    [],
+    stopAfterCancelled.nextState,
+    { nowMs: 4000, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preGoal3.nextState.goalActive, true);
+  const userCanceledStop = evaluateStop(
+    { terminationReason: "USER_CANCELED", fullyIdle: true, lastUserInput: "/goal 第三轮长程任务" },
+    [],
+    preGoal3.nextState,
+    { nowMs: 4010, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(userCanceledStop.decision, "allow");
+  assert.equal(userCanceledStop.nextState.goalActive, false);
+  assert.equal(userCanceledStop.nextState.goalClearedAtStep, 8);
+
+  appendSteps([{ step_index: 9, type: "USER_INPUT", content: "<USER_REQUEST>\n帮我修复队列的竞态\n</USER_REQUEST>" }]);
+  tail = inspectTranscriptTail(txPath);
+  const preAfterUserCancel = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 10, lastUserInput: "帮我修复队列的竞态", transcriptPath: txPath },
+    [],
+    userCanceledStop.nextState,
+    { nowMs: 4020, settings: retrySettings, transcriptTail: tail }
+  );
+  assert.equal(preAfterUserCancel.nextState.goalActive, false);
+  assert.equal(preAfterUserCancel.reasonCode, "auto_boost");
+});
+
+test("Optimization P2 /goal audit regressions 1-5: terminal stops, resume-normal, missing transcript, ts@byte keys, unflushed Goal #2, /compact, and Markdown code hardening", (t) => {
+  const retrySettings = { planTier: "paid", boostEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const failEvs = [
+    { ts: 5000, kind: "edit", files: ["src/a.ts"] },
+    { ts: 5010, kind: "cmd", cmd: "npm test", failed: true, isVerify: true }
+  ];
+
+  // Regression A (Markdown hardening): nested double+single backticks, multi-line backticks,
+  // 4-space indent, list-prefixed fence, blockquoted fence & blockquoted prose citation
+  assert.equal(extractGoalEndReason("Check ``<!-- GOAL_COMPLETE -->` and `done`` here."), "");
+  assert.equal(extractGoalEndReason("Span:\n`start\n<!-- GOAL_COMPLETE -->\nend`"), "");
+  assert.equal(extractGoalEndReason("Indented:\n    <!-- GOAL_COMPLETE -->\n\t<!-- GOAL_CANCELLED -->"), "");
+  assert.equal(extractGoalEndReason("- ```html\n  <!-- GOAL_COMPLETE -->\n  ```"), "");
+  assert.equal(extractGoalEndReason("> ```html\n> <!-- GOAL_COMPLETE -->\n> ```"), "");
+  assert.equal(extractGoalEndReason("> Official marker: <!-- GOAL_COMPLETE -->"), "");
+  assert.equal(extractGoalEndReason("> Quoted docs <!-- GOAL_CANCELLED -->\nReal end:\n<!-- GOAL_COMPLETE -->"), "complete");
+
+  // Regression 1A & 1B: Non-USER_CANCELED terminal stops (MAX_INVOCATIONS, ERROR, hostRateLimitStop)
+  // AND USER_CANCELED while prevState.goalActive === false must all clear & advance monotonic watermark!
+  {
+    const dir = makeTmpDir("agy-cmd-goal-reg1-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "tx.jsonl");
+    fs.writeFileSync(
+      txPath,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "/goal fix all" }) + "\n",
+      "utf8"
+    );
+    const tail0 = inspectTranscriptTail(txPath);
+    const pre0 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: "/goal fix all", transcriptPath: txPath },
+      [],
+      null,
+      { nowMs: 1000, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(pre0.nextState.goalActive, true);
+
+    for (const termReason of ["MAX_INVOCATIONS", "MAX_STEPS_EXCEEDED", "ERROR", "MAX_TOKEN_BUDGET_EXCEEDED"]) {
+      const stopTerm = evaluateStop(
+        { terminationReason: termReason, fullyIdle: true, lastUserInput: "/goal fix all" },
+        failEvs,
+        pre0.nextState,
+        { nowMs: 1010, settings: retrySettings, transcriptTail: tail0 }
+      );
+      assert.equal(stopTerm.decision, "allow", termReason);
+      assert.equal(stopTerm.nextState.goalActive, false, termReason);
+      assert.equal(stopTerm.nextState.goalClearedAtStep, 0, termReason);
+
+      const nextPre = evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 2, lastUserInput: "帮我排查队列的死锁", transcriptPath: txPath },
+        [],
+        stopTerm.nextState,
+        { nowMs: 1020, settings: retrySettings, transcriptTail: tail0 }
+      );
+      assert.equal(nextPre.nextState.goalActive, false, termReason);
+      assert.equal(nextPre.reasonCode, "auto_boost", termReason);
+    }
+
+    // hostRateLimitStop clears goalActive too
+    const stopRateLimit = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal fix all" },
+      failEvs,
+      pre0.nextState,
+      { nowMs: 1030, settings: retrySettings, transcriptTail: { ...tail0, hostRateLimitStop: true } }
+    );
+    assert.equal(stopRateLimit.reasonCode, "host_rate_limit_or_runaway");
+    assert.equal(stopRateLimit.nextState.goalActive, false);
+    assert.equal(stopRateLimit.nextState.goalClearedAtStep, 0);
+
+    // 1B: USER_CANCELED while prevState.goalActive === false still records watermark so Step 1 won't re-latch Step 0!
+    const stopCancelCold = evaluateStop(
+      { terminationReason: "USER_CANCELED", fullyIdle: true, lastUserInput: "/goal fix all" },
+      [],
+      null,
+      { nowMs: 1040, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(stopCancelCold.nextState.goalActive, false);
+    assert.equal(stopCancelCold.nextState.goalClearedAtStep, 0);
+    const nextAfterColdCancel = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: "帮我排查队列的死锁", transcriptPath: txPath },
+      [],
+      stopCancelCold.nextState,
+      { nowMs: 1050, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(nextAfterColdCancel.reasonCode, "auto_boost");
+  }
+
+  // Regression 2: Bare "恢复普通会话", "退出 /goal", and "退出 /goal，帮我排查队列的死锁" clear goalActive cleanly
+  {
+    const dir = makeTmpDir("agy-cmd-goal-reg2-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "tx.jsonl");
+    fs.writeFileSync(
+      txPath,
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "/goal fix all" }) + "\n",
+      "utf8"
+    );
+    const tail0 = inspectTranscriptTail(txPath);
+    const pre0 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: "/goal fix all", transcriptPath: txPath },
+      [],
+      null,
+      { nowMs: 2000, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(pre0.nextState.goalActive, true);
+
+    for (const barePhrase of ["恢复普通会话", "退出 /goal", "exit /goal"]) {
+      const resumed = evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 2, lastUserInput: barePhrase, transcriptPath: txPath },
+        [],
+        pre0.nextState,
+        { nowMs: 2010, settings: retrySettings, transcriptTail: tail0 }
+      );
+      assert.equal(resumed.nextState.goalActive, false, barePhrase);
+      assert.equal(resumed.reasonCode, "goal_resumed_normal", barePhrase);
+    }
+
+    // Non-bare "退出 /goal，帮我排查队列的死锁" clears goalActive AND fires auto_boost in the same turn!
+    const exitWithTask = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: "退出 /goal，帮我排查队列的死锁", transcriptPath: txPath },
+      [],
+      pre0.nextState,
+      { nowMs: 2020, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(exitWithTask.nextState.goalActive, false);
+    assert.equal(exitWithTask.reasonCode, "auto_boost");
+
+    // Switching from active /goal to /swarm clears goalActive so it doesn't linger after Swarm ends
+    const switchToSwarm = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: "/swarm 并行修复模块", transcriptPath: txPath },
+      [],
+      pre0.nextState,
+      { nowMs: 2030, settings: retrySettings, transcriptTail: tail0 }
+    );
+    assert.equal(switchToSwarm.nextState.swarmActive, true);
+    assert.equal(switchToSwarm.nextState.goalActive, false);
+  }
+
+  // Regression 3: Absent / unreadable transcriptTail NEVER latches permanent goalActive across turns
+  {
+    const preNoTx1 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: "/goal fix all" },
+      [],
+      null,
+      { nowMs: 3000, settings: retrySettings, transcriptTail: null }
+    );
+    assert.equal(preNoTx1.nextState.goalActive, false);
+    assert.equal(preNoTx1.injectStep, null);
+
+    const preNoTx2 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 2, lastUserInput: "帮我排查队列的死锁" },
+      [],
+      preNoTx1.nextState,
+      { nowMs: 3010, settings: retrySettings, transcriptTail: null }
+    );
+    assert.equal(preNoTx2.reasonCode, "auto_boost");
+
+    const stopNoTx2 = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "帮我排查队列的死锁" },
+      failEvs,
+      preNoTx2.nextState,
+      { nowMs: 3020, settings: retrySettings, transcriptTail: null }
+    );
+    assert.equal(stopNoTx2.decision, "continue");
+    assert.equal(stopNoTx2.reasonCode, "auto_continue");
+  }
+
+  // Regression 4: Transcript without step_index (uses ts:<created_at>@<byteOffset> vs byte:<offset>)
+  {
+    const dir = makeTmpDir("agy-cmd-goal-reg4-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "no-step-index.jsonl");
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ type: "USER_INPUT", created_at: "2026-11-30T10:00:00Z", content: "/goal fix all" }),
+        JSON.stringify({ type: "PLANNER_RESPONSE", content: "Done!\n<!-- GOAL_COMPLETE -->" }),
+        JSON.stringify({
+          type: "USER_INPUT",
+          created_at: "2026-11-30T10:01:00Z",
+          content: "刚才那个 /goal 跑完了，帮我排查队列的死锁"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tail = inspectTranscriptTail(txPath);
+    assert.match(tail.latestUserInputKey, /^ts:.*@\d+$/);
+    assert.match(tail.latestGoalEndKey, /^byte:\d+$/);
+    assert.equal(tail.hasUserInputAfterGoalEnd, true);
+
+    // Mid-turn PreInvocation (invocationNum=1) must NOT keep stale "goal" in activeSlash
+    const preMid = evaluatePreInvocation(
+      {
+        invocationNum: 1,
+        initialNumSteps: 4,
+        lastUserInput: "刚才那个 /goal 跑完了，帮我排查队列的死锁",
+        transcriptPath: txPath
+      },
+      [
+        { ts: 4000, kind: "edit", files: ["src/q.ts"], applied: true },
+        { ts: 4010, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true },
+        { ts: 4020, kind: "edit", files: ["src/q.ts"], applied: true },
+        { ts: 4030, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true },
+        { ts: 4040, kind: "edit", files: ["src/q.ts"], applied: true },
+        { ts: 4050, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true }
+      ],
+      null,
+      { nowMs: 4100, settings: retrySettings, transcriptTail: tail }
+    );
+    assert.equal(preMid.reasonCode, "auto_boost");
+
+    const stopFlushed = evaluateStop(
+      {
+        terminationReason: "NO_TOOL_CALL",
+        fullyIdle: true,
+        lastUserInput: "刚才那个 /goal 跑完了，帮我排查队列的死锁"
+      },
+      failEvs,
+      null,
+      { nowMs: 4110, settings: retrySettings, transcriptTail: tail }
+    );
+    assert.equal(stopFlushed.decision, "continue");
+    assert.equal(stopFlushed.reasonCode, "auto_continue");
+  }
+
+  // Regression 5A & 5B: Unflushed Goal #2 monotonic watermark (no zombie resurrection) & /compact clean reset
+  {
+    const dir = makeTmpDir("agy-cmd-goal-reg5-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "tx.jsonl");
+    const appendSteps = (rows) =>
+      fs.appendFileSync(txPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+
+    appendSteps([
+      { step_index: 0, type: "USER_INPUT", content: "/goal first goal" },
+      { step_index: 3, type: "PLANNER_RESPONSE", content: "Done\n<!-- GOAL_COMPLETE -->" }
+    ]);
+    const tailAfterG1 = inspectTranscriptTail(txPath);
+    const stopG1 = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal first goal" },
+      [],
+      { goalActive: true, goalLastStartKey: "step:0", goalLastStartStep: 0 },
+      { nowMs: 5000, settings: retrySettings, transcriptTail: tailAfterG1 }
+    );
+    assert.equal(stopG1.reasonCode, "native_goal_ended");
+    assert.equal(stopG1.nextState.goalClearedAtStep, 3);
+
+    // Goal #2 starts at step 5 BEFORE step 5 flushes into transcript.jsonl
+    const preUnflushedG2 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 5, lastUserInput: "/goal second goal", transcriptPath: txPath },
+      [],
+      stopG1.nextState,
+      { nowMs: 5100, settings: retrySettings, transcriptTail: tailAfterG1 }
+    );
+    assert.equal(preUnflushedG2.reasonCode, "goal_active_skip");
+    assert.equal(preUnflushedG2.nextState.goalLastStartStep, 5);
+
+    // Normal Stop on unflushed Goal #2 must stay native_goal_active (NOT premature native_goal_ended from Goal #1!)
+    const stopUnflushedG2 = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal second goal" },
+      failEvs,
+      preUnflushedG2.nextState,
+      { nowMs: 5110, settings: retrySettings, transcriptTail: tailAfterG1 }
+    );
+    assert.equal(stopUnflushedG2.decision, "allow");
+    assert.equal(stopUnflushedG2.reasonCode, "native_goal_active");
+
+    // Cancel Goal #2 before flush -> watermark advances monotonically to 5 (NEVER backward to 0!)
+    const cancelUnflushedG2 = evaluateStop(
+      { terminationReason: "USER_CANCELED", fullyIdle: true, lastUserInput: "/goal second goal" },
+      [],
+      preUnflushedG2.nextState,
+      { nowMs: 5120, settings: retrySettings, transcriptTail: tailAfterG1 }
+    );
+    assert.equal(cancelUnflushedG2.nextState.goalActive, false);
+    assert.equal(cancelUnflushedG2.nextState.goalClearedAtStep, 5);
+
+    // Once step 5 flushes, Step 6 ordinary task must NOT resurrect cancelled Goal #2!
+    appendSteps([
+      { step_index: 5, type: "USER_INPUT", content: "/goal second goal" },
+      { step_index: 6, type: "USER_INPUT", content: "帮我排查队列的死锁" }
+    ]);
+    const tailAfterFlush = inspectTranscriptTail(txPath);
+    const preStep6 = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 7, lastUserInput: "帮我排查队列的死锁", transcriptPath: txPath },
+      [],
+      cancelUnflushedG2.nextState,
+      { nowMs: 5130, settings: retrySettings, transcriptTail: tailAfterFlush }
+    );
+    assert.equal(preStep6.nextState.goalActive, false);
+    assert.equal(preStep6.reasonCode, "auto_boost");
+
+    // 5B: /compact resets goalLifecycle to "none" and clears latestGoalEndStep; new unflushed /goal stays active!
+    appendSteps([{ step_index: 10, type: "USER_INPUT", content: "/compact" }]);
+    const tailAfterCompact = inspectTranscriptTail(txPath);
+    assert.equal(tailAfterCompact.goalLifecycle, "none");
+    assert.equal(tailAfterCompact.latestGoalEndKey, "");
+    assert.equal(tailAfterCompact.latestGoalEndStep, null);
+
+    const stopGoalAfterCompact = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/goal after compact" },
+      failEvs,
+      null,
+      { nowMs: 5200, settings: retrySettings, transcriptTail: tailAfterCompact }
+    );
+    assert.equal(stopGoalAfterCompact.decision, "allow");
+    assert.equal(stopGoalAfterCompact.reasonCode, "native_goal_active");
+
+    // Also verify post_message is recognized as Swarm activity
+    const swarmMsgTx = path.join(dir, "swarm-msg.jsonl");
+    fs.writeFileSync(
+      swarmMsgTx,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "按计划分模块执行" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "Posting to board",
+          tool_calls: [{ name: "post_message", args: { body: "@verifier check #2" } }]
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    assert.equal(inspectTranscriptTail(swarmMsgTx).hasSwarmActivity, true);
   }
 });

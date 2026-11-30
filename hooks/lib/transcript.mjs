@@ -47,9 +47,11 @@ const SWARM_WORKER_SYS_RE =
   /<swarm_worker\b|<\/swarm_worker>|You are the swarm's stall monitor|\[Swarm Worker\]/i;
 const SWARM_END_SYS_RE =
   /<swarm_ended\b|<\/swarm_ended>|^\s*(?:\[Swarm\]\s*)?(?:Swarm(?:\s+session)?\s+(?:ended|completed|stopped|closed)|All\s+swarm\s+workers\s+(?:have\s+been\s+)?killed)\b/im;
-const SWARM_TOOL_NAME_RE = /^(?:swarm|post_board|read_board|swarm_wait)$/i;
+const SWARM_TOOL_NAME_RE = /^(?:swarm|post_board|post_message|read_board|swarm_wait)$/i;
 const SWARM_PLAN_FILE_RE = /[\\/]\.system_generated[\\/]swarm[\\/]plan\.json$/i;
 const LEADING_SWARM_SLASH_RE = /^\s*\/swarm(?=$|\s)/i;
+const LEADING_GOAL_SLASH_RE = /^\s*\/goal(?=$|\s)/i;
+const GOAL_END_MARKER_RE = /(?<!\\)<!--\s*GOAL_(COMPLETE|CANCELLED)\s*-->/g;
 const BG_TASK_SENDER_RE = /\[Message\]\s+timestamp=[^\n]*\bsender=[^\s\]]*\/task-(\d+)\b/;
 const PLAN_MODE_DENY_RE =
   /(?:plan\s*mode\s+is\s+on|only\s+read[- ]?only\s+tools|read[- ]?only\s+mode|cannot\s+write\s+in\s+plan|writes?\s+(?:are|is)\s+(?:disabled|blocked|not\s+allowed|forbidden)|tool\s+not\s+allowed\s+in\s+plan|plan\s*mode\s+is\s+read[- ]?only|计划模式|只读模式)/i;
@@ -70,6 +72,106 @@ export function extractModelFromSettingsChange(text) {
     if (candidate) latest = candidate;
   }
   return latest;
+}
+
+function stripInlineCodeSpans(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] !== "`") {
+      out += text[i];
+      i += 1;
+      continue;
+    }
+    let runEnd = i;
+    while (runEnd < text.length && text[runEnd] === "`") runEnd += 1;
+    const tickLen = runEnd - i;
+    let j = runEnd;
+    let foundClose = -1;
+    while (j < text.length) {
+      if (text[j] === "\n" && text[j + 1] === "\n") break;
+      if (text[j] === "`") {
+        let closeEnd = j;
+        while (closeEnd < text.length && text[closeEnd] === "`") closeEnd += 1;
+        if (closeEnd - j === tickLen) {
+          foundClose = closeEnd;
+          break;
+        }
+        j = closeEnd;
+        continue;
+      }
+      j += 1;
+    }
+    if (foundClose !== -1) {
+      out += " ";
+      i = foundClose;
+    } else {
+      out += text.slice(i, runEnd);
+      i = runEnd;
+    }
+  }
+  return out;
+}
+
+function stripLeadingBlockquoteMarkers(line) {
+  let depth = 0;
+  let rest = line;
+  while (true) {
+    const m = rest.match(/^[ \t]{0,3}>[ \t]?(.*)$/);
+    if (!m) break;
+    depth += 1;
+    rest = m[1];
+  }
+  return { depth, rest };
+}
+
+function stripMarkdownCodeForMarkers(text) {
+  if (typeof text !== "string" || !text) return "";
+  const lines = text.split(/\r?\n/);
+  const proseLines = [];
+  let fenceChar = "";
+  let fenceLen = 0;
+  for (const line of lines) {
+    const { depth: quoteDepth, rest: unquoted } = stripLeadingBlockquoteMarkers(line);
+    if (quoteDepth > 0) {
+      continue;
+    }
+    if (fenceChar) {
+      const closeMatch = unquoted.match(/^[ \t]*(`{3,}|~{3,})[ \t]*$/);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = "";
+        fenceLen = 0;
+      }
+      continue;
+    }
+    // Skip 4-space or tab indented code blocks outside fences
+    if (/^(?: {4}|\t)/.test(unquoted)) {
+      continue;
+    }
+    const openMatch = unquoted.match(/^(?:[ \t]*(?:[-*+]|\d+[.)])[ \t]+)?[ \t]*(`{3,}|~{3,})(.*)$/);
+    if (openMatch) {
+      const ch = openMatch[1][0];
+      if (ch === "~" || !openMatch[2].includes("`")) {
+        fenceChar = ch;
+        fenceLen = openMatch[1].length;
+        continue;
+      }
+    }
+    proseLines.push(unquoted);
+  }
+  return stripInlineCodeSpans(proseLines.join("\n"));
+}
+
+export function extractGoalEndReason(text) {
+  if (typeof text !== "string" || !text.includes("GOAL_")) return "";
+  const cleaned = stripMarkdownCodeForMarkers(text);
+  GOAL_END_MARKER_RE.lastIndex = 0;
+  let reason = "";
+  let match;
+  while ((match = GOAL_END_MARKER_RE.exec(cleaned)) !== null) {
+    reason = match[1].toLowerCase();
+  }
+  return reason;
 }
 
 function isSwarmTeardownToolOutput(body) {
@@ -567,6 +669,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestSwarmActivityStep: null,
     latestSwarmEndKey: "",
     latestSwarmEndStep: null,
+    goalLifecycle: "none",
+    latestGoalStartKey: "",
+    latestGoalStartStep: null,
+    latestGoalStartInput: "",
+    latestGoalEndKey: "",
+    latestGoalEndStep: null,
+    latestGoalEndReason: "",
+    hasUserInputAfterGoalEnd: false,
     tailRolledOverWithoutUserInput: false,
     awaitingUserApprovalOrQuestion: false,
     hostRateLimitStop: false,
@@ -628,6 +738,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let latestSwarmEndKey = "";
   let latestSwarmEndStep = null;
   let pendingSwarmTeardownCheck = false;
+  let goalLifecycle = "none";
+  let latestGoalStartKey = "";
+  let latestGoalStartStep = null;
+  let latestGoalStartInput = "";
+  let latestGoalEndKey = "";
+  let latestGoalEndStep = null;
+  let latestGoalEndReason = "";
+  let hasUserInputAfterGoalEnd = false;
   let rateLimitCount = 0;
   let lastRateLimitStepIdx = null;
   let hasPlannerResponseAfterRateLimit = false;
@@ -684,16 +802,41 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
           swarmLifecycle = "none";
           latestSwarmEndKey = stepKey;
           latestSwarmEndStep = idx;
+          goalLifecycle = "none";
+          latestGoalStartKey = "";
+          latestGoalStartStep = null;
+          latestGoalStartInput = "";
+          latestGoalEndKey = "";
+          latestGoalEndStep = null;
+          latestGoalEndReason = "";
+          hasUserInputAfterGoalEnd = false;
           latestContextTokens = 0;
           sawCompactInTail = true;
-        } else if (LEADING_SWARM_SLASH_RE.test(unwrapped)) {
-          swarmLifecycle = "active";
-          latestSwarmActivityKey = stepKey;
-          latestSwarmActivityStep = idx;
-        } else if (isResumeNormalSessionRequest(unwrapped)) {
-          swarmLifecycle = "ended";
-          latestSwarmEndKey = stepKey;
-          latestSwarmEndStep = idx;
+        } else {
+          if (LEADING_SWARM_SLASH_RE.test(unwrapped)) {
+            swarmLifecycle = "active";
+            latestSwarmActivityKey = stepKey;
+            latestSwarmActivityStep = idx;
+          } else if (isResumeNormalSessionRequest(unwrapped)) {
+            swarmLifecycle = "ended";
+            latestSwarmEndKey = stepKey;
+            latestSwarmEndStep = idx;
+          }
+          if (LEADING_GOAL_SLASH_RE.test(unwrapped)) {
+            goalLifecycle = "active";
+            latestGoalStartKey = stepKey;
+            latestGoalStartStep = idx;
+            latestGoalStartInput = unwrapped;
+            hasUserInputAfterGoalEnd = false;
+          } else if (isResumeNormalSessionRequest(unwrapped) && (goalLifecycle === "active" || truncated)) {
+            goalLifecycle = "ended";
+            latestGoalEndKey = stepKey;
+            latestGoalEndStep = idx;
+            latestGoalEndReason = "cancelled";
+            hasUserInputAfterGoalEnd = true;
+          } else if (goalLifecycle === "ended") {
+            hasUserInputAfterGoalEnd = true;
+          }
         }
       }
       // A new user turn supersedes any prior turn's Plan Mode denial or approval wait
@@ -730,6 +873,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       }
       pendingSwarmTeardownCheck = false;
       const pContent = typeof step.content === "string" ? step.content : "";
+      const goalEndReason = extractGoalEndReason(pContent);
+      if (goalEndReason) {
+        goalLifecycle = "ended";
+        latestGoalEndKey = stepKey;
+        latestGoalEndStep = idx;
+        latestGoalEndReason = goalEndReason;
+        hasUserInputAfterGoalEnd = false;
+      }
       const pCalls = Array.isArray(step.tool_calls)
         ? step.tool_calls
         : Array.isArray(step.toolCalls)
@@ -974,6 +1125,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     latestSwarmActivityStep,
     latestSwarmEndKey,
     latestSwarmEndStep,
+    goalLifecycle,
+    latestGoalStartKey,
+    latestGoalStartStep,
+    latestGoalStartInput,
+    latestGoalEndKey,
+    latestGoalEndStep,
+    latestGoalEndReason,
+    hasUserInputAfterGoalEnd,
     tailRolledOverWithoutUserInput,
     awaitingUserApprovalOrQuestion,
     hostRateLimitStop,

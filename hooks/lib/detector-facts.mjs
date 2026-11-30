@@ -224,6 +224,7 @@ const PLAN_COMMAND_DECLINED_OR_TOGGLE_RE =
   /(?:(?:不要|不用|别|无需|不必|关闭|关掉|禁用|跳过)\s*(?:用|使用|开启|启用|触发|走)?\s*\/plan\b|把\s*\/plan\b[^\n。；！？]{0,16}(?:关掉|关闭|禁用|去掉|取消)|\b(?:don['’]t|do\s+not|no|without|skip|disable|turn\s+off)\s+(?:use\s+|using\s+)?\/plan\b)/i;
 
 const LEADING_SWARM_SLASH_RE = /^\s*\/swarm(?=$|\s)/i;
+const LEADING_GOAL_SLASH_RE = /^\s*\/goal(?=$|\s)/i;
 const LEADING_AUTONOMY_SLASH_RE = /^\s*\/(swarm|teamwork|boost|run-workflow)(?=$|\s)/i;
 
 function isHostSwarmEndedPayload(payload) {
@@ -246,6 +247,8 @@ function parseStepKeyPosition(key) {
   if (stepMatch) return { kind: "step", value: Number(stepMatch[1]) };
   const byteMatch = /^byte:(\d+)$/.exec(key);
   if (byteMatch) return { kind: "byte", value: Number(byteMatch[1]) };
+  const tsByteMatch = /^ts:.*@(\d+)$/.exec(key);
+  if (tsByteMatch) return { kind: "byte", value: Number(tsByteMatch[1]) };
   return null;
 }
 
@@ -288,6 +291,69 @@ function isTranscriptUserTurnAfterSwarmEnd(transcriptTail) {
   }
   if (Number.isSafeInteger(transcriptTail.latestSwarmEndStep) && userPos?.kind === "step") {
     return userPos.value > transcriptTail.latestSwarmEndStep;
+  }
+  return false;
+}
+
+function hasFreshTranscriptGoalActivity(transcriptTail, state) {
+  if (transcriptTail?.goalLifecycle !== "active") return false;
+  const txKey = nonEmptyString(transcriptTail.latestGoalStartKey);
+  const txStep = Number.isSafeInteger(transcriptTail.latestGoalStartStep)
+    ? transcriptTail.latestGoalStartStep
+    : null;
+  if (!txKey && txStep === null) {
+    return !(state?.goalClearedAfterKey || Number.isSafeInteger(state?.goalClearedAtStep));
+  }
+  return !isSwarmActivitySuperseded(
+    txKey,
+    txStep,
+    nonEmptyString(state?.goalClearedAfterKey),
+    Number.isSafeInteger(state?.goalClearedAtStep) ? state.goalClearedAtStep : null
+  );
+}
+
+function mergeMonotonicClearPosition(prevKey, prevStep, candKey, candStep) {
+  const pKey = nonEmptyString(prevKey);
+  const pStep = Number.isSafeInteger(prevStep) ? prevStep : null;
+  const cKey = nonEmptyString(candKey);
+  const cStep = Number.isSafeInteger(candStep) ? candStep : null;
+  if (!cKey && cStep === null) {
+    return { key: pKey, step: pStep };
+  }
+  if ((pKey || pStep !== null) && isSwarmActivitySuperseded(cKey, cStep, pKey, pStep)) {
+    return { key: pKey, step: pStep };
+  }
+  const nextStep = pStep !== null && cStep !== null ? Math.max(pStep, cStep) : cStep ?? pStep;
+  const nextKey = cKey || (nextStep !== null ? `step:${nextStep}` : pKey);
+  return { key: nextKey, step: nextStep };
+}
+
+function isTranscriptGoalEnded(transcriptTail) {
+  if (!transcriptTail || typeof transcriptTail !== "object") return false;
+  if (transcriptTail.goalLifecycle === "active" || transcriptTail.goalLifecycle === "none") return false;
+  if (transcriptTail.goalLifecycle === "ended") return true;
+  const endKey = nonEmptyString(transcriptTail.latestGoalEndKey);
+  const endStep = Number.isSafeInteger(transcriptTail.latestGoalEndStep) ? transcriptTail.latestGoalEndStep : null;
+  const endReason = nonEmptyString(transcriptTail.latestGoalEndReason);
+  if (!endKey && endStep === null && !endReason) return false;
+  const startKey = nonEmptyString(transcriptTail.latestGoalStartKey);
+  const startStep = Number.isSafeInteger(transcriptTail.latestGoalStartStep) ? transcriptTail.latestGoalStartStep : null;
+  if (startKey || startStep !== null) {
+    return isSwarmActivitySuperseded(startKey, startStep, endKey, endStep);
+  }
+  return true;
+}
+
+function isTranscriptUserTurnAfterGoalEnd(transcriptTail) {
+  if (!isTranscriptGoalEnded(transcriptTail)) return false;
+  if (transcriptTail.hasUserInputAfterGoalEnd === true) return true;
+  const userPos = parseStepKeyPosition(nonEmptyString(transcriptTail.latestUserInputKey));
+  const endPos = parseStepKeyPosition(nonEmptyString(transcriptTail.latestGoalEndKey));
+  if (userPos && endPos && userPos.kind === endPos.kind) {
+    return userPos.value > endPos.value;
+  }
+  if (Number.isSafeInteger(transcriptTail.latestGoalEndStep) && userPos?.kind === "step") {
+    return userPos.value > transcriptTail.latestGoalEndStep;
   }
   return false;
 }
@@ -995,6 +1061,7 @@ function deriveTurnSignals(rawText, wsRoots) {
   return {
     activeSlash: [...extractActiveSlashCommands(cleaned)],
     leadingSwarm: LEADING_SWARM_SLASH_RE.test(cleaned),
+    leadingGoal: LEADING_GOAL_SLASH_RE.test(cleaned),
     leadingAutonomy: LEADING_AUTONOMY_SLASH_RE.test(cleaned),
     declinesDelegation: DECLINES_DELEGATION_RE.test(prose),
     debugDiscussion: DEBUG_DISCUSSION_RE.test(prose),
@@ -1248,17 +1315,22 @@ export {
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
+  hasFreshTranscriptGoalActivity,
   hasFreshTranscriptSwarmActivity,
   hasSubstantiveExecutionIntent,
   hashText,
   hashUserInput,
   isHostSwarmEndedPayload,
+  isTranscriptGoalEnded,
+  isTranscriptUserTurnAfterGoalEnd,
   isTranscriptUserTurnAfterSwarmEnd,
   LEADING_AUTONOMY_SLASH_RE,
+  LEADING_GOAL_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
   LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
+  mergeMonotonicClearPosition,
   NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
   requestsMigration,

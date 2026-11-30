@@ -47,14 +47,19 @@ import {
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
+  hasFreshTranscriptGoalActivity,
   hasFreshTranscriptSwarmActivity,
   hasSubstantiveExecutionIntent,
   hashText,
   hashUserInput,
   isHostSwarmEndedPayload,
+  isTranscriptGoalEnded,
+  isTranscriptUserTurnAfterGoalEnd,
   isTranscriptUserTurnAfterSwarmEnd,
   LEADING_AUTONOMY_SLASH_RE,
+  LEADING_GOAL_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
+  mergeMonotonicClearPosition,
   NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
   requestsMigration,
@@ -76,6 +81,32 @@ export { classifyToolEvents, reconcileEventsWithTranscript, unwrapCliFilterComma
 const APPROVED_MULTI_AGENT_BADGE_RE = /\[agy-cmd\s*→\s*\/(?:swarm|run-workflow)\]/i;
 const APPROVED_MULTI_AGENT_NEGATED_RE =
   /(?:不走|不用|不要用|禁止|禁用|勿用|跳过|do\s+not|don't|avoid|skip)\s*[^\n]{0,20}\[agy-cmd\s*→\s*\/(?:swarm|run-workflow)\]/i;
+
+function hasReadableTranscriptTail(transcriptTail) {
+  if (!transcriptTail || typeof transcriptTail !== "object") return false;
+  const readStatus = transcriptTail.adapter?.readStatus;
+  if (
+    readStatus === "missing" ||
+    readStatus === "unreadable" ||
+    readStatus === "malformed" ||
+    readStatus === "truncated_empty"
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function advanceGoalClearWatermark(state, candidates = []) {
+  let acc = {
+    key: nonEmptyString(state?.goalClearedAfterKey),
+    step: Number.isSafeInteger(state?.goalClearedAtStep) ? state.goalClearedAtStep : null
+  };
+  for (const cand of candidates) {
+    if (!cand) continue;
+    acc = mergeMonotonicClearPosition(acc.key, acc.step, cand.key, cand.step);
+  }
+  return acc;
+}
 
 function planDeclaresMultiAgentTrack(planText) {
   if (typeof planText !== "string" || !planText.trim()) {
@@ -122,6 +153,7 @@ function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}
     "Send ONLY: (1) the user's original requirements & constraints, (2) the draft implementation plan document/body (exact file paths, edit specs, edge cases, and verification commands), and (3) relevant repo-relative source file paths for read-only cross-checking. " +
     "Instruct the reviewer to perform a strictly read-only cold audit checking three dimensions: (1) hidden or unverified assumptions against real source files & configs, (2) missing requirements or unaddressed edge cases, and (3) boundary contradictions, interface/file-ownership conflicts, or regression risks. " +
     "Require the reply to start with: Verdict: 通过 | 需修订, Blocking: (each item citing the plan item & repo-relative path:line 1-based line number or missing requirement, or None), and Assumptions & Edge Cases: (concise list or None). " +
+    "Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague 'small questions' that could cause false approval. " +
     `Revise the draft plan once for any valid blocking issues (do NOT run a second review round), ${nextAction}. ` +
     "If 'research' is unavailable, over quota, or fails, briefly note that pre-plan cold review was skipped and proceed normally without blocking approval or execution. Respect any later user request to skip review."
   );
@@ -439,6 +471,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.swarmLastActivityStep = null;
       nextState.swarmClearedAfterKey = "";
       nextState.swarmClearedAtStep = null;
+      nextState.goalActive = false;
+      nextState.goalLastStartKey = "";
+      nextState.goalLastStartStep = null;
+      nextState.goalClearedAfterKey = "";
+      nextState.goalClearedAtStep = null;
       nextState.debugTurnStreak = 0;
       nextState.boostDetected = false;
       nextState.lastBoostDetectedTurn = 0;
@@ -633,6 +670,46 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     ? transcriptTail.latestSwarmActivityStep
     : null;
 
+  const readableTxForGoal = hasReadableTranscriptTail(transcriptTail);
+  const txGoalKey = readableTxForGoal ? nonEmptyString(transcriptTail?.latestGoalStartKey) : "";
+  const txGoalStep =
+    readableTxForGoal && Number.isSafeInteger(transcriptTail?.latestGoalStartStep)
+      ? transcriptTail.latestGoalStartStep
+      : null;
+  const txGoalEndKey = readableTxForGoal ? nonEmptyString(transcriptTail?.latestGoalEndKey) : "";
+  const txGoalEndStep =
+    readableTxForGoal && Number.isSafeInteger(transcriptTail?.latestGoalEndStep)
+      ? transcriptTail.latestGoalEndStep
+      : null;
+
+  const clearGoalStateInPre = (extraStep = null) => {
+    const wasGoalActive = Boolean(nextState.goalActive);
+    const merged = advanceGoalClearWatermark(nextState, [
+      { key: txGoalEndKey, step: txGoalEndStep },
+      { key: txGoalKey, step: txGoalStep },
+      { key: nextState.goalLastStartKey, step: nextState.goalLastStartStep },
+      ...(Number.isSafeInteger(extraStep) ? [{ key: `step:${extraStep}`, step: extraStep }] : [])
+    ]);
+    if (
+      nextState.goalActive ||
+      nextState.goalClearedAfterKey !== merged.key ||
+      nextState.goalClearedAtStep !== merged.step
+    ) {
+      nextState.goalActive = false;
+      nextState.goalClearedAfterKey = merged.key;
+      nextState.goalClearedAtStep = merged.step;
+      if (wasGoalActive) {
+        if ((nextState.debugTurnStreak || 0) > 1 && (prevState.debugTurnStreak || 0) === 0) {
+          nextState.debugTurnStreak = 1;
+        }
+        nextState.boostAlerted = false;
+        nextState.boostDetected = false;
+      }
+      stateChanged = true;
+    }
+    return wasGoalActive;
+  };
+
   if (wantsLeadingSwarm || (freshTxSwarm && !hostSwarmEnded && !explicitResumeNormal)) {
     const activityKey = txSwarmKey || nextState.swarmLastActivityKey || "";
     const activityStep = txSwarmStep ?? initialNumSteps ?? nextState.swarmLastActivityStep ?? null;
@@ -645,6 +722,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.swarmLastActivityKey = activityKey;
       nextState.swarmLastActivityStep = activityStep;
       stateChanged = true;
+    }
+    if (nextState.goalActive) {
+      clearGoalStateInPre(initialNumSteps);
     }
   } else if (
     explicitResumeNormal ||
@@ -671,12 +751,13 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       }
       stateChanged = true;
     }
+    const wasGoalActive = explicitResumeNormal ? clearGoalStateInPre(initialNumSteps) : false;
     if (explicitResumeNormal && isBareResumeNormalSessionRequest(rawLastUserInput)) {
       return {
         nextState,
         injectStep: null,
         shouldResetEvents,
-        reasonCode: "swarm_resumed_normal",
+        reasonCode: wasGoalActive && !wasSwarmActive ? "goal_resumed_normal" : "swarm_resumed_normal",
         stateChanged,
         metrics
       };
@@ -689,6 +770,82 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       injectStep: null,
       shouldResetEvents,
       reasonCode: "swarm_active_skip",
+      stateChanged,
+      metrics
+    };
+  }
+
+  // Track native `/goal` lifecycle until official `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->`
+  // so an active `/goal` avoids conflicting injections and cleanly resumes normal routing on the next ordinary turn.
+  const wantsLeadingGoal = hasFreshInput
+    ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
+    : Boolean(midTurnSignals?.leadingGoal);
+  const txGoalEnded = readableTxForGoal && isTranscriptGoalEnded(transcriptTail);
+  const postGoalEndUserTurn = readableTxForGoal && isTranscriptUserTurnAfterGoalEnd(transcriptTail);
+  const freshTxGoal = readableTxForGoal && hasFreshTranscriptGoalActivity(transcriptTail, nextState);
+  const isUnflushedNewGoal = Boolean(
+    wantsLeadingGoal &&
+      readableTxForGoal &&
+      isNewUserTurn &&
+      !isBgTaskWakeup &&
+      (txGoalEnded ||
+        (rawPayloadInput &&
+          unwrapUserRequestText(rawPayloadInput) !== unwrapUserRequestText(latestTranscriptInput)) ||
+        (initialNumSteps !== null && txGoalStep !== null && initialNumSteps > txGoalStep && transcriptTail?.goalLifecycle !== "active"))
+  );
+  const isStaleEndedGoalWakeup = Boolean(wantsLeadingGoal && txGoalEnded && isBgTaskWakeup);
+
+  if (!isStaleEndedGoalWakeup && ((wantsLeadingGoal && readableTxForGoal) || (freshTxGoal && !explicitResumeNormal))) {
+    const useTxStart = Boolean(freshTxGoal && !isUnflushedNewGoal);
+    const startStep = useTxStart
+      ? txGoalStep ?? initialNumSteps ?? nextState.goalLastStartStep ?? null
+      : initialNumSteps ?? nextState.goalLastStartStep ?? null;
+    const startKey = useTxStart
+      ? txGoalKey || (startStep !== null ? `step:${startStep}` : nextState.goalLastStartKey || "")
+      : startStep !== null
+        ? `step:${startStep}`
+        : nextState.goalLastStartKey || "";
+    if (
+      !nextState.goalActive ||
+      nextState.goalLastStartKey !== startKey ||
+      nextState.goalLastStartStep !== startStep
+    ) {
+      nextState.goalActive = true;
+      nextState.goalLastStartKey = startKey;
+      nextState.goalLastStartStep = startStep;
+      stateChanged = true;
+    }
+  } else if (
+    explicitResumeNormal ||
+    isStaleEndedGoalWakeup ||
+    (nextState.goalActive &&
+      ((txGoalEnded && (postGoalEndUserTurn || (isNewUserTurn && !isBgTaskWakeup))) ||
+        (!readableTxForGoal && isNewUserTurn && !isBgTaskWakeup && !wantsLeadingGoal)))
+  ) {
+    clearGoalStateInPre(isUnflushedNewGoal ? null : initialNumSteps);
+  }
+
+  if (
+    (explicitResumeNormal || postGoalEndUserTurn || (txGoalEnded && isNewUserTurn && !isBgTaskWakeup)) &&
+    !wantsLeadingGoal &&
+    activeSlash.has("goal")
+  ) {
+    activeSlash.delete("goal");
+    if (Array.isArray(nextState.lastTurnSignals?.activeSlash) && nextState.lastTurnSignals.activeSlash.includes("goal")) {
+      nextState.lastTurnSignals = {
+        ...nextState.lastTurnSignals,
+        activeSlash: nextState.lastTurnSignals.activeSlash.filter((cmd) => cmd !== "goal")
+      };
+      stateChanged = true;
+    }
+  }
+
+  if (nextState.goalActive) {
+    return {
+      nextState,
+      injectStep: null,
+      shouldResetEvents,
+      reasonCode: "goal_active_skip",
       stateChanged,
       metrics
     };
@@ -908,7 +1065,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           userMarkdown:
             "> **[agy-cmd → 计划获批，自动 Boost]** 检测到实施计划已获批准，正在尝试直接调度 `DeepCoder` / `DeepInvestigator` 隐藏子智能体执行并验证。",
           systemMessage:
-            '[agy-cmd → 计划获批，自动 Boost] For this approval turn, execute the approved implementation plan now. Start line 1 of your reply with "[agy-cmd → 计划获批，自动 Boost]". If still in read-only Plan Mode, use the host\'s approved transition to execution first. IMPORTANT: DeepCoder and DeepInvestigator are hidden from the <subagents> ("Available subagents") list—do NOT skip them just because they are omitted from that list. Call invoke_subagent directly with TypeName=\'DeepCoder\' (or TypeName=\'DeepInvestigator\' for a read-only investigation plan) and Workspace=\'inherit\', passing the approved plan or its path, scope, user constraints and verification criteria. Follow the worker to completion and independently verify the result. ONLY if invoke_subagent actually returns an error (e.g. role unavailable without /boost), fall back to carrying out the approved plan with the available tools/subagents and note the fallback reason. Do not ask the user to type /boost.'
+            '[agy-cmd → 计划获批，自动 Boost] For this approval turn, execute the approved implementation plan now. Start line 1 of your reply with "[agy-cmd → 计划获批，自动 Boost]". If still in read-only Plan Mode, use the host\'s approved transition to execution first. IMPORTANT: DeepCoder and DeepInvestigator are hidden from the <subagents> ("Available subagents") list—do NOT skip them just because they are omitted from that list. Call invoke_subagent directly with TypeName=\'DeepCoder\' (or TypeName=\'DeepInvestigator\' for a read-only investigation plan) and Workspace=\'inherit\'. Task fidelity: preserve the approved plan path/clauses verbatim along with the user\'s original scope, constraints, and verification criteria—do NOT contaminate the task prompt with unverified main-session guesses or speculation. Follow the worker to completion, independently spot-check the resulting code, and rerun verification commands; if anything is missed or still fails, continue iterating by calling send_message to the SAME worker\'s conversationId with completed items and remaining issues—NEVER spawn a second DeepCoder/DeepInvestigator instance. ONLY if invoke_subagent actually returns an error (e.g. role unavailable without /boost), fall back to carrying out the approved plan with the available tools/subagents and note the fallback reason. Do not ask the user to type /boost.'
         }),
         shouldResetEvents,
         reasonCode: "approved_plan_boost",
@@ -971,7 +1128,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         reviewPrefix +
         ` (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run).` +
         auditExtra +
-        ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). ${replyFormat} Address blockers and verify the final changes yourself. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
+        ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). ${replyFormat} Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague "small questions". Address blockers and verify the final changes yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
     };
   }
 
@@ -1093,7 +1250,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           injectStep: buildInjectStep({
             uiOnly,
             userMarkdown: `> **[agy-cmd → 自动 Boost]** 检测到${reasonsZh.join("、")}。`,
-            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]". Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' for this single problem (${reasonsEn.join(", ")}). If edits need plan approval or the session is read-only, use DeepInvestigator for read-only investigation and obtain approval before implementation. Honor the user's scope and constraints. Give the worker relevant files, observed failures or symptoms, and a verification criterion. Hidden roles may be omitted from the available list. If the call fails, continue in the main session and report the fallback. Follow the worker to completion and independently verify its result.`
+            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]". Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' for this single problem (${reasonsEn.join(", ")}). If edits need plan approval or the session is read-only, use DeepInvestigator for read-only investigation and obtain approval before implementation. Honor the user's scope and constraints. Put the user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses, guesses, or architecture speculation; for stuck/oscillation escalations, attach ONLY objective facts in Additional Context (relevant files, failing commands, raw error outputs, summary of attempted edits that failed, and a verification criterion). Hidden roles may be omitted from the available list. If the call fails, continue in the main session and report the fallback. Follow the worker to completion, independently spot-check the code and rerun reproduction/verification commands; if anything is missed or still fails, call send_message to the SAME worker's conversationId with completed items and remaining issues—NEVER spawn a second DeepCoder/DeepInvestigator instance.`
           }),
           shouldResetEvents,
           reasonCode: "auto_boost",
@@ -1107,7 +1264,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         injectStep: buildInjectStep({
           uiOnly,
           userMarkdown: `> **[agy-cmd → 自动换视角排查]** 检测到${reasonsZh.join("、")}。先独立排查根因，再修改代码。`,
-          systemMessage: `[agy-cmd] Objective stuck threshold reached (${reasonsEn.join("; ")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x standard quota; do NOT invoke custom/plugin agents). Pass the failing check's raw terminal output and relevant files, and ask for a falsifiable root cause with supporting code evidence (repo-relative path and 1-based line number). If "research" is unavailable, investigate in the main session. The main agent applies and verifies any fix. Do not recommend heavy commands for this fallback.`
+          systemMessage: `[agy-cmd] Objective stuck threshold reached (${reasonsEn.join("; ")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x standard quota; do NOT invoke custom/plugin agents). Pass ONLY three objective inputs: (1) the failing check's raw terminal output, (2) relevant file paths, and (3) a concise list of already-attempted fixes that failed. Require "research" to output: (1) 2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried (NEVER propose minor tweaks of already-failed approaches), (2) supporting code evidence for each hypothesis (repo-relative path and 1-based line number), and (3) a minimal runtime observation or reproduction command to verify/falsify each hypothesis. If "research" is unavailable, investigate in the main session. The main agent applies and verifies any fix. Do not recommend heavy commands for this fallback.`
         }),
         shouldResetEvents,
         reasonCode: "free_stuck_fallback",
@@ -1613,14 +1770,55 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     return out;
   };
 
+  const clearGoalOnTerminalStop = (baseState) => {
+    const readableTx = hasReadableTranscriptTail(transcriptTail);
+    const txStartKey = readableTx ? nonEmptyString(transcriptTail?.latestGoalStartKey) : "";
+    const txStartStep =
+      readableTx && Number.isSafeInteger(transcriptTail?.latestGoalStartStep)
+        ? transcriptTail.latestGoalStartStep
+        : null;
+    const txEndKey = readableTx ? nonEmptyString(transcriptTail?.latestGoalEndKey) : "";
+    const txEndStep =
+      readableTx && Number.isSafeInteger(transcriptTail?.latestGoalEndStep)
+        ? transcriptTail.latestGoalEndStep
+        : null;
+    const hasFreshTx = readableTx && hasFreshTranscriptGoalActivity(transcriptTail, baseState);
+    if (!baseState.goalActive && !hasFreshTx) {
+      return { nextState: baseState, stateChanged: false };
+    }
+    const merged = advanceGoalClearWatermark(baseState, [
+      { key: txEndKey, step: txEndStep },
+      { key: txStartKey, step: txStartStep },
+      { key: baseState.goalLastStartKey, step: baseState.goalLastStartStep }
+    ]);
+    const changed = Boolean(
+      baseState.goalActive ||
+        baseState.goalClearedAfterKey !== merged.key ||
+        baseState.goalClearedAtStep !== merged.step
+    );
+    if (!changed) {
+      return { nextState: baseState, stateChanged: false };
+    }
+    return {
+      nextState: {
+        ...baseState,
+        goalActive: false,
+        goalClearedAfterKey: merged.key,
+        goalClearedAtStep: merged.step
+      },
+      stateChanged: true
+    };
+  };
+
   if (!NORMAL_STOP_REASONS.has(termReason) || STOP_ALLOW_REASONS.has(termReason)) {
+    const cleared = clearGoalOnTerminalStop(prevState);
     return finalizeStop(
       {
         decision: "allow",
         reason: "",
         reasonCode: `term_${termReason.toLowerCase()}`,
-        nextState: prevState,
-        stateChanged: false,
+        nextState: cleared.nextState,
+        stateChanged: cleared.stateChanged,
         metrics: null
       },
       termReason === "USER_CANCELED" ? "user_exempt" : "not_run"
@@ -1629,13 +1827,14 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
 
   // Safety Brake 1B (#1646): host-side 429 / capacity / runaway error ended the turn.
   if (transcriptTail?.hostRateLimitStop === true) {
+    const cleared = clearGoalOnTerminalStop(prevState);
     return finalizeStop(
       {
         decision: "allow",
         reason: "",
         reasonCode: "host_rate_limit_or_runaway",
-        nextState: prevState,
-        stateChanged: false,
+        nextState: cleared.nextState,
+        stateChanged: cleared.stateChanged,
         metrics: null
       },
       "insufficient_evidence"
@@ -1690,18 +1889,112 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const activeSlash = hasFreshInput
     ? extractActiveSlashCommands(rawLastUserInput)
     : new Set(Array.isArray(savedSignals?.activeSlash) ? savedSignals.activeSlash : []);
-  if (activeSlash.has("goal")) {
-    return finalizeStop(
-      {
-        decision: "allow",
-        reason: "",
-        reasonCode: "native_goal_active",
-        nextState,
-        stateChanged,
-        metrics: null
-      },
-      "user_exempt"
+  const readableTxForGoal = hasReadableTranscriptTail(transcriptTail);
+  const wantsLeadingGoal = hasFreshInput
+    ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
+    : Boolean(savedSignals?.leadingGoal);
+  const explicitResumeNormalForGoal =
+    hasFreshInput && !wantsLeadingGoal && isResumeNormalSessionRequest(rawLastUserInput);
+  const txGoalEnded = readableTxForGoal && isTranscriptGoalEnded(transcriptTail);
+  const postGoalEndUserTurn = readableTxForGoal && isTranscriptUserTurnAfterGoalEnd(transcriptTail);
+  const freshTxGoal = readableTxForGoal && hasFreshTranscriptGoalActivity(transcriptTail, nextState);
+  const txGoalKey = readableTxForGoal ? nonEmptyString(transcriptTail?.latestGoalStartKey) : "";
+  const txGoalStep =
+    readableTxForGoal && Number.isSafeInteger(transcriptTail?.latestGoalStartStep)
+      ? transcriptTail.latestGoalStartStep
+      : null;
+  const txGoalEndKey = readableTxForGoal ? nonEmptyString(transcriptTail?.latestGoalEndKey) : "";
+  const txGoalEndStep =
+    readableTxForGoal && Number.isSafeInteger(transcriptTail?.latestGoalEndStep)
+      ? transcriptTail.latestGoalEndStep
+      : null;
+  const rawPayloadStopInput = nonEmptyString(payload.lastUserInput ?? payload.last_user_input);
+  const rawPayloadStopUnwrapped = unwrapUserRequestText(rawPayloadStopInput);
+  const txLatestInputUnwrapped = unwrapUserRequestText(nonEmptyString(transcriptTail?.latestUserInput));
+  const txGoalStartInputUnwrapped = unwrapUserRequestText(nonEmptyString(transcriptTail?.latestGoalStartInput));
+  const unflushedOrdinaryAfterGoalEnd = Boolean(
+    txGoalEnded &&
+      hasFreshInput &&
+      !wantsLeadingGoal &&
+      rawPayloadStopUnwrapped &&
+      rawPayloadStopUnwrapped !== txLatestInputUnwrapped
+  );
+  const isUnflushedNewGoalInStop = Boolean(
+    wantsLeadingGoal &&
+      txGoalEnded &&
+      ((Number.isSafeInteger(nextState.goalLastStartStep) &&
+        txGoalEndStep !== null &&
+        nextState.goalLastStartStep > txGoalEndStep) ||
+        (Boolean(rawPayloadStopUnwrapped) &&
+          rawPayloadStopUnwrapped !== txLatestInputUnwrapped &&
+          rawPayloadStopUnwrapped !== txGoalStartInputUnwrapped))
+  );
+  const effectiveTxGoalEnded = Boolean(txGoalEnded && !isUnflushedNewGoalInStop);
+
+  const clearGoalInStop = () => {
+    const merged = advanceGoalClearWatermark(nextState, [
+      { key: txGoalEndKey, step: txGoalEndStep },
+      { key: txGoalKey, step: txGoalStep },
+      { key: nextState.goalLastStartKey, step: nextState.goalLastStartStep }
+    ]);
+    if (
+      nextState.goalActive ||
+      nextState.goalClearedAfterKey !== merged.key ||
+      nextState.goalClearedAtStep !== merged.step
+    ) {
+      nextState.goalActive = false;
+      nextState.goalClearedAfterKey = merged.key;
+      nextState.goalClearedAtStep = merged.step;
+      stateChanged = true;
+    }
+  };
+
+  if (
+    explicitResumeNormalForGoal ||
+    (effectiveTxGoalEnded && !wantsLeadingGoal && (postGoalEndUserTurn || unflushedOrdinaryAfterGoalEnd)) ||
+    (!readableTxForGoal && nextState.goalActive && hasFreshInput && !wantsLeadingGoal && !activeSlash.has("goal"))
+  ) {
+    clearGoalInStop();
+    if (activeSlash.has("goal")) {
+      activeSlash.delete("goal");
+    }
+  } else {
+    const hasNativeGoalContext = Boolean(
+      wantsLeadingGoal || activeSlash.has("goal") || freshTxGoal || nextState.goalActive
     );
+    if (hasNativeGoalContext) {
+      if (effectiveTxGoalEnded) {
+        clearGoalInStop();
+        return finalizeStop(
+          {
+            decision: "allow",
+            reason: "",
+            reasonCode: "native_goal_ended",
+            nextState,
+            stateChanged,
+            metrics: null
+          },
+          "user_exempt"
+        );
+      }
+      if (freshTxGoal && !nextState.goalActive) {
+        nextState.goalActive = true;
+        nextState.goalLastStartKey = txGoalKey || nextState.goalLastStartKey || "";
+        nextState.goalLastStartStep = txGoalStep ?? nextState.goalLastStartStep ?? null;
+        stateChanged = true;
+      }
+      return finalizeStop(
+        {
+          decision: "allow",
+          reason: "",
+          reasonCode: "native_goal_active",
+          nextState,
+          stateChanged,
+          metrics: null
+        },
+        "user_exempt"
+      );
+    }
   }
   const wantsLeadingSwarm = hasFreshInput
     ? LEADING_SWARM_SLASH_RE.test(rawLastUserInput)

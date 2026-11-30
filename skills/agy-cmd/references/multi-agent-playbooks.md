@@ -24,6 +24,10 @@
 
 ## 二、Gemini 4 三层选模与角色边界
 
+> **Swarm 选模硬规则（与官方 `swarm` 工具对齐）**：
+> - **主动路由直启（未获用户点名异构模型）**：所有 `swarm(action:"add")` **默认省略 `model`**，统一沿用当前会话模型，绝不自行切换异构模型（无论出于多样性、降本还是配额考虑）。
+> - **用户显式要求跨模型验收、分层降本或手写模板指定模型时**：才按下表显式传入 `model`；成员遇 `quota out` 时用 `swarm(action:"model", ...)` 原位切模并向用户说明原因。
+
 | Swarm 角色 | 推荐模型（按账户可选） | 推荐思考深度 | 职责与经济性 |
 | --- | --- | --- | --- |
 | **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 默认 **`High`** 起步；仅架构攻坚 / 终审切 **`XHigh`**（单人旗舰 `XHigh` 写机械码最易烧干配额，轻执行门控已对 `XHigh` 下调上下文放行门槛至 `≥40k`） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
@@ -32,6 +36,13 @@
 
 - **自定义 Subagent 4× 配额与 `model` 限制（#1890）**：自 Antigravity `1.5.17+` 起，自定义/插件 Agent（`.agents/agents/*.md`、`plugins/*/agents/*.md`）及其子智能体按约 **4× 配额**扣费，且其 `model` frontmatter 仅支持档位（`inherit`、`flash`、`pro`）。需要子代理与主模型同级精度时，用 `inherit`（或省略 `Model`），不要显式传 `pro`：上游 #1652 曾把 `pro` 路由到 Flash 级模型。上游修复后可删除本句。日常单点调查、计划独立复核统一改派官方内置只读 **`research`**（编码用内置 **`self`**）以维持 **1× 原价**；按角色锁模型优先在 `/swarm` 中指定并在侧栏 `Members` 标签核对。
 - **计划独立复核边界**：全套餐（免费与付费）计划获批实施或轻执行 `self` 完工后的可选独立盲审现已统一改派内置只读 **`research`** 执行（严格上下文脱敏、严禁传主会话与 Worker 推理过程、显式传入适用规则路径、限制只读不扩范围，维持 1× 原价），尚未跨模型；需要严格跨模型对抗验收优先用 `/swarm` 锁定异构模型。
+
+### 新版 Swarm 运行时协议要点
+
+- **伴生角色**：若当前技能列表含 `swarm_narrator` / `swarm_monitor`，建群同轮必须用原名 `narrator` / `monitor` 一并 `add`（不传 `model`，不派业务任务）；服务重启后发 `@monitor resume`；整体完工向用户汇报前先在板面发一条**无 `@` 的 `[done] <summary>`** 使 `monitor` 休眠。
+- **建群首轮与展示板面**：`post_message` / `read_board` / `swarm_wait` 在首次 `swarm add` 后**下一轮**才出现——首轮一次性 `add` 完所有成员，回复末尾单独一行原样输出最新 `add`/`status` 返回的 `open_board` 值后直接结束本轮等待。
+- **`#seq` 序号引用禁复制**：跨成员流转一律引用帖子序号（如 `@verifier check #4 and #6`），**严禁把某 Worker 的汇报复制粘贴或复述给其他成员**。
+- **热上下文分叉与大群频道**：排障分叉或替换被 `kill` 的成员时优先 `fork:"<member>"` / `fork:"coordinator"`；成员 > 8 或含 ≥ 2 个独立业务域时用 `swarm(action:"channel", op:"create", ...)` 分频道并用 `@#channel` 跨区呼叫、完工后 `op:"archive"`，保持 `main` 安静。
 
 ---
 
@@ -153,6 +164,7 @@
 - **回滚点**：每批独立 commit，代替 CLI 专属的 `/undo`、`/rewind`；出问题直接 `git revert` 该批。
 - **付费 App 分流**：首轮按多个维度做全库扫描属于同质只读，可交 Workflow 1（Diamond）或 Swarm 3（只读评审团）并行出清单；落地写入多为紧耦合改动，按负向否决门回主会话串行执行，每批 commit 后可派内置只读 `research`（1× 原价）独立复核。
 - **免费 / IDE**：全程单会话顺序推进，每轮自审 Diff 并实跑验证命令。
+- **官方收尾信号**：原生 `/goal` 以 `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->` 为收尾信号，普通汇报或文档示例切勿误输出裸注释。
 
 **Teamwork · 多个里程碑分别验收（付费）**
 
@@ -197,7 +209,7 @@ Teamwork 范围访谈按允许范围选完整性模式：日常工程用 `develo
 - [ ] **假边测试通过**：各 Lane 间无真数据前后依赖（步骤 B 无需读取步骤 A 的输出）；强依赖或紧耦合改动留在主会话 / Orchestrator 或走 `/boost`。
 - [ ] **隐式资源边清零**：核对共享文件、公共配置/锁、测试端口、GPU/内存与限流 API；有共享可变资源就隔离 worktree/端口或加边串行。
 - [ ] **确定性验收**：验收条件写成明确命令或可观测指标（如 `npm test`、`go test -race ./...`、`0 console errors`）。
-- [ ] **三层选模**：Coordinator 用 Orchestrator（Neon）、Worker 用 Hydrogen、`@verifier` 换另一模型（如 Carbon）。
+- [ ] **选模合规**：默认省略 `model` 沿用当前模型；仅在用户明确要求跨模型验收/分层降本时按三层表指定。
 - [ ] **硬证据与省配额路由**：要求仓库相对路径 + 1-based 行号、禁删断言；Worker 完工发 `@verifier [done]`，未阻塞勿 `@coordinator`。
 - [ ] **写入隔离**：重叠写入或构建各开独立 working copy（git worktree），合并落地后再 `kill`。
 - [ ] **配额与切模**：确认账号余量撑得住单会话 4～5 倍消耗，保持 `AGENTS.md` 稳定以利前缀缓存；成员遇 `quota out` 暂停时直接用 `swarm(action:"model")` 切模型续跑，别 `kill` 重建。
