@@ -42,19 +42,19 @@
 **Windows（PowerShell 一行直装）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.11.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.12.0/install.ps1 | iex
 ```
 
 **macOS / Linux（一行直装）：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.11.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.12.0/install.sh | sh
 ```
 
 ### 其他安装方式
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.11.0.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.11.0.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.12.0.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.12.0.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -85,9 +85,9 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 
 - **1～2 文件小改、问代码、本地查找**：直接给答案，零弹窗、零徽标。
 - **需求没说清**：先出精简选择题对齐关键边界（独立问题可合并追问），少做无用功。
-- **3 个及以上文件或高风险改动**：先写方案等你批。只读模式建不了方案文件，正文照样写出方案等你拍板，绝不偷偷绕过。多模块获批计划在 App 可直接接 `/swarm execute our plan`；已开启获批自动 Boost 的会员会自动单次派工，同时保住后台唤醒后的 `Stop` 续跑状态。
-- **单点旁支与批量作业**：查一条复杂调用链或验一个页面，可派单名子智能体分担。5 个以上同类对象按默认顺序分批；面板设为付费档且 App 开放能力时，可选用 `/run-workflow` 汇总结构化结果。
-- **独立车道与长程工程**：互不撞文件的多模块写码、多视角评审或 Best-of-N 择优，在 App 可走 `/swarm`（内置 6 套模板、Gemini 4 三层选模与启动前自检）。紧耦合改动留在主会话 / Orchestrator，单点死磕走 `/boost`，跨天里程碑工程走 `/teamwork`。活跃 `/swarm` 会话及 Worker（含 `fork`）由钩子自动放行，不打断留言板与前缀缓存。[指令速查矩阵](skills/agy-cmd/references/desktop-commands-matrix.md) · [多智能体与 Swarm 模板](skills/agy-cmd/references/multi-agent-playbooks.md)
+- **3 个及以上文件或高风险改动**：先写方案等你批。只读模式建不了方案文件，正文照样写出方案等你拍板，绝不偷偷绕过。多模块或 ≥5 项批量写入会在提交计划时一并完成重型准入与车道/分片拆分，标明 `获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`，获批即自动直启（App 仍支持手动 `/swarm execute our plan`）；普通计划若开启获批自动 Boost，会自动单次派工并保住后台唤醒后的 `Stop` 续跑状态。
+- **单点旁支与批量作业**：查一条复杂调用链或验一个页面，可派单名子智能体分担。5 个以上同类对象按默认顺序分批；遇到候选重型任务时插件会通过 `--tier --json` 自动核验套餐，付费档且 App 开放能力时，纯只读批量审计直接启动 `/run-workflow` 汇总结构化结果，写入类在 `/plan` 获批后直接启动。
+- **独立车道与长程工程**：互不撞文件的多模块写码、多视角只读评审或 Best-of-N 择优，在付费 App 通过负向否决门与 Pre-flight 后，由 `agy-cmd` 技能显式授权并配合 `swarm_pane` 直接调 `swarm` 启动（纯只读直启，写入类获批直启；内置 6 套模板、Gemini 4 三层选模与启动前自检）。免费档、IDE 或紧耦合改动留在主会话 / Orchestrator，单点死磕走 `/boost`，跨天里程碑工程走 `/teamwork`。活跃 `/swarm` 会话及 Worker（含 `fork`）由钩子自动放行，不打断留言板与前缀缓存。[指令速查矩阵](skills/agy-cmd/references/desktop-commands-matrix.md) · [多智能体与 Swarm 模板](skills/agy-cmd/references/multi-agent-playbooks.md)
 - **动态网页与交互图表**：自动唤起内置浏览器或生成可交互画面。
 
 ### 2. 测试没过，不准收工

@@ -6830,3 +6830,84 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
     assert.deepEqual(await fSkip.pre(), {});
   }
 });
+
+test("v2.12.0 approved multi-agent plan yields lightExecutor and boostAfterPlanApproval on paid App only", (t) => {
+  const approvalNotice =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+  function runApprovalCase({ planContent, settings, hostSurface = "app" }) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-multi-agent-plan-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "transcript.jsonl");
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "并行改造 src/auth.mjs、src/billing.mjs 和 src/audit.mjs" }),
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          content: "[agy-cmd → /plan 审批]\n请确认并行实施计划。",
+          tool_calls: [
+            {
+              name: "write_file",
+              args: {
+                Path: "/tmp/implementation_plan.md",
+                ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "Multi-module plan" },
+                Content: planContent
+              }
+            }
+          ]
+        }),
+        JSON.stringify({ step_index: 2, type: "USER_INPUT", content: approvalNotice })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    return evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 3, lastUserInput: approvalNotice, transcriptPath: txPath, hostSurface },
+      [],
+      null,
+      { nowMs: 9000, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+  }
+
+  // 1. Paid + App + plan declares [agy-cmd → /swarm] yields lightExecutor(plan_approved)
+  const swarmYieldsLight = runApprovalCase({
+    planContent: "# Plan\n- Lane 1: src/auth.mjs\n- Lane 2: src/billing.mjs\n- 获批执行轨：[agy-cmd → /swarm]\n",
+    settings: { planTier: "paid", boostEnabled: false, lightExecutorMode: "plan_approved", lightExecutorModel: "flash" }
+  });
+  assert.equal(swarmYieldsLight.reasonCode, "approved_plan_multi_agent");
+  assert.equal(swarmYieldsLight.injectStep, null);
+
+  // 2. Paid + App + plan declares [agy-cmd → /run-workflow] yields boostAfterPlanApproval
+  const workflowYieldsBoost = runApprovalCase({
+    planContent: "# Plan\n- 6 files batch refactor\n- 获批执行轨：[agy-cmd → /run-workflow]\n",
+    settings: { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true }
+  });
+  assert.equal(workflowYieldsBoost.reasonCode, "approved_plan_multi_agent");
+  assert.equal(workflowYieldsBoost.injectStep, null);
+
+  // 3. Negated mention on the same line must NOT suppress normal lightExecutor dispatch
+  const negatedNoYield = runApprovalCase({
+    planContent: "# Plan\n- 紧耦合改动，不走 [agy-cmd → /swarm]，单会话完成\n- files: src/auth.mjs src/billing.mjs\n",
+    settings: { planTier: "paid", boostEnabled: false, lightExecutorMode: "plan_approved", lightExecutorModel: "flash" }
+  });
+  assert.equal(negatedNoYield.reasonCode, "approved_plan_light_executor");
+  assert.ok(negatedNoYield.injectStep);
+
+  // 4. Free tier must NOT yield to heavy multi-agent track
+  const freeNoYield = runApprovalCase({
+    planContent: "# Plan\n- 获批执行轨：[agy-cmd → /swarm]\n- files: src/auth.mjs src/billing.mjs\n",
+    settings: { planTier: "free", boostEnabled: false, lightExecutorMode: "plan_approved", lightExecutorModel: "flash" }
+  });
+  assert.equal(freeNoYield.reasonCode, "approved_plan_light_executor");
+  assert.ok(freeNoYield.injectStep);
+
+  // 5. Paid + IDE surface must NOT yield to App-only multi-agent track
+  const ideNoYield = runApprovalCase({
+    planContent: "# Plan\n- 获批执行轨：[agy-cmd → /swarm]\n",
+    settings: { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true },
+    hostSurface: "ide"
+  });
+  assert.equal(ideNoYield.reasonCode, "approved_plan_boost");
+  assert.ok(ideNoYield.injectStep);
+});

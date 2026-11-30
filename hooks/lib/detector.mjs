@@ -71,6 +71,26 @@ import {
 
 export { classifyToolEvents, reconcileEventsWithTranscript, unwrapCliFilterCommand };
 
+const APPROVED_MULTI_AGENT_BADGE_RE = /\[agy-cmd\s*→\s*\/(?:swarm|run-workflow)\]/i;
+const APPROVED_MULTI_AGENT_NEGATED_RE =
+  /(?:不走|不用|不要用|禁止|禁用|勿用|跳过|do\s+not|don't|avoid|skip)\s*[^\n]{0,20}\[agy-cmd\s*→\s*\/(?:swarm|run-workflow)\]/i;
+
+function planDeclaresMultiAgentTrack(planText) {
+  if (typeof planText !== "string" || !planText.trim()) {
+    return false;
+  }
+  for (const line of planText.split(/\r?\n/)) {
+    if (!APPROVED_MULTI_AGENT_BADGE_RE.test(line)) {
+      continue;
+    }
+    if (APPROVED_MULTI_AGENT_NEGATED_RE.test(line)) {
+      continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 /**
  * Build a strictly protojson-compatible `CortexStepSystemMessage` payload.
  * Note: Antigravity's desktop Go protojson unmarshaler rejects unknown nested
@@ -690,6 +710,21 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           reminded: false,
           reviewRequested: false,
           scopes: {}
+        };
+      }
+      const planSurface = detectHostSurface(payload);
+      if (
+        effSettings.planTier === "paid" &&
+        planSurface === "app" &&
+        planDeclaresMultiAgentTrack(transcriptTail?.planCheckText || "")
+      ) {
+        return {
+          nextState,
+          injectStep: null,
+          shouldResetEvents,
+          reasonCode: "approved_plan_multi_agent",
+          stateChanged,
+          metrics
         };
       }
       if (lightPlanExecEligible) {

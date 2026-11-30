@@ -18,7 +18,7 @@
 3. **是否需要互相对话 / 互看 Diff**：Worker 须在留言板协商接口、跨模型审 Diff 或做 Best-of-N / 匿名评议，选 `/swarm`；同质检查各自交 JSON 结果由脚本汇总（或把跑顺的 Swarm 固化复用），选 `/run-workflow`。
 4. **单次交付 vs 跨天里程碑**：一次交付可验收走 `/swarm`；跨天分里程碑审计与上下文交接选 `/teamwork`。[官方场景对照](https://antigravity.google/docs/teamwork)
 
-> **`/plan` 衔接提示**：`/plan` 产出多模块实施计划时，建议直接标出**可并行任务组**与**串行依赖**，获批后可无缝衔接 `/swarm execute our plan`。
+> **`/plan` 衔接提示**：`/plan` 产出多模块或 ≥5 项批量实施计划时，直接标出**可并行任务组**、**串行依赖**与**获批执行轨**（`获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`），付费 App 下获批即可依 `agy-cmd` 技能授权直接启动，也支持手动发 `/swarm execute our plan`。
 
 ---
 

@@ -42,19 +42,19 @@ Run the pinned one-line installer for your OS (downloads the official release ZI
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.11.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.12.0/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.11.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.12.0/install.sh | sh
 ```
 
 ### Other Install Options
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.11.0.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.11.0.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.12.0.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.12.0.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 
@@ -85,9 +85,9 @@ Out of the box, `agy-cmd` enables **Free-Tier Protection** and sets **Auto-Retry
 
 - **1–2 files, explanations, or local lookups**: responds directly with zero banners or popups.
 - **Ambiguous requests**: asks focused multiple-choice questions on blocking gaps (batching independent questions) before writing code.
-- **3+ files or higher-risk edits**: drafts a plan and waits for your approval. In read-only Plan Mode, it writes the plan inline and blocks silent bypasses. Approved multi-module plans can continue with `/swarm execute our plan` in the App; paid users who opt into post-approval Boost get a single Boost dispatch while keeping `Stop` auto-retry state intact across background wakeups.
-- **Focused side tasks & batch checks**: a self-contained investigation (such as tracing a call chain or checking a page) can go to one subagent. Checks across 5+ similar items run in batches by default; on paid tiers in the App, `/run-workflow` can fan out and collect structured results.
-- **Independent lanes & multi-day work**: non-colliding multi-module edits, multi-lens reviews, or Best-of-N comparisons fit `/swarm` in the App (6 ready-to-copy templates, Gemini 4 model pairing, and a pre-launch checklist). Tightly coupled edits stay in the main session / Orchestrator, single hard failures fit `/boost`, and multi-day milestone migrations fit `/teamwork`. Active `/swarm` sessions and workers (including forked workers) are isolated by hooks so board collaboration and prompt prefix caching stay intact. [Command matrix](skills/agy-cmd/references/desktop-commands-matrix.md) · [Multi-agent & Swarm playbooks](skills/agy-cmd/references/multi-agent-playbooks.md)
+- **3+ files or higher-risk edits**: drafts a plan and waits for your approval. In read-only Plan Mode, it writes the plan inline and blocks silent bypasses. For non-colliding multi-module or 5+ batch writes on paid App tiers, the plan embeds admission, lane/shard ownership, and the approved track (`[agy-cmd → /swarm]` or `[agy-cmd → /run-workflow]`) so approval launches directly (manual `/swarm execute our plan` remains supported); ordinary plans with post-approval Boost enabled get a single Boost dispatch while keeping `Stop` auto-retry state intact across background wakeups.
+- **Focused side tasks & batch checks**: a self-contained investigation (such as tracing a call chain or checking a page) can go to one subagent. Checks across 5+ similar items run in batches by default; when a heavy candidate appears, the router checks tier on demand via `--tier --json`, and on paid App tiers read-only batch audits launch `/run-workflow` directly while write batches launch right after `/plan` approval.
+- **Independent lanes & multi-day work**: non-colliding multi-module edits, multi-lens read-only reviews, or Best-of-N comparisons on paid App tiers clear the negative veto gate and Pre-flight, then launch `swarm` directly via explicit `agy-cmd` skill authorization (with `swarm_pane`; read-only launches immediately, write launches right after `/plan` approval, backed by 6 playbooks, Gemini 4 model pairing, and a pre-launch checklist). Free tiers, IDE sessions, and tightly coupled edits stay in the main session / Orchestrator; single hard failures fit `/boost`, and multi-day milestone migrations fit `/teamwork`. Active `/swarm` sessions and workers (including forked workers) are isolated by hooks so board collaboration and prompt prefix caching stay intact. [Command matrix](skills/agy-cmd/references/desktop-commands-matrix.md) · [Multi-agent & Swarm playbooks](skills/agy-cmd/references/multi-agent-playbooks.md)
 - **Live web pages & interactive visuals**: launches the built-in browser or interactive UI renderer automatically.
 
 ### 2. Never stop while tests are failing
