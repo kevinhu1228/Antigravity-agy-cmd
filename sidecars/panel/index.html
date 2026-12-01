@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.13.2</span>
+        <span class="ver-pill">v2.13.3</span>
       </div>
     </div>
 
@@ -1007,7 +1007,7 @@
       <div class="gate-section">
         <div class="row-text">
           <b>强规划 · 轻执行（内置 <code>self</code>，1× 原价）</b>
-          <small>高思考主会话定方案后，内置智能成本门控按模型价差、上下文体量（XHigh ≥40k / 常规 ≥100k，同价 ≥80k 隔离）与任务规模放行，仅划算时委派官方内置 <code>self</code> 落地改码并附带 <code>OWNS / DONE_WHEN</code> 与同错 2 次熔断（小改、同价短窗口与紧耦合排错留主会话；绝不调自定义 Agent 防 4× 坑）</small>
+          <small>高思考单模型定方案后，仅划算时委派官方内置 <code>self</code>（附 <code>OWNS / DONE_WHEN</code> 与同错 2 次熔断）落地改码：有价差时多文件/大任务直派，全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k），同价模型仅 ≥120k 才隔离；原生 Orchestrator、小改与紧耦合排错自动留主会话（仅用内置 <code>self</code>，避自定义 Agent 历史 4× 溢价风险）</small>
         </div>
 
         <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
@@ -1036,6 +1036,9 @@
               <strong>flash_lite</strong>
               <span>仅限简单机械活</span>
             </button>
+          </div>
+          <div class="gate-sub-hint">
+            提示：使用官方原生 Orchestrator 时将自动跳过以避免套娃；<code>self</code> 会携带主会话规则与工具冷启动，单模型旗舰重任务推荐「获批后派工 + flash」。
           </div>
           <div id="light-exec-boost-warn" class="gate-warn-note" hidden>
             当前已开启「计划获批后自动使用 Boost」：计划获批节点将优先走 DeepCoder；如需改用轻量 self 执行，请关闭上方该开关。

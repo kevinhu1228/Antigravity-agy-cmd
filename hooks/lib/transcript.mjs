@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import {
+  classifyModelTier,
   extractActiveSlashCommands,
   isResumeNormalSessionRequest,
   nonEmptyString,
@@ -682,6 +683,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     hostRateLimitStop: false,
     latestModel: "",
     latestSettingsModel: "",
+    orchestratorDetectedInTail: false,
     latestContextTokens: 0,
     sawCompactInTail: false,
     truncated: false,
@@ -751,6 +753,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let hasPlannerResponseAfterRateLimit = false;
   let latestModel = "";
   let latestSettingsModel = "";
+  let orchestratorDetectedInTail = false;
+  let turnSawPremiumModel = false;
+  let turnSawMidFlashModel = false;
   let latestContextTokens = 0;
   let sawCompactInTail = false;
   let unknownStepTypes = 0;
@@ -763,6 +768,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     }
 
     if (step.type === "USER_INPUT") {
+      turnSawPremiumModel = false;
+      turnSawMidFlashModel = false;
       const prevWasWaitingForPlan = waitingForPlanReply;
       latestInputFollowsPlan = prevWasWaitingForPlan;
       waitingForPlanReply = false;
@@ -796,6 +803,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
         if (settingsModel) {
           latestSettingsModel = settingsModel;
           latestModel = settingsModel;
+          orchestratorDetectedInTail = classifyModelTier(settingsModel).tier === "orchestrator";
         }
         const unwrapped = unwrapUserRequestText(step.content);
         if (extractActiveSlashCommands(unwrapped).has("compact")) {
@@ -862,6 +870,17 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       const stepModel = nonEmptyString(step.model ?? step.metadata?.model);
       if (stepModel) {
         latestModel = stepModel;
+        const stepTier = classifyModelTier(stepModel);
+        if (stepTier.tier === "orchestrator") {
+          orchestratorDetectedInTail = true;
+        } else if (stepTier.tier === "premium") {
+          turnSawPremiumModel = true;
+        } else if (stepTier.tier === "mid_flash") {
+          turnSawMidFlashModel = true;
+        }
+        if (turnSawPremiumModel && turnSawMidFlashModel) {
+          orchestratorDetectedInTail = true;
+        }
       }
       const inTok = parseNonNegStepIdx(step.input_tokens ?? step.usage?.input_tokens);
       const cacheTok = parseNonNegStepIdx(step.cache_read_tokens ?? step.usage?.cache_read_tokens);
@@ -1138,6 +1157,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     hostRateLimitStop,
     latestModel,
     latestSettingsModel,
+    orchestratorDetectedInTail,
     latestContextTokens,
     sawCompactInTail,
     truncated: Boolean(truncated),

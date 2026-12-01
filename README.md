@@ -30,7 +30,7 @@ Three patch attempts make the same bug worse, yet it keeps guessing in circles.
 - **Fresh-perspective recovery**: repeated failures stop blind edits immediately. Free accounts dispatch a read-only investigator; Pro / Ultra accounts can auto-dispatch Boost subagents.
 - **Hard approval guard**: when read-only Plan Mode blocks writing a plan file, the hook forces an inline plan in chat and blocks `exit_plan_mode` until you approve.
 - **Free-tier protection**: paid-only commands stay off by default, and work runs sequentially in the main session to protect weekly quota.
-- **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—never custom 4× agents) only when a built-in 5-dimension ROI gate clears (model price spread or ≥80k/100k context isolation, substantial task scope, and not a trivial micro-edit or tight debug loop).
+- **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning standalone main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—avoiding custom-agent quota premiums) only when a built-in 6-dimension ROI gate clears (auto-skips native Orchestrator, trivial micro-edits, and tight debug loops; dispatches multi-file work on price spread, auto single-file edits at XHigh ≥60k / standard ≥100k, and same-tier isolation only at ≥120k).
 - **Live Sidecar panel**: adjust retry caps, test gates, light-executor mode, account tier, and SHA-256 self-updates anytime from the right-hand panel.
 
 ## Quick Install
@@ -42,19 +42,19 @@ Run the pinned one-line installer for your OS (downloads the official release ZI
 **Windows (PowerShell):**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.2/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.3/install.ps1 | iex
 ```
 
 **macOS / Linux:**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.3/install.sh | sh
 ```
 
 ### Other Install Options
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.13.2.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.13.2.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.13.3.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.13.3.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 

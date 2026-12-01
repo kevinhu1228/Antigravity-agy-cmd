@@ -10,6 +10,36 @@ const SUBAGENT_ROLE_RE =
 const SLASH_CMD_RE =
   /(?:^|[\s，。！？、,;!?(\[（`'"「『])\/(boost|goal|plan|teamwork|swarm|run-workflow|grill-me|compact|btw|browser|generative_ui)(?=$|[\s，。！？、,;!?)\]）`'"」』:：])/gi;
 
+export const MODEL_ORCHESTRATOR_RE = /(?:^|[^a-z])orchestrator(?=$|[^a-z])/i;
+
+const MODEL_TIER_LITE_RE =
+  /\bflash[-_\s]*lite\b|\bhelix\b|\bhaiku\b|\b(?:gpt|o\d)[^\s]*mini\b|\bmini\b/i;
+const MODEL_TIER_MID_FLASH_RE =
+  /\bhydrogen\b|\bgemini[-_\s]*flash[-_\s]*worker\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?)[-_/\s]*)?flash\b/i;
+const MODEL_TIER_PREMIUM_RE =
+  /\b(?:carbon|argon|neon)\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)[-_/\s]*pro|gemini[-_\s]*pro)\b|\b(?:opus|fable|sonnet)\b|\bgpt[-_\s]*(?:5(?:\.\d+)?|4\.1|4o(?!-mini))\b|\bo[134](?:\b|-pro|-high)/i;
+
+export function extractModelEffort(modelName) {
+  const raw = nonEmptyString(modelName);
+  if (!raw) return "unknown";
+  if (/(?:^|[^a-z])(?:x[-_\s]?high|extra[-_\s]?high)(?=$|[^a-z])/i.test(raw)) return "xhigh";
+  if (/(?:^|[^a-z])high(?=$|[^a-z])/i.test(raw)) return "high";
+  if (/(?:^|[^a-z])(?:medium|med)(?=$|[^a-z])/i.test(raw)) return "medium";
+  if (/(?:^|[^a-z])low(?=$|[^a-z])/i.test(raw)) return "low";
+  return "unknown";
+}
+
+export function classifyModelTier(modelName) {
+  const raw = nonEmptyString(modelName);
+  if (!raw) return { tier: "unknown", rank: 0, effort: "unknown" };
+  const effort = extractModelEffort(raw);
+  if (MODEL_ORCHESTRATOR_RE.test(raw)) return { tier: "orchestrator", rank: 0, effort };
+  if (MODEL_TIER_LITE_RE.test(raw)) return { tier: "lite", rank: 1, effort };
+  if (MODEL_TIER_MID_FLASH_RE.test(raw)) return { tier: "mid_flash", rank: 2, effort };
+  if (MODEL_TIER_PREMIUM_RE.test(raw)) return { tier: "premium", rank: 3, effort };
+  return { tier: "unknown", rank: 0, effort };
+}
+
 export function nonEmptyString(val) {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : "";
 }

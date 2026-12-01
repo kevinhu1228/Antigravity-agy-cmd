@@ -30,7 +30,7 @@
 - **卡壳自动换视角**：连改两轮还红，立刻叫停盲改。免费版派只读角色查根因，会员版可自动调度 Boost 子智能体。
 - **审批锁死防偷跑**：只读 Plan Mode 写不了方案文件时，强制在聊天正文列出方案等你点头，硬拦截 `exit_plan_mode`。
 - **免费账号零误触**：出厂默认关闭付费口令，单会话顺序落地，保住周配额也保住不报错。
-- **强规划 · 轻执行三档切换**：高思考主会话定细方案，内置 5 维智能成本门控（按主脑价差、≥80k/100k 上下文隔离与任务体量放行，自动跳过微调小改、同价短窗口与紧耦合排错），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价）落地改码跑测，避开自定义 Agent 4× 配额坑。
+- **强规划 · 轻执行三档切换**：高思考单模型主会话定细方案，内置 6 维智能成本门控（自动跳过原生 Orchestrator、微调小改与紧耦合排错；有价差时多文件/大任务直派，全自动单文件按 XHigh ≥60k / 常规 ≥100k 放行，同价模型仅 ≥120k 超长窗口才隔离），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价，避开自定义 Agent 历史 4× 溢价风险）落地改码跑测。
 - **侧栏面板随时调**：重试次数、测试门禁、强规划轻执行、会员档位和在线自更新，都在右侧面板点完即生效。
 
 ## 快速安装
@@ -42,19 +42,19 @@
 **Windows（PowerShell 一行直装）：**
 
 ```powershell
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.2/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.3/install.ps1 | iex
 ```
 
 **macOS / Linux（一行直装）：**
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.13.3/install.sh | sh
 ```
 
 ### 其他安装方式
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.13.2.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.13.2.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.13.3.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.13.3.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 

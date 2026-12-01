@@ -1676,6 +1676,11 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).lightExecutorMode, "off");
   assert.equal(getEl("light-exec-box").hidden, true);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
+
+  // Panel copy reflects monotonic 60k/100k/120k ladder and native Orchestrator auto-skip
+  assert.match(htmlSource, /XHigh ≥60k \/ 常规 ≥100k/);
+  assert.match(htmlSource, /同价模型仅 ≥120k 才隔离/);
+  assert.match(htmlSource, /原生 Orchestrator/);
 });
 
 test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy normalization, 400 validation, all-tier toggle & status line", async (t) => {

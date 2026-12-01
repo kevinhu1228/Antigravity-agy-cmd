@@ -4,6 +4,7 @@
  * (detector-ledger.mjs), preserving the stable public detector API.
  */
 import {
+  classifyModelTier,
   detectHostSurface,
   extractActiveSlashCommands,
   formatRouterCliCommand,
@@ -338,15 +339,73 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const metrics = analyzeEventMetrics(effectiveEvents);
   const prevDebugTurnStreak = nextState.debugTurnStreak || 0;
 
-  // Track active main-session model & context size for cost-aware light-executor routing (zero extra I/O)
+  // Track active main-session model, Orchestrator mode, & context size for cost-aware light-executor routing (zero extra I/O)
+  const latestTxUserKey = nonEmptyString(transcriptTail?.latestUserInputKey);
   const payloadSettingsModel = extractModelFromSettingsChange(rawPayloadInput);
+  const txLatestSettingsModel = nonEmptyString(transcriptTail?.latestSettingsModel);
   const txLatestModel = nonEmptyString(transcriptTail?.latestModel);
+  if (payloadSettingsModel) {
+    const isUnflushedSettingsChange =
+      Boolean(latestTxUserKey) &&
+      rawPayloadInput !== latestTranscriptInput &&
+      (txLatestSettingsModel !== payloadSettingsModel ||
+        Boolean(transcriptTail?.orchestratorDetectedInTail) !==
+          (classifyModelTier(payloadSettingsModel).tier === "orchestrator"));
+    const nextOverrideKey = isUnflushedSettingsChange ? latestTxUserKey : "";
+    if (nextOverrideKey !== (nextState.lastSettingsOverrideTailKey || "")) {
+      nextState.lastSettingsOverrideTailKey = nextOverrideKey;
+      stateChanged = true;
+    }
+  } else if (
+    nextState.lastSettingsOverrideTailKey &&
+    latestTxUserKey &&
+    latestTxUserKey !== nextState.lastSettingsOverrideTailKey
+  ) {
+    nextState.lastSettingsOverrideTailKey = "";
+    stateChanged = true;
+  }
+  const ignoreStaleTailSettings = Boolean(
+    !payloadSettingsModel &&
+      nextState.lastSettingsOverrideTailKey &&
+      (!latestTxUserKey || latestTxUserKey === nextState.lastSettingsOverrideTailKey)
+  );
+  const effectiveTxSettingsModel = ignoreStaleTailSettings ? "" : txLatestSettingsModel;
+  const effectiveTxOrchestrator = ignoreStaleTailSettings
+    ? false
+    : Boolean(transcriptTail?.orchestratorDetectedInTail);
+  const effectiveTxModel = ignoreStaleTailSettings ? "" : txLatestModel;
+  const activeSettingsModel =
+    payloadSettingsModel ||
+    effectiveTxSettingsModel ||
+    nonEmptyString(nextState.lastSettingsModel);
+  if (activeSettingsModel && activeSettingsModel !== nextState.lastSettingsModel) {
+    nextState.lastSettingsModel = activeSettingsModel;
+    stateChanged = true;
+  }
   const activeModel =
     payloadSettingsModel ||
-    txLatestModel ||
+    effectiveTxModel ||
     nonEmptyString(nextState.lastActiveModel);
   if (activeModel && activeModel !== nextState.lastActiveModel) {
     nextState.lastActiveModel = activeModel;
+    stateChanged = true;
+  }
+  let orchestratorActive;
+  if (payloadSettingsModel) {
+    orchestratorActive = classifyModelTier(payloadSettingsModel).tier === "orchestrator";
+  } else if (effectiveTxOrchestrator) {
+    orchestratorActive = true;
+  } else if (effectiveTxSettingsModel) {
+    orchestratorActive = classifyModelTier(effectiveTxSettingsModel).tier === "orchestrator";
+  } else if (classifyModelTier(activeModel).tier === "orchestrator") {
+    orchestratorActive = true;
+  } else {
+    orchestratorActive =
+      Boolean(nextState.lastOrchestratorDetected) ||
+      classifyModelTier(nextState.lastSettingsModel).tier === "orchestrator";
+  }
+  if (orchestratorActive !== Boolean(nextState.lastOrchestratorDetected)) {
+    nextState.lastOrchestratorDetected = orchestratorActive;
     stateChanged = true;
   }
   const txContextTokens = parseNonNegInt(transcriptTail?.latestContextTokens);
@@ -385,7 +444,6 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   // 2. Detect new user turn entry (excluding background-task, subagent, swarm, and Stop wakeups
   //    that carry no new USER_INPUT — Antigravity often runs PreInvocation before flushing the
   //    wakeup SYSTEM_MESSAGE while repeating the previous turn's lastUserInput in the payload)
-  const latestTxUserKey = nonEmptyString(transcriptTail?.latestUserInputKey);
   const latestPlanPromptKey = nonEmptyString(transcriptTail?.latestPlanPromptKey);
   const sameTxTurnKey =
     Boolean(latestTxUserKey) && latestTxUserKey === (nextState.lastTurnUserInputKey || "");
@@ -502,6 +560,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastPrePlanReviewedPromptKey = "";
       nextState.lastLightExecKey = "";
       nextState.lastLightExecTurn = 0;
+      nextState.lastSettingsOverrideTailKey = "";
       nextState.lastContextTokens = 0;
       nextState.lastTurnUserInputKey = "";
       nextState.lastUserInputHash = "";
@@ -973,6 +1032,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           mode: "plan_approved",
           targetModel: effSettings.lightExecutorModel,
           activeModel,
+          settingsModel: activeSettingsModel,
+          orchestratorDetected: orchestratorActive,
           contextTokens,
           prevDebugTurnStreak,
           debugTurnStreak: nextState.debugTurnStreak || 0,
@@ -1465,6 +1526,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       mode: "auto",
       targetModel: effSettings.lightExecutorModel,
       activeModel,
+      settingsModel: activeSettingsModel,
+      orchestratorDetected: orchestratorActive,
       contextTokens,
       prevDebugTurnStreak,
       debugTurnStreak: nextState.debugTurnStreak || 0,

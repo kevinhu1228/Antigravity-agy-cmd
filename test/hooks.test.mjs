@@ -33,7 +33,9 @@ import {
   evaluateLightExecutorGate,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
+  LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
+  LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
   resolvePendingPlanApprovalState,
   shouldTriggerPrePlanColdReview
 } from "../hooks/lib/detector-facts.mjs";
@@ -6259,18 +6261,36 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.equal(hydroShortAuto.injectStep, null);
   assert.equal(hydroShortAuto.nextState.lastActiveModel, "Gemini 4 Hydrogen (XHigh)");
 
-  // Same Hydrogen model with bloated >=80k context DOES delegate to isolate main context
+  // Same Hydrogen model at 85k is still skipped (<120k same-tier isolation threshold)
+  const hydroMidAuto = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 16, lastUserInput: "给 src/auth.mjs 和 src/billing.mjs 补齐幂等校验并补单测" },
+    [],
+    hydroShortAuto.nextState,
+    {
+      nowMs: 3050,
+      settings: autoFlashSettings,
+      transcriptTail: {
+        latestUserInputKey: "step:16",
+        latestModel: "gemini-4-hydrogen-tiered-xhigh",
+        latestContextTokens: 85000
+      }
+    }
+  );
+  assert.equal(hydroMidAuto.reasonCode, "light_executor_skip_no_spread");
+  assert.equal(hydroMidAuto.injectStep, null);
+
+  // Same Hydrogen model with bloated >=120k context DOES delegate to isolate main context
   const hydroBloatedAuto = evaluatePreInvocation(
     { invocationNum: 0, initialNumSteps: 20, lastUserInput: "给 src/auth.mjs 和 src/billing.mjs 补齐幂等校验并补单测" },
     [],
-    hydroShortAuto.nextState,
+    hydroMidAuto.nextState,
     {
       nowMs: 3100,
       settings: autoFlashSettings,
       transcriptTail: {
         latestUserInputKey: "step:20",
         latestModel: "gemini-4-hydrogen-tiered-xhigh",
-        latestContextTokens: 85000
+        latestContextTokens: 125000
       }
     }
   );
@@ -6278,7 +6298,7 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.match(hydroBloatedAuto.injectStep?.systemMessage?.systemMessage || "", /do NOT paste full source files/);
   assert.match(hydroBloatedAuto.injectStep?.systemMessage?.systemMessage || "", /1-2 files and <30 lines/);
 
-  // plan_approved on Paid tier with Hydrogen short window skips cleanly WITHOUT falling through to DeepCoder
+  // plan_approved on Paid tier with Hydrogen short/mid window (<120k) skips cleanly WITHOUT falling through to DeepCoder
   const approvalNotice =
     "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
   const hydroShortPlan = evaluatePreInvocation(
@@ -6290,7 +6310,7 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
       settings: planFlashSettings,
       transcriptTail: {
         latestModel: "gemini-4-hydrogen-tiered-xhigh",
-        latestContextTokens: 32000,
+        latestContextTokens: 88000,
         latestPlanPromptKey: "step:7",
         planRequest: "重构 src/auth.mjs、src/billing.mjs 和 src/audit.mjs"
       }
@@ -6308,7 +6328,7 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
       settings: planFlashSettings,
       transcriptTail: {
         latestModel: "gemini-4-hydrogen-tiered-xhigh",
-        latestContextTokens: 88000,
+        latestContextTokens: 125000,
         latestPlanPromptKey: "step:39",
         planRequest: "重构 src/auth.mjs、src/billing.mjs 和 src/audit.mjs"
       }
@@ -6456,10 +6476,16 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.equal(afterCompact.nextState.lastActiveModel, "gemini-4-neon-xhigh");
 });
 
-test("XHigh effort awareness: classifyModelTier effort parsing matrix and 40k G5 gate", () => {
-  assert.equal(LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS, 40000);
+test("XHigh effort awareness: classifyModelTier effort parsing matrix and monotonic 60k/100k/120k gate", () => {
+  assert.equal(LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS, 60000);
+  assert.equal(LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS, 100000);
+  assert.equal(LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS, 120000);
+  assert.ok(
+    LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS < LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS &&
+      LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS < LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS
+  );
 
-  // Effort parsing matrix (xhigh / high / medium / low / unknown + negative word-boundary checks)
+  // Effort parsing matrix (xhigh / high / medium / low / unknown + orchestrator priority + negative word-boundary checks)
   assert.deepEqual(classifyModelTier("Gemini 4 Neon (XHigh)"), { tier: "premium", rank: 3, effort: "xhigh" });
   assert.deepEqual(classifyModelTier("gemini-4-neon-xhigh"), { tier: "premium", rank: 3, effort: "xhigh" });
   assert.deepEqual(classifyModelTier("gemini-4-neon-extra_high"), { tier: "premium", rank: 3, effort: "xhigh" });
@@ -6469,6 +6495,13 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and 40k G5
   assert.deepEqual(classifyModelTier("Gemini 4 Hydrogen (Medium)"), { tier: "mid_flash", rank: 2, effort: "medium" });
   assert.deepEqual(classifyModelTier("gemini-4-hydrogen-med"), { tier: "mid_flash", rank: 2, effort: "medium" });
   assert.deepEqual(classifyModelTier("Gemini 4 Neon (Low)"), { tier: "premium", rank: 3, effort: "low" });
+  assert.deepEqual(classifyModelTier("Orchestrator"), { tier: "orchestrator", rank: 0, effort: "unknown" });
+  assert.deepEqual(classifyModelTier("Orchestrator (Neon + Hydrogen)"), { tier: "orchestrator", rank: 0, effort: "unknown" });
+  assert.deepEqual(classifyModelTier("Gemini 4 Orchestrator (High)"), { tier: "orchestrator", rank: 0, effort: "high" });
+  assert.deepEqual(classifyModelTier("antigravity-orchestrator"), { tier: "orchestrator", rank: 0, effort: "unknown" });
+  assert.deepEqual(classifyModelTier("gemini_4_orchestrator"), { tier: "orchestrator", rank: 0, effort: "unknown" });
+  assert.deepEqual(classifyModelTier("antigravity_orchestrator_v2"), { tier: "orchestrator", rank: 0, effort: "unknown" });
+  assert.equal(classifyModelTier("myorchestrator").tier, "unknown");
   assert.deepEqual(classifyModelTier("future-model-z (XHigh)"), { tier: "unknown", rank: 0, effort: "xhigh" });
   assert.deepEqual(classifyModelTier(""), { tier: "unknown", rank: 0, effort: "unknown" });
 
@@ -6477,62 +6510,89 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and 40k G5
   assert.equal(classifyModelTier("slow-model").effort, "unknown");
   assert.equal(classifyModelTier("highlight-model").effort, "unknown");
 
-  // G5 gate: Neon (XHigh) @ 25k skipped vs @ 45k eligible; Neon (High) @ 45k skipped
-  const xhigh25k = evaluateLightExecutorGate({
+  // G5 gate: Neon (XHigh) @ 25k/55k skipped vs @ 65k eligible; Neon (High) @ 65k/85k skipped vs @ 105k eligible
+  for (const lowCtx of [25000, 55000]) {
+    const xhighLow = evaluateLightExecutorGate({
+      mode: "auto",
+      targetModel: "flash",
+      activeModel: "Gemini 4 Neon (XHigh)",
+      contextTokens: lowCtx,
+      intentProse: "修改 src/handler.mjs 里的返回结构"
+    });
+    assert.equal(xhighLow.eligible, false);
+    assert.equal(xhighLow.reasonCode, "light_executor_skip_small_scope");
+    assert.equal(xhighLow.mainEffort, "xhigh");
+  }
+
+  const xhigh65k = evaluateLightExecutorGate({
     mode: "auto",
     targetModel: "flash",
     activeModel: "Gemini 4 Neon (XHigh)",
-    contextTokens: 25000,
+    contextTokens: 65000,
     intentProse: "修改 src/handler.mjs 里的返回结构"
   });
-  assert.equal(xhigh25k.eligible, false);
-  assert.equal(xhigh25k.reasonCode, "light_executor_skip_small_scope");
-  assert.equal(xhigh25k.mainEffort, "xhigh");
+  assert.equal(xhigh65k.eligible, true);
+  assert.equal(xhigh65k.reasonCode, "eligible");
+  assert.equal(xhigh65k.mainEffort, "xhigh");
 
-  const xhigh45k = evaluateLightExecutorGate({
-    mode: "auto",
-    targetModel: "flash",
-    activeModel: "Gemini 4 Neon (XHigh)",
-    contextTokens: 45000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
-  });
-  assert.equal(xhigh45k.eligible, true);
-  assert.equal(xhigh45k.reasonCode, "eligible");
-  assert.equal(xhigh45k.mainEffort, "xhigh");
+  for (const midCtx of [65000, 85000]) {
+    const highMid = evaluateLightExecutorGate({
+      mode: "auto",
+      targetModel: "flash",
+      activeModel: "Gemini 4 Neon (High)",
+      contextTokens: midCtx,
+      intentProse: "修改 src/handler.mjs 里的返回结构"
+    });
+    assert.equal(highMid.eligible, false);
+    assert.equal(highMid.reasonCode, "light_executor_skip_small_scope");
+    assert.equal(highMid.mainEffort, "high");
+  }
 
-  const high45k = evaluateLightExecutorGate({
+  const high105k = evaluateLightExecutorGate({
     mode: "auto",
     targetModel: "flash",
     activeModel: "Gemini 4 Neon (High)",
-    contextTokens: 45000,
+    contextTokens: 105000,
     intentProse: "修改 src/handler.mjs 里的返回结构"
   });
-  assert.equal(high45k.eligible, false);
-  assert.equal(high45k.reasonCode, "light_executor_skip_small_scope");
-  assert.equal(high45k.mainEffort, "high");
+  assert.equal(high105k.eligible, true);
+  assert.equal(high105k.reasonCode, "eligible");
 
-  // G2 trivial edit still skipped even at 50k on XHigh
-  const xhigh50kTrivial = evaluateLightExecutorGate({
+  // G2 trivial edit still skipped even at 65k on XHigh
+  const xhigh65kTrivial = evaluateLightExecutorGate({
     mode: "auto",
     targetModel: "flash",
     activeModel: "Gemini 4 Neon (XHigh)",
-    contextTokens: 50000,
+    contextTokens: 65000,
     intentProse: "fix a typo in README.md"
   });
-  assert.equal(xhigh50kTrivial.eligible, false);
-  assert.equal(xhigh50kTrivial.reasonCode, "light_executor_skip_trivial");
+  assert.equal(xhigh65kTrivial.eligible, false);
+  assert.equal(xhigh65kTrivial.reasonCode, "light_executor_skip_trivial");
 
-  // G4: Hydrogen (XHigh) @ 45k skips flash (same tier, <80k) but passes flash_lite
-  const hydroFlash45k = evaluateLightExecutorGate({
+  // Anti-inversion G4: Hydrogen (XHigh) @ 65k/85k/115k skips flash (same tier, <120k), passes at 125k;
+  // while flash_lite (positive spread) skips at 45k (<60k) and passes at 65k
+  for (const hydroCtx of [65000, 85000, 115000]) {
+    const hydroFlash = evaluateLightExecutorGate({
+      mode: "auto",
+      targetModel: "flash",
+      activeModel: "Gemini 4 Hydrogen (XHigh)",
+      contextTokens: hydroCtx,
+      intentProse: "修改 src/handler.mjs 里的返回结构"
+    });
+    assert.equal(hydroFlash.eligible, false);
+    assert.equal(hydroFlash.reasonCode, "light_executor_skip_no_spread");
+    assert.equal(hydroFlash.mainEffort, "xhigh");
+  }
+
+  const hydroFlash125k = evaluateLightExecutorGate({
     mode: "auto",
     targetModel: "flash",
     activeModel: "Gemini 4 Hydrogen (XHigh)",
-    contextTokens: 45000,
+    contextTokens: 125000,
     intentProse: "修改 src/handler.mjs 里的返回结构"
   });
-  assert.equal(hydroFlash45k.eligible, false);
-  assert.equal(hydroFlash45k.reasonCode, "light_executor_skip_no_spread");
-  assert.equal(hydroFlash45k.mainEffort, "xhigh");
+  assert.equal(hydroFlash125k.eligible, true);
+  assert.equal(hydroFlash125k.reasonCode, "eligible");
 
   const hydroLite45k = evaluateLightExecutorGate({
     mode: "auto",
@@ -6541,9 +6601,249 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and 40k G5
     contextTokens: 45000,
     intentProse: "修改 src/handler.mjs 里的返回结构"
   });
-  assert.equal(hydroLite45k.eligible, true);
-  assert.equal(hydroLite45k.reasonCode, "eligible");
-  assert.equal(hydroLite45k.mainEffort, "xhigh");
+  assert.equal(hydroLite45k.eligible, false);
+  assert.equal(hydroLite45k.reasonCode, "light_executor_skip_small_scope");
+
+  const hydroLite65k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash_lite",
+    activeModel: "Gemini 4 Hydrogen (XHigh)",
+    contextTokens: 65000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(hydroLite65k.eligible, true);
+  assert.equal(hydroLite65k.reasonCode, "eligible");
+  assert.equal(hydroLite65k.mainEffort, "xhigh");
+
+  // settingsModel effort fallback when PLANNER_RESPONSE model omits effort suffix (same-tier only)
+  const opusNoSuffix65k = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash",
+    activeModel: "claude-opus-5-5",
+    settingsModel: "Claude Opus 5.5 (XHigh)",
+    contextTokens: 65000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(opusNoSuffix65k.eligible, true);
+  assert.equal(opusNoSuffix65k.reasonCode, "eligible");
+  assert.equal(opusNoSuffix65k.mainEffort, "xhigh");
+
+  const crossTierNoLeak = evaluateLightExecutorGate({
+    mode: "auto",
+    targetModel: "flash_lite",
+    activeModel: "gemini-4-hydrogen",
+    settingsModel: "Gemini 4 Neon (XHigh)",
+    contextTokens: 65000,
+    intentProse: "修改 src/handler.mjs 里的返回结构"
+  });
+  assert.equal(crossTierNoLeak.eligible, false);
+  assert.equal(crossTierNoLeak.reasonCode, "light_executor_skip_small_scope");
+  assert.equal(crossTierNoLeak.mainEffort, "unknown");
+});
+
+test("Native Orchestrator detection (G0): explicit settings, cross-turn persistence, intra-turn dual-model fallback, and manual switch-out", () => {
+  const autoFlashSettings = {
+    planTier: "paid",
+    boostEnabled: true,
+    boostAfterPlanApproval: false,
+    lightExecutorMode: "auto",
+    lightExecutorModel: "flash"
+  };
+  const planFlashSettings = {
+    ...autoFlashSettings,
+    lightExecutorMode: "plan_approved"
+  };
+
+  // 1. Explicit Orchestrator in USER_SETTINGS_CHANGE skips auto even on multi-file + 150k context
+  const turn0 = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput:
+        "<USER_REQUEST>\n重构 src/auth.mjs、src/billing.mjs 和 src/audit.mjs 并补齐单测\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Orchestrator (Neon + Hydrogen).</USER_SETTINGS_CHANGE>"
+    },
+    [],
+    null,
+    { nowMs: 5000, settings: autoFlashSettings, transcriptTail: { latestUserInputKey: "step:0", latestContextTokens: 150000 } }
+  );
+  assert.equal(turn0.reasonCode, "light_executor_skip_orchestrator");
+  assert.equal(turn0.injectStep, null);
+  assert.equal(turn0.nextState.lastSettingsModel, "Orchestrator (Neon + Hydrogen)");
+  assert.equal(turn0.nextState.lastOrchestratorDetected, true);
+
+  // 2. Cross-turn persistence: subsequent PLANNER_RESPONSE emits gemini-4-neon/hydrogen (overwriting latestModel),
+  // and even after tail rollover (latestSettingsModel empty), persisted Orchestrator state STILL skips both auto and plan_approved
+  const turn1RolloverAuto = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 30,
+      lastUserInput: "重构 src/auth.mjs、src/billing.mjs 和 src/audit.mjs 并补齐单测"
+    },
+    [],
+    turn0.nextState,
+    {
+      nowMs: 5100,
+      settings: autoFlashSettings,
+      transcriptTail: {
+        latestUserInputKey: "step:30",
+        latestModel: "gemini-4-neon-high",
+        latestSettingsModel: "",
+        orchestratorDetectedInTail: false,
+        latestContextTokens: 150000
+      }
+    }
+  );
+  assert.equal(turn1RolloverAuto.reasonCode, "light_executor_skip_orchestrator");
+  assert.equal(turn1RolloverAuto.injectStep, null);
+  assert.equal(turn1RolloverAuto.nextState.lastOrchestratorDetected, true);
+
+  const approvalNotice =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>";
+  const planSkip = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 35, lastUserInput: approvalNotice },
+    [],
+    turn1RolloverAuto.nextState,
+    {
+      nowMs: 5200,
+      settings: planFlashSettings,
+      transcriptTail: {
+        latestModel: "gemini-4-hydrogen-medium",
+        latestContextTokens: 150000,
+        latestPlanPromptKey: "step:34",
+        planRequest: "重构 src/auth.mjs、src/billing.mjs 和 src/audit.mjs"
+      }
+    }
+  );
+  assert.equal(planSkip.reasonCode, "light_executor_skip_orchestrator");
+  assert.equal(planSkip.injectStep, null);
+
+  // 3. /compact preserves lastSettingsModel and lastOrchestratorDetected while resetting contextTokens
+  const afterCompact = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 40, lastUserInput: "/compact" },
+    [],
+    planSkip.nextState,
+    { nowMs: 5300, settings: autoFlashSettings }
+  );
+  assert.equal(afterCompact.reasonCode, "compact_reset");
+  assert.equal(afterCompact.nextState.lastContextTokens, 0);
+  assert.equal(afterCompact.nextState.lastSettingsModel, "Orchestrator (Neon + Hydrogen)");
+  assert.equal(afterCompact.nextState.lastOrchestratorDetected, true);
+
+  // 4. Manual switch-out from Orchestrator to standalone Neon (XHigh) immediately clears lock even before transcript flush
+  const switchedOut = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 42,
+      lastUserInput:
+        "<USER_REQUEST>\n重构 src/auth.mjs 和 src/billing.mjs 并补单测\n</USER_REQUEST>\n<USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Orchestrator (Neon + Hydrogen) to Gemini 4 Neon (XHigh).</USER_SETTINGS_CHANGE>"
+    },
+    [],
+    afterCompact.nextState,
+    {
+      nowMs: 5400,
+      settings: autoFlashSettings,
+      transcriptTail: {
+        latestUserInputKey: "step:40",
+        latestSettingsModel: "Orchestrator (Neon + Hydrogen)",
+        orchestratorDetectedInTail: true,
+        latestContextTokens: 20000
+      }
+    }
+  );
+  assert.equal(switchedOut.reasonCode, "light_executor_auto");
+  assert.equal(switchedOut.nextState.lastOrchestratorDetected, false);
+  assert.equal(switchedOut.nextState.lastSettingsModel, "Gemini 4 Neon (XHigh)");
+  assert.equal(switchedOut.nextState.lastSettingsOverrideTailKey, "step:40");
+
+  // 4b. Mid-turn / wakeup invocation with empty lastUserInput BEFORE transcript flushes must NOT clobber state back to Orchestrator
+  const midTurnPreFlush = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 42, lastUserInput: "" },
+    [],
+    switchedOut.nextState,
+    {
+      nowMs: 5420,
+      settings: autoFlashSettings,
+      transcriptTail: {
+        latestUserInputKey: "step:40",
+        latestModel: "gemini-4-hydrogen-medium",
+        latestSettingsModel: "Orchestrator (Neon + Hydrogen)",
+        orchestratorDetectedInTail: true,
+        latestContextTokens: 20000
+      }
+    }
+  );
+  assert.equal(midTurnPreFlush.nextState.lastOrchestratorDetected, false);
+  assert.equal(midTurnPreFlush.nextState.lastSettingsModel, "Gemini 4 Neon (XHigh)");
+  assert.equal(midTurnPreFlush.nextState.lastActiveModel, "Gemini 4 Neon (XHigh)");
+  assert.equal(midTurnPreFlush.nextState.lastSettingsOverrideTailKey, "step:40");
+
+  // Once transcript flushes past step:40, override key clears cleanly
+  const afterFlush = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 45, lastUserInput: "" },
+    [],
+    midTurnPreFlush.nextState,
+    {
+      nowMs: 5450,
+      settings: autoFlashSettings,
+      transcriptTail: {
+        latestUserInputKey: "step:42",
+        latestModel: "gemini-4-neon-xhigh",
+        latestSettingsModel: "Gemini 4 Neon (XHigh)",
+        orchestratorDetectedInTail: false,
+        latestContextTokens: 28000
+      }
+    }
+  );
+  assert.equal(afterFlush.nextState.lastSettingsOverrideTailKey, "");
+  assert.equal(afterFlush.nextState.lastOrchestratorDetected, false);
+  assert.equal(afterFlush.nextState.lastActiveModel, "gemini-4-neon-xhigh");
+
+  // 5. inspectTranscriptTail: intra-turn dual-model fallback (no USER_SETTINGS_CHANGE) & manual switch-out reset
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-orch-tail-"));
+  try {
+    const txPath = path.join(dir, "transcript.jsonl");
+    fs.writeFileSync(
+      txPath,
+      [
+        JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>重构两文件</USER_REQUEST>" }),
+        JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", model: "gemini-4-neon-high", input_tokens: 18000, cache_read_tokens: 0 }),
+        JSON.stringify({ step_index: 2, type: "PLANNER_RESPONSE", model: "gemini-4-hydrogen-medium", input_tokens: 3000, cache_read_tokens: 20000 })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailDual = inspectTranscriptTail(txPath);
+    assert.equal(tailDual.orchestratorDetectedInTail, true);
+    assert.equal(tailDual.latestModel, "gemini-4-hydrogen-medium");
+
+    // PreInvocation respects orchestratorDetectedInTail on next turn even with null prior state
+    const dualSkip = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 4, lastUserInput: "重构 src/auth.mjs 和 src/billing.mjs 并补单测" },
+      [],
+      null,
+      { nowMs: 5500, settings: autoFlashSettings, transcriptTail: { ...tailDual, latestUserInputKey: "step:4" } }
+    );
+    assert.equal(dualSkip.reasonCode, "light_executor_skip_orchestrator");
+    assert.equal(dualSkip.nextState.lastOrchestratorDetected, true);
+
+    // Switching to single model in transcript clears orchestratorDetectedInTail
+    fs.appendFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 3,
+          type: "USER_INPUT",
+          content: "<USER_REQUEST>继续</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from Orchestrator to Gemini 4 Neon (XHigh).</USER_SETTINGS_CHANGE>"
+        }),
+        JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", model: "gemini-4-neon-xhigh", input_tokens: 4000, cache_read_tokens: 22000 })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailReset = inspectTranscriptTail(txPath);
+    assert.equal(tailReset.orchestratorDetectedInTail, false);
+    assert.equal(tailReset.latestSettingsModel, "Gemini 4 Neon (XHigh)");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("Light executor unified brief contract: flash & flash_lite in both plan_approved & auto require OWNS/MUST NOT TOUCH, DONE_WHEN, MAX_RETRIES=2, and raw evidence", () => {
