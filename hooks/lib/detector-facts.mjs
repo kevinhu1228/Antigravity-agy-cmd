@@ -223,6 +223,27 @@ const PLAN_COMMAND_USAGE_QUERY_RE =
 const PLAN_COMMAND_DECLINED_OR_TOGGLE_RE =
   /(?:(?:不要|不用|别|无需|不必|关闭|关掉|禁用|跳过)\s*(?:用|使用|开启|启用|触发|走)?\s*\/plan\b|把\s*\/plan\b[^\n。；！？]{0,16}(?:关掉|关闭|禁用|去掉|取消)|\b(?:don['’]t|do\s+not|no|without|skip|disable|turn\s+off)\s+(?:use\s+|using\s+)?\/plan\b)/i;
 
+const PRE_PLAN_HANDOFF_HEAD_CHARS = 3000;
+const PRE_PLAN_HANDOFF_TAIL_CHARS = 1500;
+
+const POST_CODE_FINAL_REVIEW_CLAUSE_RE =
+  /(?:终审|收尾|完工后|完成后|全部(?:绿灯|通过|测试通过)后|测试通过后|改完后|修改完成后|核销\s*diff|对照(?:上述|该)?计划书?(?:逐条)?核销|交付前|\bfinal\s+review\b|\bfinally\b|\bafter\s+(?:all\s+)?(?:tests?|checks?|edits?|changes?|implementation|green)\b|\bagainst\s+(?:the\s+)?diff\b|\bpost[- ]?(?:code|edit|implementation)\b|\bof\s+(?:the\s+)?diff\b)/i;
+
+const EXPLICIT_PRE_PLAN_REVIEW_REQUEST_RE =
+  /(?:(?:^|[，,、:：\s])(?:请|帮我|务必)?\s*(?:先|重新)\s*(?:冷审|盲审|预审|审查|审阅|复核)(?:一下|一遍)?(?:这[份个]?|该|上述|以下)?(?:交接简报(?:里|中)的)?(?:实施|执行|修改|变更)?(?:计划|方案)|(?:^|[，,、:：\s])(?:请|帮我|务必|先|重新)\s*(?:对|给)(?:这[份个]?|该|上述|以下)?(?:交接简报(?:里|中)的)?(?:实施|执行|修改|变更)?(?:计划|方案)\s*(?:先)?(?:做|跑|来|启动|进行|执行)(?:一次|一轮|1\s*轮)?(?:写(?:码)?前|事前)?(?:计划|方案)?(?:冷审|盲审|预审|审查|审阅|复核)|(?:^|[，,、:：\s])(?:请|帮我|务必)?\s*(?:先|写(?:码)?前|动手前|执行前|实施前|落地前|改代码前)\s*(?:请|帮我|务必)?\s*(?:先)?(?:做|跑|来|启动|进行|执行)(?:一次|一轮|1\s*轮)?(?:写(?:码)?前|事前)?(?:计划|方案)?(?:冷审|预审)|(?:写(?:码)?前|动手前|执行前|实施前|落地前|改代码前)\s*(?:请|帮我|务必)?\s*(?:先)?(?:冷审|盲审|预审|审查|审阅|复核)(?:一下|一遍)?(?:这[份个]?|该|上述|以下)?(?:实施|执行|修改|变更)?(?:计划|方案)|\b(?:(?:run|do|perform)\s+(?:a\s+)?(?:pre[- ]?(?:code|plan)\s+(?:cold\s+|plan\s+)?(?:review|audit)|(?:cold|plan)\s+(?:review|audit)\s+(?:first|before\s+(?:coding|editing|executing|implementing)))|(?:cold[- ]?review|pre[- ]?review)\s+(?:this|the)\s+(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?|(?:audit|review)\s+(?:this|the)\s+(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?\s+(?:first|before\s+(?:coding|editing|executing|implementing)))\b)/i;
+
+const REPLAN_OVERRIDE_RE =
+  /(?:(?:不要|别|不用|不再|放弃|作废|推翻|废除|忽略)\s*(?:按|沿用|继续用|执行|采用)?(?:(?:旧(?:的)?|原(?:先|来|有)?(?:的)?|上面(?:的)?|这份|该|之前(?:的)?)(?:已(?:批准|获批|确认)的)?|已(?:批准|获批|确认)的)(?:实施|执行|修改|变更)?(?:计划|方案)(?!\s*(?:审批|提审|评审|冷审|审查|审阅|复核|里|中|的?第))|(?:旧(?:的)?|原(?:先|来|有)?(?:的)?|之前(?:的)?)(?:已(?:批准|获批|确认)的)?(?:实施|执行|修改|变更)?(?:计划|方案)(?:作废|废止|推翻|不要了|不用了)|(?:重新|另行|从头)\s*(?:帮我|请)?(?:起草|制定|设计|出|写|规划|生成)(?:一份|一个)?(?:新(?:的)?)?(?:实施|执行|修改|变更|重构)?(?:计划|方案)|\b(?:ignore|discard|replace|abandon|drop|scrap)\s+(?:the\s+)?(?:old|previous|prior|existing|approved)\s+(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?\b|\b(?:draft|write|create|make)\s+a\s+new\s+(?:implementation\s+|execution\s+)?plan\b)/i;
+
+const PRE_APPROVED_PLAN_STATUS_RE =
+  /(?:已(?:经)?(?:批准|获批|审批(?:通过)?|通过审批|确认|定稿|敲定|审定)(?:过)?的(?:这[份个]?|该|上述|以下|原)?(?:实施|执行|修改|变更|重构|改造|技术)?(?:计划|方案)|(?:实施|执行|修改|变更|重构|改造|技术)?(?:计划|方案)(?:已经|已)(?:获批|批准|审批(?:通过)?|通过审批|审定|定稿|敲定)|(?:无需|不用|不必|不要|(?<![回避防减])免(?:去|于)?)(?:(?:再|再次|重新|重复)?(?:提审|走\s*\/?plan\b|出(?:新)?(?:方案|计划)|重新调研)|(?:再|再次|重新|重复)审批|审批(?!流|状态|节点|规则|接口|权限|逻辑))|(?:已经|已)在(?:上[一个]?|前[一个]?|旧|原)(?:窗口|会话|轮)[^\n，,。；！？.;!?]{0,12}(?:批准|获批|确认|审定|审批|冷审)|\b(?:already|pre)[- ]?approved\s+(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?\b|\b(?:the\s+|this\s+)?(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?\s+(?:is|has\s+been|was)\s+(?:already\s+)?(?:approved|finalized|signed\s+off)\b|\b(?:no\s+need\s+to\s+re-?approve|skip\s+re-?approval|already\s+approved\s+in\s+(?:the\s+)?(?:previous|prior|other)\s+(?:window|session|chat))\b)/i;
+
+const DIRECT_EXTERNAL_PLAN_EXEC_RE =
+  /(?:(?:直接|立刻|马上|顺着|照着)(?:按(?:照)?|依(?:照)?)(?:上述|以下|下面|这[份个]?|该|此)?(?:实施|执行|修改|变更)?(?:计划|方案)(?:文件|书)?[^\r\n。；！？!?]{0,60}(?:落地|执行|实施|开工|开发|推进|修改|改造|改|做)|(?:按(?:照)?|依(?:照)?)(?:上述|以下|下面|这[份个]?|该|此)(?:实施|执行)(?:计划|方案)(?:文件|书)?(?:直接|分批|顺序|逐步|按步骤)?[^\r\n。；！？!?]{0,20}(?:落地|执行|实施|开工|推进|修改|改造|改)|(?:按(?:照)?|依(?:照)?)(?:上述|以下|下面|这[份个]?|该|此)(?:计划|方案)(?:文件|书)?(?:直接|分批|顺序|逐步|按步骤)[^\r\n。；！？!?]{0,20}(?:落地|执行|实施|开工|推进|修改|改造|改)|(?:这是|以下是|下面是)(?:上[一个]?窗口(?:生成|输出|给)?的|我(?:写好|整理好|定好|准备好)?的)?(?:实施|执行)计划[^\r\n。；！？!?]{0,24}(?:按(?:照)?(?:上述|该|此|这[份个]?)?计划|直接|分批|顺序)[^\r\n。；！？!?]{0,24}(?:落地|执行|实施|开工|推进|修改|改造|改)|(?:先)?(?:读取|读一下|看|打开)[^\r\n。；！？!?]{0,160}(?:implementation[_ -]?plan(?:[_ -][^\s`"'）)】]*)?\.md|(?:实施|执行)计划(?:文件|书)(?:[:：]?[ \t]*\r?\n[^\r\n]{0,180}implementation[_ -]?plan(?:[_ -][^\s`"'）)】]*)?\.md)?)(?:[^\r\n。；！？!?]{0,80}|[ \t]*(?:\r?\n[ \t]*){1,2})(?:直接|按(?:照)?(?:上述|该|此|这[份个]?)?(?:实施|执行)?计划|按步骤|分批|顺序)[^\r\n。；！？!?]{0,48}(?:落地|执行|实施|开工|推进|修改|改造|改)|\b(?:execute|implement|follow|carry\s+out)\s+(?:the\s+|this\s+)?(?:following\s+|attached\s+|above\s+)?(?:implementation[_ -]|execution[_ -])?plan(?:\.md)?\s+(?:directly|as\s+written|step\s+by\s+step)\b|\bread\s+[^\r\n!?;]{0,160}implementation[_ -]?plan(?:[_ -][^\s`"')]*)?\.md(?:[^\r\n!?;]{0,60}|[ \t]*(?:\r?\n[ \t]*){1,2})\b(?:implement|execute|apply|follow)\b)/i;
+
+const HANDOFF_BRIEF_RE =
+  /(?:(?:交接简报|上下文交接|跨窗(?:口)?交接|会话交接|换窗交接|新窗口交接|接手简报|交接摘要|交接文档|交接说明|交接提示词)(?!\s*(?:功能|模块|页面|组件|面板|接口|导出|导入|模板|字段|能力|服务|API))|(?:这是|以下是|下面是|附上|承接|接)(?:上[一个]?|前[一个]?|旧|原)(?:窗口|会话)(?:的)?(?:交接|进度|上下文|背景|简报|摘要|总结)|(?:新窗口(?:接手|承接|继续)|从上[一个]?窗口(?:转过来|切过来|接手|继续))|(?:帮我|请|先|给新窗口)?(?:出|给|写|生成|整理|总结|汇总)(?:一份|一个)?(?:给新窗口(?:用)?的?)?(?:上下文)?(?:交接|转移|换窗)(?:简报|摘要|总结|文档|说明|提示词|指令)(?!\s*(?:功能|模块|页面|组件|面板|接口|导出|导入|模板|字段|能力|服务|API))|\b(?:session\s+|context\s+|window\s+)?handoff\s+(?:brief|summary|notes?|context|prompt|doc(?:ument)?)(?!\s+(?:panel|page|view|screen|component|widget|feature|module|endpoint|api|service|export|import|template|field|button|modal|drawer|tab|ui)\b)\b|\b(?:continuing|handing\s+off|transferred)\s+from\s+(?:the\s+)?(?:previous|prior|last|old)\s+(?:window|session|chat|conversation)\b)/i;
+
 const LEADING_SWARM_SLASH_RE = /^\s*\/swarm(?=$|\s)/i;
 const LEADING_GOAL_SLASH_RE = /^\s*\/goal(?=$|\s)/i;
 const LEADING_AUTONOMY_SLASH_RE = /^\s*\/(swarm|teamwork|boost|run-workflow)(?=$|\s)/i;
@@ -1072,6 +1093,7 @@ function deriveTurnSignals(rawText, wsRoots) {
     skipCheck: Boolean(prefs.skipCheck),
     skipReview: Boolean(prefs.skipReview),
     skipPrePlanReview: Boolean(skipsPrePlanReview(cleaned)),
+    suppressPrePlanColdReview: classifyPrePlanColdReviewSuppression({ rawText: cleaned, intentProse: prose }).suppress,
     allowTestWeakening: Boolean(allowsTestWeakening(cleaned)),
     requestedCheck: requestedProjectCheck(cleaned, wsRoots)
   };
@@ -1246,6 +1268,70 @@ function evaluateLightExecutorGate({
   };
 }
 
+function stripCodeForColdReviewSuppression(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "";
+  const stripped = rawText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\r\n]+`/g, " ")
+    .trim();
+  if (!stripped) return "";
+  const totalLimit = PRE_PLAN_HANDOFF_HEAD_CHARS + PRE_PLAN_HANDOFF_TAIL_CHARS;
+  if (stripped.length <= totalLimit) return stripped;
+  return `${stripped.slice(0, PRE_PLAN_HANDOFF_HEAD_CHARS)}\n${stripped.slice(-PRE_PLAN_HANDOFF_TAIL_CHARS)}`;
+}
+
+function hasExplicitPrePlanReviewRequest(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  for (const rawClause of text.split(/(?:[。；！？!?\r\n]+|\.(?=\s|$))/)) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    if (POST_CODE_FINAL_REVIEW_CLAUSE_RE.test(clause)) continue;
+    if (EXPLICIT_PRE_PLAN_REVIEW_REQUEST_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function classifyPrePlanColdReviewSuppression({ rawText = "", intentProse = "", activeSlash = new Set() } = {}) {
+  const hasRawText = typeof rawText === "string" && rawText.trim().length > 0;
+  const source = hasRawText ? rawText : nonEmptyString(intentProse);
+  if (!source) return { suppress: false, reason: "" };
+
+  const text = stripCodeForColdReviewSuppression(source);
+  if (!text) return { suppress: false, reason: "" };
+
+  if (!skipsPrePlanReview(source) && hasExplicitPrePlanReviewRequest(text)) {
+    return { suppress: false, reason: "explicit_request" };
+  }
+  if (REPLAN_OVERRIDE_RE.test(text)) {
+    return { suppress: false, reason: "replan_override" };
+  }
+  if (PRE_APPROVED_PLAN_STATUS_RE.test(text)) {
+    return { suppress: true, reason: "pre_approved_plan_handoff" };
+  }
+  if (HANDOFF_BRIEF_RE.test(text)) {
+    return { suppress: true, reason: "handoff_brief" };
+  }
+
+  const slashSet =
+    activeSlash instanceof Set ? activeSlash : new Set(Array.isArray(activeSlash) ? activeSlash : []);
+  const proseSlashes = extractActiveSlashCommands(text);
+  const hasActivePlanSlash = hasRawText
+    ? proseSlashes.has("plan")
+    : proseSlashes.has("plan") || slashSet.has("plan");
+  if (
+    !hasActivePlanSlash &&
+    !EXPLICIT_PLAN_DRAFT_RE.test(text) &&
+    !DEFERRED_EDIT_INTENT_RE.test(text) &&
+    DIRECT_EXTERNAL_PLAN_EXEC_RE.test(text)
+  ) {
+    return { suppress: true, reason: "pre_approved_plan_handoff" };
+  }
+
+  return { suppress: false, reason: "" };
+}
+
 function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", activeSlash = new Set() } = {}) {
   const prose = nonEmptyString(intentProse);
   const hasRawText = typeof rawText === "string" && rawText.trim().length > 0;
@@ -1274,7 +1360,21 @@ function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", active
     return false;
   }
 
+  const suppression = classifyPrePlanColdReviewSuppression({
+    rawText: hasRawText ? rawText : "",
+    intentProse: prose,
+    activeSlash: slashSet
+  });
+  if (suppression.suppress) return false;
+
   const hasExecutionIntent = hasSubstantiveExecutionIntent(prose);
+  if (suppression.reason === "explicit_request") {
+    if ((FEASIBILITY_QUESTION_RE.test(prose) || DIAGNOSTIC_OR_CHECK_INQUIRY_RE.test(prose)) && !hasExecutionIntent) {
+      return false;
+    }
+    return true;
+  }
+
   const hasActivePlanSlash = hasRawText
     ? proseSlashes.has("plan")
     : proseSlashes.has("plan") || slashSet.has("plan");
@@ -1302,6 +1402,7 @@ export {
   classifyCommandOutcome,
   classifyEditOutcome,
   classifyModelTier,
+  classifyPrePlanColdReviewSuppression,
   confirmsPlan,
   countDistinctFileRefs,
   DEBUG_ACTION_RE,

@@ -29,6 +29,7 @@ import {
 } from "../hooks/lib/detector.mjs";
 import {
   classifyModelTier,
+  classifyPrePlanColdReviewSuppression,
   evaluateLightExecutorGate,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
@@ -8767,4 +8768,321 @@ test("Optimization P2 /goal audit regressions 1-5: terminal stops, resume-normal
     );
     assert.equal(inspectTranscriptTail(swarmMsgTx).hasSwarmActivity, true);
   }
+});
+
+test("Pre-code plan cold review suppresses cross-window pre-approved plans & handoff briefs while preserving explicit cold-review, replanning, and normal planning turns", () => {
+  const preOnSettings = { planTier: "paid", boostEnabled: true, prePlanReviewEnabled: true, freePlanReviewEnabled: true };
+  const autoLightOnSettings = {
+    planTier: "free",
+    lightExecutorMode: "auto",
+    lightExecutorModel: "flash",
+    prePlanReviewEnabled: true
+  };
+  const freeMigrationOnSettings = { planTier: "free", prePlanReviewEnabled: true };
+
+  // 1. Verbatim real-world reproduction (bfb77ed4 #0): cross-window already-approved plan handoff
+  //    (with 9 file paths + post-code final research audit in item 4)
+  const bfb77ed4Prompt = [
+    "请先读取已批准的实施计划文件：",
+    "C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\02147eb5-52b7-4783-b550-11db1cab1480\\implementation_plan.md",
+    "",
+    "直接按计划在 e:\\work\\agy-dart（branch: main, HEAD: bd6492a）中分 5 批顺序落地全部改造（方案已获批，无需重复提审）：",
+    "1. 保护现场：当前工作区已有未提交的 v1.13.0 改动（含 sidecars/dashboard/server.mjs、AI_REVIEW_BRIEF.md、scripts/package-manifest.json 及未跟踪的 popout-window.mjs 等），严禁 reset/checkout 丢弃现场，直接在现有工作树上增量修改，不开 worktree。",
+    "2. 硬红线：严格 MIT 净室实现（严禁拷贝任何 Apache-2.0 源码）、零第三方运行期依赖、MCP/CLI 严格 <= 8.8 KB UTF-8、0 字节 stderr、不修改 scripts/targets/dsh.mjs 既有的 cordis.patch.yml 块格式、不削弱既有 480+ 测试断言。",
+    "3. 完工验收：补齐 tests/v1.13.1-mbsf-inspired-hardening.test.mjs，运行 node scripts/gen-review-brief.mjs --write，并实跑通过 npm test、npm run verify:pkg、npm run prefix:budget、npm run brief:check、npm run doctor。",
+    "4. 终审收尾：全部绿灯后，派 1 轮内置只读 research（1× 原价）对照上述计划书逐条核销 Diff、边界与净室合规。"
+  ].join("\n");
+
+  const bfbSup = classifyPrePlanColdReviewSuppression({ rawText: bfb77ed4Prompt });
+  assert.equal(bfbSup.suppress, true);
+  assert.equal(bfbSup.reason, "pre_approved_plan_handoff");
+  assert.equal(
+    shouldTriggerPrePlanColdReview({ rawText: bfb77ed4Prompt, intentProse: bfb77ed4Prompt, activeSlash: new Set() }),
+    false
+  );
+
+  const bfbPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: bfb77ed4Prompt },
+    [],
+    null,
+    { nowMs: 1000, settings: preOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(bfbPre.reasonCode, "steady_state");
+  assert.equal(bfbPre.injectStep, null);
+  assert.equal(bfbPre.nextState.lastPrePlanReviewTurn, 0);
+
+  // Also ensure light_executor_auto does NOT attach pre-plan cold review on a pre-approved cross-window plan
+  const bfbAutoLight = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: bfb77ed4Prompt },
+    [],
+    null,
+    {
+      nowMs: 1010,
+      settings: autoLightOnSettings,
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
+    }
+  );
+  assert.equal(bfbAutoLight.reasonCode, "light_executor_auto");
+  assert.doesNotMatch(bfbAutoLight.injectStep?.systemMessage?.systemMessage || "", /pre-code plan cold review|TypeName='research'/);
+  assert.equal(bfbAutoLight.nextState.lastPrePlanReviewTurn, 0);
+
+  // 2. English pre-approved plan, direct external plan without literal "已获批", pasted handoff brief, and generating handoff brief
+  const suppressedCases = [
+    {
+      label: "English already-approved implementation_plan.md",
+      expectedReason: "pre_approved_plan_handoff",
+      text: "Read the already-approved implementation_plan.md and execute directly across src/a.ts, src/b.ts, and src/c.ts without re-approval."
+    },
+    {
+      label: "Direct external execution plan without literal 已获批",
+      expectedReason: "pre_approved_plan_handoff",
+      text: "请先读取实施计划文件 C:\\tmp\\implementation_plan.md，直接按计划分批落地改造 src/a.mjs、src/b.mjs 和 src/c.mjs。"
+    },
+    {
+      label: "Direct inline execution plan",
+      expectedReason: "pre_approved_plan_handoff",
+      text: "按以下执行计划直接落地：\n1. 修改 src/a.mjs\n2. 修改 src/b.mjs\n3. 修改 src/c.mjs\n运行 npm test 验收。"
+    },
+    {
+      label: "Pasted handoff brief with >=3 files, past-tense verbs, /plan mention, and deferred edit wording",
+      expectedReason: "handoff_brief",
+      text: "【交接简报】\n上个窗口已完成 src/a.mjs、src/b.mjs、src/c.mjs 的重构与修复，期间也走过 /plan 审批。\n请先了解上下文，确认范围后再改代码。"
+    },
+    {
+      label: "English session handoff brief",
+      expectedReason: "handoff_brief",
+      text: "Session handoff brief from previous window: refactored src/a.ts, src/b.ts, and src/c.ts. Please review context and confirm before modifying anything."
+    },
+    {
+      label: "Request to write a handoff brief for a new window",
+      expectedReason: "handoff_brief",
+      text: "把刚才 src/a.mjs、src/b.mjs、src/c.mjs 的改造和剩余重构事项整理一份交接简报给新窗口。"
+    }
+  ];
+
+  for (const tc of suppressedCases) {
+    const sup = classifyPrePlanColdReviewSuppression({ rawText: tc.text });
+    assert.equal(sup.suppress, true, `expected suppress=true for ${tc.label}`);
+    assert.equal(sup.reason, tc.expectedReason, `unexpected reason for ${tc.label}`);
+    assert.equal(
+      shouldTriggerPrePlanColdReview({
+        rawText: tc.text,
+        intentProse: tc.text,
+        activeSlash: extractActiveSlashCommands(tc.text)
+      }),
+      false,
+      `shouldTriggerPrePlanColdReview must be false for ${tc.label}`
+    );
+    const res = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: tc.text },
+      [],
+      null,
+      { nowMs: 1100, settings: preOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+    );
+    assert.notEqual(res.reasonCode, "pre_plan_cold_review", `must not fire pre_plan_cold_review for ${tc.label}`);
+  }
+
+  // Also ensure migration fallback does NOT attach pre-plan cold review when handing off an already-approved migration plan
+  const approvedMigrationPrompt =
+    "这是已批准的仓库级迁移方案（方案已获批，无需重复提审），请直接按计划分批落地 src/a.mjs、src/b.mjs、src/c.mjs。";
+  const migRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: approvedMigrationPrompt },
+    [],
+    null,
+    { nowMs: 1150, settings: freeMigrationOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(migRes.reasonCode, "free_migration_fallback");
+  assert.doesNotMatch(migRes.injectStep?.systemMessage?.systemMessage || "", /pre-code plan cold review|TypeName='research'/);
+
+  // 3. Anti-false-negative positive guardrails: MUST STILL trigger pre_plan_cold_review
+  const mustTriggerCases = [
+    {
+      label: "Explicit cold review request on pasted execution plan",
+      text: "这是上个窗口的执行计划，不过请先冷审一下这份执行计划再动手修改 src/a.mjs、src/b.mjs 和 src/c.mjs。"
+    },
+    {
+      label: "Explicit cold review request on short pasted plan",
+      text: "请先冷审一下这份执行计划。"
+    },
+    {
+      label: "English explicit cold review request",
+      text: "Please cold review this implementation plan before coding across src/a.ts, src/b.ts, and src/c.ts."
+    },
+    {
+      label: "Discard old approved plan and draft a new plan",
+      text: "旧的已批准计划作废，重新帮我重构 src/a.mjs、src/b.mjs 和 src/c.mjs 并出新实施计划。"
+    },
+    {
+      label: "Normal future-tense plan approval phrasing",
+      text: "修改 src/a.mjs、src/b.mjs 和 src/c.mjs，方案审批通过后再动。"
+    },
+    {
+      label: "Normal read-only research then draft plan phrasing",
+      text: "请先只读调研当前仓库，然后出实施计划修改 src/a.mjs、src/b.mjs 和 src/c.mjs，不要直接写代码。"
+    },
+    {
+      label: "Backticked and fenced mentions of handoff / approved literals in a real 3-file coding task",
+      text: "修改 hooks/lib/detector-facts.mjs、hooks/lib/detector.mjs 和 test/hooks.test.mjs，支持识别 `交接简报` 和 `方案已获批`：\n```text\n请先读取已批准的实施计划文件\n```"
+    }
+  ];
+
+  for (const tc of mustTriggerCases) {
+    assert.equal(
+      shouldTriggerPrePlanColdReview({
+        rawText: tc.text,
+        intentProse: tc.text,
+        activeSlash: extractActiveSlashCommands(tc.text)
+      }),
+      true,
+      `shouldTriggerPrePlanColdReview must stay true for ${tc.label}`
+    );
+    const res = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: tc.text },
+      [],
+      null,
+      { nowMs: 1200, settings: preOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+    );
+    assert.equal(res.reasonCode, "pre_plan_cold_review", `expected pre_plan_cold_review for ${tc.label}`);
+  }
+
+  // 4. Contract-level context-readiness & handoff skip guard assertion
+  const normalPrompt = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 接入新的重试上限策略";
+  const contractRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: normalPrompt },
+    [],
+    null,
+    { nowMs: 1300, settings: preOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(contractRes.reasonCode, "pre_plan_cold_review");
+  const contractMsg = contractRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(contractMsg, /already-approved cross-window plan/);
+  assert.match(contractMsg, /pure handoff brief/);
+  assert.match(contractMsg, /never invoke 'research' with empty or missing context/i);
+  assert.match(contractMsg, /First ensure a concrete draft plan and verifiable codebase\/requirement context actually exist/);
+
+  // 5. Blind-review hardened boundary regressions (all 5 blocking counterexample families + activeSlash fallback)
+  // 5A. Q&A, single-file tweaks, and handoff briefs mentioning "写前冷审" must NOT trigger pre_plan_cold_review
+  const mustNotTriggerMentionCases = [
+    "写前冷审怎么用？",
+    "写前计划冷审是什么？",
+    "写码前计划冷审为什么刚才触发了？",
+    "写前冷审怎么关闭？",
+    "改代码前先复核一下这个报错原因",
+    "把 hooks/lib/detector.mjs 里的写前冷审文案微调一下",
+    "帮我修一下 hooks/lib/detector.mjs 里写前冷审的 bug",
+    "动手前先复核一下 src/a.mjs 里的这 1 行 typo",
+    "【交接简报】上个窗口我们在排查写码前计划冷审在交接简报时误触的问题，涉及 hooks/lib/detector-facts.mjs、hooks/lib/detector.mjs、test/hooks.test.mjs。"
+  ];
+  for (const text of mustNotTriggerMentionCases) {
+    assert.equal(
+      shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: extractActiveSlashCommands(text) }),
+      false,
+      `must NOT trigger cold review on Q&A / micro-edit / feature-mention handoff: ${text}`
+    );
+    const res = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: text },
+      [],
+      null,
+      { nowMs: 1400, settings: preOnSettings, transcriptTail: { latestUserInputKey: "step:0" } }
+    );
+    assert.notEqual(res.reasonCode, "pre_plan_cold_review", `must not inject pre_plan_cold_review: ${text}`);
+  }
+
+  // 5B. Post-code final review clauses inside approved plans must NOT override suppression as explicit_request
+  const postCodeFinalReviewCases = [
+    "Read the already-approved implementation_plan.md and execute directly across src/a.ts, src/b.ts, and src/c.ts.\n4. Final review: after all tests pass, spawn a read-only research agent to audit the implementation plan against the diff.",
+    "The implementation plan is already approved. Execute directly across src/a.ts, src/b.ts, src/c.ts. After green tests, run a cold review of the diff.",
+    "Plan has been approved, no need to re-approve. Implement src/a.ts, src/b.ts, src/c.ts. Finally, perform a plan audit against the diff.",
+    "方案已获批，无需重复提审，直接按计划改 src/a.mjs、src/b.mjs、src/c.mjs。\n4. 全部测试通过后，请跑一轮冷审对照计划核销 Diff。"
+  ];
+  for (const text of postCodeFinalReviewCases) {
+    const sup = classifyPrePlanColdReviewSuppression({ rawText: text });
+    assert.equal(sup.suppress, true, `post-code final review must not break suppression: ${text}`);
+    assert.equal(
+      shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: new Set() }),
+      false,
+      `must not trigger pre_plan_cold_review on post-code final review clause: ${text}`
+    );
+  }
+  // Combined sentence with genuine pre-plan review FIRST + post-code review AFTER must still trigger
+  const preAndPostCombined =
+    "Please cold review this implementation plan first. After all tests pass, run a final review against the diff.";
+  assert.equal(classifyPrePlanColdReviewSuppression({ rawText: preAndPostCombined }).reason, "explicit_request");
+  assert.equal(
+    shouldTriggerPrePlanColdReview({ rawText: preAndPostCombined, intentProse: preAndPostCombined, activeSlash: new Set() }),
+    true
+  );
+
+  // 5C. REPLAN_OVERRIDE_RE must not hijack "不用方案审批" or partial step exclusions ("不要执行计划里第5步")
+  const nonReplanApprovedCases = [
+    "不用方案审批了，方案已获批，直接修改 src/a.mjs、src/b.mjs、src/c.mjs。",
+    "方案已获批，无需重复提审，直接按计划落地 src/a.mjs、src/b.mjs、src/c.mjs（注意：不要执行计划里第 5 步的可选迁移）。",
+    "方案已获批，直接按计划落地 src/a.mjs、src/b.mjs、src/c.mjs，但不要执行这份计划里第 5 步的可选迁移。"
+  ];
+  for (const text of nonReplanApprovedCases) {
+    const sup = classifyPrePlanColdReviewSuppression({ rawText: text });
+    assert.equal(sup.suppress, true, `must stay suppressed as pre_approved_plan_handoff: ${text}`);
+    assert.equal(sup.reason, "pre_approved_plan_handoff");
+    assert.equal(shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: new Set() }), false);
+  }
+
+  // 5D. PRE_APPROVED_PLAN_STATUS_RE must not suppress normal planning turns with "已确认的需求/PRD/原型图", "避免审批/提审/重新调研", or domain "skip approval"
+  const mustStillTriggerNormalPlanningCases = [
+    "根据已确认的需求，请帮我出实施计划，修改 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "按已确认的接口定义，请制定改造计划，涉及 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "基于已定稿的原型图，给我出技术方案，重构 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "按已审批通过的 PRD，制定实施计划修改 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "修改 src/a.mjs、src/b.mjs 和 src/c.mjs，避免审批状态卡死。",
+    "修改 src/a.mjs、src/b.mjs 和 src/c.mjs，避免提审遗漏，先出实施计划。",
+    "修改 src/a.mjs、src/b.mjs 和 src/c.mjs，避免重新调研浪费 token，先出方案。",
+    "Modify src/a.ts, src/b.ts, and src/c.ts so admin users can skip approval in workflow."
+  ];
+  for (const text of mustStillTriggerNormalPlanningCases) {
+    const sup = classifyPrePlanColdReviewSuppression({ rawText: text });
+    assert.equal(sup.suppress, false, `must NOT falsely suppress normal planning prompt: ${text}`);
+    assert.equal(
+      shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: new Set() }),
+      true,
+      `must trigger pre_plan_cold_review: ${text}`
+    );
+  }
+
+  // 5E. DIRECT_EXTERNAL_PLAN_EXEC_RE must handle dotted/Antigravity paths, newlines, "修改/改造", and colloquial pasted plans
+  const dottedExternalPlanCases = [
+    "请先读取 ./implementation_plan.md，按计划分批落地改造 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "请先读取 C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\02147eb5-52b7-4783-b550-11db1cab1480\\implementation_plan.md\n按计划分批落地改造 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "请先读取实施计划文件：\nC:\\Users\\Administrator\\.gemini\\antigravity\\brain\\02147eb5-52b7-4783-b550-11db1cab1480\\implementation_plan.md\n\n直接按计划分批落地改造 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "Read ./implementation_plan.md and implement changes across src/a.ts, src/b.ts, and src/c.ts.",
+    "Read C:\\Users\\Administrator\\.gemini\\antigravity\\brain\\02147eb5-52b7-4783-b550-11db1cab1480\\implementation_plan.md and implement changes across src/a.ts, src/b.ts, and src/c.ts.",
+    "按这份执行计划直接修改 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "帮我按这份执行计划修改 src/a.mjs、src/b.mjs 和 src/c.mjs。",
+    "下面是上个窗口生成的执行计划，按这份计划分批修改 src/a.mjs、src/b.mjs、src/c.mjs。",
+    "这是我写好的执行计划，按计划落地修改 src/a.mjs、src/b.mjs 和 src/c.mjs。"
+  ];
+  for (const text of dottedExternalPlanCases) {
+    const sup = classifyPrePlanColdReviewSuppression({ rawText: text });
+    assert.equal(sup.suppress, true, `must suppress direct external plan execution: ${text}`);
+    assert.equal(sup.reason, "pre_approved_plan_handoff");
+    assert.equal(shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: new Set() }), false);
+  }
+
+  // 5F. Feature requests whose domain name mentions "交接文档导出功能 / handoff summary panel" must NOT be suppressed
+  for (const text of [
+    "帮我新增交接文档导出功能，需要修改 src/export.ts、src/ui.ts 和 src/api.ts",
+    "Implement a handoff summary panel across src/panel.ts, src/api.ts, and src/store.ts",
+    "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，按计划下周上线落地"
+  ]) {
+    assert.equal(classifyPrePlanColdReviewSuppression({ rawText: text }).suppress, false, `must not suppress feature prompt: ${text}`);
+    assert.equal(shouldTriggerPrePlanColdReview({ rawText: text, intentProse: text, activeSlash: new Set() }), true);
+  }
+
+  // 5G. Explicit activeSlash: new Set(["plan"]) must still be honored when rawText is omitted
+  assert.equal(
+    shouldTriggerPrePlanColdReview({
+      rawText: "",
+      intentProse: "直接按计划分批落地改造 src/a.mjs、src/b.mjs 和 src/c.mjs",
+      activeSlash: new Set(["plan"])
+    }),
+    true
+  );
 });

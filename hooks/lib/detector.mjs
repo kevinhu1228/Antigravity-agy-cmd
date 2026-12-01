@@ -34,6 +34,7 @@ import {
   skipsPrePlanReview
 } from "./plan-verification.mjs";
 import {
+  classifyPrePlanColdReviewSuppression,
   classifyToolEvents,
   confirmsPlan,
   DEBUG_ACTION_RE,
@@ -148,6 +149,7 @@ function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}
       ? "then proceed directly to dispatching TypeName='self'"
       : "then proceed directly to normal user plan approval (RequestFeedback: true or inline plan)";
   return (
+    "First ensure a concrete draft plan and verifiable codebase/requirement context actually exist (if this turn is executing an already-approved cross-window plan, handling a pure handoff brief / context sync with no new plan to audit, or lacks concrete draft-plan and repo/requirement context, skip cold review instead of launching an empty audit). Otherwise, " +
     "call invoke_subagent once (strictly at most 1 round; NEVER loop for a second review round) with TypeName='research' and Workspace='inherit' (built-in 1x read-only sandbox; NEVER invoke custom/plugin agents). " +
     "Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history. " +
     "Send ONLY: (1) the user's original requirements & constraints, (2) the draft implementation plan document/body (exact file paths, edit specs, edge cases, and verification commands), and (3) relevant repo-relative source file paths for read-only cross-checking. " +
@@ -612,6 +614,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const skipPrePlanReview = hasFreshInput
     ? skipsPrePlanReview(rawLastUserInput)
     : Boolean(midTurnSignals?.skipPrePlanReview);
+  const suppressPrePlanColdReview = hasFreshInput
+    ? classifyPrePlanColdReviewSuppression({ rawText: rawLastUserInput, intentProse, activeSlash }).suppress
+    : Boolean(midTurnSignals?.suppressPrePlanColdReview);
   const declinesDelegation = hasFreshInput
     ? DECLINES_DELEGATION_RE.test(intentProse)
     : Boolean(midTurnSignals?.declinesDelegation);
@@ -1370,6 +1375,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       effSettings.prePlanReviewEnabled &&
         !uiOnly &&
         !skipPrePlanReview &&
+        !suppressPrePlanColdReview &&
         !declinesDelegation &&
         !approval.isRevisionRequested &&
         nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
@@ -1472,6 +1478,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       const runAutoPrePlanReview = Boolean(
         effSettings.prePlanReviewEnabled &&
           !skipPrePlanReview &&
+          !suppressPrePlanColdReview &&
           nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
       );
       if (runAutoPrePlanReview) {
@@ -1521,6 +1528,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !uiOnly &&
     !declinesDelegation &&
     !skipPrePlanReview &&
+    !suppressPrePlanColdReview &&
     !activePlanBlock &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
     !approval.isApproved &&
@@ -1537,7 +1545,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         userMarkdown:
           "> **[agy-cmd → 写码前计划冷审]** 已开启写前计划冷审：提交方案审批前，将先调度 1 轮内置只读 `research`（1× 原价）零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾。",
         systemMessage:
-          "[agy-cmd → 写码前计划冷审] Pre-code plan cold review is enabled for this turn. First inspect the codebase read-only and draft your implementation plan. If read-only inspection confirms the actual change is a trivial 1-2 file low-risk edit that does not require /plan approval, skip cold review and proceed directly. Otherwise, BEFORE presenting the plan for user approval (RequestFeedback: true or inline plan), " +
+          "[agy-cmd → 写码前计划冷审] Pre-code plan cold review is enabled for this turn. First inspect the codebase read-only and draft your implementation plan. If read-only inspection confirms the actual change is a trivial 1-2 file low-risk edit that does not require /plan approval, OR this turn is executing an already-approved cross-window plan / handling a pure handoff brief or context sync with no new plan awaiting approval, OR there is not yet a concrete draft plan with verifiable codebase & requirement context to audit, skip cold review and proceed directly (never invoke 'research' with empty or missing context). Otherwise, BEFORE presenting the plan for user approval (RequestFeedback: true or inline plan), " +
           buildPrePlanColdReviewContract({ targetStage: "before_approval" })
       }),
       shouldResetEvents,
