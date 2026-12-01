@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.13.3</span>
+        <span class="ver-pill">v2.13.4</span>
       </div>
     </div>
 
@@ -958,7 +958,7 @@
         <label class="toggle-row" id="row-pre-plan-review">
           <div class="row-text">
             <b id="pre-plan-review-label">写码前计划冷审（全套餐 · 1× research）</b>
-            <small id="pre-plan-review-help">默认关闭。≥3 文件/高风险方案等待审批前，或「强规划·轻执行」派发轻模型前，先调用 1 轮内置只读 <code>research</code> 零聊天历史盲审（排查隐含假设、遗漏需求与边界矛盾）；单轮说「跳过计划审查」可豁免。</small>
+            <small id="pre-plan-review-help">默认关闭。≥3 文件/高风险方案等待审批前，或「强规划·轻执行」派发轻模型前，先调用 1 轮内置只读 <code>research</code> 零聊天历史盲审（排查隐含假设、遗漏需求、边界矛盾并独立全仓检索跨文件引用方）；单轮说「跳过计划审查」可豁免。</small>
           </div>
           <input id="chk-pre-plan-review" type="checkbox" role="switch" aria-labelledby="pre-plan-review-label" aria-describedby="pre-plan-review-help">
         </label>
@@ -966,7 +966,7 @@
         <label class="toggle-row" id="row-free-plan-review">
           <div class="row-text">
             <b id="free-plan-review-label">计划 / 轻执行后独立盲审（全套餐 · 1× research）</b>
-            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做零历史盲审（存在已批准方案时按计划条款 vs Diff 逐条核销「已实现 / 遗漏 / 偏离原方案」，并保留测试断言弱化审计与原始终端证据核验），消耗 1× 配额。</small>
+            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做零历史盲审（存在已批准方案时按条款 vs Diff 逐条核销「已实现 / 遗漏 / 偏离原方案」，强制独立全仓搜索被改符号的跨文件引用方、保留测试断言弱化审计与原始终端证据核验，并在 Stop 阶段核验真实调起、漏调最多提醒 1 次），消耗 1× 配额。</small>
           </div>
           <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
         </label>

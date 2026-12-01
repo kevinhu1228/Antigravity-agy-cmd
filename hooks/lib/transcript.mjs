@@ -658,6 +658,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     planArtifactLabel: "",
     hasPlanSpec: false,
     invokedResearchBeforePlan: false,
+    researchInvokeCountSinceUserInput: 0,
+    latestResearchInvokeStep: null,
+    latestResearchInvokeKey: "",
     awaitingPlanReply: false,
     latestInputFollowsPlan: false,
     hasPlannerResponseSinceUserInput: false,
@@ -723,6 +726,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let planArtifactLabel = "";
   let hasPlanSpec = false;
   let sawResearchSinceUserInput = false;
+  let researchInvokeCountSinceUserInput = 0;
+  let latestResearchInvokeStep = null;
+  let latestResearchInvokeKey = "";
   let invokedResearchBeforePlan = false;
   let wrotePlanArtifactInTurn = false;
   let isPlanRevisionTurn = false;
@@ -797,6 +803,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       invokedSelfSubagentSinceUserInput = false;
       hasSubagentReplySinceUserInput = false;
       sawResearchSinceUserInput = false;
+      researchInvokeCountSinceUserInput = 0;
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
         const settingsModel = extractModelFromSettingsChange(step.content);
@@ -917,6 +924,11 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
             hasSubagentReplySinceUserInput = false;
           } else if (subType === "research") {
             sawResearchSinceUserInput = true;
+            researchInvokeCountSinceUserInput += 1;
+            latestResearchInvokeKey = stepKey;
+            if (idx !== null) {
+              latestResearchInvokeStep = idx;
+            }
           }
           continue;
         }
@@ -1132,6 +1144,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     planArtifactLabel,
     hasPlanSpec,
     invokedResearchBeforePlan,
+    researchInvokeCountSinceUserInput,
+    latestResearchInvokeStep,
+    latestResearchInvokeKey,
     awaitingPlanReply: waitingForPlanReply,
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,

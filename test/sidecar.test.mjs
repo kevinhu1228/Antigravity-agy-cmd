@@ -17,6 +17,7 @@ import {
   updateAutoUpdateState,
   updateSettings
 } from "../hooks/lib/settings.mjs";
+import { readState, writeState } from "../hooks/lib/state.mjs";
 import { runPostToolUse } from "../hooks/post-tool-use.mjs";
 import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { runSessionStart } from "../hooks/session-start.mjs";
@@ -1073,6 +1074,23 @@ test("P1 Batch C · Panel exposes stratified Stop outcome & hostDiagnostics", as
   assert.equal(st2.body.activeSession?.lastStopOutcome?.verificationStatus, "failed");
   assert.equal(st2.body.activeSession?.lastStopOutcome?.exitReason, "no_progress_guard");
   assert.match(st2.body.activeSession?.lastStopOutcome?.exitReasonZh || "", /无新进展/);
+
+  // 3rd check: approved_plan_missing_review renders localized Chinese stop label on panel
+  const reviewConvId = "panel-stop-missing-review";
+  writeState(dir, reviewConvId, {
+    ...readState(dir, reviewConvId),
+    lastStopOutcome: {
+      decision: "continue",
+      verificationStatus: "insufficient_evidence",
+      exitReason: "approved_plan_missing_review",
+      ts: 1040
+    }
+  });
+  const st3 = dispatchPanelApi("/api/state", { conversationId: reviewConvId }, { stateDir: dir });
+  assert.equal(st3.body.activeSession?.lastStopOutcome?.verificationStatus, "insufficient_evidence");
+  assert.equal(st3.body.activeSession?.lastStopOutcome?.verificationStatusZh, "证据不足");
+  assert.equal(st3.body.activeSession?.lastStopOutcome?.exitReason, "approved_plan_missing_review");
+  assert.equal(st3.body.activeSession?.lastStopOutcome?.exitReasonZh, "盲审真实调起补验提醒");
 });
 
 test("P2 · S2 P2 Standalone HTTP CSP: emits per-request script nonce CSP header matching inline script without breaking API saves", async (t) => {

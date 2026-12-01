@@ -142,8 +142,9 @@ async function freePlanFixture(t, { settings, task = "重构入口", approval = 
   const command = (idx, cmd, response, cwd = workspace) => post(idx, "run_command", { CommandLine: cmd, Cwd: cwd }, response);
   const stop = (extra = {}) => runStop({ ...base, terminationReason: "NO_TOOL_CALL", fullyIdle: true, ...extra }, env);
   const stats = () => readSettings(env.AGY_CMD_STATE_DIR).stats.totalAutoRetries;
+  const state = () => readState(env.AGY_CMD_STATE_DIR, "scope");
   const append = (row) => fs.appendFileSync(transcriptPath, JSON.stringify(row) + "\n");
-  return { pre, post, edit, command, stop, stats, append, workspace, manifest };
+  return { pre, post, edit, command, stop, stats, state, append, workspace, manifest };
 }
 
 test("approved free plan prompts once after a real native edit and shares the retry budget without increasing failure statistics", async (t) => {
@@ -255,6 +256,12 @@ test("confirmed whole-file overwrite can receive review without treating unknown
   const f = await freePlanFixture(t, { settings: { freePlanReviewEnabled: true } });
   await f.post(3, "write_file", { Path: "app.ts", Overwrite: true, Content: "// note\nexport const version = 1;" }, "Created file.");
   assert.match((await f.pre()).injectSteps[0].systemMessage.systemMessage, /TypeName='research'/);
+  // Stop must not request 计划补验 for unknown prior contents, but enforces 1x blind-review invocation check
+  const firstStop = await f.stop();
+  assert.equal(firstStop.decision, "continue");
+  assert.match(firstStop.reason, /盲审补验/);
+  assert.doesNotMatch(firstStop.reason, /计划补验/);
+  // Second stop after 1x nudge allows cleanly (max 1 reminder, zero loop)
   assert.deepEqual(await f.stop(), { decision: "allow" });
   assert.deepEqual(await f.pre(), {});
 });
@@ -4099,8 +4106,17 @@ test("v2.7.4 review regressions 4-6: negated/unrelated authorization guards, app
     assert.match(secondMsg, /do NOT pass main-session reasoning, self-justifications, summaries, or chat history/);
     // Deduplicated on third call
     assert.deepEqual(await f.pre(), {});
-    // Stop still allows cleanly once verification is green
+    // Stop nudges once if research was not actually invoked yet, then allows cleanly once research runs and verification is green
     await f.command(5, "npm test", "Command exited with code 0.");
+    const missingReviewStop = await f.stop();
+    assert.equal(missingReviewStop.decision, "continue");
+    assert.match(missingReviewStop.reason, /盲审补验/);
+    assert.match(missingReviewStop.reason, /tests\/discount\.test\.ts.*净删减 1 处断言/);
+    f.append({
+      step_index: 6,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+    });
     assert.deepEqual(await f.stop(), { decision: "allow" });
   }
 });
@@ -7072,7 +7088,8 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
     );
     assert.equal(secondAutoWakeup.injectStep, null);
 
-    // Stop does NOT emit 计划补验 even if source was written (reviewOnly + delivery gate off)
+    // Stop does NOT emit 计划补验 even if source was written (reviewOnly + delivery gate off),
+    // but nudges once for missing post-request research invocation and allows on second stop
     const editWithScope = {
       ts: 7015,
       stepIdx: 2,
@@ -7086,11 +7103,20 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
         edited: [{ scope: dir, command: "npm test" }]
       }
     };
-    const stopRes = evaluateStop(
+    const stopReviewNudge = evaluateStop(
       { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: userPrompt, transcriptPath: txPath },
       [editWithScope],
       unflushedWakeup.nextState,
       { nowMs: 7030, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(stopReviewNudge.decision, "continue");
+    assert.equal(stopReviewNudge.reasonCode, "approved_plan_missing_review");
+    assert.doesNotMatch(stopReviewNudge.reason, /计划补验/);
+    const stopRes = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: userPrompt, transcriptPath: txPath },
+      [editWithScope],
+      stopReviewNudge.nextState,
+      { nowMs: 7032, settings, transcriptTail: inspectTranscriptTail(txPath) }
     );
     assert.equal(stopRes.decision, "allow");
 
@@ -9385,4 +9411,287 @@ test("Pre-code plan cold review suppresses cross-window pre-approved plans & han
     }),
     true
   );
+});
+
+test("Blind review hardening: Stop verifies post-request research invocation (max 1 nudge, pre-plan isolation, fail-open) and mandates independent cross-file caller search", async (t) => {
+  // 1. Both pre-plan cold review and post-code blind review mandate independent cross-file caller/reference search
+  const preCold = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，先出方案" },
+    [],
+    null,
+    { nowMs: 1000, settings: { planTier: "free", prePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(preCold.reasonCode, "pre_plan_cold_review");
+  assert.match(
+    preCold.injectStep?.systemMessage?.systemMessage || "",
+    /Do NOT limit checks to the file paths listed by the main thread—independently search across the repository \(grep\/symbol search\) for all cross-file callers, references, and linked configs/i
+  );
+
+  // 2. End-to-end hook flow: missing post-request research nudges strictly once without incrementing totalAutoRetries
+  {
+    const f = await freePlanFixture(t, { settings: { freePlanReviewEnabled: true, deliveryTestGateEnabled: true } });
+    await f.edit(3);
+    const reviewPre = await f.pre();
+    const reviewMsg = reviewPre.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.match(
+      reviewMsg,
+      /Do NOT rely solely on the file paths or diff excerpts supplied by the main thread—independently search across the repository \(grep\/symbol search\) for all cross-file callers, references, and linked configs/i
+    );
+    // Delivery gate takes precedence before blind review when tests have not run yet
+    const gateStop = await f.stop();
+    assert.equal(gateStop.decision, "continue");
+    assert.match(gateStop.reason, /交付测试门禁/);
+
+    // Once tests are green, Stop enforces blind review exactly once
+    await f.command(4, "npm test", "Command exited with code 0.");
+    const reviewNudge = await f.stop();
+    assert.equal(reviewNudge.decision, "continue");
+    assert.match(reviewNudge.reason, /盲审补验/);
+    assert.match(reviewNudge.reason, /独立全局搜索所有被改动符号的跨文件引用方/);
+    // Must not inflate totalAutoRetries stat
+    assert.equal(f.stats(), 0);
+    // Second stop after 1x nudge allows cleanly (e.g. research unavailable / reported)
+    assert.deepEqual(await f.stop(), { decision: "allow" });
+  }
+
+  // 3. Real post-request research call passes immediately and persists reviewCompleted across tail rollover
+  {
+    const f = await freePlanFixture(t, { settings: { freePlanReviewEnabled: true } });
+    await f.edit(3);
+    await f.command(4, "npm test", "Command exited with code 0.");
+    await f.pre();
+    // While research is running in background (fullyIdle: false), Stop must NOT interrupt
+    assert.deepEqual(await f.stop({ fullyIdle: false }), { decision: "allow" });
+
+    // Record actual post-request research invocation in transcript
+    f.append({
+      step_index: 5,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+    });
+    assert.deepEqual(await f.stop(), { decision: "allow" });
+    const persisted = f.state();
+    assert.equal(persisted.freePlan?.reviewCompleted, true);
+    assert.equal(persisted.freePlan?.reviewReminded, false);
+  }
+
+  // 4. Pre-plan cold review `research` call MUST NOT mask missing post-code blind review (step & count baseline isolation)
+  {
+    const dir = makeTmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const txPath = path.join(dir, "tx-pre-and-post.jsonl");
+    const prompt = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的配置加载与校验逻辑，保证全部测试通过";
+    const settings = {
+      planTier: "free",
+      lightExecutorMode: "auto",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true,
+      freePlanReviewEnabled: true,
+      autoRetryMode: "off"
+    };
+    fs.writeFileSync(txPath, JSON.stringify({ step_index: 0, type: "USER_INPUT", content: prompt }) + "\n", "utf8");
+    const turnStart = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      null,
+      { nowMs: 2000, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(turnStart.reasonCode, "light_executor_auto");
+
+    // Step 1: pre-plan cold review invokes research; Step 2: self executes; Step 3: self finishes
+    fs.appendFileSync(
+      txPath,
+      [
+        JSON.stringify({
+          step_index: 1,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 2,
+          type: "PLANNER_RESPONSE",
+          tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit" } }]
+        }),
+        JSON.stringify({
+          step_index: 3,
+          type: "SYSTEM_MESSAGE",
+          content: "[Message] timestamp=2026-01-01 sender=subagent-1 finished with result: done"
+        })
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    const tailAfterSelf = inspectTranscriptTail(txPath);
+    assert.equal(tailAfterSelf.researchInvokeCountSinceUserInput, 1);
+    assert.equal(tailAfterSelf.latestResearchInvokeStep, 1);
+
+    const postReviewDispatch = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 4, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      turnStart.nextState,
+      { nowMs: 2010, settings, transcriptTail: tailAfterSelf }
+    );
+    assert.equal(postReviewDispatch.reasonCode, "approved_free_plan_review");
+    assert.equal(postReviewDispatch.nextState.freePlan?.reviewRequestedResearchCount, 1);
+    assert.equal(postReviewDispatch.nextState.freePlan?.reviewRequestedLatestResearchStep, 1);
+
+    // Main session tries to stop WITHOUT running post-code research (even with autoRetryMode: "off" & zero main edits!)
+    const missedStop = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      postReviewDispatch.nextState,
+      { nowMs: 2020, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(missedStop.decision, "continue");
+    assert.equal(missedStop.reasonCode, "approved_plan_missing_review");
+
+    // Second stop after 1x nudge allows cleanly
+    const secondStop = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      missedStop.nextState,
+      { nowMs: 2025, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(secondStop.decision, "allow");
+
+    // Or if main session actually runs a second post-code research call (step 5), first stop passes immediately
+    fs.appendFileSync(
+      txPath,
+      JSON.stringify({
+        step_index: 5,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Workspace: "inherit" } }]
+      }) + "\n",
+      "utf8"
+    );
+    const passedStop = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: prompt, transcriptPath: txPath },
+      [],
+      postReviewDispatch.nextState,
+      { nowMs: 2030, settings, transcriptTail: inspectTranscriptTail(txPath) }
+    );
+    assert.equal(passedStop.decision, "allow");
+    assert.equal(passedStop.nextState.freePlan?.reviewCompleted, true);
+  }
+
+  // 5. Fail-open & exemption guards: unreadable/rolled-over/empty transcript, legacy state without baseline, user skipReview, and no-step-index JSONL
+  {
+    const dir = makeTmpDir();
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const settings = { planTier: "free", freePlanReviewEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+    const armedState = {
+      userTurnCount: 1,
+      lastTurnStartTs: 3000,
+      freePlan: {
+        key: "p:1",
+        wroteSource: true,
+        reviewRequested: true,
+        reviewReminded: false,
+        reviewCompleted: false,
+        reviewRequestedUserInputKey: "byte:0",
+        reviewRequestedResearchCount: 0,
+        reviewRequestedLatestResearchStep: null,
+        reviewRequestedLatestResearchKey: "",
+        scopes: {}
+      }
+    };
+
+    // Unreadable / missing / rolled-over / empty transcript -> fail-open allow
+    for (const badTail of [
+      null,
+      { adapter: { readStatus: "missing" } },
+      { adapter: { readStatus: "unreadable" } },
+      { adapter: { readStatus: "empty" } },
+      { adapter: { readStatus: "ok" }, tailRolledOverWithoutUserInput: true, researchInvokeCountSinceUserInput: 0 }
+    ]) {
+      const res = evaluateStop(
+        { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行" },
+        [],
+        armedState,
+        { nowMs: 3010, settings, transcriptTail: badTail }
+      );
+      assert.equal(res.decision, "allow");
+    }
+
+    // Legacy state missing reviewRequested baseline metadata -> fail-open allow
+    const legacyState = {
+      userTurnCount: 1,
+      lastTurnStartTs: 3000,
+      freePlan: { key: "p:legacy", wroteSource: true, reviewRequested: true, scopes: {} }
+    };
+    assert.equal(
+      evaluateStop(
+        { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行" },
+        [],
+        legacyState,
+        {
+          nowMs: 3015,
+          settings,
+          transcriptTail: {
+            adapter: { readStatus: "ok" },
+            latestUserInputKey: "step:0",
+            researchInvokeCountSinceUserInput: 0,
+            latestResearchInvokeStep: null,
+            latestResearchInvokeKey: ""
+          }
+        }
+      ).decision,
+      "allow"
+    );
+
+    // Explicit user skipReview on Stop turn -> allow
+    assert.equal(
+      evaluateStop(
+        { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "这次跳过独立盲审" },
+        [],
+        armedState,
+        {
+          nowMs: 3020,
+          settings,
+          transcriptTail: {
+            adapter: { readStatus: "ok" },
+            latestUserInputKey: "byte:0",
+            researchInvokeCountSinceUserInput: 0,
+            latestResearchInvokeStep: null,
+            latestResearchInvokeKey: ""
+          }
+        }
+      ).decision,
+      "allow"
+    );
+
+    // Transcript without step_index still tracks via researchInvokeCountSinceUserInput & byte key
+    const noIdxTx = path.join(dir, "no-step-idx.jsonl");
+    fs.writeFileSync(noIdxTx, JSON.stringify({ type: "USER_INPUT", content: "按计划执行" }) + "\n", "utf8");
+    const tailBefore = inspectTranscriptTail(noIdxTx);
+    assert.equal(tailBefore.latestResearchInvokeStep, null);
+    assert.equal(tailBefore.researchInvokeCountSinceUserInput, 0);
+    const noIdxMissed = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行", transcriptPath: noIdxTx },
+      [],
+      armedState,
+      { nowMs: 3030, settings, transcriptTail: tailBefore }
+    );
+    assert.equal(noIdxMissed.decision, "continue");
+    assert.equal(noIdxMissed.reasonCode, "approved_plan_missing_review");
+
+    fs.appendFileSync(
+      noIdxTx,
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ name: "invoke_subagent", args: { type_name: "research" } }]
+      }) + "\n",
+      "utf8"
+    );
+    const tailAfter = inspectTranscriptTail(noIdxTx);
+    assert.equal(tailAfter.researchInvokeCountSinceUserInput, 1);
+    assert.notEqual(tailAfter.latestResearchInvokeKey, "");
+    const noIdxPassed = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行", transcriptPath: noIdxTx },
+      [],
+      armedState,
+      { nowMs: 3040, settings, transcriptTail: tailAfter }
+    );
+    assert.equal(noIdxPassed.decision, "allow");
+    assert.equal(noIdxPassed.nextState.freePlan?.reviewCompleted, true);
+  }
 });

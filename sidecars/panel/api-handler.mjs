@@ -216,6 +216,7 @@ const EXIT_REASON_ZH = Object.freeze({
   delivery_gate_invalid_custom_command: "自定义验证命令无效",
   delivery_gate_missing_verification: "交付门禁提醒补测",
   approved_plan_missing_verification: "计划补验提醒",
+  approved_plan_missing_review: "盲审真实调起补验提醒",
   auto_continue: "自动续跑修复",
   term_user_canceled: "用户手动取消"
 });

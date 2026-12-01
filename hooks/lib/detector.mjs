@@ -98,6 +98,58 @@ function hasReadableTranscriptTail(transcriptTail) {
   return true;
 }
 
+/**
+ * Determine whether the main session actually invoked built-in `research`
+ * AFTER `approved_free_plan_review` was requested for `plan`.
+ * Returns:
+ * - `true`  if a post-request `research` invocation is confirmed
+ * - `false` if transcript tail is readable and confirms no post-request `research` call
+ * - `null`  if evidence is unreadable, rolled over, or lacks baseline metadata (fail-open)
+ */
+function hasPostRequestResearchInvoke(plan, transcriptTail) {
+  if (!plan?.reviewRequested) return null;
+  if (plan.reviewCompleted === true) return true;
+  const hasBaseline =
+    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedResearchCount") ||
+    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchStep") ||
+    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchKey");
+  if (!hasBaseline) return null;
+  if (
+    !hasReadableTranscriptTail(transcriptTail) ||
+    transcriptTail.adapter?.readStatus === "empty" ||
+    transcriptTail.tailRolledOverWithoutUserInput
+  ) {
+    return null;
+  }
+  const curStep = Number.isSafeInteger(transcriptTail.latestResearchInvokeStep)
+    ? transcriptTail.latestResearchInvokeStep
+    : null;
+  const baseStep = Number.isSafeInteger(plan.reviewRequestedLatestResearchStep)
+    ? plan.reviewRequestedLatestResearchStep
+    : null;
+  if (curStep !== null && (baseStep === null || curStep > baseStep)) {
+    return true;
+  }
+  const curKey = nonEmptyString(transcriptTail.latestResearchInvokeKey);
+  const baseKey = nonEmptyString(plan.reviewRequestedLatestResearchKey);
+  const curCount = Number.isFinite(Number(transcriptTail.researchInvokeCountSinceUserInput))
+    ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
+    : 0;
+  const baseCount = Number.isFinite(Number(plan.reviewRequestedResearchCount))
+    ? Math.max(0, Math.floor(Number(plan.reviewRequestedResearchCount)))
+    : 0;
+  const curUserKey = nonEmptyString(transcriptTail.latestUserInputKey);
+  const baseUserKey = nonEmptyString(plan.reviewRequestedUserInputKey);
+  if (curUserKey && baseUserKey && curUserKey !== baseUserKey) {
+    if (curCount > 0 || (curKey && curKey !== baseKey)) {
+      return true;
+    }
+  } else if (curCount > baseCount) {
+    return true;
+  }
+  return false;
+}
+
 function advanceGoalClearWatermark(state, candidates = []) {
   let acc = {
     key: nonEmptyString(state?.goalClearedAfterKey),
@@ -155,6 +207,7 @@ function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}
     "Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history. " +
     "Send ONLY: (1) the user's original requirements & constraints, (2) the draft implementation plan document/body (exact file paths, edit specs, edge cases, and verification commands), and (3) relevant repo-relative source file paths for read-only cross-checking. " +
     "Instruct the reviewer to perform a strictly read-only cold audit checking three dimensions: (1) hidden or unverified assumptions against real source files & configs, (2) missing requirements or unaddressed edge cases, and (3) boundary contradictions, interface/file-ownership conflicts, or regression risks. " +
+    "Do NOT limit checks to the file paths listed by the main thread—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs of the symbols, interfaces, or config keys targeted by the draft plan to catch omitted files or hidden coupling. " +
     "Require the reply to start with: Verdict: 通过 | 需修订, Blocking: (each item citing the plan item & repo-relative path:line 1-based line number or missing requirement, or None), and Assumptions & Edge Cases: (concise list or None). " +
     "Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague 'small questions' that could cause false approval. " +
     `Revise the draft plan once for any valid blocking issues (do NOT run a second review round), ${nextAction}. ` +
@@ -1158,7 +1211,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       )
     : null;
 
-  const plan = nextState.freePlan;
+  let plan = nextState.freePlan;
+  if (plan?.reviewRequested && !plan.reviewCompleted && hasPostRequestResearchInvoke(plan, transcriptTail) === true) {
+    plan = { ...plan, reviewCompleted: true };
+    nextState.freePlan = plan;
+    stateChanged = true;
+  }
   const lightExecutorCompleted = Boolean(
     plan?.lightExecutorDispatched &&
       transcriptTail?.invokedSelfSubagentSinceUserInput &&
@@ -1167,7 +1225,20 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   );
   if ((plan?.wroteSource || lightExecutorCompleted) && effSettings.freePlanReviewEnabled && !uiOnly && !plan.reviewRequested &&
       !plan.skipReview && !activeSlash.size && !activePlanBlock && !transcriptTail?.awaitingUserApprovalOrQuestion) {
-    nextState.freePlan = { ...plan, reviewRequested: true };
+    nextState.freePlan = {
+      ...plan,
+      reviewRequested: true,
+      reviewReminded: false,
+      reviewCompleted: false,
+      reviewRequestedUserInputKey: nonEmptyString(transcriptTail?.latestUserInputKey),
+      reviewRequestedResearchCount: Number.isFinite(Number(transcriptTail?.researchInvokeCountSinceUserInput))
+        ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
+        : 0,
+      reviewRequestedLatestResearchStep: Number.isSafeInteger(transcriptTail?.latestResearchInvokeStep)
+        ? transcriptTail.latestResearchInvokeStep
+        : null,
+      reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail?.latestResearchInvokeKey)
+    };
     let auditExtra = "";
     if (activeTestWeakening) {
       nextState.testAuditNoticedSig = activeTestWeakening.sig;
@@ -1194,7 +1265,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         reviewPrefix +
         ` (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run).` +
         auditExtra +
-        ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). ${replyFormat} Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague "small questions". Address blockers and verify the final changes yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
+        ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). Do NOT rely solely on the file paths or diff excerpts supplied by the main thread—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs of every modified, renamed, or signature/behavior-changed symbol to catch omitted files or hidden coupling. ${replyFormat} Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague "small questions". Address blockers and verify the final changes yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
     };
   }
 
@@ -2157,7 +2228,10 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   // - If AI has NOT edited any code (`!hasTurnEdit`), natural inquiries ("为什么挂了？", "分析报错原因",
   //   "排查哪里有问题", "跑一下测试", env probes) automatically stop cleanly; only explicit fix/repair
   //   requests ("帮我修一下报错", "分析原因并修好") push past a lazy pre-edit test failure.
-  const plan = (effSettings.planTier === "free" || effSettings.freePlanReviewEnabled) ? advancePlan(nextState.freePlan, effectiveEvents) : null;
+  let plan = (effSettings.planTier === "free" || effSettings.freePlanReviewEnabled) ? advancePlan(nextState.freePlan, effectiveEvents) : null;
+  if (plan?.reviewRequested && !plan.reviewCompleted && hasPostRequestResearchInvoke(plan, transcriptTail) === true) {
+    plan = { ...plan, reviewCompleted: true };
+  }
   if (plan !== nextState.freePlan) {
     nextState.freePlan = plan;
     stateChanged = true;
@@ -2184,10 +2258,15 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     stateChanged = true;
   }
   const strippedStopProse = hasFreshInput ? rawLastUserInput.replace(/```[\s\S]*?```/g, " ") : "";
+  const stopPlanPrefs = hasFreshInput ? planPreferences(strippedStopProse) : null;
   const inputSkipCheck = hasFreshInput
-    ? planPreferences(strippedStopProse).skipCheck
+    ? stopPlanPrefs.skipCheck
     : Boolean(savedSignals?.skipCheck);
+  const inputSkipReview = hasFreshInput
+    ? stopPlanPrefs.skipReview
+    : Boolean(savedSignals?.skipReview);
   const userSkipTests = Boolean(inputSkipCheck || deliveryGate?.skipCheck);
+  const userSkipReview = Boolean(inputSkipReview || plan?.skipReview);
   const skipDeliveryGate =
     !deliveryGate ||
     userSkipTests ||
@@ -2311,6 +2390,19 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const deliveryGateActive = Boolean(
     deliveryGate && !skipDeliveryGate && (gateFailedCheck || gatePendingChecks.length > 0)
   );
+  const postRequestReviewStatus =
+    effSettings.freePlanReviewEnabled && plan?.reviewRequested
+      ? hasPostRequestResearchInvoke(plan, transcriptTail)
+      : null;
+  const missingReviewEligible = Boolean(
+    effSettings.freePlanReviewEnabled &&
+      plan?.reviewRequested &&
+      !plan.reviewReminded &&
+      !plan.reviewCompleted &&
+      !userSkipReview &&
+      !transcriptTail?.latestPlanModeDenial &&
+      postRequestReviewStatus === false
+  );
   // When the user explicitly opted into the Delivery Test Gate:
   // - If autoRetryMode is count/infinite, enforce gate even when autoRetryScope is goal_only.
   // - If autoRetryMode is off (and not explicitly overridden per-turn), still allow 1 missing-test
@@ -2332,6 +2424,22 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         overridden: false
       };
     }
+  }
+  if (
+    !retryPolicy.active &&
+    missingReviewEligible &&
+    !hasUnresolvedTurnFailure &&
+    !deliveryGateActive &&
+    checks.length === 0 &&
+    turnOverride?.mode !== "off" &&
+    !explicitNoEdit
+  ) {
+    retryPolicy = {
+      mode: "count",
+      max: 1,
+      active: true,
+      overridden: false
+    };
   }
 
   const hasTurnVerifyPass = Boolean(metrics.latestPassTs >= turnFloorTs && metrics.latestPassTs > 0);
@@ -2371,7 +2479,14 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     !hasUnresolvedTurnFailure && !plan?.reminded && checks.length > 0 &&
     (payload.fullyIdle ?? payload.fully_idle) === true &&
     NORMAL_STOP_REASONS.has(termReason);
-  if (!hasUnresolvedTurnFailure && !missingCheck && !gateMissingCheck) {
+  const missingReview =
+    missingReviewEligible &&
+    !hasUnresolvedTurnFailure &&
+    !gateMissingCheck &&
+    !missingCheck &&
+    (payload.fullyIdle ?? payload.fully_idle) === true &&
+    NORMAL_STOP_REASONS.has(termReason);
+  if (!hasUnresolvedTurnFailure && !missingCheck && !gateMissingCheck && !missingReview) {
     if ((!plan && !deliveryGate && nextState.turnAutoRetries !== 0) || nextState.lastContinueEventSig !== "") {
       if (!plan && !deliveryGate) nextState.turnAutoRetries = 0;
       nextState.lastContinueEventSig = "";
@@ -2405,7 +2520,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
   const progressEventSig = `${progressEventCount}:${latestProgressTs}`;
   const rawEventSig = `${effectiveEvents.length}:${metrics.latestEventTs}`;
-  const currentEventSig = gateMissingCheck ? rawEventSig : progressEventSig;
+  const currentEventSig = gateMissingCheck || missingReview ? rawEventSig : progressEventSig;
   if ((nextState.turnAutoRetries || 0) > 0 && nextState.lastContinueEventSig === currentEventSig) {
     nextState.lastContinueEventSig = "";
     stateChanged = true;
@@ -2514,6 +2629,23 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
           auditSuffix
       },
       hasUnknownEvidence ? "insufficient_evidence" : "not_run"
+    );
+  }
+
+  if (missingReview) {
+    nextState.freePlan = { ...plan, reviewReminded: true };
+    return finalizeStop(
+      {
+        decision: "continue",
+        reasonCode: "approved_plan_missing_review",
+        nextState,
+        stateChanged,
+        metrics,
+        reason:
+          "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但尚未检测到调起内置只读 research 子智能体。请在最终交付前调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，严格隔离聊天历史，并要求其独立全局搜索所有被改动符号的跨文件引用方）完成独立盲审。若 research 不可用、超额或用户要求跳过，请直接在交付中说明原因并停下（无需再调用工具）。" +
+          auditSuffix
+      },
+      "insufficient_evidence"
     );
   }
 
