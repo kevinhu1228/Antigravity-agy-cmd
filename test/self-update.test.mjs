@@ -16,10 +16,18 @@ import {
   handleVersionCheck,
   isAutoUpdateInstallEnabled,
   isPluginUpdateBusy,
+  isPluginUpdateInFlight,
   resetUpdateRuntimeFlags,
   runAutoUpdateCycle
 } from "../sidecars/panel/api-handler.mjs";
-import { createStandaloneServer, registerSidecarRoutes, renderPanelHtml } from "../sidecars/panel/server.mjs";
+import {
+  createCleanShutdown,
+  createStandaloneRuntime,
+  createStandaloneServer,
+  recoverInterruptedUpdateBootstrap,
+  registerSidecarRoutes,
+  renderPanelHtml
+} from "../sidecars/panel/server.mjs";
 import {
   computeCrc32,
   downloadArchive,
@@ -1978,6 +1986,9 @@ test("P2 · M1: single-source version check passes and JS verifier/custom-comman
   for (const sample of fixtures.customCommandSamples) {
     const res = inspectCustomCheckCommand(sample.cmd);
     assert.equal(res.ok, sample.valid, `Custom command parity mismatch: ${sample.cmd}`);
+    if (sample.normalized !== undefined) {
+      assert.equal(res.normalized, sample.normalized, `Custom command normalized parity mismatch: ${sample.cmd}`);
+    }
   }
 
   // Verify 3-layer detector architecture DAG exports cleanly without circular dependencies
@@ -2037,4 +2048,521 @@ test("Phase 3 · pack-release.mjs builds verified deterministic ZIP + SHA256SUMS
   assert.equal(modes.get("install.sh"), 0o100755);
   assert.equal(modes.get("hooks/stop.mjs"), 0o100755);
   assert.equal(modes.get("plugin.json"), 0o100644);
+});
+
+test("server.mjs cold start waits for an active recovery lock before restoring a missing runtime module", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-r2-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installedRoot = path.join(tmp, "plugins", "agy-cmd");
+  const stateDir = path.join(tmp, "state");
+  writeBundleToDir(installedRoot, collectRepoBundleFiles("2.13.4"));
+
+  // Simulate an update interrupted mid-replace after sidecars/panel/version-check.mjs was moved to backup
+  const workDirName = ".agy-cmd-update-r2test";
+  const workDir = path.join(path.dirname(installedRoot), workDirName);
+  const vcRel = "sidecars/panel/version-check.mjs";
+  const liveVc = path.join(installedRoot, vcRel);
+  const prevVc = path.join(workDir, "backup", "prev", vcRel);
+  const stageVc = path.join(workDir, "next", vcRel);
+  fs.mkdirSync(path.dirname(prevVc), { recursive: true });
+  fs.mkdirSync(path.dirname(stageVc), { recursive: true });
+  fs.renameSync(liveVc, prevVc);
+  fs.writeFileSync(stageVc, "// new version-check.mjs\n", "utf8");
+  assert.equal(fs.existsSync(liveVc), false, "precondition: version-check.mjs missing from live dir");
+
+  const token = "deadbeefcafebabe";
+  fs.writeFileSync(
+    path.join(workDir, UPDATE_JOURNAL_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      token,
+      source: "sidecar",
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      freshInstall: false,
+      orderedInstall: [vcRel],
+      preexistingPaths: [vcRel],
+      obsoleteFiles: []
+    }) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(installedRoot, UPDATE_MARKER_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      pid: 99999999,
+      token,
+      source: "sidecar",
+      startedAt: Date.now() - 5000,
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      workDirName,
+      journalFile: UPDATE_JOURNAL_NAME,
+      phase: "replacing"
+    }) + "\n",
+    "utf8"
+  );
+
+  const { spawn } = await import("node:child_process");
+  const lockPath = path.join(path.dirname(installedRoot), ".agy-cmd-update.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "parent-lock" }));
+  // Observe the actual lock read without keeping the cold child alive with IPC or another timer.
+  const observeLock = `
+    import fs from "node:fs";
+    import promises from "node:fs/promises";
+    import { syncBuiltinESMExports } from "node:module";
+    const readFile = promises.readFile;
+    promises.readFile = async (...args) => {
+      const data = await readFile(...args);
+      if (args[0] === ${JSON.stringify(lockPath)}) fs.writeSync(1, "reading recovery lock\\n");
+      return data;
+    };
+    syncBuiltinESMExports();
+  `;
+  const entry = path.join(installedRoot, "sidecars", "panel", "server.mjs");
+  const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(observeLock)}`, entry], {
+    env: {
+      ...process.env,
+      AGY_CMD_STATE_DIR: stateDir,
+      AGY_CMD_PANEL_PORT: "0",
+      SIDECAR_FORCE_HTTP: "1",
+      AGY_CMD_DISABLE_AUTO_UPDATE_CHECK: "1"
+    },
+    stdio: ["ignore", "pipe", "pipe"]
+  });
+
+  const output = await new Promise((resolve, reject) => {
+    let stdout = "";
+    let stderr = "";
+    let parentLockHeld = true;
+    const timer = setTimeout(() => {
+      child.kill();
+      reject(new Error(`server.mjs boot timed out. stdout=${stdout} stderr=${stderr}`));
+    }, 8000);
+    child.stdout.on("data", (d) => {
+      stdout += String(d);
+      if (parentLockHeld && stdout.includes("reading recovery lock")) {
+        fs.unlinkSync(lockPath);
+        parentLockHeld = false;
+      }
+      if (stdout.includes("[agy-cmd panel] listening at http://127.0.0.1:")) {
+        clearTimeout(timer);
+        child.kill();
+        resolve({ stdout, stderr });
+      }
+    });
+    child.stderr.on("data", (d) => { stderr += String(d); });
+    child.on("exit", (code) => {
+      if (!stdout.includes("[agy-cmd panel] listening at")) {
+        clearTimeout(timer);
+        reject(new Error(`server.mjs exited early (${code}): stderr=${stderr}`));
+      }
+    });
+  });
+
+  assert.match(output.stdout, /listening at http:\/\/127\.0\.0\.1:\d+/);
+  assert.equal(fs.existsSync(liveVc), true, "version-check.mjs must be restored on boot");
+  assert.equal(fs.existsSync(path.join(installedRoot, UPDATE_MARKER_NAME)), false, "marker must be cleared");
+  assert.equal(fs.existsSync(workDir), false, "temp workDir must be cleaned");
+});
+
+test("Review #4: concurrent recoverInterruptedUpdate serializes via cross-process lock without recreating recovery marker", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-r4-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installedRoot = path.join(tmp, "plugins", "agy-cmd");
+  writeBundleToDir(installedRoot, collectRepoBundleFiles("2.13.4"));
+
+  const workDirName = ".agy-cmd-update-r4race";
+  const workDir = path.join(path.dirname(installedRoot), workDirName);
+  const relA = "hooks/lib/state.mjs";
+  const prevA = path.join(workDir, "backup", "prev", relA);
+  const stageA = path.join(workDir, "next", relA);
+  fs.mkdirSync(path.dirname(prevA), { recursive: true });
+  fs.mkdirSync(path.dirname(stageA), { recursive: true });
+  fs.renameSync(path.join(installedRoot, relA), prevA);
+  fs.writeFileSync(stageA, "// staged state.mjs\n", "utf8");
+
+  const token = "1122334455667788";
+  fs.writeFileSync(
+    path.join(workDir, UPDATE_JOURNAL_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      token,
+      source: "sidecar",
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      freshInstall: false,
+      orderedInstall: [relA],
+      preexistingPaths: [relA],
+      obsoleteFiles: []
+    }) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(installedRoot, UPDATE_MARKER_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      pid: 99999999,
+      token,
+      source: "sidecar",
+      startedAt: Date.now() - 5000,
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      workDirName,
+      journalFile: UPDATE_JOURNAL_NAME,
+      phase: "replacing"
+    }) + "\n",
+    "utf8"
+  );
+
+  // Run two overlapping recoveries concurrently with an async delay in the first one's move
+  const slowMove = async (from, to) => {
+    await new Promise((r) => setTimeout(r, 40));
+    return fs.promises.rename(from, to);
+  };
+  const [r1, r2] = await Promise.all([
+    recoverInterruptedUpdate(installedRoot, { move: slowMove, markerOptions: { isPidAlive: () => false } }),
+    recoverInterruptedUpdate(installedRoot, { markerOptions: { isPidAlive: () => false } })
+  ]);
+
+  const statuses = [r1.status, r2.status].sort();
+  assert.deepEqual(statuses, ["clean", "recovered"]);
+  assert.equal(fs.existsSync(path.join(installedRoot, relA)), true, "restored file must remain intact");
+  assert.equal(fs.existsSync(path.join(installedRoot, UPDATE_MARKER_NAME)), false, "no stale recovery marker left");
+  assert.equal(fs.existsSync(workDir), false, "workDir cleaned");
+
+  // Exercise failures both before and after restoring the server entry.
+  const tailWorkName = ".agy-cmd-update-tailretry";
+  const tailWorkDir = path.join(path.dirname(installedRoot), tailWorkName);
+  const tailRel = "sidecars/panel/server.mjs";
+  const liveTail = path.join(installedRoot, tailRel);
+  const origTailContent = fs.readFileSync(liveTail, "utf8");
+  const prevTail = path.join(tailWorkDir, "backup", "prev", tailRel);
+  const liveA = path.join(installedRoot, relA);
+  const tailPrevA = path.join(tailWorkDir, "backup", "prev", relA);
+  fs.mkdirSync(path.dirname(tailPrevA), { recursive: true });
+  fs.renameSync(liveA, tailPrevA);
+  fs.writeFileSync(liveA, "// updated state.mjs\n");
+  fs.mkdirSync(path.dirname(prevTail), { recursive: true });
+  fs.writeFileSync(prevTail, origTailContent, "utf8");
+  fs.writeFileSync(liveTail, "// new v2.13.5 server.mjs\n", "utf8");
+  const tailTok = "aabbccddeeff0011";
+  fs.writeFileSync(
+    path.join(tailWorkDir, UPDATE_JOURNAL_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      token: tailTok,
+      source: "sidecar",
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      freshInstall: false,
+      orderedInstall: [relA, tailRel],
+      preexistingPaths: [relA, tailRel],
+      obsoleteFiles: []
+    }) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(installedRoot, UPDATE_MARKER_NAME),
+    JSON.stringify({
+      schemaVersion: 2,
+      pid: 99999999,
+      token: tailTok,
+      source: "sidecar",
+      startedAt: Date.now() - 5000,
+      previousVersion: "2.13.4",
+      targetVersion: "2.13.5",
+      workDirName: tailWorkName,
+      journalFile: UPDATE_JOURNAL_NAME,
+      phase: "replacing"
+    }) + "\n",
+    "utf8"
+  );
+  await assert.rejects(
+    recoverInterruptedUpdate(installedRoot, {
+      markerOptions: { isPidAlive: () => false },
+      move: async () => {
+        const e = new Error("EPERM injected");
+        e.code = "EPERM";
+        throw e;
+      }
+    }),
+    (e) => e instanceof UpdateError && e.reason === "recovery"
+  );
+  await assert.rejects(
+    recoverInterruptedUpdate(installedRoot, {
+      move: async (from, to) => {
+        if (from === liveA) throw new Error("ordinary file still locked");
+        return fs.promises.rename(from, to);
+      }
+    }),
+    (e) => e instanceof UpdateError && e.reason === "recovery"
+  );
+  assert.equal(fs.readFileSync(liveTail, "utf8"), origTailContent, "tail restored before the ordinary file failed");
+  assert.equal(fs.readFileSync(prevTail, "utf8"), origTailContent, "keep the tail backup for the next retry");
+  const retryRec = await recoverInterruptedUpdate(installedRoot, { markerOptions: { isPidAlive: () => false } });
+  assert.equal(retryRec.status, "recovered");
+  assert.equal(fs.readFileSync(liveTail, "utf8"), origTailContent, "retry must preserve the restored server.mjs");
+  assert.equal(fs.existsSync(path.join(installedRoot, UPDATE_MARKER_NAME)), false);
+  assert.equal(fs.existsSync(tailWorkDir), false);
+});
+
+test("both recovery entries preserve preexisting tail files from a partially completed legacy rollback", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-legacy-tail-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  for (const recover of [recoverInterruptedUpdate, recoverInterruptedUpdateBootstrap]) {
+    const root = path.join(tmp, recover.name, "agy-cmd");
+    const workName = ".agy-cmd-update-interrupted";
+    const work = path.join(path.dirname(root), workName);
+    const serverRel = "sidecars/panel/server.mjs";
+    const cliRel = "skills/agy-cmd/scripts/setup_auto_router.py";
+    const storedManifest = JSON.stringify({ name: "agy-cmd", version: "2.13.4" });
+    fs.mkdirSync(path.join(work, "next"), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(root, serverRel)), { recursive: true });
+    fs.mkdirSync(path.dirname(path.join(root, cliRel)), { recursive: true });
+    fs.writeFileSync(path.join(work, "next", "plugin.json"), storedManifest);
+    fs.writeFileSync(path.join(root, serverRel), "old server");
+    fs.writeFileSync(path.join(root, cliRel), "added by the interrupted update");
+    fs.writeFileSync(path.join(root, UPDATE_MARKER_NAME), JSON.stringify({
+      phase: "recovery", token: "old", workDirName: workName
+    }));
+    fs.writeFileSync(path.join(work, UPDATE_JOURNAL_NAME), JSON.stringify({
+      token: "old",
+      previousVersion: "2.13.4",
+      orderedInstall: [cliRel, serverRel, "plugin.json"],
+      preexistingPaths: [serverRel, "plugin.json"],
+      obsoleteFiles: []
+    }));
+    const result = await recover(root);
+    assert.equal(result.status, "recovered");
+    assert.equal(fs.readFileSync(path.join(root, "plugin.json"), "utf8"), storedManifest);
+    assert.equal(fs.readFileSync(path.join(root, serverRel), "utf8"), "old server");
+    assert.equal(fs.existsSync(path.join(root, cliRel)), false);
+    assert.equal(fs.existsSync(work), false);
+  }
+});
+
+test("Review #19 & #20: pack-release rejects missing required entrypoint and READMEs use pinned GitHub doc URLs", async (t) => {
+  const packScript = path.join(REPO_ROOT, "scripts/pack-release.mjs");
+  if (!fs.existsSync(packScript)) return;
+
+  const { packRelease } = await import("../scripts/pack-release.mjs");
+  const tmp = makeTmpDir("agy-cmd-r19-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const fakeRepo = path.join(tmp, "repo");
+  const outDir = path.join(tmp, "out");
+  writeBundleToDir(fakeRepo, collectRepoBundleFiles());
+  fs.unlinkSync(path.join(fakeRepo, "hooks", "pre-invocation.mjs"));
+
+  await assert.rejects(
+    packRelease({ repoRoot: fakeRepo, outDir }),
+    /Missing or empty required bundle files.*hooks\/pre-invocation\.mjs/
+  );
+  assert.equal(fs.existsSync(outDir), false, "failed pack must not emit output directory");
+
+  // Review #20: both READMEs point to pinned release tag doc URLs instead of missing relative docs/ links
+  const pkgVersion = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")).version;
+  for (const name of ["README.md", "README.zh-CN.md"]) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, name), "utf8");
+    assert.equal(content.includes("(docs/research/"), false, `${name} must not have broken relative research link`);
+    assert.equal(content.includes("(docs/proposals/"), false, `${name} must not have broken relative proposal link`);
+    assert.ok(
+      content.includes(`https://github.com/${REPO}/blob/v${pkgVersion}/docs/research/multi-agent-routing-best-practices.md`),
+      `${name} should pin routing research URL to v${pkgVersion}`
+    );
+    assert.ok(
+      content.includes(`https://github.com/${REPO}/blob/v${pkgVersion}/docs/proposals/free-tier-v2.3.md`),
+      `${name} should pin free-tier proposal URL to v${pkgVersion}`
+    );
+  }
+});
+
+test("Review #21: SDK clean shutdown does not stall on restartScheduled and UI waits for new serverInstanceId", async () => {
+  resetUpdateRuntimeFlags();
+  let restartCalled = false;
+  await handlePluginUpdate(
+    { version: "2.13.5" },
+    {
+      updater: async () => ({ ok: true, status: "updated", version: "2.13.5", previousVersion: "2.13.4" }),
+      onUpdated: () => {
+        restartCalled = true;
+        return true;
+      }
+    }
+  );
+  assert.equal(restartCalled, true);
+  assert.equal(isPluginUpdateBusy(), true, "restartScheduled keeps update busy for new cycles");
+  assert.equal(isPluginUpdateInFlight(), false, "no disk write in flight once update returned");
+
+  let exitCode = null;
+  let waited = 0;
+  const shutdown = createCleanShutdown({
+    isBusy: () => isPluginUpdateInFlight(),
+    exit: (code) => { exitCode = code; },
+    setTimeoutFn: (fn) => { waited += 1; fn(); return 1; }
+  });
+  await shutdown(0);
+  assert.equal(exitCode, 0);
+  assert.equal(waited, 0, "shutdown must exit immediately without waiting 15s for restartScheduled");
+  resetUpdateRuntimeFlags();
+
+  // UI polling must ignore old backend returning disk-updated version until serverInstanceId changes
+  const html = renderPanelHtml("csrf-r21");
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  const mainScript = scripts[scripts.length - 1][1];
+  const elements = new Map();
+  const makeEl = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      title: "",
+      dataset: {},
+      classList: { _s: new Set(), add(c) { this._s.add(c); }, remove(c) { this._s.delete(c); }, toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) this._s.add(c); else this._s.delete(c); }, contains(c) { return this._s.has(c); } },
+      setAttribute() {},
+      addEventListener(t, fn) { if (!listeners.has(t)) listeners.set(t, []); listeners.get(t).push(fn); },
+      async trigger(t, ev = { preventDefault() {} }) { for (const fn of listeners.get(t) || []) await fn(ev); }
+    };
+  };
+  const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+  const scheduledTimers = [];
+  let stateCalls = 0;
+  let reloadCount = 0;
+  const baseSettings = { autoRetryMode: "count", autoRetryMax: 3, autoRetryScope: "smart", planTier: "free", boostEnabled: false, autoUpdateCheck: false, autoUpdateInstall: false, stats: { totalAutoRetries: 0 } };
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: () => []
+    },
+    window: {
+      addEventListener() {},
+      location: { reload() { reloadCount += 1; } },
+      sidecar: {
+        fetch: async (urlPath) => {
+          if (urlPath === "/api/state") {
+            stateCalls += 1;
+            if (stateCalls === 1) {
+              return { ok: true, status: 200, json: async () => ({ ok: true, version: "2.13.4", runningVersion: "2.13.4", serverInstanceId: "old-proc", settings: baseSettings }) };
+            }
+            if (stateCalls === 2) {
+              // Disk version changed to 2.13.5, but STILL old process!
+              return { ok: true, status: 200, json: async () => ({ ok: true, version: "2.13.5", runningVersion: "2.13.4", serverInstanceId: "old-proc", settings: baseSettings }) };
+            }
+            // New process booted with new serverInstanceId & runningVersion
+            return { ok: true, status: 200, json: async () => ({ ok: true, version: "2.13.5", runningVersion: "2.13.5", serverInstanceId: "new-proc", settings: baseSettings }) };
+          }
+          if (urlPath === "/api/version") {
+            return {
+              ok: true,
+              status: 200,
+              json: async () => ({
+                ok: true,
+                status: "update",
+                currentVersion: "2.13.4",
+                latestVersion: "2.13.5",
+                releaseTag: "v2.13.5",
+                assetName: "agy-cmd-v2.13.5.zip",
+                assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
+                assetSha256: "a".repeat(64)
+              })
+            };
+          }
+          if (urlPath === "/api/update") {
+            return { ok: true, status: 200, json: async () => ({ ok: true, status: "updated", version: "2.13.5" }) };
+          }
+          return { ok: true, status: 200, json: async () => ({ ok: true }) };
+        }
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: (fn, ms) => { const id = scheduledTimers.length + 1; scheduledTimers.push({ id, fn, ms, cleared: false }); return id; },
+    clearTimeout: (id) => { const t = scheduledTimers.find((x) => x.id === id); if (t) t.cleared = true; },
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Trigger manual check then click update
+  await getEl("version-check-btn").trigger("click");
+  await getEl("version-update-btn").trigger("click");
+
+  // Run first 750ms poll: old backend responds -> MUST NOT reload
+  const poll1 = scheduledTimers.filter((t) => !t.cleared && t.ms === 750).pop();
+  assert.ok(poll1, "restart poll should be scheduled");
+  await poll1.fn();
+  assert.equal(reloadCount, 0, "must NOT reload while old serverInstanceId is still responding");
+
+  // Run second 750ms poll: new backend responds -> MUST reload
+  const poll2 = scheduledTimers.filter((t) => !t.cleared && t.ms === 750).pop();
+  assert.ok(poll2, "second restart poll should be scheduled");
+  await poll2.fn();
+  assert.equal(reloadCount, 1, "must reload once new serverInstanceId & runningVersion match");
+});
+
+test("Review #24: standalone HTTP runtime installs eligible silent updates on toggle and startup timer without wedging busy flag", async (t) => {
+  resetUpdateRuntimeFlags();
+  const tmp = makeTmpDir("agy-cmd-r24-");
+  t.after(() => {
+    resetUpdateRuntimeFlags();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+  let checkCalls = 0;
+  let updateCalls = 0;
+  const csrf = "csrf-r24-token";
+  const release = {
+    status: "update",
+    currentVersion: "2.13.4",
+    latestVersion: "2.13.5",
+    releaseTag: "v2.13.5",
+    releaseUrl: `https://github.com/${REPO}/releases/tag/v2.13.5`,
+    assetName: "agy-cmd-v2.13.5.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
+    assetSha256: "b".repeat(64)
+  };
+  const runtime = createStandaloneRuntime({
+    stateDir: tmp,
+    csrfToken: csrf,
+    startupDelayMs: 30,
+    intervalMs: 60_000,
+    exitOnUpdate: false,
+    log: () => {},
+    versionChecker: async () => {
+      checkCalls += 1;
+      return release;
+    },
+    pluginUpdater: async (ver) => {
+      updateCalls += 1;
+      return { ok: true, status: "updated", version: ver, previousVersion: "2.13.4" };
+    }
+  });
+  await new Promise((resolve) => runtime.server.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    runtime.scheduler.stop();
+    runtime.server.close();
+  });
+  const port = runtime.server.address().port;
+
+  // Toggle autoUpdateInstall ON via real HTTP POST /api/settings -> triggers auto-install immediately
+  const res = await httpRawRequest(port, "/api/settings", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Agy-Cmd-Csrf": csrf
+    },
+    body: JSON.stringify({ autoUpdateInstall: true })
+  });
+  assert.equal(res.status, 200);
+  await new Promise((r) => setTimeout(r, 40));
+  assert.ok(checkCalls >= 1, "standalone runtime must invoke versionChecker");
+  assert.ok(updateCalls >= 1, "standalone runtime must invoke pluginUpdater when autoUpdateInstall enabled");
+  assert.equal(isPluginUpdateBusy(), false, "unsupervised standalone update must not wedge _updateRestartScheduled");
 });

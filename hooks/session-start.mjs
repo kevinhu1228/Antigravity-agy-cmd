@@ -7,20 +7,27 @@
  * On all subsequent sessions (`onboardingShown: true` or `configuredByUser: true`),
  * returns `{}` immediately with zero token overhead and zero prefix impact.
  */
+import path from "node:path";
 import {
   detectHostSurface,
   formatRouterCliCommand,
+  hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
   parseHookPayload,
   readStdin,
   resolveConversationId,
-  resolveStateDir
+  resolvePluginRootDir,
+  resolveStateDir,
+  UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { readSettings, updateSettings } from "./lib/settings.mjs";
 import { resolveTranscriptPath, resolveWorkerTranscriptIdentity } from "./lib/transcript.mjs";
 
 export async function runSessionStart(rawInput, env = process.env, nowIso = new Date().toISOString()) {
+  if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
+    return {};
+  }
   const payload = parseHookPayload(rawInput);
   if (!payload || isSubagentPayload(payload, env)) {
     return {};

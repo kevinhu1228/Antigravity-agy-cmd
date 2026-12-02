@@ -1,633 +1,490 @@
 #!/usr/bin/env node
 /**
- * agy-cmd Right-Hand Auxiliary Sidecar Server:
- * Runs natively inside Antigravity App via `sidecar_sdk` (`SidecarApp` with POST-only
- * token-authenticated `/api/*` endpoints), and supports standalone loopback HTTP
- * mode (`127.0.0.1`) for local browser preview and automated integration tests.
- * Note (P2-5 architecture note): `sidecar.json`'s `has_web_ui` / `ui_config`
- * (`SIDECAR_UI_ENTRYPOINT_AUX_PANE`) targets Antigravity App's auxiliary pane;
- * IDE/CLI surfaces fall back to `skills/agy-cmd/scripts/setup_auto_router.py`.
+ * agy-cmd Sidecar Zero-Local-Dependency Bootstrap Entrypoint:
+ *
+ * Intentionally imports ONLY Node built-in modules so an interrupted update that
+ * moved any local module (e.g. `version-check.mjs`, `api-handler.mjs`, `common.mjs`)
+ * into a transaction backup can still boot, run deterministic cross-process-locked
+ * rollback recovery, and then dynamically import `./server-runtime.mjs`.
+ *
+ * Keeps `sidecar.json` `"args": ["server.mjs"]` unchanged for single-release
+ * compatibility with existing <= v2.13.4 online self-updaters.
  */
-import crypto from "node:crypto";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import http from "node:http";
-import os from "node:os";
+import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { isDirectRun, resolveStateDir } from "../../hooks/lib/common.mjs";
-import {
-  AUTO_UPDATE_ACK_ROUTE,
-  dispatchPanelApi,
-  handleAutoUpdateAck,
-  handlePluginUpdate,
-  handleVersionCheck,
-  isAllowedLocalRequest,
-  isPluginUpdateBusy,
-  NO_STORE_HEADERS,
-  RESET_DIAGNOSTICS_ROUTE,
-  RESUME_NORMAL_SESSION_ROUTE,
-  runAutoUpdateCycle,
-  timingSafeEqualStr
-} from "./api-handler.mjs";
-import { createHostLivenessGuard } from "./host-liveness.mjs";
-import { readLocalVersion, VERSION_ROUTE } from "./version-check.mjs";
-import {
-  hasActiveUpdateMarker,
-  recoverInterruptedUpdate,
-  UPDATE_MARKER_NAME,
-  UPDATE_ROUTE
-} from "./version-update.mjs";
+import { fileURLToPath } from "node:url";
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HTML_PATH = path.join(__dirname, "index.html");
-const MAX_BODY_BYTES = 32 * 1024;
-const WATCHED_BACKEND_FILES = [
-  fileURLToPath(import.meta.url),
-  path.resolve(__dirname, "../../plugin.json"),
-  path.join(__dirname, "api-handler.mjs"),
-  path.join(__dirname, "host-liveness.mjs"),
-  path.join(__dirname, "version-check.mjs"),
-  path.join(__dirname, "update-archive.mjs"),
-  path.join(__dirname, "version-update.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/diagnostics.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/plan-verification.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/test-audit.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/fs-atomic.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/settings.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/state.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/common.mjs")
-];
+const UPDATE_MARKER_NAME = ".update-in-progress";
+const UPDATE_JOURNAL_NAME = "journal.json";
+const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
+const STALE_MARKER_MS = 10 * 60_000;
+const LOCK_STALE_MS = 2000;
+const LOCK_DEAD_PID_GRACE_MS = 200;
+const LOCK_DEFAULT_WAIT_MS = 10_000;
+const LOCK_STEP_MS = 15;
+const TAIL_FILES = new Set([
+  "skills/agy-cmd/scripts/setup_auto_router.py",
+  "sidecars/panel/server.mjs",
+  "plugin.json"
+]);
 
-function snapshotBackendMtimes() {
-  return WATCHED_BACKEND_FILES.map((fp) => {
+function isSamePath(a, b) {
+  const norm = (p) => {
+    const resolved = path.resolve(p);
+    let real = resolved;
     try {
-      return fs.statSync(fp).mtimeMs;
-    } catch {
-      return 0;
-    }
-  }).join("|");
+      real = fs.realpathSync(resolved);
+    } catch {}
+    return process.platform === "win32" ? real.toLowerCase() : real;
+  };
+  return norm(a) === norm(b);
 }
 
-let _cachedHtmlMtime = -1;
-let _cachedHtmlTemplate = "";
-let _cachedManifestMtime = -1;
-let _cachedLocalVersion = "";
+function isDirectRun(metaUrl, argv1 = process.argv[1]) {
+  if (!argv1) return false;
+  return isSamePath(argv1, fileURLToPath(metaUrl));
+}
 
-function readPanelTemplateCached() {
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
-    const mtime = fs.statSync(HTML_PATH).mtimeMs;
-    if (mtime !== _cachedHtmlMtime || !_cachedHtmlTemplate) {
-      _cachedHtmlTemplate = fs.readFileSync(HTML_PATH, "utf8");
-      _cachedHtmlMtime = mtime;
-    }
-    return _cachedHtmlTemplate;
-  } catch {
-    return fs.readFileSync(HTML_PATH, "utf8");
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
   }
 }
 
-function readLocalVersionCached() {
-  const manifestPath = path.resolve(__dirname, "../../plugin.json");
+async function safeLstat(targetPath) {
   try {
-    const mtime = fs.statSync(manifestPath).mtimeMs;
-    if (mtime !== _cachedManifestMtime || !_cachedLocalVersion) {
-      _cachedLocalVersion = readLocalVersion();
-      _cachedManifestMtime = mtime;
-    }
-    return _cachedLocalVersion;
-  } catch {
-    return readLocalVersion();
+    return await lstat(targetPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return null;
+    throw err;
   }
 }
 
-export function renderPanelHtml(csrfToken = "", { scriptNonce = "" } = {}) {
-  const tpl = readPanelTemplateCached();
-  const localVer = readLocalVersionCached();
-  const withVersion = localVer
-    ? tpl.replace(/<span class="ver-pill">v[^<]*<\/span>/, `<span class="ver-pill">v${localVer}</span>`)
-    : tpl;
-  const withToken = withVersion.replace(/__AGY_CMD_CSRF__/g, csrfToken);
-  if (typeof scriptNonce === "string" && /^[A-Za-z0-9+/=_-]{12,64}$/.test(scriptNonce)) {
-    return withToken.replace(/<script>(?=\s*\(\(\)\s*=>)/, `<script nonce="${scriptNonce}">`);
-  }
-  return withToken;
+async function sleepAsync(ms) {
+  if (ms <= 0) return;
+  await new Promise((resolveTimer) => setTimeout(resolveTimer, ms));
 }
 
-export function buildStandaloneCspHeader(scriptNonce) {
-  return [
-    "default-src 'self'",
-    `script-src 'self' 'nonce-${scriptNonce}'`,
-    "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data:",
-    "connect-src 'self'",
-    "object-src 'none'",
-    "base-uri 'none'",
-    "frame-ancestors 'none'"
-  ].join("; ");
-}
-
-function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const finish = (val) => {
-      if (settled) return;
-      settled = true;
-      resolve(val);
-    };
-
-    const declaredLenRaw = req.headers?.["content-length"];
-    if (declaredLenRaw !== undefined) {
-      const declaredLen = Number(declaredLenRaw);
-      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
-        req.on("error", () => {});
-        try {
-          req.pause();
-        } catch {}
-        finish({ ok: false, status: 413, error: "Payload too large" });
-        return;
-      }
+async function renameWithWinRetry(from, to) {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await rename(from, to);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const retryable =
+        attempt + 1 < maxAttempts &&
+        (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES");
+      if (!retryable) throw err;
+      await sleepAsync(12 * (attempt + 1));
     }
-
-    let raw = "";
-    let bytes = 0;
-    let overflow = false;
-    req.setEncoding("utf8");
-    req.on("data", (chunk) => {
-      if (settled || overflow) return;
-      bytes += Buffer.byteLength(chunk, "utf8");
-      if (bytes > maxBytes) {
-        overflow = true;
-        raw = "";
-        try {
-          req.pause();
-        } catch {}
-        finish({ ok: false, status: 413, error: "Payload too large" });
-        return;
-      }
-      raw += chunk;
-    });
-    req.on("end", () => {
-      if (settled || overflow) return;
-      if (!raw.trim()) {
-        finish({ ok: true, data: {} });
-        return;
-      }
-      try {
-        const parsed = JSON.parse(raw);
-        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-          finish({ ok: false, status: 400, error: "Request body must be a JSON object" });
-          return;
-        }
-        finish({ ok: true, data: parsed });
-      } catch {
-        finish({ ok: false, status: 400, error: "Malformed JSON body" });
-      }
-    });
-    req.on("error", () => {
-      finish({ ok: false, status: 400, error: "Request stream error" });
-    });
-  });
+  }
+  throw lastErr;
 }
 
-function scheduleOversizedSocketClose(req, res) {
-  res.once("finish", () => {
-    const closeTimer = setTimeout(() => {
-      try {
-        req.destroy();
-      } catch {}
-    }, 150);
-    closeTimer.unref?.();
-  });
+async function unlinkWithWinRetry(filePath) {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await unlink(filePath);
+      return;
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      lastErr = err;
+      const retryable =
+        attempt + 1 < maxAttempts &&
+        (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES");
+      if (!retryable) throw err;
+      await sleepAsync(12 * (attempt + 1));
+    }
+  }
+  throw lastErr;
 }
 
-export function createStandaloneServer({
-  stateDir = resolveStateDir(process.env),
-  csrfToken = crypto.randomBytes(24).toString("hex"),
-  versionChecker = null,
-  pluginUpdater = null,
-  autoUpdateCheckEnabled = null,
-  onUpdated = null,
-  onAutoInstallEnabled = null,
-  pluginRoot
-} = {}) {
-  const sendJson = (res, status, payload, extraHeaders = {}) => {
-    res.writeHead(status, {
-      "Content-Type": "application/json; charset=utf-8",
-      ...NO_STORE_HEADERS,
-      ...extraHeaders
-    });
-    res.end(JSON.stringify(payload));
+async function writeTextAtomicAsync(filePath, serialized) {
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, serialized, "utf8");
+    await renameWithWinRetry(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+function parseJsonObject(raw) {
+  try {
+    const parsed = JSON.parse(String(raw || "").replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return parsed;
+  } catch {}
+  return null;
+}
+
+function isSafeWorkDirName(name) {
+  return (
+    typeof name === "string" &&
+    name.startsWith(UPDATE_WORK_PREFIX) &&
+    name.length > UPDATE_WORK_PREFIX.length &&
+    name.length <= 96 &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("..") &&
+    /^[A-Za-z0-9._-]+$/.test(name)
+  );
+}
+
+function isSafeRelPosixPath(rel) {
+  if (typeof rel !== "string" || !rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+    return false;
+  }
+  return rel.split("/").every((part) => part && part !== "." && part !== "..");
+}
+
+function evaluateMarkerState(raw, mtimeMs, { now = Date.now, staleMs = STALE_MARKER_MS, pidAlive = isPidAlive } = {}) {
+  const parsed = parseJsonObject(raw);
+  if (parsed) {
+    if (parsed.phase === "recovery") return "recovery";
+    if (Number.isInteger(parsed.pid)) {
+      const alive = parsed.pid === process.pid || pidAlive(parsed.pid);
+      const expired = Number.isFinite(parsed.startedAt) && now() - parsed.startedAt > staleMs;
+      if (alive && !expired) return "active";
+      if (parsed.phase === "staging") return "stale";
+      if (parsed.phase === "committed") return "committed_stale";
+      if (parsed.phase === "replacing") return "interrupted";
+      return "stale";
+    }
+  }
+  return Number.isFinite(mtimeMs) && now() - mtimeMs > staleMs ? "stale" : "active";
+}
+
+async function assertNoIntermediateSymlink(root, relPosix) {
+  const parts = relPosix.split("/").slice(0, -1);
+  let cur = root;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    const st = await safeLstat(cur);
+    if (!st) break;
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error("pathConflict");
+    }
+  }
+}
+
+async function removeEmptyDirsRecursive(dirPath, rootDir) {
+  const entries = await readdir(dirPath, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    await removeEmptyDirsRecursive(path.join(dirPath, entry.name), rootDir);
+  }
+  if (!isSamePath(dirPath, rootDir)) {
+    const after = await readdir(dirPath).catch(() => ["non-empty"]);
+    if (after.length === 0) {
+      await rmdir(dirPath).catch(() => {});
+    }
+  }
+}
+
+async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAIT_MS, pidAlive = isPidAlive, now = Date.now } = {}) {
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}-update.lock`);
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  const token = randomBytes(8).toString("hex");
+  const deadlineNs =
+    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
+  let acquired = false;
+
+  const checkStale = async () => {
+    const st = await safeLstat(lockPath);
+    if (!st) return { stale: false, token: null };
+    const ageMs = now() - st.mtimeMs;
+    const info = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
+    if (info && Number.isInteger(info.pid)) {
+      const tok = typeof info.token === "string" ? info.token : null;
+      if (info.pid === process.pid || pidAlive(info.pid)) return { stale: false, token: tok };
+      return { stale: ageMs >= LOCK_DEAD_PID_GRACE_MS, token: tok };
+    }
+    return { stale: ageMs > LOCK_STALE_MS, token: null };
   };
 
-  return http.createServer(async (req, res) => {
+  while (true) {
     try {
-      if (!isAllowedLocalRequest(req)) {
-        sendJson(res, 403, { ok: false, error: "Forbidden origin or host" });
-        return;
-      }
-
-      const rawUrl = typeof req.url === "string" ? req.url : "/";
-      let url;
-      try {
-        if (!rawUrl.startsWith("/")) {
-          throw new Error("Origin-form request target required");
-        }
-        url = new URL(rawUrl, "http://127.0.0.1");
-      } catch {
-        sendJson(res, 400, { ok: false, error: "Malformed request URL" });
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/") {
-        const scriptNonce = crypto.randomBytes(16).toString("base64");
-        const html = renderPanelHtml(csrfToken, { scriptNonce });
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Content-Security-Policy": buildStandaloneCspHeader(scriptNonce),
-          ...NO_STORE_HEADERS
-        });
-        res.end(html);
-        return;
-      }
-
-      if (req.method === "GET" && url.pathname === "/preload.js") {
-        res.writeHead(200, {
-          "Content-Type": "application/javascript; charset=utf-8",
-          ...NO_STORE_HEADERS
-        });
-        res.end("/* standalone noop preload */\n");
-        return;
-      }
-
-      if (url.pathname.startsWith("/api/")) {
-        if (req.method !== "POST") {
-          sendJson(res, 405, { ok: false, error: "Method Not Allowed (use POST)" }, { Allow: "POST" });
-          return;
-        }
-        const providedToken = String(req.headers["x-agy-cmd-csrf"] || "");
-        if (!timingSafeEqualStr(providedToken, csrfToken)) {
-          sendJson(res, 401, { ok: false, error: "Invalid or missing CSRF token" });
-          return;
-        }
-        const contentType = String(req.headers["content-type"] || "").trim();
-        if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
-          sendJson(res, 415, { ok: false, error: "Unsupported Media Type (expected application/json)" });
-          return;
-        }
-        const parsed = await readJsonBody(req);
-        if (!parsed.ok) {
-          if (parsed.status === 413) {
-            scheduleOversizedSocketClose(req, res);
-          }
-          sendJson(
-            res,
-            parsed.status,
-            { ok: false, error: parsed.error },
-            parsed.status === 413 ? { Connection: "close" } : {}
-          );
-          return;
-        }
-        if (url.pathname === VERSION_ROUTE) {
-          const out = await handleVersionCheck(parsed.data, {
-            stateDir,
-            checker: versionChecker,
-            autoCheckEnabled: autoUpdateCheckEnabled
-          });
-          sendJson(res, out.status, out.body);
-          return;
-        }
-        if (url.pathname === UPDATE_ROUTE) {
-          const out = await handlePluginUpdate(parsed.data, {
-            stateDir,
-            updater: pluginUpdater,
-            onUpdated
-          });
-          sendJson(res, out.status, out.body);
-          return;
-        }
-        if (url.pathname === AUTO_UPDATE_ACK_ROUTE) {
-          const out = handleAutoUpdateAck(stateDir, parsed.data);
-          sendJson(res, out.status, out.body);
-          return;
-        }
-        const out = dispatchPanelApi(url.pathname, parsed.data, { stateDir, pluginRoot });
-        if (
-          url.pathname === "/api/settings" &&
-          out.status === 200 &&
-          parsed.data?.autoUpdateInstall === true &&
-          typeof onAutoInstallEnabled === "function"
-        ) {
-          void Promise.resolve(onAutoInstallEnabled()).catch(() => {});
-        }
-        sendJson(res, out.status, out.body);
-        return;
-      }
-
-      res.writeHead(404, NO_STORE_HEADERS);
-      res.end("Not Found");
-    } catch {
-      if (!res.headersSent) {
-        sendJson(res, 500, { ok: false, error: "Internal server error" });
-      } else if (!res.writableEnded) {
-        res.end();
-      }
-    }
-  });
-}
-
-export function registerSidecarRoutes(
-  app,
-  {
-    stateDir = resolveStateDir(process.env),
-    csrfToken = "",
-    SidecarResponse = null,
-    versionChecker = null,
-    pluginUpdater = null,
-    autoUpdateCheckEnabled = null,
-    onUpdated = null,
-    onAutoInstallEnabled = null,
-    pluginRoot
-  } = {}
-) {
-  const wrapJson = (out) => {
-    const serialized = JSON.stringify(out.body);
-    if (SidecarResponse) {
-      return new SidecarResponse(serialized, {
-        status: out.status,
-        contentType: "application/json; charset=utf-8",
-        headers: NO_STORE_HEADERS
+      await writeFile(lockPath, JSON.stringify({ pid: process.pid, token, ts: now(), op: "recover" }) + "\n", {
+        flag: "wx",
+        encoding: "utf8"
       });
-    }
-    if (out.status >= 400) {
-      return { ...out.body, status: out.status };
-    }
-    return out.body;
-  };
-
-  if (typeof app.page === "function") {
-    app.page("/", () => {
-      const html = renderPanelHtml(csrfToken);
-      if (SidecarResponse) {
-        return new SidecarResponse(html, {
-          status: 200,
-          contentType: "text/html; charset=utf-8",
-          headers: NO_STORE_HEADERS
-        });
-      }
-      return html;
-    });
-  }
-
-  for (const route of [
-    "/api/state",
-    "/api/settings",
-    "/api/dismiss-onboarding",
-    "/api/star-prompt",
-    RESUME_NORMAL_SESSION_ROUTE,
-    RESET_DIAGNOSTICS_ROUTE
-  ]) {
-    app.api(
-      route,
-      (rawData) => {
-        const out = dispatchPanelApi(route, rawData, {
-          stateDir,
-          defaultConvId: app.config?.conversationId || "",
-          pluginRoot
-        });
-        if (
-          route === "/api/settings" &&
-          out.status === 200 &&
-          rawData?.autoUpdateInstall === true &&
-          typeof onAutoInstallEnabled === "function"
-        ) {
-          void Promise.resolve(onAutoInstallEnabled()).catch(() => {});
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      const check = await checkStale();
+      if (check.stale) {
+        const recheck = await checkStale();
+        if (recheck.stale && (check.token === null || recheck.token === check.token)) {
+          await unlink(lockPath).catch(() => {});
+          continue;
         }
-        return wrapJson(out);
-      },
-      "POST"
-    );
-  }
-
-  app.api(
-    VERSION_ROUTE,
-    async (rawData) =>
-      wrapJson(
-        await handleVersionCheck(rawData, {
-          stateDir,
-          checker: versionChecker,
-          autoCheckEnabled: autoUpdateCheckEnabled
-        })
-      ),
-    "POST"
-  );
-
-  app.api(
-    UPDATE_ROUTE,
-    async (rawData) =>
-      wrapJson(
-        await handlePluginUpdate(rawData, {
-          stateDir,
-          updater: pluginUpdater,
-          onUpdated
-        })
-      ),
-    "POST"
-  );
-
-  app.api(
-    AUTO_UPDATE_ACK_ROUTE,
-    (rawData) => wrapJson(handleAutoUpdateAck(stateDir, rawData)),
-    "POST"
-  );
-}
-
-function shouldUseSidecarSdk(env, hasSidecarApp) {
-  if (!hasSidecarApp) return false;
-  if (env.SIDECAR_FORCE_HTTP === "1") return false;
-  return Boolean(
-    env.ANTIGRAVITY_LS_ADDRESS?.trim() &&
-      env.ANTIGRAVITY_CSRF_TOKEN?.trim() &&
-      env.ANTIGRAVITY_SIDECAR_WEB_PORT?.trim() &&
-      env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim()
-  );
-}
-
-export function createCleanShutdown({
-  isBusy = () => false,
-  onClose = async () => {},
-  exit = (code) => process.exit(code),
-  pollIntervalMs = 500,
-  maxWaitMs = 15_000,
-  setTimeoutFn = setTimeout,
-  now = Date.now
-} = {}) {
-  let shuttingDown = false;
-  let pendingPromise = null;
-  return function shutdownCleanly(code = 0) {
-    if (shuttingDown) return pendingPromise;
-    shuttingDown = true;
-    const deadlineMs = now() + maxWaitMs;
-    pendingPromise = (async () => {
-      while (true) {
-        let busy = false;
-        try {
-          busy = Boolean(isBusy());
-        } catch {
-          busy = false;
-        }
-        if (!busy || now() >= deadlineMs) break;
-        const waitMs = Math.max(1, Math.min(pollIntervalMs, deadlineMs - now()));
-        await new Promise((resolve) => {
-          const timer = setTimeoutFn(resolve, waitMs);
-          timer?.unref?.();
-        });
       }
-      try {
-        await onClose();
-      } catch {}
-      exit(code);
-    })();
-    return pendingPromise;
-  };
-}
-
-export function maybeStartHostLivenessGuard({
-  env = process.env,
-  onHostGone,
-  createGuard = createHostLivenessGuard
-} = {}) {
-  if (env?.AGY_CMD_DISABLE_LIVENESS_GUARD === "1") return null;
-  const guard = createGuard({
-    lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
-    onHostGone
-  });
-  guard.start();
-  return guard;
-}
-
-async function start() {
-  const stateDir = resolveStateDir(process.env);
-  const csrfToken = crypto.randomBytes(24).toString("hex");
-  const pluginRoot = path.resolve(__dirname, "../..");
-  let recoveredOnBoot = false;
-  if (fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
-    try {
-      const rec = await recoverInterruptedUpdate(pluginRoot, { reclaimStale: true });
-      recoveredOnBoot = rec?.status === "recovered";
-    } catch {
-      // Keep running so the panel can surface recovery state instead of crash-looping.
+      if (process.hrtime.bigint() >= deadlineNs) {
+        throw new Error("busy");
+      }
+      await sleepAsync(LOCK_STEP_MS);
     }
   }
 
-  let SidecarApp = null;
-  let SidecarResponse = null;
   try {
-    const userSdk = path.join(os.homedir(), ".gemini", "config", "node_modules", "sidecar_sdk", "index.mjs");
-    const mod = await import(pathToFileURL(userSdk).href);
-    SidecarApp = mod.SidecarApp;
-    SidecarResponse = mod.Response || null;
-  } catch {
-    try {
-      const mod = await import("sidecar_sdk");
-      SidecarApp = mod.SidecarApp;
-      SidecarResponse = mod.Response || null;
-    } catch {
-      // Standalone mode
+    return await fn();
+  } finally {
+    if (acquired) {
+      const current = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
+      if (current && current.token === token) {
+        await unlink(lockPath).catch(() => {});
+      }
     }
   }
+}
 
-  if (shouldUseSidecarSdk(process.env, Boolean(SidecarApp))) {
-    if (recoveredOnBoot) {
-      // Respawn cleanly with the freshly restored module graph via restart_policy: always.
+async function writeRecoveryMarkerIfOwned(markerPath, expectedToken, record) {
+  const st = await safeLstat(markerPath);
+  if (!st || !st.isFile() || st.isSymbolicLink()) return false;
+  const current = parseJsonObject(await readFile(markerPath, "utf8").catch(() => ""));
+  if (expectedToken && current?.token && current.token !== expectedToken) return false;
+  await writeTextAtomicAsync(markerPath, JSON.stringify({ ...record, phase: "recovery" }) + "\n");
+  return true;
+}
+
+export async function recoverInterruptedUpdateBootstrap(root, options = {}) {
+  const markerPath = path.join(root, UPDATE_MARKER_NAME);
+  if (!(await safeLstat(markerPath))) {
+    return { status: "clean", serverEntryChanged: false };
+  }
+  const serverEntryPath = path.join(root, "sidecars", "panel", "server.mjs");
+  const beforeServerBytes = await readFile(serverEntryPath).catch(() => null);
+
+  return withBootstrapUpdateLock(
+    root,
+    async () => {
+      const st = await safeLstat(markerPath);
+      if (!st) return { status: "clean", serverEntryChanged: false };
+      if (!st.isFile() || st.isSymbolicLink()) {
+        return { status: "recovery", serverEntryChanged: false };
+      }
+
+      const raw = await readFile(markerPath, "utf8").catch(() => "");
+      const parsed = parseJsonObject(raw);
+      const state = evaluateMarkerState(raw, st.mtimeMs, options);
+      if (state === "active") {
+        return { status: "busy", serverEntryChanged: false };
+      }
+
+      const workDir =
+        parsed?.workDirName && isSafeWorkDirName(parsed.workDirName)
+          ? path.join(path.dirname(root), parsed.workDirName)
+          : null;
+      const workSt = workDir ? await safeLstat(workDir) : null;
+      const validWorkDir = workSt?.isDirectory() && !workSt.isSymbolicLink() ? workDir : null;
+
+      if (state === "stale" || state === "committed_stale") {
+        if (validWorkDir) await rm(validWorkDir, { recursive: true, force: true }).catch(() => {});
+        await unlinkWithWinRetry(markerPath).catch(() => {});
+        return {
+          status: state === "committed_stale" ? "cleaned_committed" : "cleaned_stale",
+          serverEntryChanged: false
+        };
+      }
+
+      let journal = null;
+      if (validWorkDir) {
+        const jPath = path.join(validWorkDir, UPDATE_JOURNAL_NAME);
+        const jSt = await safeLstat(jPath);
+        if (jSt?.isFile() && !jSt.isSymbolicLink()) {
+          const jObj = parseJsonObject(await readFile(jPath, "utf8").catch(() => ""));
+          if (
+            jObj &&
+            Array.isArray(jObj.orderedInstall) &&
+            Array.isArray(jObj.obsoleteFiles) &&
+            (!parsed?.token || jObj.token === parsed.token)
+          ) {
+            journal = jObj;
+          }
+        }
+      }
+
+      const now = options.now || Date.now;
+      if (!validWorkDir || !journal) {
+        if (state === "interrupted") {
+          await writeRecoveryMarkerIfOwned(markerPath, parsed?.token || "", {
+            ...(parsed || {}),
+            schemaVersion: 2,
+            pid: process.pid,
+            startedAt: now()
+          }).catch(() => {});
+        }
+        return { status: "recovery", serverEntryChanged: false };
+      }
+
+      try {
+        if (!journal.orderedInstall.every(isSafeRelPosixPath) || !journal.obsoleteFiles.every(isSafeRelPosixPath)) {
+          throw new Error("unsafeJournalPath");
+        }
+        const stageDir = path.join(validWorkDir, "next");
+        const preexisting = new Set(Array.isArray(journal.preexistingPaths) ? journal.preexistingPaths : []);
+        const prevDir = path.join(validWorkDir, "backup", "prev");
+        const obsoleteDir = path.join(validWorkDir, "backup", "obsolete");
+
+        for (const rel of [...journal.obsoleteFiles].reverse()) {
+          const saved = path.join(obsoleteDir, rel);
+          const live = path.join(root, rel);
+          if ((await safeLstat(saved)) && !(await safeLstat(live))) {
+            await assertNoIntermediateSymlink(root, rel);
+            await mkdir(path.dirname(live), { recursive: true });
+            await renameWithWinRetry(saved, live);
+          }
+        }
+
+        for (const rel of [...journal.orderedInstall].reverse()) {
+          const stageFile = path.join(stageDir, rel);
+          const prevFile = path.join(prevDir, rel);
+          const liveFile = path.join(root, rel);
+          const hasStage = Boolean(await safeLstat(stageFile));
+          const hasPrev = Boolean(await safeLstat(prevFile));
+          const hasLive = Boolean(await safeLstat(liveFile));
+
+          if (TAIL_FILES.has(rel) && preexisting.has(rel) && !hasPrev) {
+            // Older rollback code could have left the restored entry in next on a second attempt.
+            if (!hasLive) {
+              if (!hasStage) throw new Error("missingRecoveryFile");
+              await assertNoIntermediateSymlink(root, rel);
+              await mkdir(path.dirname(liveFile), { recursive: true });
+              await renameWithWinRetry(stageFile, liveFile);
+            }
+            continue;
+          }
+
+          if (TAIL_FILES.has(rel) && !hasStage && hasPrev) {
+            await assertNoIntermediateSymlink(root, rel);
+            await mkdir(path.dirname(liveFile), { recursive: true });
+            const tmpRestore = `${liveFile}.${process.pid}.${randomBytes(4).toString("hex")}.restore.tmp`;
+            try {
+              await copyFile(prevFile, tmpRestore);
+              await renameWithWinRetry(tmpRestore, liveFile);
+            } catch (restoreErr) {
+              await unlink(tmpRestore).catch(() => {});
+              throw restoreErr;
+            }
+            continue;
+          }
+
+          if (!hasStage && hasLive) {
+            await mkdir(path.dirname(stageFile), { recursive: true });
+            await renameWithWinRetry(liveFile, stageFile);
+          }
+          if (hasPrev) {
+            if (!(await safeLstat(liveFile))) {
+              await assertNoIntermediateSymlink(root, rel);
+              await mkdir(path.dirname(liveFile), { recursive: true });
+              await renameWithWinRetry(prevFile, liveFile);
+            }
+          }
+        }
+
+        await removeEmptyDirsRecursive(root, root).catch(() => {});
+        if (!journal.freshInstall && journal.previousVersion) {
+          const restoredManifest = parseJsonObject(
+            await readFile(path.join(root, "plugin.json"), "utf8").catch(() => "")
+          );
+          const restoredVer = String(restoredManifest?.version || "").trim().replace(/^v/i, "");
+          const prevVer = String(journal.previousVersion || "").trim().replace(/^v/i, "");
+          if (restoredVer !== prevVer) {
+            throw new Error("versionMismatchAfterRestore");
+          }
+        }
+
+        await unlinkWithWinRetry(markerPath);
+        await rm(validWorkDir, { recursive: true, force: true }).catch(() => {});
+        const afterServerBytes = await readFile(serverEntryPath).catch(() => null);
+        const serverEntryChanged = Boolean(
+          beforeServerBytes && afterServerBytes && !beforeServerBytes.equals(afterServerBytes)
+        );
+        return {
+          status: "recovered",
+          restoredVersion: journal.previousVersion || "",
+          serverEntryChanged
+        };
+      } catch {
+        await writeRecoveryMarkerIfOwned(markerPath, parsed?.token || "", {
+          ...(parsed || {}),
+          schemaVersion: 2,
+          pid: process.pid,
+          startedAt: now(),
+          workDirName: parsed?.workDirName,
+          journalFile: UPDATE_JOURNAL_NAME
+        }).catch(() => {});
+        return { status: "recovery", serverEntryChanged: false };
+      }
+    },
+    options
+  );
+}
+
+export let renderPanelHtml;
+export let buildStandaloneCspHeader;
+export let createStandaloneServer;
+export let registerSidecarRoutes;
+export let createCleanShutdown;
+export let maybeStartHostLivenessGuard;
+export let createAutoUpdateScheduler;
+export let createStandaloneRuntime;
+
+const directRun = isDirectRun(import.meta.url);
+if (!directRun) {
+  const runtime = await import("./server-runtime.mjs");
+  ({
+    renderPanelHtml,
+    buildStandaloneCspHeader,
+    createStandaloneServer,
+    registerSidecarRoutes,
+    createCleanShutdown,
+    maybeStartHostLivenessGuard,
+    createAutoUpdateScheduler,
+    createStandaloneRuntime
+  } = runtime);
+} else {
+  const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+  let bootRecovery = { status: "clean", serverEntryChanged: false };
+  try {
+    bootRecovery = await recoverInterruptedUpdateBootstrap(pluginRoot);
+  } catch (err) {
+    console.error("[agy-cmd panel] boot recovery warning:", err?.message || err);
+  }
+  try {
+    const runtime = await import("./server-runtime.mjs");
+    ({
+      renderPanelHtml,
+      buildStandaloneCspHeader,
+      createStandaloneServer,
+      registerSidecarRoutes,
+      createCleanShutdown,
+      maybeStartHostLivenessGuard,
+      createAutoUpdateScheduler,
+      createStandaloneRuntime
+    } = runtime);
+    await runtime.start({ bootRecovery });
+  } catch (err) {
+    if (bootRecovery?.status === "recovered" && bootRecovery?.serverEntryChanged && err?.code === "ERR_MODULE_NOT_FOUND") {
       process.exit(0);
     }
-    const bootSig = snapshotBackendMtimes();
-    const updateMarkerPath = path.join(__dirname, "../..", UPDATE_MARKER_NAME);
-    const app = new SidecarApp();
-    let livenessGuard = null;
-    let reloadTimer = null;
-    const shutdownCleanly = createCleanShutdown({
-      isBusy: () => isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath),
-      onClose: async () => {
-        if (reloadTimer !== null) {
-          clearInterval(reloadTimer);
-          reloadTimer = null;
-        }
-        livenessGuard?.stop?.();
-        await app.close?.();
-      }
-    });
-    process.once("SIGTERM", () => {
-      void shutdownCleanly(0);
-    });
-    process.once("SIGINT", () => {
-      void shutdownCleanly(0);
-    });
-    livenessGuard = maybeStartHostLivenessGuard({
-      env: process.env,
-      onHostGone: () => {
-        void shutdownCleanly(0);
-      }
-    });
-
-    reloadTimer = setInterval(() => {
-      if (isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath)) {
-        return;
-      }
-      const nextSig = snapshotBackendMtimes();
-      if (nextSig !== bootSig && !nextSig.split("|").includes("0")) {
-        clearInterval(reloadTimer);
-        reloadTimer = null;
-        // sidecar.json configures `"restart_policy": "always"`, so exiting 0 lets
-        // Antigravity respawn server.mjs with newly synced ESM modules automatically.
-        void shutdownCleanly(0);
-      }
-    }, 2500);
-    reloadTimer.unref?.();
-
-    const scheduleSidecarRestart = () => {
-      const restartTimer = setTimeout(() => {
-        void shutdownCleanly(0);
-      }, 450);
-      restartTimer.unref?.();
-    };
-    const triggerBackgroundAutoUpdate = () =>
-      runAutoUpdateCycle({ stateDir, onUpdated: scheduleSidecarRestart }).catch(() => {});
-
-    registerSidecarRoutes(app, {
-      stateDir,
-      csrfToken,
-      SidecarResponse,
-      onUpdated: scheduleSidecarRestart,
-      onAutoInstallEnabled: triggerBackgroundAutoUpdate
-    });
-    await app.run();
-
-    const startupCheckTimer = setTimeout(() => {
-      void triggerBackgroundAutoUpdate();
-    }, 1500);
-    startupCheckTimer.unref?.();
-
-    const periodicAutoCheckTimer = setInterval(() => {
-      void triggerBackgroundAutoUpdate();
-    }, 6 * 60 * 60_000);
-    periodicAutoCheckTimer.unref?.();
-    return;
-  }
-
-  const rawPort = Number.parseInt(process.env.AGY_CMD_PANEL_PORT || "0", 10);
-  const port = Number.isFinite(rawPort) && rawPort >= 0 ? rawPort : 0;
-  const server = createStandaloneServer({ stateDir, csrfToken });
-  server.listen(port, "127.0.0.1", () => {
-    const addr = server.address();
-    const boundPort = typeof addr === "object" && addr ? addr.port : port;
-    console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
-  });
-}
-
-if (isDirectRun(import.meta.url)) {
-  start().catch((err) => {
-    console.error("[agy-cmd panel] fatal startup error:", err?.message || err);
+    console.error(
+      "[agy-cmd panel] fatal startup error (if an update was interrupted, run setup_auto_router.py --install or reinstall):",
+      err?.message || err
+    );
     process.exit(1);
-  });
+  }
 }

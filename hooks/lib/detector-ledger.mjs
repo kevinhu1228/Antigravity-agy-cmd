@@ -68,13 +68,13 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           failed: outcome.failed,
           errSig: outcome.errSig,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
-          ...(hasEv ? { terminal: Boolean(outcome.terminal) } : {})
+          terminal: Boolean(outcome.terminal)
         };
         resolvedEvents.push({
           ...ev,
           failed: outcome.failed,
           isVerify,
-          ...(hasEv ? { terminal: Boolean(outcome.terminal) } : {}),
+          terminal: Boolean(outcome.terminal),
           errSig: outcome.errSig,
           pending: false,
           backgroundRunning: false
@@ -102,20 +102,20 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
         );
         const receipt = outcome.terminal ? outcome : !txExplicitErr && (ev.terminal ? ev : cached?.terminal ? cached : null);
         const terminal = Boolean(receipt);
-        const failed = (hasEv && terminal) ? receipt.failed : outcome.failed;
+        const failed = terminal ? receipt.failed : outcome.failed;
         const isVerify = outcome.failedIsVerify !== undefined ? outcome.failedIsVerify : Boolean(ev.isVerify);
         nextCache[key] = {
           kind: "cmd",
           failed,
           errSig: outcome.errSig,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
-          ...(hasEv ? { terminal } : {})
+          terminal
         };
         resolvedEvents.push({
           ...ev,
           failed,
           isVerify,
-          ...(hasEv ? { terminal } : {}),
+          terminal,
           errSig: outcome.errSig,
           pending: false,
           backgroundRunning: false
@@ -129,7 +129,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           ...ev,
           failed: Boolean(cached.failed),
           ...(cached.isVerify !== undefined ? { isVerify: Boolean(cached.isVerify) } : {}),
-          ...(hasEv ? { terminal: Boolean(cached.terminal) } : {}),
+          ...(cached.terminal !== undefined ? { terminal: Boolean(cached.terminal) } : {}),
           errSig: cached.errSig || "",
           pending: false,
           backgroundRunning: false
@@ -208,7 +208,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
             tool: "apply_edits:verify",
             ...(ev.planEvidence ? { planEvidence: ev.planEvidence } : {}),
             ...(ev.deliveryEvidence ? { deliveryEvidence: ev.deliveryEvidence } : {}),
-            ...(hasEv ? { terminal: true } : {}),
+            terminal: true,
             failed: editOut.verifyResult.failed,
             isVerify: true,
             cmd: ev.verifyCmd || "verify",
@@ -248,7 +248,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
             tool: "apply_edits:verify",
             ...(ev.planEvidence ? { planEvidence: ev.planEvidence } : {}),
             ...(ev.deliveryEvidence ? { deliveryEvidence: ev.deliveryEvidence } : {}),
-            ...(hasEv ? { terminal: true } : {}),
+            terminal: true,
             failed: Boolean(cached.verifyResult.failed),
             isVerify: true,
             cmd: ev.verifyCmd || "verify",
@@ -338,7 +338,7 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
       // Pure read-only inspection commands (git status/diff/log/rev-parse, ls, rg, grep, which)
       // are environmental probes, never build/test verifications: neither passing nor failing them
       // should trigger Stop auto-retry, bump failure/oscillation streaks, or reset real test failures.
-      if (ev.isReadOnlyCmd) {
+      if (ev.isReadOnlyCmd || ev.backgroundRunning) {
         continue;
       }
       const cmdKey = normalizeCmdKey(ev.cmd);
@@ -358,6 +358,10 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
           pendingEditedFiles.clear();
         }
       } else {
+        // Only definitive terminal passes may clear prior failures or advance latestPassTs.
+        if (ev.pending || ev.evidenceUnknown || ev.terminal === false) {
+          continue;
+        }
         consecutiveCmdFailures = 0;
         lastFailureIsVerify = false;
         const matchesPriorFailedCmd = Boolean(cmdKey && failedCmds.has(cmdKey));
@@ -414,8 +418,8 @@ function collectActiveTestWeakening(events, turnFloorTs = 0, deliveryGateEnabled
       if (ev.isReadOnlyCmd || ev.isBenignSearchCmd) continue;
       if (ev.failed && ev.isVerify) {
         sawActiveFailure = true;
-      } else if (!ev.failed && !inCurrentTurn && ev.isVerify) {
-        // A clean passing verification before the current turn started clears stale prior failure context.
+      } else if (!ev.failed && !inCurrentTurn && ev.isVerify && ev.terminal !== false && !ev.evidenceUnknown) {
+        // A clean passing terminal verification before the current turn started clears stale prior failure context.
         sawActiveFailure = false;
       }
       continue;

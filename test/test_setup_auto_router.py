@@ -4,11 +4,14 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = PLUGIN_ROOT / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
@@ -1108,12 +1111,18 @@ class TestStarFollowupCliAndState(unittest.TestCase):
                     f"Python verifier parity mismatch on {sample['name']}: {issues}",
                 )
         for sample in fixtures["customCommandSamples"]:
-            ok, _, err = router.inspect_delivery_test_command(sample["cmd"])
+            ok, normalized, err = router.inspect_delivery_test_command(sample["cmd"])
             self.assertEqual(
                 ok,
                 sample["valid"],
                 f"Python custom command parity mismatch on {sample['cmd']!r}: {err}",
             )
+            if "normalized" in sample:
+                self.assertEqual(
+                    normalized,
+                    sample["normalized"],
+                    f"Python custom command normalized mismatch on {sample['cmd']!r}",
+                )
 
     def test_lightweight_tier_query_fast_path_and_config_rev(self) -> None:
         import os
@@ -1293,6 +1302,295 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             self.assertIn("pre_plan_cold_review", detector_src)
             self.assertNotIn("TypeName='cmd-verifier'", detector_src)
             self.assertNotIn('"dart-reviewer"', detector_src)
+
+    def test_review_r1_r3_r5_git_guard_inplace_recovery_and_preflight_cleanup(self) -> None:
+        pkg_ver = json.loads((PLUGIN_ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+        with tempfile.TemporaryDirectory() as tmp:
+            # Review #1: Overwrite install must refuse to touch a Git checkout (.git dir or file + untracked work)
+            git_cfg = Path(tmp) / "git-cfg"
+            git_state = Path(tmp) / "git-state"
+            git_plugin = git_cfg / "plugins" / "agy-cmd"
+            (git_plugin / ".git").mkdir(parents=True)
+            (git_plugin / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (git_plugin / "my-local-notes.md").write_text("do not delete\n", encoding="utf-8")
+
+            r_git = run_cli("--install", "--config-dir", str(git_cfg), "--state-dir", str(git_state), "--json")
+            self.assertEqual(r_git.returncode, 2, r_git.stdout + r_git.stderr)
+            self.assertEqual(json.loads(r_git.stdout)["reason"], "gitCheckout")
+            self.assertTrue((git_plugin / ".git" / "HEAD").is_file())
+            self.assertEqual((git_plugin / "my-local-notes.md").read_text(encoding="utf-8"), "do not delete\n")
+            self.assertFalse((git_plugin / router.UPDATE_MARKER_NAME).exists())
+
+            # Review #5: Pre-flight pathConflict (README.md occupied by directory) cleans staging marker & temp workDir
+            conflict_cfg = Path(tmp) / "conflict-cfg"
+            conflict_state = Path(tmp) / "conflict-state"
+            conflict_plugin = conflict_cfg / "plugins" / "agy-cmd"
+            (conflict_plugin / "README.md").mkdir(parents=True)
+
+            r_conf = run_cli(
+                "--install", "--config-dir", str(conflict_cfg), "--state-dir", str(conflict_state), "--json"
+            )
+            self.assertEqual(r_conf.returncode, 2, r_conf.stdout + r_conf.stderr)
+            self.assertEqual(json.loads(r_conf.stdout)["reason"], "pathConflict")
+            self.assertFalse(
+                (conflict_plugin / router.UPDATE_MARKER_NAME).exists(),
+                "pre-flight failure must not leave orphaned staging marker",
+            )
+            leftover_work = list(conflict_plugin.parent.glob(f"{router.UPDATE_WORK_PREFIX}*"))
+            self.assertEqual(leftover_work, [])
+
+            # Review #3: Installed CLI run in-place (src == dst) recovers unfinished transaction even if plugin.json was moved
+            rec_cfg = Path(tmp) / "rec-cfg"
+            rec_state = Path(tmp) / "rec-state"
+            rec_plugin = rec_cfg / "plugins" / "agy-cmd"
+            r_inst = run_cli("--install", "--config-dir", str(rec_cfg), "--state-dir", str(rec_state), "--json")
+            self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+
+            work_dir = rec_plugin.parent / ".agy-cmd-update-inplace1"
+            (work_dir / "next" / "hooks").mkdir(parents=True, exist_ok=True)
+            (work_dir / "backup" / "prev" / "hooks").mkdir(parents=True, exist_ok=True)
+            shutil.move(str(rec_plugin / "hooks" / "stop.mjs"), str(work_dir / "backup" / "prev" / "hooks" / "stop.mjs"))
+            shutil.move(str(rec_plugin / "plugin.json"), str(work_dir / "backup" / "prev" / "plugin.json"))
+            (work_dir / "journal.json").write_text(
+                json.dumps({
+                    "schemaVersion": 2,
+                    "token": "tok-inplace-r3",
+                    "previousVersion": pkg_ver,
+                    "targetVersion": "9.9.9",
+                    "freshInstall": False,
+                    "orderedInstall": ["hooks/stop.mjs", "plugin.json"],
+                    "preexistingPaths": ["hooks/stop.mjs", "plugin.json"],
+                    "obsoleteFiles": [],
+                }),
+                encoding="utf-8",
+            )
+            marker_path = rec_plugin / router.UPDATE_MARKER_NAME
+            marker_path.write_text(
+                json.dumps({
+                    "schemaVersion": 2,
+                    "pid": 99999999,
+                    "token": "tok-inplace-r3",
+                    "phase": "replacing",
+                    "startedAt": int(router.time.time() * 1000) - 5000,
+                    "previousVersion": pkg_ver,
+                    "workDirName": work_dir.name,
+                    "journalFile": "journal.json",
+                }) + "\n",
+                encoding="utf-8",
+            )
+
+            installed_cli = rec_plugin / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
+            r_inplace = subprocess.run(
+                [sys.executable, str(installed_cli), "--install", "--config-dir", str(rec_cfg), "--state-dir", str(rec_state), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_inplace.returncode, 0, r_inplace.stdout + r_inplace.stderr)
+            self.assertTrue((rec_plugin / "hooks" / "stop.mjs").is_file())
+            self.assertTrue((rec_plugin / "plugin.json").is_file())
+            self.assertFalse(marker_path.exists())
+            self.assertFalse(work_dir.exists())
+
+    def test_review_r14_r15_live_lock_bom_and_corrupt_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st_dir = Path(tmp) / "state"
+            st_dir.mkdir(parents=True)
+
+            # Review #14: Live PID holding lock > 2s must NOT be stolen
+            lock_path = st_dir / ".settings.lock"
+            old_ts = router.time.time() - 5.0
+            lock_path.write_text(
+                json.dumps({"pid": 888881, "token": "py-live-owner", "ts": int(old_ts * 1000)}) + "\n",
+                encoding="utf-8",
+            )
+            os.utime(lock_path, (old_ts, old_ts))
+            with self.assertRaises(router.SettingsLockTimeoutError):
+                with router._with_settings_lock(st_dir, max_wait_sec=0.06, stale_sec=2.0, pid_alive_fn=lambda _: True):
+                    pass
+            self.assertEqual(json.loads(lock_path.read_text(encoding="utf-8"))["token"], "py-live-owner")
+            # Dead PID is reclaimed cleanly
+            with router._with_settings_lock(st_dir, max_wait_sec=0.2, stale_sec=2.0, pid_alive_fn=lambda _: False):
+                pass
+            self.assertFalse(lock_path.exists())
+
+            # Review #15: UTF-8 BOM settings.json preserves paid/boost/stats on CLI save
+            settings_path = st_dir / "settings.json"
+            orig = {
+                "version": 3,
+                "planTier": "paid",
+                "boostEnabled": True,
+                "autoRetryMax": 3,
+                "stats": {"totalAutoRetries": 17, "lastAutoRetryAt": "2026-12-01T00:00:00Z", "lastAutoRetryConvId": "c1"},
+            }
+            settings_path.write_bytes(("\ufeff" + json.dumps(orig, indent=2) + "\n").encode("utf-8"))
+            r_bom = run_cli("--auto-retry", "4", "--state-dir", str(st_dir), "--json")
+            self.assertEqual(r_bom.returncode, 0, r_bom.stdout + r_bom.stderr)
+            saved = json.loads(r_bom.stdout)["settings"]
+            self.assertEqual(saved["planTier"], "paid")
+            self.assertTrue(saved["boostEnabled"])
+            self.assertEqual(saved["autoRetryMax"], 4)
+            self.assertEqual(saved["stats"]["totalAutoRetries"], 17)
+
+            # Corrupt settings.json is preserved and CLI returns structured error
+            corrupt_raw = "{not valid json"
+            settings_path.write_text(corrupt_raw, encoding="utf-8")
+            r_bad = run_cli("--auto-retry", "5", "--state-dir", str(st_dir), "--json")
+            self.assertEqual(r_bad.returncode, 2, r_bad.stdout + r_bad.stderr)
+            self.assertEqual(json.loads(r_bad.stdout)["code"], "SETTINGS_CORRUPT")
+            self.assertEqual(settings_path.read_text(encoding="utf-8"), corrupt_raw)
+
+    def test_retry_interrupted_rollback_preserves_all_bootstrap_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "plugins" / "agy-cmd"
+            work = root.parent / ".agy-cmd-update-retry"
+            prev = work / "backup" / "prev"
+            files = ["hooks/stop.mjs", *router.REPLACE_TAIL_FILES]
+            for rel in files:
+                for directory, content in ((root, "new"), (prev, "old")):
+                    dest = directory / rel
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_text(content if rel != "plugin.json" else json.dumps({"version": content}))
+            (work / "next").mkdir()
+            journal = {
+                "orderedInstall": files, "preexistingPaths": files, "obsoleteFiles": [],
+                "previousVersion": "old", "freshInstall": False, "token": "retry",
+            }
+            (work / "journal.json").write_text(json.dumps(journal))
+            marker = root / router.UPDATE_MARKER_NAME
+            marker.write_text(json.dumps({
+                "phase": "recovery", "token": "retry", "workDirName": work.name
+            }))
+            move = router._move_path
+
+            def blocked_stop(src: Path, dest: Path) -> None:
+                if src == root / "hooks/stop.mjs":
+                    raise PermissionError("temporarily locked")
+                move(src, dest)
+
+            with patch.object(router, "_move_path", blocked_stop):
+                with self.assertRaises(router.UpdateTransactionError):
+                    router.recover_interrupted_update(root)
+            self.assertEqual(router._read_plugin_version(root), "old")
+            self.assertTrue(marker.exists())
+            # Consume two backups as older clients did; one retry also moved the restored file into next/.
+            cli, server, _manifest = router.REPLACE_TAIL_FILES
+            (prev / cli).unlink()
+            (prev / server).unlink()
+            move(root / server, work / "next" / server)
+            self.assertEqual(router.recover_interrupted_update(root)["status"], "recovered")
+            self.assertFalse(marker.exists())
+            self.assertFalse(work.exists())
+            for rel in files[:-1]:
+                self.assertEqual((root / rel).read_text(), "old")
+            self.assertEqual(router._read_plugin_version(root), "old")
+
+    def test_standalone_reinstall_only_removes_unmodified_managed_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "source" / "skills" / "agy-cmd"
+            shutil.copytree(PLUGIN_ROOT / "skills" / "agy-cmd", source, ignore=shutil.ignore_patterns("__pycache__"))
+            cfg = Path(tmp) / "cfg"
+            dest = cfg / "skills" / "agy-cmd"
+            dest.mkdir(parents=True)
+            (dest / "SKILL.md").write_text("old release", encoding="utf-8")
+            (dest / "local-notes.md").write_text("user notes", encoding="utf-8")
+            for name in ("retired.md", "edited.md"):
+                (source / name).write_text("from package", encoding="utf-8")
+            cli = source / "scripts" / "setup_auto_router.py"
+
+            def reinstall() -> None:
+                result = subprocess.run(
+                    [sys.executable, str(cli), "--install", "--standalone", "--config-dir", str(cfg),
+                     "--state-dir", str(Path(tmp) / "state"), "--json"],
+                    text=True, encoding="utf-8", capture_output=True, check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+            reinstall()
+            self.assertEqual((dest / "SKILL.md").read_bytes(), (source / "SKILL.md").read_bytes().replace(b"\r\n", b"\n"))
+            self.assertEqual((dest / "local-notes.md").read_text(), "user notes")
+            (dest / "edited.md").write_text("user edits", encoding="utf-8")
+            for name in ("retired.md", "edited.md"):
+                (source / name).unlink()
+            reinstall()
+            self.assertFalse((dest / "retired.md").exists())
+            self.assertEqual((dest / "edited.md").read_text(), "user edits")
+            self.assertEqual((dest / "local-notes.md").read_text(), "user notes")
+
+    def test_review_r16_r17_r18_inplace_sync_check_standalone_skill_and_env_config_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # Review #16: Installed CLI --sync-check --json catches missing hooks/lib/state.mjs even in-place
+            p_cfg = Path(tmp) / "p-cfg"
+            p_state = Path(tmp) / "p-state"
+            r_inst = run_cli("--install", "--config-dir", str(p_cfg), "--state-dir", str(p_state), "--json")
+            self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+            installed_root = p_cfg / "plugins" / "agy-cmd"
+            installed_cli = installed_root / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
+            (installed_root / "hooks" / "lib" / "state.mjs").unlink()
+
+            r_chk_missing = subprocess.run(
+                [sys.executable, str(installed_cli), "--sync-check", "--config-dir", str(p_cfg), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_chk_missing.returncode, 2, r_chk_missing.stdout)
+            parsed_missing = json.loads(r_chk_missing.stdout)
+            self.assertFalse(parsed_missing["ok"])
+            self.assertTrue(any("state.mjs" in item for item in parsed_missing["issues"]))
+
+            # Review #17: Standalone reinstall updates stale SKILL.md and --sync-check detects skill drift
+            sa_cfg = Path(tmp) / "sa-cfg"
+            r_sa1 = run_cli("--install", "--standalone", "--config-dir", str(sa_cfg), "--json")
+            self.assertEqual(r_sa1.returncode, 0, r_sa1.stderr)
+            skill_md = sa_cfg / "skills" / "agy-cmd" / "SKILL.md"
+            skill_md.write_text("# agy-cmd v2.13.2 stale\n", encoding="utf-8")
+
+            r_sa_drift = run_cli("--sync-check", "--standalone", "--config-dir", str(sa_cfg), "--json")
+            self.assertEqual(r_sa_drift.returncode, 2, r_sa_drift.stdout)
+            self.assertFalse(json.loads(r_sa_drift.stdout)["ok"])
+
+            r_sa2 = run_cli("--install", "--standalone", "--config-dir", str(sa_cfg), "--json")
+            self.assertEqual(r_sa2.returncode, 0, r_sa2.stderr)
+            self.assertNotIn("v2.13.2 stale", skill_md.read_text(encoding="utf-8"))
+            r_sa_ok = run_cli("--sync-check", "--standalone", "--config-dir", str(sa_cfg), "--json")
+            self.assertEqual(r_sa_ok.returncode, 0, r_sa_ok.stdout)
+            self.assertTrue(json.loads(r_sa_ok.stdout)["ok"])
+
+            # Review #18: CLI honors ANTIGRAVITY_CONFIG_DIR / GEMINI_CONFIG_DIR / GEMINI_HOME without --config-dir
+            env_custom = os.environ.copy()
+            env_custom["ANTIGRAVITY_CONFIG_DIR"] = str(sa_cfg)
+            env_custom.pop("GEMINI_CONFIG_DIR", None)
+            r_env_status = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--status", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env_custom,
+                check=False,
+            )
+            self.assertEqual(r_env_status.returncode, 0, r_env_status.stdout + r_env_status.stderr)
+            status_obj = json.loads(r_env_status.stdout)
+            self.assertTrue(status_obj["installed"])
+            self.assertEqual(status_obj["mode"], "standalone")
+            self.assertTrue(status_obj["ok"])
+
+            # Relative ANTIGRAVITY_CONFIG_DIR is ignored and falls back to GEMINI_CONFIG_DIR
+            env_rel = os.environ.copy()
+            env_rel["ANTIGRAVITY_CONFIG_DIR"] = "relative/path"
+            env_rel["GEMINI_CONFIG_DIR"] = str(sa_cfg)
+            r_rel_status = subprocess.run(
+                [sys.executable, str(SCRIPT_PATH), "--status", "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                env=env_rel,
+                check=False,
+            )
+            self.assertEqual(r_rel_status.returncode, 0, r_rel_status.stdout)
+            self.assertTrue(json.loads(r_rel_status.stdout)["installed"])
 
 
 if __name__ == "__main__":

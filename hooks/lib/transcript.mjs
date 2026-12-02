@@ -2,6 +2,7 @@ import fs from "node:fs";
 import {
   classifyModelTier,
   extractActiveSlashCommands,
+  isCompactSlashCommand,
   isResumeNormalSessionRequest,
   nonEmptyString,
   unwrapUserRequestText
@@ -41,7 +42,8 @@ export function isHostRateLimitErrorStep(step) {
   );
 }
 const STRUCTURED_PLAN_MARKER_RE = /<!--\s*agy-cmd:awaiting-(?:plan-approval|user-input)\s*-->/i;
-const INLINE_PLAN_HEADING_RE = /(?:^|\n)\s*#{1,3}\s*(?:实施计划|修改方案|变更方案|Implementation Plan|Proposed Plan)\b/i;
+const INLINE_PLAN_HEADING_RE =
+  /(?:^|\n)[ \t]*#{1,3}[ \t]*(?:\*\*)?(?:(?:实施计划|修改方案|变更方案)(?=$|[\r\n\s:：\-—–(（\[【*])|(?:Implementation Plan|Proposed Plan)\b)/i;
 
 const SUBAGENT_MSG_RE = /\[Message\]\s+timestamp=[^\n]*\bsender=/;
 const SWARM_WORKER_SYS_RE =
@@ -804,6 +806,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
       hasSubagentReplySinceUserInput = false;
       sawResearchSinceUserInput = false;
       researchInvokeCountSinceUserInput = 0;
+      latestResearchInvokeStep = null;
+      latestResearchInvokeKey = "";
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
         const settingsModel = extractModelFromSettingsChange(step.content);
@@ -813,7 +817,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
           orchestratorDetectedInTail = classifyModelTier(settingsModel).tier === "orchestrator";
         }
         const unwrapped = unwrapUserRequestText(step.content);
-        if (extractActiveSlashCommands(unwrapped).has("compact")) {
+        if (isCompactSlashCommand(unwrapped)) {
           swarmLifecycle = "none";
           latestSwarmEndKey = stepKey;
           latestSwarmEndStep = idx;

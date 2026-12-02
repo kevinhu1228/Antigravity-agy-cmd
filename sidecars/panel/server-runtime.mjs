@@ -1,0 +1,800 @@
+#!/usr/bin/env node
+/**
+ * agy-cmd Right-Hand Auxiliary Sidecar Runtime:
+ * Loaded dynamically by the zero-dependency bootstrap entry `server.mjs` AFTER
+ * any interrupted update transaction has been safely recovered.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { resolveConfigDir, resolveStateDir } from "../../hooks/lib/common.mjs";
+import {
+  AUTO_UPDATE_ACK_ROUTE,
+  dispatchPanelApi,
+  handleAutoUpdateAck,
+  handlePluginUpdate,
+  handleVersionCheck,
+  isAllowedLocalRequest,
+  isPluginUpdateBusy,
+  isPluginUpdateInFlight,
+  NO_STORE_HEADERS,
+  RESET_DIAGNOSTICS_ROUTE,
+  RESUME_NORMAL_SESSION_ROUTE,
+  runAutoUpdateCycle,
+  timingSafeEqualStr
+} from "./api-handler.mjs";
+import { createHostLivenessGuard } from "./host-liveness.mjs";
+import { readLocalVersion, VERSION_ROUTE } from "./version-check.mjs";
+import {
+  hasActiveUpdateMarker,
+  recoverInterruptedUpdate,
+  UPDATE_MARKER_NAME,
+  UPDATE_ROUTE
+} from "./version-update.mjs";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, "../..");
+const HTML_PATH = path.join(__dirname, "index.html");
+const MAX_BODY_BYTES = 32 * 1024;
+const BOOT_RUNNING_VERSION = readLocalVersion(DEFAULT_PLUGIN_ROOT);
+const BOOT_SERVER_INSTANCE_ID = crypto.randomBytes(8).toString("hex");
+const WATCHED_BACKEND_FILES = [
+  path.join(__dirname, "server.mjs"),
+  fileURLToPath(import.meta.url),
+  path.resolve(__dirname, "../../plugin.json"),
+  path.join(__dirname, "bundle-manifest.json"),
+  path.join(__dirname, "api-handler.mjs"),
+  path.join(__dirname, "host-liveness.mjs"),
+  path.join(__dirname, "version-check.mjs"),
+  path.join(__dirname, "update-archive.mjs"),
+  path.join(__dirname, "version-update.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/diagnostics.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/plan-verification.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/test-audit.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/fs-atomic.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/settings.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/state.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/common.mjs")
+];
+
+function snapshotBackendMtimes() {
+  return WATCHED_BACKEND_FILES.map((fp) => {
+    try {
+      return fs.statSync(fp).mtimeMs;
+    } catch {
+      return 0;
+    }
+  }).join("|");
+}
+
+let _cachedHtmlMtime = -1;
+let _cachedHtmlTemplate = "";
+let _cachedManifestMtime = -1;
+let _cachedLocalVersion = "";
+
+function readPanelTemplateCached() {
+  try {
+    const mtime = fs.statSync(HTML_PATH).mtimeMs;
+    if (mtime !== _cachedHtmlMtime || !_cachedHtmlTemplate) {
+      _cachedHtmlTemplate = fs.readFileSync(HTML_PATH, "utf8");
+      _cachedHtmlMtime = mtime;
+    }
+    return _cachedHtmlTemplate;
+  } catch {
+    return fs.readFileSync(HTML_PATH, "utf8");
+  }
+}
+
+function readLocalVersionCached() {
+  const manifestPath = path.resolve(__dirname, "../../plugin.json");
+  try {
+    const mtime = fs.statSync(manifestPath).mtimeMs;
+    if (mtime !== _cachedManifestMtime || !_cachedLocalVersion) {
+      _cachedLocalVersion = readLocalVersion();
+      _cachedManifestMtime = mtime;
+    }
+    return _cachedLocalVersion;
+  } catch {
+    return readLocalVersion();
+  }
+}
+
+export function renderPanelHtml(csrfToken = "", { scriptNonce = "" } = {}) {
+  const tpl = readPanelTemplateCached();
+  const localVer = readLocalVersionCached();
+  const withVersion = localVer
+    ? tpl.replace(/<span class="ver-pill">v[^<]*<\/span>/, `<span class="ver-pill">v${localVer}</span>`)
+    : tpl;
+  const withToken = withVersion.replace(/__AGY_CMD_CSRF__/g, csrfToken);
+  if (typeof scriptNonce === "string" && /^[A-Za-z0-9+/=_-]{12,64}$/.test(scriptNonce)) {
+    return withToken.replace(/<script>(?=\s*\(\(\)\s*=>)/, `<script nonce="${scriptNonce}">`);
+  }
+  return withToken;
+}
+
+export function buildStandaloneCspHeader(scriptNonce) {
+  return [
+    "default-src 'self'",
+    `script-src 'self' 'nonce-${scriptNonce}'`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "connect-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "frame-ancestors 'none'"
+  ].join("; ");
+}
+
+function readJsonBody(req, maxBytes = MAX_BODY_BYTES) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (val) => {
+      if (settled) return;
+      settled = true;
+      resolve(val);
+    };
+
+    const declaredLenRaw = req.headers?.["content-length"];
+    if (declaredLenRaw !== undefined) {
+      const declaredLen = Number(declaredLenRaw);
+      if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+        req.on("error", () => {});
+        try {
+          req.pause();
+        } catch {}
+        finish({ ok: false, status: 413, error: "Payload too large" });
+        return;
+      }
+    }
+
+    let raw = "";
+    let bytes = 0;
+    let overflow = false;
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      if (settled || overflow) return;
+      bytes += Buffer.byteLength(chunk, "utf8");
+      if (bytes > maxBytes) {
+        overflow = true;
+        raw = "";
+        try {
+          req.pause();
+        } catch {}
+        finish({ ok: false, status: 413, error: "Payload too large" });
+        return;
+      }
+      raw += chunk;
+    });
+    req.on("end", () => {
+      if (settled || overflow) return;
+      if (!raw.trim()) {
+        finish({ ok: true, data: {} });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          finish({ ok: false, status: 400, error: "Request body must be a JSON object" });
+          return;
+        }
+        finish({ ok: true, data: parsed });
+      } catch {
+        finish({ ok: false, status: 400, error: "Malformed JSON body" });
+      }
+    });
+    req.on("error", () => {
+      finish({ ok: false, status: 400, error: "Request stream error" });
+    });
+  });
+}
+
+function scheduleOversizedSocketClose(req, res) {
+  res.once("finish", () => {
+    const closeTimer = setTimeout(() => {
+      try {
+        req.destroy();
+      } catch {}
+    }, 150);
+    closeTimer.unref?.();
+  });
+}
+
+export function createStandaloneServer({
+  stateDir = resolveStateDir(process.env),
+  csrfToken = crypto.randomBytes(24).toString("hex"),
+  versionChecker = null,
+  pluginUpdater = null,
+  autoUpdateCheckEnabled = null,
+  onUpdated = null,
+  onAutoInstallEnabled = null,
+  pluginRoot,
+  runningVersion,
+  serverInstanceId = crypto.randomBytes(8).toString("hex"),
+  env = process.env
+} = {}) {
+  const effectiveRunningVersion =
+    typeof runningVersion === "string" && runningVersion.trim()
+      ? runningVersion.trim()
+      : readLocalVersion(pluginRoot || DEFAULT_PLUGIN_ROOT);
+  const sendJson = (res, status, payload, extraHeaders = {}) => {
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      ...NO_STORE_HEADERS,
+      ...extraHeaders
+    });
+    res.end(JSON.stringify(payload));
+  };
+
+  return http.createServer(async (req, res) => {
+    try {
+      if (!isAllowedLocalRequest(req)) {
+        sendJson(res, 403, { ok: false, error: "Forbidden origin or host" });
+        return;
+      }
+
+      const rawUrl = typeof req.url === "string" ? req.url : "/";
+      let url;
+      try {
+        if (!rawUrl.startsWith("/")) {
+          throw new Error("Origin-form request target required");
+        }
+        url = new URL(rawUrl, "http://127.0.0.1");
+      } catch {
+        sendJson(res, 400, { ok: false, error: "Malformed request URL" });
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/") {
+        const scriptNonce = crypto.randomBytes(16).toString("base64");
+        const html = renderPanelHtml(csrfToken, { scriptNonce });
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          "Content-Security-Policy": buildStandaloneCspHeader(scriptNonce),
+          ...NO_STORE_HEADERS
+        });
+        res.end(html);
+        return;
+      }
+
+      if (req.method === "GET" && url.pathname === "/preload.js") {
+        res.writeHead(200, {
+          "Content-Type": "application/javascript; charset=utf-8",
+          ...NO_STORE_HEADERS
+        });
+        res.end("/* standalone noop preload */\n");
+        return;
+      }
+
+      if (url.pathname.startsWith("/api/")) {
+        if (req.method !== "POST") {
+          sendJson(res, 405, { ok: false, error: "Method Not Allowed (use POST)" }, { Allow: "POST" });
+          return;
+        }
+        const providedToken = String(req.headers["x-agy-cmd-csrf"] || "");
+        if (!timingSafeEqualStr(providedToken, csrfToken)) {
+          sendJson(res, 401, { ok: false, error: "Invalid or missing CSRF token" });
+          return;
+        }
+        const contentType = String(req.headers["content-type"] || "").trim();
+        if (!/^application\/json(?:\s*;.*)?$/i.test(contentType)) {
+          sendJson(res, 415, { ok: false, error: "Unsupported Media Type (expected application/json)" });
+          return;
+        }
+        const parsed = await readJsonBody(req);
+        if (!parsed.ok) {
+          if (parsed.status === 413) {
+            scheduleOversizedSocketClose(req, res);
+          }
+          sendJson(
+            res,
+            parsed.status,
+            { ok: false, error: parsed.error },
+            parsed.status === 413 ? { Connection: "close" } : {}
+          );
+          return;
+        }
+        if (url.pathname === VERSION_ROUTE) {
+          const out = await handleVersionCheck(parsed.data, {
+            stateDir,
+            checker: versionChecker,
+            autoCheckEnabled: autoUpdateCheckEnabled
+          });
+          sendJson(res, out.status, out.body);
+          return;
+        }
+        if (url.pathname === UPDATE_ROUTE) {
+          const out = await handlePluginUpdate(parsed.data, {
+            stateDir,
+            updater: pluginUpdater,
+            onUpdated
+          });
+          sendJson(res, out.status, out.body);
+          return;
+        }
+        if (url.pathname === AUTO_UPDATE_ACK_ROUTE) {
+          const out = handleAutoUpdateAck(stateDir, parsed.data);
+          sendJson(res, out.status, out.body);
+          return;
+        }
+        const out = dispatchPanelApi(url.pathname, parsed.data, {
+          stateDir,
+          pluginRoot,
+          runningVersion: effectiveRunningVersion,
+          serverInstanceId,
+          env
+        });
+        if (
+          url.pathname === "/api/settings" &&
+          out.status === 200 &&
+          parsed.data?.autoUpdateInstall === true &&
+          typeof onAutoInstallEnabled === "function"
+        ) {
+          void Promise.resolve(onAutoInstallEnabled()).catch(() => {});
+        }
+        sendJson(res, out.status, out.body);
+        return;
+      }
+
+      res.writeHead(404, NO_STORE_HEADERS);
+      res.end("Not Found");
+    } catch {
+      if (!res.headersSent) {
+        sendJson(res, 500, { ok: false, error: "Internal server error" });
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+}
+
+export function registerSidecarRoutes(
+  app,
+  {
+    stateDir = resolveStateDir(process.env),
+    csrfToken = "",
+    SidecarResponse = null,
+    versionChecker = null,
+    pluginUpdater = null,
+    autoUpdateCheckEnabled = null,
+    onUpdated = null,
+    onAutoInstallEnabled = null,
+    pluginRoot,
+    runningVersion,
+    serverInstanceId = BOOT_SERVER_INSTANCE_ID,
+    env = process.env
+  } = {}
+) {
+  const effectiveRunningVersion =
+    typeof runningVersion === "string" && runningVersion.trim()
+      ? runningVersion.trim()
+      : pluginRoot
+        ? readLocalVersion(pluginRoot)
+        : BOOT_RUNNING_VERSION;
+  const wrapJson = (out) => {
+    const serialized = JSON.stringify(out.body);
+    if (SidecarResponse) {
+      return new SidecarResponse(serialized, {
+        status: out.status,
+        contentType: "application/json; charset=utf-8",
+        headers: NO_STORE_HEADERS
+      });
+    }
+    if (out.status >= 400) {
+      return { ...out.body, status: out.status };
+    }
+    return out.body;
+  };
+
+  if (typeof app.page === "function") {
+    app.page("/", () => {
+      const html = renderPanelHtml(csrfToken);
+      if (SidecarResponse) {
+        return new SidecarResponse(html, {
+          status: 200,
+          contentType: "text/html; charset=utf-8",
+          headers: NO_STORE_HEADERS
+        });
+      }
+      return html;
+    });
+  }
+
+  for (const route of [
+    "/api/state",
+    "/api/settings",
+    "/api/dismiss-onboarding",
+    "/api/star-prompt",
+    RESUME_NORMAL_SESSION_ROUTE,
+    RESET_DIAGNOSTICS_ROUTE
+  ]) {
+    app.api(
+      route,
+      (rawData) => {
+        const out = dispatchPanelApi(route, rawData, {
+          stateDir,
+          defaultConvId: app.config?.conversationId || "",
+          pluginRoot,
+          runningVersion: effectiveRunningVersion,
+          serverInstanceId,
+          env
+        });
+        if (
+          route === "/api/settings" &&
+          out.status === 200 &&
+          rawData?.autoUpdateInstall === true &&
+          typeof onAutoInstallEnabled === "function"
+        ) {
+          void Promise.resolve(onAutoInstallEnabled()).catch(() => {});
+        }
+        return wrapJson(out);
+      },
+      "POST"
+    );
+  }
+
+  app.api(
+    VERSION_ROUTE,
+    async (rawData) =>
+      wrapJson(
+        await handleVersionCheck(rawData, {
+          stateDir,
+          checker: versionChecker,
+          autoCheckEnabled: autoUpdateCheckEnabled
+        })
+      ),
+    "POST"
+  );
+
+  app.api(
+    UPDATE_ROUTE,
+    async (rawData) =>
+      wrapJson(
+        await handlePluginUpdate(rawData, {
+          stateDir,
+          updater: pluginUpdater,
+          onUpdated
+        })
+      ),
+    "POST"
+  );
+
+  app.api(
+    AUTO_UPDATE_ACK_ROUTE,
+    (rawData) => wrapJson(handleAutoUpdateAck(stateDir, rawData)),
+    "POST"
+  );
+}
+
+export function createAutoUpdateScheduler({
+  stateDir,
+  checker = null,
+  updater = null,
+  onUpdated = null,
+  env = process.env,
+  runCycle = runAutoUpdateCycle,
+  startupDelayMs = 1500,
+  intervalMs = 6 * 60 * 60_000,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval
+} = {}) {
+  let startupTimer = null;
+  let periodicTimer = null;
+  let stopped = false;
+
+  const triggerNow = () => {
+    if (stopped) return Promise.resolve({ ok: true, action: "skipped", reason: "stopped" });
+    return Promise.resolve(
+      runCycle({ stateDir, checker, updater, onUpdated, env })
+    ).catch(() => ({ ok: false, action: "error" }));
+  };
+
+  const start = () => {
+    stopped = false;
+    if (startupTimer === null && Number.isFinite(startupDelayMs) && startupDelayMs >= 0) {
+      startupTimer = setTimeoutFn(() => {
+        startupTimer = null;
+        void triggerNow();
+      }, startupDelayMs);
+      startupTimer?.unref?.();
+    }
+    if (periodicTimer === null && Number.isFinite(intervalMs) && intervalMs > 0) {
+      periodicTimer = setIntervalFn(() => {
+        void triggerNow();
+      }, intervalMs);
+      periodicTimer?.unref?.();
+    }
+  };
+
+  const stop = () => {
+    stopped = true;
+    if (startupTimer !== null) {
+      clearTimeoutFn(startupTimer);
+      startupTimer = null;
+    }
+    if (periodicTimer !== null) {
+      clearIntervalFn(periodicTimer);
+      periodicTimer = null;
+    }
+  };
+
+  return { start, stop, triggerNow };
+}
+
+function shouldUseSidecarSdk(env, hasSidecarApp) {
+  if (!hasSidecarApp) return false;
+  if (env.SIDECAR_FORCE_HTTP === "1") return false;
+  return Boolean(
+    env.ANTIGRAVITY_LS_ADDRESS?.trim() &&
+      env.ANTIGRAVITY_CSRF_TOKEN?.trim() &&
+      env.ANTIGRAVITY_SIDECAR_WEB_PORT?.trim() &&
+      env.ANTIGRAVITY_SIDECAR_UI_TOKEN?.trim()
+  );
+}
+
+export function createCleanShutdown({
+  isBusy = () => false,
+  onClose = async () => {},
+  exit = (code) => process.exit(code),
+  pollIntervalMs = 500,
+  maxWaitMs = 15_000,
+  setTimeoutFn = setTimeout,
+  now = Date.now
+} = {}) {
+  let shuttingDown = false;
+  let pendingPromise = null;
+  return function shutdownCleanly(code = 0) {
+    if (shuttingDown) return pendingPromise;
+    shuttingDown = true;
+    const deadlineMs = now() + maxWaitMs;
+    pendingPromise = (async () => {
+      while (true) {
+        let busy = false;
+        try {
+          busy = Boolean(isBusy());
+        } catch {
+          busy = false;
+        }
+        if (!busy || now() >= deadlineMs) break;
+        const waitMs = Math.max(1, Math.min(pollIntervalMs, deadlineMs - now()));
+        await new Promise((resolve) => {
+          const timer = setTimeoutFn(resolve, waitMs);
+          timer?.unref?.();
+        });
+      }
+      try {
+        await onClose();
+      } catch {}
+      exit(code);
+    })();
+    return pendingPromise;
+  };
+}
+
+export function maybeStartHostLivenessGuard({
+  env = process.env,
+  onHostGone,
+  createGuard = createHostLivenessGuard
+} = {}) {
+  if (env?.AGY_CMD_DISABLE_LIVENESS_GUARD === "1") return null;
+  const guard = createGuard({
+    lsAddress: env?.ANTIGRAVITY_LS_ADDRESS,
+    onHostGone
+  });
+  guard.start();
+  return guard;
+}
+
+export function createStandaloneRuntime({
+  stateDir = resolveStateDir(process.env),
+  csrfToken = crypto.randomBytes(24).toString("hex"),
+  pluginRoot = DEFAULT_PLUGIN_ROOT,
+  versionChecker = null,
+  pluginUpdater = null,
+  autoUpdateCheckEnabled = null,
+  env = process.env,
+  startupDelayMs = 1500,
+  intervalMs = 6 * 60 * 60_000,
+  exitOnUpdate = env?.AGY_CMD_STANDALONE_EXIT_ON_UPDATE === "1",
+  exit = (code) => process.exit(code),
+  log = (msg) => console.log(msg)
+} = {}) {
+  const updateMarkerPath = path.join(pluginRoot, UPDATE_MARKER_NAME);
+  let scheduler = null;
+  let server = null;
+
+  const shutdownCleanly = createCleanShutdown({
+    isBusy: () => isPluginUpdateInFlight() || hasActiveUpdateMarker(updateMarkerPath),
+    exit,
+    onClose: async () => {
+      scheduler?.stop?.();
+      if (server && server.listening) {
+        await new Promise((resolveClose) => {
+          server.close(() => resolveClose());
+        });
+      }
+    }
+  });
+
+  const onStandaloneUpdated = (result) => {
+    const nextVer = result?.version ? `v${result.version}` : "latest";
+    if (exitOnUpdate) {
+      const restartTimer = setTimeout(() => {
+        void shutdownCleanly(0);
+      }, 450);
+      restartTimer.unref?.();
+      return true;
+    }
+    log(`[agy-cmd panel] updated to ${nextVer}; restart standalone server to apply updated backend modules.`);
+    return false;
+  };
+
+  scheduler = createAutoUpdateScheduler({
+    stateDir,
+    checker: versionChecker,
+    updater: pluginUpdater,
+    onUpdated: onStandaloneUpdated,
+    env,
+    startupDelayMs,
+    intervalMs
+  });
+
+  server = createStandaloneServer({
+    stateDir,
+    csrfToken,
+    pluginRoot,
+    versionChecker,
+    pluginUpdater,
+    autoUpdateCheckEnabled,
+    onUpdated: onStandaloneUpdated,
+    onAutoInstallEnabled: () => scheduler.triggerNow(),
+    env
+  });
+
+  return { server, scheduler, shutdownCleanly };
+}
+
+export async function start({ bootRecovery = null } = {}) {
+  const stateDir = resolveStateDir(process.env);
+  const csrfToken = crypto.randomBytes(24).toString("hex");
+  const pluginRoot = DEFAULT_PLUGIN_ROOT;
+  let recoveredOnBoot = bootRecovery?.status === "recovered";
+  if (!bootRecovery && fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
+    try {
+      const rec = await recoverInterruptedUpdate(pluginRoot, { reclaimStale: true });
+      recoveredOnBoot = rec?.status === "recovered";
+    } catch {
+      // Keep running so the panel can surface recovery state instead of crash-looping.
+    }
+  }
+
+  let SidecarApp = null;
+  let SidecarResponse = null;
+  const sdkCandidates = [];
+  if (path.basename(path.dirname(pluginRoot)).toLowerCase() === "plugins") {
+    sdkCandidates.push(path.join(path.dirname(path.dirname(pluginRoot)), "node_modules", "sidecar_sdk", "index.mjs"));
+  }
+  const resolvedCfgDir = resolveConfigDir(process.env);
+  const cfgSdk = path.join(resolvedCfgDir, "node_modules", "sidecar_sdk", "index.mjs");
+  if (!sdkCandidates.includes(cfgSdk)) {
+    sdkCandidates.push(cfgSdk);
+  }
+  for (const sdkPath of sdkCandidates) {
+    try {
+      const mod = await import(pathToFileURL(sdkPath).href);
+      SidecarApp = mod.SidecarApp;
+      SidecarResponse = mod.Response || null;
+      if (SidecarApp) break;
+    } catch {}
+  }
+  if (!SidecarApp) {
+    try {
+      const mod = await import("sidecar_sdk");
+      SidecarApp = mod.SidecarApp;
+      SidecarResponse = mod.Response || null;
+    } catch {
+      // Standalone mode
+    }
+  }
+
+  if (shouldUseSidecarSdk(process.env, Boolean(SidecarApp))) {
+    if (recoveredOnBoot && bootRecovery?.serverEntryChanged) {
+      // Respawn cleanly with the freshly restored bootstrap entry via restart_policy: always.
+      process.exit(0);
+    }
+    const bootSig = snapshotBackendMtimes();
+    const updateMarkerPath = path.join(pluginRoot, UPDATE_MARKER_NAME);
+    const app = new SidecarApp();
+    let livenessGuard = null;
+    let reloadTimer = null;
+    let autoUpdateScheduler = null;
+    const shutdownCleanly = createCleanShutdown({
+      isBusy: () => isPluginUpdateInFlight() || hasActiveUpdateMarker(updateMarkerPath),
+      onClose: async () => {
+        if (reloadTimer !== null) {
+          clearInterval(reloadTimer);
+          reloadTimer = null;
+        }
+        autoUpdateScheduler?.stop?.();
+        livenessGuard?.stop?.();
+        await app.close?.();
+      }
+    });
+    process.once("SIGTERM", () => {
+      void shutdownCleanly(0);
+    });
+    process.once("SIGINT", () => {
+      void shutdownCleanly(0);
+    });
+    livenessGuard = maybeStartHostLivenessGuard({
+      env: process.env,
+      onHostGone: () => {
+        void shutdownCleanly(0);
+      }
+    });
+
+    reloadTimer = setInterval(() => {
+      if (isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath)) {
+        return;
+      }
+      const nextSig = snapshotBackendMtimes();
+      if (nextSig !== bootSig && !nextSig.split("|").includes("0")) {
+        clearInterval(reloadTimer);
+        reloadTimer = null;
+        // sidecar.json configures `"restart_policy": "always"`, so exiting 0 lets
+        // Antigravity respawn server.mjs with newly synced ESM modules automatically.
+        void shutdownCleanly(0);
+      }
+    }, 2500);
+    reloadTimer.unref?.();
+
+    const scheduleSidecarRestart = () => {
+      const restartTimer = setTimeout(() => {
+        void shutdownCleanly(0);
+      }, 450);
+      restartTimer.unref?.();
+      return true;
+    };
+    autoUpdateScheduler = createAutoUpdateScheduler({
+      stateDir,
+      onUpdated: scheduleSidecarRestart
+    });
+
+    registerSidecarRoutes(app, {
+      stateDir,
+      csrfToken,
+      SidecarResponse,
+      pluginRoot,
+      runningVersion: BOOT_RUNNING_VERSION,
+      serverInstanceId: BOOT_SERVER_INSTANCE_ID,
+      onUpdated: scheduleSidecarRestart,
+      onAutoInstallEnabled: () => autoUpdateScheduler.triggerNow()
+    });
+    await app.run();
+    autoUpdateScheduler.start();
+    return;
+  }
+
+  const rawPort = Number.parseInt(process.env.AGY_CMD_PANEL_PORT || "0", 10);
+  const port = Number.isFinite(rawPort) && rawPort >= 0 ? rawPort : 0;
+  const { server, scheduler, shutdownCleanly } = createStandaloneRuntime({
+    stateDir,
+    csrfToken,
+    pluginRoot
+  });
+  process.once("SIGTERM", () => {
+    void shutdownCleanly(0);
+  });
+  process.once("SIGINT", () => {
+    void shutdownCleanly(0);
+  });
+  server.listen(port, "127.0.0.1", () => {
+    scheduler.start();
+    const addr = server.address();
+    const boundPort = typeof addr === "object" && addr ? addr.port : port;
+    console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
+  });
+}

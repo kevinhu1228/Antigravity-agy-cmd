@@ -2,10 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { nonEmptyString, sanitizeConversationId } from "./common.mjs";
-import { writeFileAtomic } from "./fs-atomic.mjs";
+import { resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic } from "./fs-atomic.mjs";
 
 const DIAGNOSTICS_FILENAME = "diagnostics.json";
 const WORKER_IDENTITIES_FILENAME = "worker-identities.json";
+const DIAGNOSTICS_LOCK_FILENAME = ".diagnostics.lock";
+const WORKER_IDENTITIES_LOCK_FILENAME = ".worker-identities.lock";
+const DIAGNOSTICS_LOCK_STALE_MS = 2000;
+const DIAGNOSTICS_LOCK_DEAD_PID_GRACE_MS = 100;
+const DIAGNOSTICS_LOCK_DEFAULT_WAIT_MS = 2000;
+const DIAGNOSTICS_LOCK_STEP_MS = 8;
+const WORKER_IDENTITY_REWRITE_SKIP_MS = 60_000;
 const MAX_HOST_BUCKETS = 32;
 const MAX_WORKER_ENTRIES = 200;
 const WORKER_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -20,6 +27,21 @@ const ALLOWED_DIAGNOSTIC_REASONS = new Set([
   "worker_identity_unknown"
 ]);
 
+function withDiagnosticsFileLock(stateDir, lockName, fn) {
+  const lockPath = path.join(stateDir, lockName);
+  const maxWaitMs = resolveLockWaitMs({
+    envVarName: "AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS",
+    defaultWaitMs: DIAGNOSTICS_LOCK_DEFAULT_WAIT_MS
+  });
+  return withFileLock(lockPath, fn, {
+    maxWaitMs,
+    staleMs: DIAGNOSTICS_LOCK_STALE_MS,
+    deadPidGraceMs: DIAGNOSTICS_LOCK_DEAD_PID_GRACE_MS,
+    stepMs: DIAGNOSTICS_LOCK_STEP_MS,
+    reentrant: true
+  });
+}
+
 function writeJsonAtomicBestEffort(filePath, obj) {
   try {
     writeFileAtomic(filePath, JSON.stringify(obj, null, 2) + "\n", {
@@ -28,20 +50,52 @@ function writeJsonAtomicBestEffort(filePath, obj) {
       busyCode: "DIAGNOSTICS_WRITE_BUSY",
       label: "diagnostics file"
     });
+    return true;
   } catch {
     // Non-critical local telemetry; never disrupt hooks
+    return false;
   }
 }
 
-function readJsonSafe(filePath, fallback) {
-  try {
-    if (!fs.existsSync(filePath)) return fallback;
-    const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback;
-  } catch {
-    return fallback;
+function readJsonWithStatus(filePath, fallback) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      const raw = fs.readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
+      if (!raw.trim()) {
+        if (attempt < 3) {
+          sleepSyncMs(8 * (attempt + 1));
+          continue;
+        }
+        return { ok: true, missing: false, ioError: false, data: fallback };
+      }
+      const parsed = JSON.parse(raw);
+      return {
+        ok: true,
+        missing: false,
+        ioError: false,
+        data: parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : fallback
+      };
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        return { ok: true, missing: true, ioError: false, data: fallback };
+      }
+      const retryable =
+        attempt < 3 && (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES");
+      if (retryable) {
+        sleepSyncMs(8 * (attempt + 1));
+        continue;
+      }
+      if (err instanceof SyntaxError) {
+        return { ok: true, missing: false, ioError: false, data: fallback };
+      }
+      return { ok: false, missing: false, ioError: true, data: fallback };
+    }
   }
+  return { ok: false, missing: false, ioError: true, data: fallback };
+}
+
+function readJsonSafe(filePath, fallback) {
+  return readJsonWithStatus(filePath, fallback).data;
 }
 
 function sanitizeHostToken(raw, fallback = "unknown") {
@@ -75,38 +129,46 @@ export function recordHostDiagnostic(
   if (!stateDir || !ALLOWED_DIAGNOSTIC_REASONS.has(reason)) return false;
   const inc = Number.isFinite(Number(count)) && Number(count) > 0 ? Math.floor(Number(count)) : 1;
   const filePath = path.join(stateDir, DIAGNOSTICS_FILENAME);
-  const store = readJsonSafe(filePath, { version: 1, updatedAt: "", buckets: {} });
-  const buckets = store.buckets && typeof store.buckets === "object" && !Array.isArray(store.buckets)
-    ? { ...store.buckets }
-    : {};
-  const bucketKey = `${sanitizeHostToken(surface)}@${sanitizeHostToken(hostVersion)}`;
   const ts = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : new Date().toISOString();
+  try {
+    return withDiagnosticsFileLock(stateDir, DIAGNOSTICS_LOCK_FILENAME, () => {
+      const readRes = readJsonWithStatus(filePath, { version: 1, updatedAt: "", buckets: {} });
+      if (readRes.ioError) return false;
+      const store = readRes.data;
+      const buckets =
+        store.buckets && typeof store.buckets === "object" && !Array.isArray(store.buckets)
+          ? { ...store.buckets }
+          : {};
+      const bucketKey = `${sanitizeHostToken(surface)}@${sanitizeHostToken(hostVersion)}`;
 
-  const existing =
-    buckets[bucketKey] && typeof buckets[bucketKey] === "object" && !Array.isArray(buckets[bucketKey])
-      ? { ...buckets[bucketKey] }
-      : { surface: sanitizeHostToken(surface), hostVersion: sanitizeHostToken(hostVersion), counts: {}, lastSeenAt: ts };
-  const counts =
-    existing.counts && typeof existing.counts === "object" && !Array.isArray(existing.counts)
-      ? { ...existing.counts }
-      : {};
-  counts[reason] = (Number.isFinite(Number(counts[reason])) ? Math.floor(Number(counts[reason])) : 0) + inc;
-  existing.counts = counts;
-  existing.lastSeenAt = ts;
-  buckets[bucketKey] = existing;
+      const existing =
+        buckets[bucketKey] && typeof buckets[bucketKey] === "object" && !Array.isArray(buckets[bucketKey])
+          ? { ...buckets[bucketKey] }
+          : { surface: sanitizeHostToken(surface), hostVersion: sanitizeHostToken(hostVersion), counts: {}, lastSeenAt: ts };
+      const counts =
+        existing.counts && typeof existing.counts === "object" && !Array.isArray(existing.counts)
+          ? { ...existing.counts }
+          : {};
+      counts[reason] = (Number.isFinite(Number(counts[reason])) ? Math.floor(Number(counts[reason])) : 0) + inc;
+      existing.counts = counts;
+      existing.lastSeenAt = ts;
+      buckets[bucketKey] = existing;
 
-  const keys = Object.keys(buckets);
-  if (keys.length > MAX_HOST_BUCKETS) {
-    keys
-      .sort((a, b) => String(buckets[a]?.lastSeenAt || "").localeCompare(String(buckets[b]?.lastSeenAt || "")))
-      .slice(0, keys.length - MAX_HOST_BUCKETS)
-      .forEach((k) => {
-        delete buckets[k];
-      });
+      const keys = Object.keys(buckets);
+      if (keys.length > MAX_HOST_BUCKETS) {
+        keys
+          .sort((a, b) => String(buckets[a]?.lastSeenAt || "").localeCompare(String(buckets[b]?.lastSeenAt || "")))
+          .slice(0, keys.length - MAX_HOST_BUCKETS)
+          .forEach((k) => {
+            delete buckets[k];
+          });
+      }
+
+      return writeJsonAtomicBestEffort(filePath, { version: 1, updatedAt: ts, buckets });
+    });
+  } catch {
+    return false;
   }
-
-  writeJsonAtomicBestEffort(filePath, { version: 1, updatedAt: ts, buckets });
-  return true;
 }
 
 export function readHostDiagnostics(stateDir) {
@@ -139,13 +201,17 @@ export function resetHostDiagnostics(stateDir) {
   if (!stateDir) return false;
   const filePath = path.join(stateDir, DIAGNOSTICS_FILENAME);
   try {
-    if (fs.existsSync(filePath)) {
-      fs.unlinkSync(filePath);
-    }
-    return true;
+    return withDiagnosticsFileLock(stateDir, DIAGNOSTICS_LOCK_FILENAME, () => {
+      try {
+        fs.unlinkSync(filePath);
+        return true;
+      } catch (err) {
+        if (err?.code === "ENOENT") return true;
+        return writeJsonAtomicBestEffort(filePath, { version: 1, updatedAt: new Date().toISOString(), buckets: {} });
+      }
+    });
   } catch {
-    writeJsonAtomicBestEffort(filePath, { version: 1, updatedAt: new Date().toISOString(), buckets: {} });
-    return true;
+    return false;
   }
 }
 
@@ -199,41 +265,72 @@ export function recordConfirmedWorkerIdentity(
   const safeId = sanitizeConversationId(convId);
   if (!stateDir || !safeId || !generation?.pathHash || !generation?.headDigest) return false;
   const filePath = path.join(stateDir, WORKER_IDENTITIES_FILENAME);
-  const store = readJsonSafe(filePath, { version: 1, entries: {} });
-  const entries = store.entries && typeof store.entries === "object" && !Array.isArray(store.entries)
-    ? { ...store.entries }
-    : {};
+  const safeSource = sanitizeHostToken(source, "transcript");
 
-  // Prune expired entries opportunistically
-  for (const [k, v] of Object.entries(entries)) {
-    if (!v || typeof v !== "object" || nowMs - Number(v.updatedAtMs || 0) > WORKER_TTL_MS) {
-      delete entries[k];
+  // Fast-path skip to avoid lock/write churn on steady-state repeated hook invocations
+  // once this exact worker generation is already persisted and recently refreshed.
+  const quick = readJsonWithStatus(filePath, { version: 1, entries: {} });
+  if (quick.ok && !quick.missing) {
+    const qPrev = quick.data?.entries?.[safeId];
+    if (
+      qPrev &&
+      typeof qPrev === "object" &&
+      qPrev.pathHash === generation.pathHash &&
+      qPrev.headDigest === generation.headDigest &&
+      Number(qPrev.minSize || generation.fileSize) <= generation.fileSize &&
+      qPrev.source === safeSource &&
+      nowMs >= Number(qPrev.updatedAtMs || 0) &&
+      nowMs - Number(qPrev.updatedAtMs || 0) < WORKER_IDENTITY_REWRITE_SKIP_MS
+    ) {
+      return true;
     }
   }
 
-  const prev = entries[safeId];
-  const sameGen = prev && prev.pathHash === generation.pathHash && prev.headDigest === generation.headDigest;
-  entries[safeId] = {
-    pathHash: generation.pathHash,
-    headDigest: generation.headDigest,
-    minSize: sameGen ? Math.min(Number(prev.minSize || generation.fileSize), generation.fileSize) : generation.fileSize,
-    lastSize: generation.fileSize,
-    source: sanitizeHostToken(source, "transcript"),
-    updatedAtMs: nowMs
-  };
+  try {
+    return withDiagnosticsFileLock(stateDir, WORKER_IDENTITIES_LOCK_FILENAME, () => {
+      const readRes = readJsonWithStatus(filePath, { version: 1, entries: {} });
+      if (readRes.ioError) return false;
+      const store = readRes.data;
+      const entries =
+        store.entries && typeof store.entries === "object" && !Array.isArray(store.entries)
+          ? { ...store.entries }
+          : {};
 
-  const keys = Object.keys(entries);
-  if (keys.length > MAX_WORKER_ENTRIES) {
-    keys
-      .sort((a, b) => Number(entries[a]?.updatedAtMs || 0) - Number(entries[b]?.updatedAtMs || 0))
-      .slice(0, keys.length - MAX_WORKER_ENTRIES)
-      .forEach((k) => {
-        delete entries[k];
-      });
+      // Prune expired entries opportunistically
+      for (const [k, v] of Object.entries(entries)) {
+        if (!v || typeof v !== "object" || nowMs - Number(v.updatedAtMs || 0) > WORKER_TTL_MS) {
+          delete entries[k];
+        }
+      }
+
+      const prev = entries[safeId];
+      const sameGen = prev && prev.pathHash === generation.pathHash && prev.headDigest === generation.headDigest;
+      entries[safeId] = {
+        pathHash: generation.pathHash,
+        headDigest: generation.headDigest,
+        minSize: sameGen
+          ? Math.min(Number(prev.minSize || generation.fileSize), generation.fileSize)
+          : generation.fileSize,
+        lastSize: generation.fileSize,
+        source: safeSource,
+        updatedAtMs: nowMs
+      };
+
+      const keys = Object.keys(entries);
+      if (keys.length > MAX_WORKER_ENTRIES) {
+        keys
+          .sort((a, b) => Number(entries[a]?.updatedAtMs || 0) - Number(entries[b]?.updatedAtMs || 0))
+          .slice(0, keys.length - MAX_WORKER_ENTRIES)
+          .forEach((k) => {
+            delete entries[k];
+          });
+      }
+
+      return writeJsonAtomicBestEffort(filePath, { version: 1, entries });
+    });
+  } catch {
+    return false;
   }
-
-  writeJsonAtomicBestEffort(filePath, { version: 1, entries });
-  return true;
 }
 
 /**
@@ -244,7 +341,9 @@ export function lookupConfirmedWorkerIdentity(stateDir, convId, generation, nowM
   const safeId = sanitizeConversationId(convId);
   if (!stateDir || !safeId || !generation?.pathHash || !generation?.headDigest) return null;
   const filePath = path.join(stateDir, WORKER_IDENTITIES_FILENAME);
-  const store = readJsonSafe(filePath, { version: 1, entries: {} });
+  const readRes = readJsonWithStatus(filePath, { version: 1, entries: {} });
+  if (readRes.ioError) return null;
+  const store = readRes.data;
   const entries = store.entries && typeof store.entries === "object" && !Array.isArray(store.entries)
     ? store.entries
     : {};
@@ -263,9 +362,27 @@ export function lookupConfirmedWorkerIdentity(stateDir, convId, generation, nowM
     };
   }
 
-  // Transcript was replaced or rewound to an earlier generation: invalidate stale evidence
-  const nextEntries = { ...entries };
-  delete nextEntries[safeId];
-  writeJsonAtomicBestEffort(filePath, { version: 1, entries: nextEntries });
+  // Transcript was replaced or rewound to an earlier generation: invalidate stale evidence under lock
+  try {
+    withDiagnosticsFileLock(stateDir, WORKER_IDENTITIES_LOCK_FILENAME, () => {
+      const freshRes = readJsonWithStatus(filePath, { version: 1, entries: {} });
+      if (freshRes.ioError || freshRes.missing) return;
+      const freshEntries =
+        freshRes.data.entries && typeof freshRes.data.entries === "object" && !Array.isArray(freshRes.data.entries)
+          ? { ...freshRes.data.entries }
+          : {};
+      const freshEntry = freshEntries[safeId];
+      if (!freshEntry || typeof freshEntry !== "object") return;
+      const stillMatches =
+        freshEntry.pathHash === generation.pathHash &&
+        freshEntry.headDigest === generation.headDigest &&
+        generation.fileSize >= Number(freshEntry.minSize || 0);
+      if (stillMatches) return;
+      delete freshEntries[safeId];
+      writeJsonAtomicBestEffort(filePath, { version: 1, entries: freshEntries });
+    });
+  } catch {
+    // Non-critical cleanup; never disrupt hooks
+  }
   return null;
 }

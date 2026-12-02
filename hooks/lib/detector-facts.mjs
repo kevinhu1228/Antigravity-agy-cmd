@@ -802,6 +802,8 @@ export function isTrackableToolPayload(payload) {
  * if `transcriptStep` wasn't flushed yet (or is still RUNNING), so PreInvocation
  * resolves the authoritative outcome from `transcript.jsonl`.
  */
+const BG_TASK_ID_STEP_RE = /\btask\s+id\s*:\s*[^\s\r\n]*\/task-(\d+)\b/i;
+
 export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
   if (!payload || typeof payload !== "object") return [];
   const toolCall = payload.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : {};
@@ -947,7 +949,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         tool: "apply_edits:verify",
         ...inlineBatch,
         ...planFields,
-        ...(hasVerificationEvidence ? { terminal: true } : {}),
+        terminal: true,
         failed: editOutcome.verifyResult.failed,
         isVerify: true,
         cmd: sanitizeSnippet(verifyCmd, 64),
@@ -982,15 +984,26 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           }))
         : null;
 
-    if ((stepIsRunning || (hasVerificationEvidence && BG_RUNNING_RE.test(stripTranscriptStepHeaders(responseText)))) && !payloadExplicitError) {
-      // Background task not finished yet; record as pending so PreInvocation resolves from completion SYSTEM_MESSAGE
+    const strippedResponseText = stripTranscriptStepHeaders(responseText);
+    const isInlineBgRunning = BG_RUNNING_RE.test(strippedResponseText);
+    let effectiveStepIdx = stepIdx;
+    if (effectiveStepIdx === null && isInlineBgRunning) {
+      const taskMatch = BG_TASK_ID_STEP_RE.exec(strippedResponseText);
+      if (taskMatch) {
+        effectiveStepIdx = parseNonNegInt(taskMatch[1]);
+      }
+    }
+
+    if ((stepIsRunning || (effectiveStepIdx !== null && isInlineBgRunning)) && !payloadExplicitError) {
+      // Background task not finished yet; record as pending so PreInvocation/Stop resolves from completion SYSTEM_MESSAGE
       return [
         {
           ts: nowMs,
-          stepIdx,
+          stepIdx: effectiveStepIdx,
           kind: "cmd",
           tool: bareTool,
           failed: false,
+          terminal: false,
           isVerify: baseIsVerify,
           isBenignSearchCmd: isBenignCmd,
           isReadOnlyCmd,
@@ -1026,7 +1039,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         tool: bareTool,
         failed: cmdOutcome.failed,
         ...planFields,
-        ...(hasVerificationEvidence && cmdOutcome.terminal ? { terminal: true } : {}),
+        terminal: Boolean(cmdOutcome.terminal),
         isVerify,
         ...(isBenignCmd ? { isBenignSearchCmd: true } : {}),
         ...(isReadOnlyCmd ? { isReadOnlyCmd: true } : {}),

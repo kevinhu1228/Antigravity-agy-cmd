@@ -5,6 +5,75 @@ import path from "node:path";
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 const activeReentrantLocks = new Set();
 
+export const UPDATE_MARKER_NAME = ".update-in-progress";
+
+function probeUpdateOwner(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === "ESRCH") return false;
+    return err?.code === "EPERM" ? true : null;
+  }
+}
+
+// This module has no plugin dependencies. The hooks.json launcher can inspect a
+// transaction before importing any hook and its potentially half-updated graph.
+export function getUpdateMarkerStatus(markerPath, {
+  now = Date.now, staleMs = 10 * 60_000, isPidAlive: pidAlive = probeUpdateOwner, requireConfirmedExit = false
+} = {}) {
+  let st;
+  try {
+    st = fs.lstatSync(markerPath);
+  } catch (err) {
+    return err?.code === "ENOENT" || !requireConfirmedExit ? "clean" : "recovery";
+  }
+  if (!st.isFile() || st.isSymbolicLink()) return "recovery";
+  try {
+    const raw = fs.readFileSync(markerPath, "utf8");
+    let marker;
+    try { marker = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch {}
+    if (marker?.phase === "recovery") return "recovery";
+    if (Number.isInteger(marker?.pid) && (!requireConfirmedExit || marker.pid > 0)) {
+      const alive = marker.pid === process.pid || pidAlive(marker.pid);
+      const expired = Number.isFinite(marker.startedAt) && now() - marker.startedAt > staleMs;
+      if (alive && (!expired || requireConfirmedExit)) return "active";
+      if (requireConfirmedExit && alive !== false) return "recovery";
+      if (marker.phase === "replacing") return "interrupted";
+      if (marker.phase === "committed") return "committed_stale";
+      if (marker.phase === "staging") return "stale";
+      return requireConfirmedExit ? "recovery" : "stale";
+    }
+    if (requireConfirmedExit) return "recovery";
+    return Number.isFinite(st.mtimeMs) && now() - st.mtimeMs > staleMs ? "stale" : "active";
+  } catch {
+    return "recovery";
+  }
+}
+
+export function hasActiveUpdateMarker(markerPath, options = {}) {
+  const state = getUpdateMarkerStatus(markerPath, { ...options, requireConfirmedExit: true });
+  return state === "active" || state === "recovery" || state === "interrupted";
+}
+
+export async function loadHookAfterUpdate(root, loadHook) {
+  const markerPath = path.join(root, UPDATE_MARKER_NAME);
+  if (hasActiveUpdateMarker(markerPath)) return false;
+  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}-update.lock`);
+  try {
+    // The updater must hold this same lock to begin a new transaction. Recheck
+    // its marker after acquiring the lock and keep it until ESM linking finishes.
+    return await withFileLock(lockPath, async () => {
+      if (hasActiveUpdateMarker(markerPath)) return false;
+      await loadHook();
+      return true;
+    }, { maxWaitMs: 200, deadPidGraceMs: 200 });
+  } catch (err) {
+    if (err?.code === "FILE_LOCK_TIMEOUT") return false;
+    throw err;
+  }
+}
+
 export function sleepSyncMs(ms) {
   if (ms <= 0) return;
   try {
@@ -53,14 +122,18 @@ function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn) {
   const ageMs = Date.now() - st.mtimeMs;
   const info = readLockInfo(lockPath);
   if (info && Number.isInteger(info.pid)) {
-    const tsAge = Number.isFinite(info.ts) ? Date.now() - info.ts : ageMs;
-    if (info.pid !== process.pid && !pidAliveFn(info.pid) && ageMs >= deadPidGraceMs) {
-      return { stale: true, token: typeof info.token === "string" ? info.token : null };
+    const token = typeof info.token === "string" ? info.token : null;
+    if (info.pid === process.pid) {
+      return { stale: false, token };
     }
-    if (tsAge > staleMs && ageMs > staleMs) {
-      return { stale: true, token: typeof info.token === "string" ? info.token : null };
+    if (!pidAliveFn(info.pid)) {
+      if (ageMs >= deadPidGraceMs) {
+        return { stale: true, token };
+      }
+      return { stale: false, token };
     }
-    return { stale: false, token: typeof info.token === "string" ? info.token : null };
+    // Holder PID is alive: never steal the lock purely due to elapsed staleMs.
+    return { stale: false, token };
   }
   if (ageMs > staleMs) {
     return { stale: true, token: null };
@@ -119,7 +192,8 @@ export function withFileLock(
   let acquired = false;
 
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + Math.max(0, Number(maxWaitMs) || 0);
+  const deadlineNs =
+    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(maxWaitMs) || 0))) * 1_000_000n;
   while (true) {
     let lockFd = null;
     try {
@@ -127,10 +201,21 @@ export function withFileLock(
       try {
         const record = JSON.stringify({ pid: process.pid, token, ts: Date.now() }) + "\n";
         fs.writeFileSync(lockFd, record, "utf8");
-      } finally {
+      } catch (writeErr) {
         try {
           fs.closeSync(lockFd);
         } catch {}
+        lockFd = null;
+        try {
+          fs.unlinkSync(lockPath);
+        } catch {}
+        throw writeErr;
+      } finally {
+        if (lockFd !== null) {
+          try {
+            fs.closeSync(lockFd);
+          } catch {}
+        }
       }
       acquired = true;
       break;
@@ -142,7 +227,7 @@ export function withFileLock(
       if (stale && tryReclaimStaleLock(lockPath, staleToken, staleMs, deadPidGraceMs, pidAliveFn)) {
         continue;
       }
-      if (Date.now() >= deadline) {
+      if (process.hrtime.bigint() >= deadlineNs) {
         throw createTimeoutError();
       }
       sleepSyncMs(stepMs);
@@ -150,9 +235,7 @@ export function withFileLock(
   }
 
   if (reentrant) activeReentrantLocks.add(lockKey);
-  try {
-    return fn();
-  } finally {
+  function releaseLock() {
     if (reentrant) activeReentrantLocks.delete(lockKey);
     if (acquired) {
       try {
@@ -162,6 +245,15 @@ export function withFileLock(
         }
       } catch {}
     }
+  }
+  try {
+    const result = fn();
+    if (result && typeof result.then === "function") return Promise.resolve(result).finally(releaseLock);
+    releaseLock();
+    return result;
+  } catch (err) {
+    releaseLock();
+    throw err;
   }
 }
 

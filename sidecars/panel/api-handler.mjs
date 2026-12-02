@@ -24,6 +24,7 @@ import {
   createPluginUpdater,
   evaluateAutoInstallEligibility,
   getUpdateMarkerStatus,
+  readRecoveryJournal,
   UPDATE_MARKER_NAME,
   verifiedAssetIdentity
 } from "./version-update.mjs";
@@ -55,6 +56,10 @@ let _defaultPluginUpdater = null;
 let _updateInFlight = false;
 let _updateRestartScheduled = false;
 let _autoCycleInFlight = null;
+
+export function isPluginUpdateInFlight() {
+  return _updateInFlight;
+}
 
 export function isPluginUpdateBusy() {
   return _updateInFlight || _updateRestartScheduled;
@@ -102,6 +107,36 @@ export function isAutoUpdateInstallEnabled(stateDir, env = process.env, { settin
   } catch {
     return false;
   }
+}
+
+export function getAutoUpdateCheckOverrideReason(env = process.env) {
+  if (parseOptionalEnvBool(env?.AGY_CMD_DISABLE_AUTO_UPDATE_CHECK) === true) {
+    return "env_disabled";
+  }
+  const envCheck = parseOptionalEnvBool(env?.AGY_CMD_AUTO_UPDATE_CHECK);
+  if (envCheck === false) return "env_disabled";
+  if (envCheck === true) return "env_enabled";
+  return "";
+}
+
+export function getAutoUpdateInstallOverrideReason(stateDir, env = process.env, { settings = null } = {}) {
+  if (getAutoUpdateCheckOverrideReason(env) === "env_disabled") {
+    return "env_disabled";
+  }
+  if (parseOptionalEnvBool(env?.AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL) === true) {
+    return "env_disabled";
+  }
+  const envInstall = parseOptionalEnvBool(env?.AGY_CMD_AUTO_UPDATE_INSTALL);
+  if (envInstall === false) {
+    return "env_disabled";
+  }
+  if (!isAutoUpdateCheckEnabled(stateDir, env, { settings })) {
+    return "check_disabled";
+  }
+  if (envInstall === true) {
+    return "env_enabled";
+  }
+  return "";
 }
 
 export function getDefaultVersionChecker() {
@@ -238,7 +273,13 @@ function formatStopOutcomeForPanel(outcome) {
 export function buildPanelStatePayload(
   stateDir,
   rawConvId = "",
-  { markStarTriggered = true, pluginRoot = path.resolve(__dirname, "../..") } = {}
+  {
+    markStarTriggered = true,
+    pluginRoot = path.resolve(__dirname, "../.."),
+    runningVersion = "",
+    serverInstanceId = "",
+    env = process.env
+  } = {}
 ) {
   const settings = readSettings(stateDir);
   const starPrompt = evaluateStarPrompt(stateDir, { markTriggered: markStarTriggered, settings });
@@ -261,7 +302,9 @@ export function buildPanelStatePayload(
     }
   }
 
-  const localVersion = readLocalVersion();
+  const localVersion = readLocalVersion(pluginRoot || undefined);
+  const resolvedRunningVersion =
+    typeof runningVersion === "string" && runningVersion.trim() ? runningVersion.trim() : localVersion;
   const autoState = settings.autoUpdateState || {};
   const autoUpdateNotice =
     autoState.lastAutoUpdatedVersion && (!localVersion || autoState.lastAutoUpdatedVersion === localVersion)
@@ -275,16 +318,45 @@ export function buildPanelStatePayload(
         }
       : null;
 
-  const markerStatus = pluginRoot ? getUpdateMarkerStatus(path.join(pluginRoot, UPDATE_MARKER_NAME)) : "clean";
+  const markerPath = pluginRoot ? path.join(pluginRoot, UPDATE_MARKER_NAME) : "";
+  const markerStatus = markerPath ? getUpdateMarkerStatus(markerPath) : "clean";
   const updateRecoveryNeeded = markerStatus === "recovery" || markerStatus === "interrupted";
+  let updateRecoveryHasJournal = false;
+  if (updateRecoveryNeeded && markerPath) {
+    try {
+      if (fs.lstatSync(markerPath).isFile()) {
+        const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8").replace(/^\uFEFF/, ""));
+        updateRecoveryHasJournal = Boolean(readRecoveryJournal(pluginRoot, parsed));
+      }
+    } catch {}
+  }
+  const inferredConfigDir =
+    pluginRoot && path.basename(path.dirname(pluginRoot)).toLowerCase() === "plugins"
+      ? path.dirname(path.dirname(pluginRoot))
+      : "";
+  const autoUpdateCheckEffective = isAutoUpdateCheckEnabled(stateDir, env, { settings });
+  const autoUpdateCheckOverrideReason = getAutoUpdateCheckOverrideReason(env);
+  const autoUpdateInstallEffective = isAutoUpdateInstallEnabled(stateDir, env, { settings });
+  const autoUpdateInstallOverrideReason = getAutoUpdateInstallOverrideReason(stateDir, env, { settings });
 
   return {
     ok: true,
     version: localVersion,
-    autoUpdateInstallEffective: isAutoUpdateInstallEnabled(stateDir, process.env, { settings }),
+    runningVersion: resolvedRunningVersion,
+    ...(typeof serverInstanceId === "string" && serverInstanceId ? { serverInstanceId } : {}),
+    autoUpdateCheckEffective,
+    autoUpdateCheckOverrideReason,
+    autoUpdateInstallEffective,
+    autoUpdateInstallOverrideReason,
     autoUpdateNotice,
     updateRecoveryNeeded,
-    recoveryCliCommand: updateRecoveryNeeded ? formatRouterCliCommand("--install") : "",
+    updateRecoveryHasJournal,
+    ...(updateRecoveryNeeded && !updateRecoveryHasJournal
+      ? { recoveryPluginDir: pluginRoot, recoveryConfigDir: inferredConfigDir }
+      : {}),
+    recoveryCliCommand: updateRecoveryHasJournal
+      ? formatRouterCliCommand("--install", { pluginRoot, configDir: inferredConfigDir, env })
+      : "",
     settings,
     starPrompt,
     summaryZh: formatRetrySummaryZh(settings),
@@ -489,10 +561,17 @@ export async function handlePluginUpdate(
       }
     }
     if (typeof onUpdated === "function") {
+      let scheduled = true;
       _updateRestartScheduled = true;
       try {
-        onUpdated(result);
+        const ret = onUpdated(result);
+        if (ret === false) {
+          scheduled = false;
+        }
       } catch {
+        scheduled = false;
+      }
+      if (!scheduled) {
         _updateRestartScheduled = false;
       }
     }
@@ -604,9 +683,16 @@ export async function runAutoUpdateCycle({
   return task;
 }
 
-export function dispatchPanelApi(pathname, rawData, { stateDir, defaultConvId = "", pluginRoot } = {}) {
+export function dispatchPanelApi(
+  pathname,
+  rawData,
+  { stateDir, defaultConvId = "", pluginRoot, runningVersion = "", serverInstanceId = "", env = process.env } = {}
+) {
   const payloadOpts = (extra = {}) => ({
     ...(pluginRoot !== undefined ? { pluginRoot } : {}),
+    ...(runningVersion ? { runningVersion } : {}),
+    ...(serverInstanceId ? { serverInstanceId } : {}),
+    env,
     ...extra
   });
   if (pathname === "/api/star-prompt") {
@@ -692,7 +778,12 @@ export function dispatchPanelApi(pathname, rawData, { stateDir, defaultConvId = 
         };
       }
     }
-    resetHostDiagnostics(stateDir);
+    if (!resetHostDiagnostics(stateDir)) {
+      return {
+        status: 503,
+        body: { ok: false, error: "未能清零诊断计数，请稍后重试。", retryable: true }
+      };
+    }
     return {
       status: 200,
       body: buildPanelStatePayload(stateDir, convId, payloadOpts({ markStarTriggered: false }))

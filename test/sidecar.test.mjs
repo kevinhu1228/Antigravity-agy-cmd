@@ -1241,15 +1241,41 @@ test("Phase 2 optimization · Sidecar recovery banner, host diagnostics UI + /ap
   await new Promise((r) => setTimeout(r, 15));
 
   assert.equal(getEl("recovery-banner").hidden, false);
-  assert.match(getEl("recovery-cmd-text").textContent, /--install/);
+  assert.equal(getEl("recovery-cmd-text").hidden, true);
+  assert.ok(getEl("recovery-desc-text").textContent.includes(fakePluginRoot));
   assert.equal(getEl("row-host-diagnostics").hidden, false);
   assert.match(getEl("lbl-host-diagnostics").textContent, /轨迹解析异常 2/);
+
+  // The panel must preserve the displayed count and report a failed reset while the store is busy.
+  const previousWait = process.env.AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS;
+  const lockPath = path.join(dir, ".diagnostics.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "other-reset", ts: Date.now() }));
+  try {
+    process.env.AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS = "0";
+    const blocked = dispatchPanelApi(RESET_DIAGNOSTICS_ROUTE, {}, { stateDir: dir, pluginRoot: fakePluginRoot });
+    assert.equal(blocked.status, 503);
+    assert.equal(blocked.body.ok, false);
+    assert.equal(blocked.body.retryable, true);
+    await getEl("btn-reset-diagnostics").trigger("click");
+    assert.match(getEl("toast").textContent, /重试/);
+    assert.equal(getEl("row-host-diagnostics").hidden, false);
+    assert.equal(readHostDiagnostics(dir).totals.transcript_parse_unknown, 2);
+  } finally {
+    if (previousWait === undefined) delete process.env.AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS;
+    else process.env.AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS = previousWait;
+    fs.unlinkSync(lockPath);
+  }
 
   // Clicking "清零诊断" resets diagnostics.json and hides the row cleanly
   await getEl("btn-reset-diagnostics").trigger("click");
   assert.equal(getEl("row-host-diagnostics").hidden, true);
   assert.equal(getEl("toast").textContent, "本地诊断计数已清零");
   assert.deepEqual(readHostDiagnostics(dir).totals, {});
+
+  // An unwritable diagnostics target also fails when both unlink and atomic overwrite fail.
+  fs.mkdirSync(path.join(dir, "diagnostics.json"));
+  assert.equal(dispatchPanelApi(RESET_DIAGNOSTICS_ROUTE, {}, { stateDir: dir }).status, 503);
+  fs.rmdirSync(path.join(dir, "diagnostics.json"));
 
   // 4. Paid-tier button toast matches actual boostEnabled state
   // Free -> Paid automatically enables Boost and announces it
@@ -1824,4 +1850,196 @@ test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy norm
   assert.equal(readSettings(dir).planTier, "paid");
   assert.equal(readSettings(dir).boostEnabled, true);
   assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：关闭/);
+});
+
+test("Review #22, #23 & #3: UI serializes rapid toggles, reflects effective auto-update state, and passes --config-dir in recovery command", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-r22-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const stateDir = path.join(tmp, "state");
+  const html = renderPanelHtml("csrf-r22");
+  const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  const mainScript = scripts[scripts.length - 1][1];
+
+  const elements = new Map();
+  const makeEl = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: false,
+      disabled: false,
+      checked: false,
+      value: "",
+      textContent: "",
+      title: "",
+      dataset: {},
+      attributes: {},
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) this._s.add(c); else this._s.delete(c); },
+        contains(c) { return this._s.has(c); }
+      },
+      setAttribute(k, v) { this.attributes[k] = v; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        for (const fn of listeners.get(type) || []) {
+          await fn(ev);
+        }
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  let settingsReqNum = 0;
+  const dispatchedPatches = [];
+  let mockEnv = { ...process.env };
+  delete mockEnv.AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL;
+  delete mockEnv.AGY_CMD_AUTO_UPDATE_INSTALL;
+  delete mockEnv.AGY_CMD_DISABLE_AUTO_UPDATE_CHECK;
+  delete mockEnv.AGY_CMD_AUTO_UPDATE_CHECK;
+
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: () => []
+    },
+    window: {
+      addEventListener() {},
+      fetch: async (urlPath, opts = {}) => {
+        const body = JSON.parse(opts.body || "{}");
+        if (urlPath === "/api/settings") {
+          settingsReqNum += 1;
+          const myNum = settingsReqNum;
+          dispatchedPatches.push(body);
+          // Delay first request to prove FIFO queue prevents out-of-order persistence
+          if (myNum === 1) {
+            await new Promise((r) => setTimeout(r, 45));
+          }
+        }
+        const out = dispatchPanelApi(urlPath, body, { stateDir, env: mockEnv });
+        return {
+          ok: out.status >= 200 && out.status < 300,
+          status: out.status,
+          json: async () => structuredClone(out.body)
+        };
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 20));
+
+  // Review #22: fire ON then immediately OFF without awaiting first request
+  getEl("chk-delivery-gate").checked = true;
+  const p1 = getEl("chk-delivery-gate").trigger("change");
+  getEl("chk-delivery-gate").checked = false;
+  const p2 = getEl("chk-delivery-gate").trigger("change");
+  await Promise.all([p1, p2]);
+  assert.equal(readSettings(stateDir).deliveryTestGateEnabled, false, "backend must persist final OFF state");
+  assert.equal(getEl("chk-delivery-gate").checked, false, "UI must match backend OFF state");
+  assert.deepEqual(
+    dispatchedPatches.slice(0, 2),
+    [{ deliveryTestGateEnabled: true }, { deliveryTestGateEnabled: false }]
+  );
+
+  // Rapid double-click on btn-inc increments sequentially (3 -> 4 -> 5)
+  await Promise.all([getEl("btn-inc").trigger("click"), getEl("btn-inc").trigger("click")]);
+  assert.equal(readSettings(stateDir).autoRetryMax, 5);
+
+  // Review #23: turn autoUpdateInstall ON, then turn autoUpdateCheck OFF -> button reflects effective OFF while keeping stored preference
+  await getEl("auto-update-install-btn").trigger("click");
+  assert.equal(readSettings(stateDir).autoUpdateInstall, true);
+  assert.equal(getEl("auto-update-install-btn").textContent, "自动更新：开");
+
+  getEl("chk-auto-update-check").checked = false;
+  await getEl("chk-auto-update-check").trigger("change");
+  assert.equal(readSettings(stateDir).autoUpdateInstall, true, "stored user preference preserved");
+  assert.equal(readSettings(stateDir).autoUpdateCheck, false);
+  assert.equal(getEl("auto-update-install-btn").textContent, "自动更新：关", "button must reflect effective state");
+  assert.equal(getEl("auto-update-install-btn").attributes["aria-pressed"], "false");
+  assert.match(getEl("auto-update-install-btn").title, /自动检查更新已关闭/);
+
+  // Env var disabling auto-update install forces button OFF & disabled, without disabling auto-check checkbox
+  mockEnv = { ...mockEnv, AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL: "1" };
+  getEl("chk-auto-update-check").checked = true;
+  await getEl("chk-auto-update-check").trigger("change");
+  assert.equal(getEl("auto-update-install-btn").textContent, "自动更新：关");
+  assert.equal(getEl("auto-update-install-btn").disabled, true);
+  assert.equal(getEl("chk-auto-update-check").disabled, false, "install-only env var must not disable auto-check checkbox");
+  assert.match(getEl("auto-update-install-btn").title, /环境变量/);
+
+  // Env var disabling auto-check DOES disable chk-auto-update-check
+  mockEnv = { ...mockEnv, AGY_CMD_DISABLE_AUTO_UPDATE_CHECK: "1" };
+  await getEl("chk-auto-update-check").trigger("change");
+  assert.equal(getEl("chk-auto-update-check").disabled, true);
+
+  // Review #3 (sidecar side): custom config dir recoveryCliCommand includes --install and --config-dir even when ANTIGRAVITY_CONFIG_DIR is set
+  const customCfg = path.join(tmp, "custom-cfg");
+  const customPluginRoot = path.join(customCfg, "plugins", "agy-cmd");
+  fs.mkdirSync(customPluginRoot, { recursive: true });
+  const workDirName = ".agy-cmd-update-x";
+  fs.writeFileSync(
+    path.join(customPluginRoot, UPDATE_MARKER_NAME),
+    JSON.stringify({ schemaVersion: 2, pid: 99999999, phase: "recovery", workDirName, token: "txn" }) + "\n"
+  );
+  const getRecoveryState = () => dispatchPanelApi("/api/state", {}, {
+    stateDir,
+    pluginRoot: customPluginRoot,
+    env: { ...process.env, ANTIGRAVITY_CONFIG_DIR: customCfg }
+  }).body;
+  const missing = getRecoveryState();
+  assert.equal(missing.updateRecoveryNeeded, true);
+  assert.equal(missing.updateRecoveryHasJournal, false);
+  assert.equal(missing.recoveryCliCommand, "");
+  assert.equal(missing.recoveryPluginDir, customPluginRoot);
+  assert.equal(missing.recoveryConfigDir, customCfg);
+
+  mockEnv = { ...process.env, ANTIGRAVITY_CONFIG_DIR: customCfg };
+  const origFetch = ctx.window.fetch;
+  ctx.window.fetch = async (urlPath, opts = {}) => {
+    const body = JSON.parse(opts.body || "{}");
+    const out = dispatchPanelApi(urlPath, body, { stateDir, pluginRoot: customPluginRoot, env: mockEnv });
+    return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+  };
+  await getEl("btn-reset-stats").trigger("click");
+  assert.equal(getEl("recovery-banner").hidden, false);
+  assert.match(getEl("recovery-desc-text").textContent, /移到 plugins 目录外备份.*重新安装/);
+  assert.ok(getEl("recovery-desc-text").textContent.includes(customPluginRoot));
+  assert.equal(getEl("recovery-cmd-text").hidden, true);
+
+  const workDir = path.join(customCfg, "plugins", workDirName);
+  fs.mkdirSync(workDir);
+  const journalPath = path.join(workDir, "journal.json");
+  const journal = { orderedInstall: [], obsoleteFiles: [], token: "txn" };
+  fs.writeFileSync(journalPath, JSON.stringify({ ...journal, token: "another-txn" }));
+  assert.equal(getRecoveryState().updateRecoveryHasJournal, false);
+  fs.writeFileSync(journalPath, JSON.stringify(journal));
+  const available = getRecoveryState();
+  assert.equal(available.updateRecoveryHasJournal, true);
+  assert.match(available.recoveryCliCommand, /--install/);
+  assert.match(available.recoveryCliCommand, /--config-dir/);
+  assert.ok(available.recoveryCliCommand.includes(customCfg));
+  await getEl("btn-reset-stats").trigger("click");
+  assert.equal(getEl("recovery-cmd-text").hidden, false);
+  assert.equal(getEl("recovery-cmd-text").textContent, available.recoveryCliCommand);
+  fs.unlinkSync(journalPath);
+  await getEl("btn-reset-stats").trigger("click");
+  assert.equal(getEl("recovery-cmd-text").hidden, true);
+  assert.equal(getEl("recovery-cmd-text").textContent, "");
+  ctx.window.fetch = origFetch;
 });

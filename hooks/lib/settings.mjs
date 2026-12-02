@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
-import { inspectCustomCheckCommand } from "./plan-verification.mjs";
+import { collapseUnquotedWhitespace, inspectCustomCheckCommand } from "./plan-verification.mjs";
 
 export const MIN_RETRY_MAX = 1;
 export const MAX_RETRY_MAX = 50;
@@ -191,6 +191,16 @@ export class SettingsLockTimeoutError extends Error {
   }
 }
 
+export class SettingsCorruptError extends Error {
+  constructor(message = "Settings file is corrupted or unreadable; existing file preserved.") {
+    super(message);
+    this.name = "SettingsCorruptError";
+    this.code = "SETTINGS_CORRUPT";
+    this.statusCode = 409;
+    this.retryable = false;
+  }
+}
+
 export function withSettingsLock(stateDir, fn, options = {}) {
   const lockPath = path.join(stateDir, ".settings.lock");
   const maxWaitMs = resolveLockWaitMs({
@@ -240,11 +250,7 @@ export function sanitizeDeliveryTestCommand(raw, { strict = false } = {}) {
     return check.normalized;
   }
   if (typeof raw !== "string") return "";
-  return raw
-    .replace(/[\x00-\x1f\x7f]+/g, " ")
-    .trim()
-    .replace(/[ \t]+/g, " ")
-    .slice(0, MAX_DELIVERY_CMD_LEN);
+  return collapseUnquotedWhitespace(raw.replace(/[\x00-\x08\x0a-\x1f\x7f]+/g, " ")).slice(0, MAX_DELIVERY_CMD_LEN);
 }
 
 export function getDeliveryCommandValidationError(settings = {}) {
@@ -346,28 +352,41 @@ export function normalizeSettings(raw = {}) {
   };
 }
 
-export function readSettings(stateDir) {
+export function readSettings(stateDir, { strict = false } = {}) {
   const filePath = getSettingsFilePath(stateDir);
+  let lastErr = null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      if (!fs.existsSync(filePath)) {
+      const rawText = fs.readFileSync(filePath, "utf8");
+      const text = rawText.replace(/^\uFEFF/, "");
+      if (!text.trim()) {
+        if (attempt < 3) {
+          sleepSyncMs(8 * (attempt + 1));
+          continue;
+        }
+        if (strict) {
+          throw new SettingsCorruptError("Settings file is empty or unreadable; existing file preserved.");
+        }
         return createDefaultSettings();
       }
-      const text = fs.readFileSync(filePath, "utf8");
-      if (!text.trim() && attempt < 3) {
-        sleepSyncMs(8 * (attempt + 1));
-        continue;
-      }
       const raw = JSON.parse(text);
-      const rawWithVersion =
-        raw &&
-        typeof raw === "object" &&
-        !Array.isArray(raw) &&
-        !Object.prototype.hasOwnProperty.call(raw, "version")
-          ? { ...raw, version: 0 }
-          : raw;
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+        if (strict) {
+          throw new SettingsCorruptError("Settings file root must be a JSON object; existing file preserved.");
+        }
+        return createDefaultSettings();
+      }
+      const rawWithVersion = !Object.prototype.hasOwnProperty.call(raw, "version")
+        ? { ...raw, version: 0 }
+        : raw;
       return normalizeSettings(rawWithVersion);
     } catch (err) {
+      if (err?.code === "ENOENT") {
+        return createDefaultSettings();
+      }
+      if (err instanceof SettingsCorruptError) {
+        throw err;
+      }
       const retryable =
         attempt < 3 &&
         (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES");
@@ -375,8 +394,16 @@ export function readSettings(stateDir) {
         sleepSyncMs(8 * (attempt + 1));
         continue;
       }
-      return createDefaultSettings();
+      lastErr = err;
+      break;
     }
+  }
+  if (strict) {
+    const err = new SettingsCorruptError(
+      `Settings file could not be parsed (${lastErr?.message || "invalid JSON"}); existing file preserved.`
+    );
+    if (lastErr) err.cause = lastErr;
+    throw err;
   }
   return createDefaultSettings();
 }
@@ -400,7 +427,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
   }
 
   return withSettingsLock(stateDir, () => {
-    const current = readSettings(stateDir);
+    const current = readSettings(stateDir, { strict: true });
     const next = {
       ...current,
       stats: { ...current.stats },
@@ -608,7 +635,7 @@ export function updateAutoUpdateState(stateDir, patch = {}) {
   if (!stateDir || !patch || typeof patch !== "object" || Array.isArray(patch)) return null;
   try {
     return withSettingsLock(stateDir, () => {
-      const current = readSettings(stateDir);
+      const current = readSettings(stateDir, { strict: true });
       const mergedState = normalizeAutoUpdateState({
         ...normalizeAutoUpdateState(current.autoUpdateState),
         ...patch
@@ -627,7 +654,7 @@ export function updateAutoUpdateState(stateDir, patch = {}) {
 export function recordAutoRetryStat(stateDir, convId, nowIso = new Date().toISOString()) {
   try {
     withSettingsLock(stateDir, () => {
-      const current = readSettings(stateDir);
+      const current = readSettings(stateDir, { strict: true });
       current.stats = {
         totalAutoRetries: (current.stats?.totalAutoRetries || 0) + 1,
         lastAutoRetryAt: nowIso,
@@ -683,7 +710,7 @@ export function evaluateStarPrompt(stateDir, { markTriggered = false, nowIso = n
     const ts = typeof nowIso === "string" && nowIso.trim() ? nowIso.trim() : new Date().toISOString();
     try {
       return withSettingsLock(stateDir, () => {
-        const freshSettings = readSettings(stateDir);
+        const freshSettings = readSettings(stateDir, { strict: true });
         const freshCur = normalizeStarPromptState(freshSettings.starPrompt);
         const freshRetries = Math.max(0, Math.floor(Number(freshSettings.stats?.totalAutoRetries || 0)));
         if (freshCur.state !== "pending" || freshRetries < STAR_PROMPT_MIN_AUTO_RETRIES || freshCur.triggeredAt) {
@@ -720,7 +747,7 @@ export function setStarPromptState(stateDir, nextState, { nowIso = null } = {}) 
   }
 
   return withSettingsLock(stateDir, () => {
-    const settings = readSettings(stateDir);
+    const settings = readSettings(stateDir, { strict: true });
     const current = normalizeStarPromptState(settings.starPrompt);
     if (current.state !== "pending") {
       return {

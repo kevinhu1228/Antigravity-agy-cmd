@@ -158,7 +158,7 @@ function readEventLogSnapshot(logPath) {
     try {
       const stat = fs.statSync(logPath);
       if (!stat.isFile() || stat.size === 0) return { parsed: [], fileBytes: 0 };
-      const raw = fs.readFileSync(logPath, "utf8");
+      const raw = fs.readFileSync(logPath, "utf8").replace(/^\uFEFF/, "");
       const lines = raw.split(/\r?\n/);
       const parsed = [];
       for (const line of lines) {
@@ -247,7 +247,7 @@ export function readState(stateDir, convId) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
       if (!fs.existsSync(statePath)) return def;
-      const raw = fs.readFileSync(statePath, "utf8");
+      const raw = fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, "");
       if (!raw.trim() && attempt < 3) {
         sleepSyncMs(8 * (attempt + 1));
         continue;

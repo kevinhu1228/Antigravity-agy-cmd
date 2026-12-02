@@ -55,6 +55,8 @@
     { "cmd": "npm test && `whoami`", "valid": false },
     { "cmd": "cd packages/api", "valid": false },
     { "cmd": "cd - && npm test", "valid": false },
-    { "cmd": "npm test \"unclosed", "valid": false }
+    { "cmd": "npm test \"unclosed", "valid": false },
+    { "cmd": "node   \"scripts/my  test.mjs\"   &&   pytest   'tests/a   b.py'", "valid": true, "normalized": "node \"scripts/my  test.mjs\" && pytest 'tests/a   b.py'" },
+    { "cmd": "pytest   --file=\"a  b.py\"   -k'foo   bar'", "valid": true, "normalized": "pytest --file=\"a  b.py\" -k'foo   bar'" }
   ]
 }

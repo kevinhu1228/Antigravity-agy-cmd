@@ -10,7 +10,10 @@ import {
   detectHostSurface,
   extractActiveSlashCommands,
   formatRouterCliCommand,
+  getUpdateMarkerStatus,
+  isCompactSlashCommand,
   isSubagentPayload,
+  resolveConfigDir,
   resolveConversationId,
   resolveHostSlashCapability,
   resolveRouterCliScriptPath,
@@ -75,12 +78,19 @@ import { runPreToolUse } from "../hooks/pre-tool-use.mjs";
 import { runPostToolUse } from "../hooks/post-tool-use.mjs";
 import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { runStop } from "../hooks/stop.mjs";
-import { readSettings, updateSettings } from "../hooks/lib/settings.mjs";
+import {
+  readSettings,
+  SettingsCorruptError,
+  SettingsLockTimeoutError,
+  updateSettings,
+  withSettingsLock
+} from "../hooks/lib/settings.mjs";
 import {
   advanceDeliveryGate,
   advancePlan,
   allowsTestWeakening,
   classifyPlanReply,
+  collapseUnquotedWhitespace,
   compareDeliveryOrder,
   confirmsPlanReply,
   deliveryGateToolEvidence,
@@ -89,6 +99,7 @@ import {
   inspectCustomCheckCommand,
   isPlanRevisionFeedback,
   isTestFilePath,
+  normalizeCustomSegment,
   pendingPlanChecks,
   planPreferences,
   planToolEvidence,
@@ -5107,6 +5118,62 @@ test("P1 Batch B · B-4: hooks.json blocks mixed-version imports when .update-in
   assert.ok(rows.every((r) => r.reason === "update_in_progress"));
 });
 
+test("all five launchers run for a dead staging or committed owner and keep active or uncertain updates isolated", (t) => {
+  const dir = makeTmpDir("agy-cmd-hook-marker-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const root = path.join(dir, "agy-cmd");
+  const stateDir = path.join(dir, "state");
+  const marker = path.join(root, ".update-in-progress");
+  const lock = path.join(dir, ".agy-cmd-update.lock");
+  fs.cpSync(path.join(PLUGIN_ROOT, "hooks"), path.join(root, "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(PLUGIN_ROOT, "plugin.json"), path.join(root, "plugin.json"));
+  const env = makeEnv(stateDir, { AGY_CMD_DEV_ROOT: root });
+  const spec = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"))["agy-cmd-router"];
+  // Use a known-exited process rather than assuming an arbitrary PID is unused.
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  fs.writeFileSync(marker, JSON.stringify({ pid: exited.pid, phase: "replacing", startedAt: 100 }));
+  assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => true }), "active");
+  assert.equal(getUpdateMarkerStatus(marker, { now: () => 111, staleMs: 10, isPidAlive: () => true }), "interrupted");
+  assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => false }), "interrupted");
+  for (const [name, slots] of Object.entries(spec)) {
+    const launcher = slots[0].hooks?.[0] ?? slots[0];
+    const file = launcher.command.match(/s1=\/([\w-]+\.mjs)\/\.source/)[1];
+    const hook = path.join(root, "hooks", file);
+    fs.writeFileSync(hook, `import fs from "node:fs";\nconsole.log(JSON.stringify({ owner: JSON.parse(fs.readFileSync(${JSON.stringify(lock)}, "utf8")).pid === process.pid }));\n`);
+    function invoke() {
+      const res = spawnSync(launcher.command, { shell: true, cwd: dir, env, windowsHide: true,
+        encoding: "utf8", timeout: 5000, input: "{}" });
+      assert.equal(res.status, 0, `${name}: ${res.stderr}`);
+      assert.equal(res.stderr, "", name);
+      return JSON.parse(res.stdout);
+    }
+    const neutral = ["PreToolUse", "Stop"].includes(name) ? { decision: "allow" } : {};
+    for (const phase of ["staging", "committed"]) {
+      const saved = JSON.stringify({ pid: exited.pid, phase });
+      fs.writeFileSync(marker, saved);
+      assert.deepEqual(invoke(), { owner: true }, name);
+      assert.equal(fs.readFileSync(marker, "utf8"), saved);
+      assert.equal(fs.existsSync(lock), false);
+    }
+    for (const record of [
+      { pid: process.pid, phase: "staging", startedAt: 1 },
+      { pid: exited.pid, phase: "replacing" },
+      { pid: exited.pid, phase: "recovery" },
+      { pid: exited.pid, phase: "unrecognized" },
+      { phase: "staging" }
+    ]) {
+      fs.writeFileSync(marker, JSON.stringify(record));
+      assert.deepEqual(invoke(), neutral, name);
+    }
+    fs.writeFileSync(marker, JSON.stringify({ pid: exited.pid, phase: "committed" }));
+    fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "concurrent-update" }));
+    assert.deepEqual(invoke(), neutral, name);
+    assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).token, "concurrent-update");
+    fs.unlinkSync(lock);
+  }
+});
+
 test("P1 Batch B · B-5: no-ID sessions avoid shared 'default', transcript paths isolate keys, and raw lastUserInput never hits disk", async (t) => {
   const dir = makeTmpDir("agy-cmd-b5-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -9694,4 +9761,525 @@ test("Blind review hardening: Stop verifies post-request research invocation (ma
     assert.equal(noIdxPassed.decision, "allow");
     assert.equal(noIdxPassed.nextState.freePlan?.reviewCompleted, true);
   }
+});
+
+test("Review #6: pending/non-terminal test rerun never clears prior failure or reports passed", () => {
+  const settings = {
+    autoRetryMode: "count",
+    autoRetryMax: 3,
+    autoRetryScope: "smart",
+    deliveryTestGateEnabled: false
+  };
+  const failEvs = classifyToolEvents(
+    {
+      stepIdx: 1,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 1.\nFAIL src/a.test.js"
+    },
+    1000
+  );
+  // Second run started with no terminal exit banner yet (e.g. blank inline output or unflushed pending transcript)
+  const nonTerminalEvs = classifyToolEvents(
+    {
+      stepIdx: 2,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Running tests..."
+    },
+    2000
+  );
+  const pendingEvs = classifyToolEvents(
+    {
+      stepIdx: 3,
+      transcriptPath: "tx.jsonl",
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } }
+    },
+    3000,
+    { hasTranscriptPath: true }
+  );
+
+  assert.equal(failEvs[0].terminal, true);
+  assert.equal(nonTerminalEvs[0].terminal, false);
+  assert.equal(pendingEvs[0].pending, true);
+  assert.equal(pendingEvs[0].terminal, false);
+
+  const stopNonTerminal = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复测试" },
+    [...failEvs, ...nonTerminalEvs],
+    { userTurnCount: 1, turnAuditFloorTs: 500 },
+    { nowMs: 2500, settings }
+  );
+  assert.equal(stopNonTerminal.decision, "continue");
+  assert.equal(stopNonTerminal.verificationStatus, "failed");
+
+  const stopPending = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复测试" },
+    [...failEvs, ...pendingEvs],
+    { userTurnCount: 1, turnAuditFloorTs: 500 },
+    { nowMs: 3500, settings }
+  );
+  assert.equal(stopPending.decision, "continue");
+  assert.equal(stopPending.verificationStatus, "failed");
+
+  // Only a definitive terminal code-0 pass clears the failure
+  const passEvs = classifyToolEvents(
+    {
+      stepIdx: 4,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 0.\nPASS"
+    },
+    4000
+  );
+  assert.equal(passEvs[0].terminal, true);
+  const stopPassed = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复测试" },
+    [...failEvs, ...pendingEvs, ...passEvs],
+    { userTurnCount: 1, turnAuditFloorTs: 500 },
+    { nowMs: 4500, settings }
+  );
+  assert.equal(stopPassed.decision, "allow");
+  assert.equal(stopPassed.verificationStatus, "passed");
+});
+
+test("Review #7: default mode records backgrounded test PostToolUse and correlates later completion failure", async (t) => {
+  const dir = makeTmpDir("agy-cmd-r7-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const txPath = writeTranscript(dir, "tx.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "修复登录问题" }
+  ]);
+  const env = makeEnv(dir);
+  const convId = "conv-r7";
+
+  await runPreInvocation(
+    { conversationId: convId, transcriptPath: txPath, lastUserInput: "修复登录问题", invocationNum: 0 },
+    env,
+    1000
+  );
+
+  // Default mode: no approved plan, no delivery gate; inline PostToolUse says moved to background
+  await runPostToolUse(
+    {
+      conversationId: convId,
+      transcriptPath: txPath,
+      stepIdx: 2,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Tool is running as a background task with task id: conv-r7/task-2"
+    },
+    env,
+    2000
+  );
+  const recorded = readEvents(dir, convId);
+  assert.equal(recorded.length, 1);
+  assert.equal(recorded[0].backgroundRunning, true);
+  assert.equal(recorded[0].stepIdx, 2);
+
+  // Also test fallback stepIdx extraction from task id when stepIdx is omitted/null
+  const fallbackBg = classifyToolEvents(
+    {
+      stepIdx: null,
+      toolCall: { name: "run_command", args: { CommandLine: "pytest tests/test_login.py" } },
+      toolResponse: "Tool is running as a background task with task id: conv-r7/task-7"
+    },
+    2100
+  );
+  assert.equal(fallbackBg.length, 1);
+  assert.equal(fallbackBg[0].stepIdx, 7);
+  assert.equal(fallbackBg[0].backgroundRunning, true);
+
+  // Background task later finishes with exit code 1 via SYSTEM_MESSAGE
+  appendTranscript(txPath, [
+    {
+      step_index: 5,
+      type: "SYSTEM_MESSAGE",
+      content: "[Message] timestamp=2026-12-01T00:00:00Z sender=conv-r7/task-2\nfinished with result:\nCommand exited with code 1.\nAssertionError"
+    }
+  ]);
+
+  const stopRes = await runStop(
+    {
+      conversationId: convId,
+      transcriptPath: txPath,
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      lastUserInput: "修复登录问题"
+    },
+    env,
+    3000
+  );
+  assert.equal(stopRes.decision, "continue");
+});
+
+test("Review #8: asking about /compact never triggers compact_reset or wipes context tokens", (t) => {
+  const dir = makeTmpDir("agy-cmd-r8-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  assert.equal(isCompactSlashCommand("请解释 `/compact` 有什么作用。"), false);
+  assert.equal(isCompactSlashCommand("/compact 是什么意思？"), false);
+  assert.equal(isCompactSlashCommand("/compact what does it do?"), false);
+  assert.equal(isCompactSlashCommand("```\n/compact\n```"), false);
+  assert.equal(isCompactSlashCommand("/goal 修完测试但别用 /compact"), false);
+  assert.equal(isCompactSlashCommand("/compact"), true);
+  assert.equal(isCompactSlashCommand("  /compact 保留测试结论  "), true);
+
+  const txPath = writeTranscript(dir, "tx.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "/goal 修完测试" },
+    { step_index: 1, type: "METADATA", content: "context_tokens: 70000" },
+    { step_index: 2, type: "USER_INPUT", content: "请解释 `/compact` 有什么作用。" }
+  ]);
+  const tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.sawCompactInTail, false);
+  assert.equal(tail.goalLifecycle, "active");
+
+  const prevState = {
+    userTurnCount: 1,
+    lastContextTokens: 70000,
+    lastUserInputHash: "prev-hash",
+    lastTurnUserInputKey: "step:0",
+    goalActive: true
+  };
+  const preRes = evaluatePreInvocation(
+    { lastUserInput: "请解释 `/compact` 有什么作用。", invocationNum: 1 },
+    [{ ts: 1000, kind: "cmd", cmd: "npm test", failed: true, terminal: true, isVerify: true }],
+    prevState,
+    { nowMs: 2000, transcriptTail: tail }
+  );
+  assert.notEqual(preRes.reasonCode, "compact_reset");
+  assert.equal(preRes.shouldResetEvents, false);
+  assert.equal(preRes.nextState.lastContextTokens, 70000);
+});
+
+test("Review #9: pre-approval research call is never counted as post-request blind review after missing transcript", (t) => {
+  const dir = makeTmpDir("agy-cmd-r9-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settings = { freePlanReviewEnabled: true, planTier: "free" };
+
+  // Step 1: blind review dispatched while transcript is temporarily absent
+  const initialPlan = {
+    key: "plan-r9",
+    approved: true,
+    wroteSource: true,
+    reviewRequested: false,
+    reviewCompleted: false,
+    checks: {}
+  };
+  const dispatch = evaluatePreInvocation(
+    { lastUserInput: "按计划执行", invocationNum: 1, initialNumSteps: 6 },
+    [{ ts: 1000, stepIdx: 4, kind: "edit", tool: "edit_file", files: ["src/a.js"], failed: false }],
+    { userTurnCount: 1, lastTurnUserInputKey: "step:3", freePlan: initialPlan },
+    {
+      nowMs: 2000,
+      settings,
+      transcriptTail: { adapter: { readStatus: "missing" } }
+    }
+  );
+  assert.equal(dispatch.reasonCode, "approved_free_plan_review");
+  assert.equal(dispatch.nextState.freePlan.reviewRequestedBaselineValid, false);
+  assert.equal(dispatch.nextState.freePlan.reviewRequestedMinStep, 6);
+
+  // Step 2: transcript recovers containing ONLY pre-approval research (step 1) before approval USER_INPUT (step 3)
+  const txPath = writeTranscript(dir, "tx.jsonl", [
+    { step_index: 0, type: "USER_INPUT", content: "先出计划" },
+    { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research" } }] },
+    { step_index: 2, type: "PLANNER_RESPONSE", awaiting_user_approval: true, content: "## 实施计划\n1. 修改 src/a.js" },
+    { step_index: 3, type: "USER_INPUT", content: "按计划执行" }
+  ]);
+  const recoveredTail = inspectTranscriptTail(txPath);
+  assert.equal(recoveredTail.researchInvokeCountSinceUserInput, 0);
+  assert.equal(recoveredTail.latestResearchInvokeStep, null);
+
+  const stopBeforeReview = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行", transcriptPath: txPath },
+    [],
+    dispatch.nextState,
+    { nowMs: 3000, settings, transcriptTail: recoveredTail }
+  );
+  assert.equal(stopBeforeReview.decision, "continue");
+  assert.equal(stopBeforeReview.reasonCode, "approved_plan_missing_review");
+  assert.equal(stopBeforeReview.nextState.freePlan.reviewCompleted, false);
+
+  // Step 3: post-request research call at step 7 (>= minStep 6) completes blind review
+  appendTranscript(txPath, [
+    { step_index: 7, type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research" } }] }
+  ]);
+  const afterTail = inspectTranscriptTail(txPath);
+  const stopAfterReview = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "按计划执行", transcriptPath: txPath },
+    [],
+    stopBeforeReview.nextState,
+    { nowMs: 4000, settings, transcriptTail: afterTail }
+  );
+  assert.equal(stopAfterReview.decision, "allow");
+  assert.equal(stopAfterReview.nextState.freePlan.reviewCompleted, true);
+});
+
+test("Review #10: Chinese inline plan headings establish pending approval without structured host flags", (t) => {
+  const dir = makeTmpDir("agy-cmd-r10-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  for (const heading of ["## 实施计划\n1. 修改接口", "### 修改方案：重构验证器\n1. 拆分逻辑", "## 变更方案\r\n1. 更新配置"]) {
+    const txPath = writeTranscript(dir, `tx-${Math.random().toString(16).slice(2)}.jsonl`, [
+      { step_index: 0, type: "USER_INPUT", content: "帮我重构模块" },
+      {
+        step_index: 1,
+        type: "GENERIC",
+        status: "ERROR",
+        error: "write_file is not allowed because Plan mode is read-only for implementation_plan.md"
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        content: heading
+      }
+    ]);
+    const tailWait = inspectTranscriptTail(txPath);
+    assert.equal(tailWait.awaitingUserApprovalOrQuestion, true, `heading should await approval: ${heading}`);
+    assert.ok(tailWait.latestPlanPromptKey, `heading should establish plan prompt key: ${heading}`);
+
+    appendTranscript(txPath, [{ step_index: 3, type: "USER_INPUT", content: "同意，按计划执行" }]);
+    const tailApproved = inspectTranscriptTail(txPath);
+    assert.equal(tailApproved.latestInputFollowsPlan, true, `next reply should link to plan for: ${heading}`);
+  }
+});
+
+test("Review #11: subpackage cd-anchored custom command reminder uses workspace root dir and deduplicates", async (t) => {
+  const fx = await deliveryGateFixture(t, {
+    settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "cd backend && pytest" },
+    files: {
+      "backend/pytest.ini": "[pytest]\n",
+      "backend/app.py": "print(1)\n",
+      "frontend/package.json": JSON.stringify({ name: "frontend", scripts: { test: "node -e 0" } }),
+      "frontend/index.js": "console.log(1);\n"
+    }
+  });
+
+  await fx.edit(1, "backend/app.py");
+  await fx.edit(2, "frontend/index.js");
+
+  const stopBefore = await fx.stop();
+  assert.equal(stopBefore.decision, "continue");
+  assert.ok(stopBefore.reason.includes(JSON.stringify(fx.workspace)), `should target workspace root, got: ${stopBefore.reason}`);
+  assert.ok(!stopBefore.reason.includes(JSON.stringify(path.join(fx.workspace, "backend"))), "should not double-cd into backend");
+  assert.equal(stopBefore.reason.split("cd backend && pytest").length - 1, 1, "should deduplicate identical root reminder");
+
+  // Running `cd backend && pytest` from workspace root satisfies the gate cleanly
+  await fx.command(3, "cd backend && pytest", "Command exited with code 0.\n1 passed", fx.workspace);
+  const stopAfter = await fx.stop();
+  assert.equal(stopAfter.decision, "allow");
+
+  // cd .. returning to "." must not emit "cd . &&"
+  const cdBack = inspectCustomCheckCommand("cd backend && pytest && cd .. && npm test");
+  assert.equal(cdBack.ok, true);
+  assert.equal(cdBack.spec.segments[1].subDir, ".");
+  assert.equal(cdBack.spec.segments[1].raw, "npm test");
+});
+
+test("a custom check returning to the root requires a root receipt", async (t) => {
+  const fx = await deliveryGateFixture(t, {
+    settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "cd backend && pytest && cd .. && npm test" },
+    files: {
+      "package.json": JSON.stringify({ scripts: { test: "node --test" } }),
+      "backend/pytest.ini": "[pytest]\n",
+      "backend/app.py": "print(1)\n"
+    }
+  });
+  const backend = path.join(fx.workspace, "backend");
+  await fx.edit(1, "backend/app.py");
+  await fx.command(2, "pytest", "Command exited with code 0.", backend);
+  await fx.command(3, "npm test", "Command exited with code 0.", backend);
+  const missing = await fx.stop();
+  assert.equal(missing.decision, "continue");
+  assert.ok(missing.reason.includes(JSON.stringify(fx.workspace)));
+  assert.ok(!missing.reason.includes(JSON.stringify(backend)));
+  assert.ok(missing.reason.includes("npm test"));
+  await fx.command(4, "npm test", "Command exited with code 0.", fx.workspace);
+  assert.equal((await fx.stop()).decision, "allow");
+});
+
+test("Review #12: quoted consecutive spaces in test commands are preserved on save and comparison", (t) => {
+  const dir = makeTmpDir("agy-cmd-r12-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const cmdWithDoubleSpace = 'node   "scripts/my  test.mjs"   &&   pytest   \'tests/a   b.py\'';
+  assert.equal(
+    collapseUnquotedWhitespace(cmdWithDoubleSpace),
+    'node "scripts/my  test.mjs" && pytest \'tests/a   b.py\''
+  );
+
+  const inspected = inspectCustomCheckCommand(cmdWithDoubleSpace);
+  assert.equal(inspected.ok, true);
+  assert.equal(inspected.normalized, 'node "scripts/my  test.mjs" && pytest \'tests/a   b.py\'');
+
+  const saved = updateSettings(dir, { deliveryTestGateEnabled: true, deliveryTestCommand: cmdWithDoubleSpace });
+  assert.equal(saved.deliveryTestCommand, 'node "scripts/my  test.mjs" && pytest \'tests/a   b.py\'');
+  const reloaded = readSettings(dir);
+  assert.equal(reloaded.deliveryTestCommand, 'node "scripts/my  test.mjs" && pytest \'tests/a   b.py\'');
+
+  // Single-space variant must NOT normalize to the same comparison key as double-space variant
+  assert.notEqual(
+    normalizeCustomSegment('pytest "tests/a  b.py"'),
+    normalizeCustomSegment('pytest "tests/a b.py"')
+  );
+});
+
+test("Review #13: 8 concurrent processes writing worker identities and diagnostics lose zero entries", async (t) => {
+  const dir = makeTmpDir("agy-cmd-r13-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const diagModuleUrl = new URL("../hooks/lib/diagnostics.mjs", import.meta.url).href;
+  const workerScript = `
+    import { recordConfirmedWorkerIdentity, recordHostDiagnostic } from ${JSON.stringify(diagModuleUrl)};
+    const stateDir = process.argv[1];
+    const procIdx = Number(process.argv[2]);
+    for (let i = 0; i < 12; i++) {
+      const id = \`worker-p\${procIdx}-i\${i}\`;
+      const okW = recordConfirmedWorkerIdentity(stateDir, id, {
+        pathHash: \`ph-\${procIdx}-\${i}\`,
+        headDigest: \`hd-\${procIdx}-\${i}\`,
+        fileSize: 1024 + i
+      }, "transcript");
+      const okD = recordHostDiagnostic(stateDir, {
+        surface: "app",
+        hostVersion: "2.35.0",
+        reason: "worker_identity_unknown",
+        count: 1
+      });
+      if (!okW || !okD) process.exit(1);
+    }
+  `;
+
+  const procs = Array.from({ length: 8 }, (_, idx) =>
+    new Promise((resolve, reject) => {
+      const child = spawn(process.execPath, ["--input-type=module", "-e", workerScript, dir, String(idx)], {
+        env: { ...process.env, AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS: "10000" },
+        stdio: ["ignore", "pipe", "pipe"]
+      });
+      let errOut = "";
+      child.stderr.on("data", (d) => { errOut += String(d); });
+      child.on("close", (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`child ${idx} exited ${code}: ${errOut}`));
+      });
+    })
+  );
+  await Promise.all(procs);
+
+  const diag = readHostDiagnostics(dir);
+  assert.equal(diag.totals.worker_identity_unknown, 96);
+  const workerStore = JSON.parse(fs.readFileSync(path.join(dir, "worker-identities.json"), "utf8"));
+  assert.equal(Object.keys(workerStore.entries).length, 96);
+});
+
+test("Review #14: live-PID file lock held longer than 2s is never stolen, while dead-PID lock is reclaimed", (t) => {
+  const dir = makeTmpDir("agy-cmd-r14-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const lockPath = path.join(dir, ".settings.lock");
+  const oldTs = Date.now() - 5000;
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999991, token: "live-owner", ts: oldTs }) + "\n", "utf8");
+  const oldDate = new Date(oldTs);
+  fs.utimesSync(lockPath, oldDate, oldDate);
+
+  assert.throws(
+    () =>
+      withSettingsLock(dir, () => "stolen", {
+        maxWaitMs: 60,
+        staleMs: 2000,
+        isPidAlive: () => true
+      }),
+    (err) => err instanceof SettingsLockTimeoutError
+  );
+  // Original owner's lock file must remain intact
+  const stillThere = JSON.parse(fs.readFileSync(lockPath, "utf8"));
+  assert.equal(stillThere.token, "live-owner");
+
+  // Dead PID past grace period is reclaimed cleanly
+  const reclaimed = withSettingsLock(dir, () => "ok", {
+    maxWaitMs: 200,
+    staleMs: 2000,
+    isPidAlive: () => false
+  });
+  assert.equal(reclaimed, "ok");
+});
+
+test("Review #15: UTF-8 BOM settings/state preserve values and corrupt settings.json is not overwritten", (t) => {
+  const dir = makeTmpDir("agy-cmd-r15-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = path.join(dir, "settings.json");
+
+  const original = {
+    version: 3,
+    planTier: "paid",
+    boostEnabled: true,
+    autoRetryMax: 3,
+    stats: { totalAutoRetries: 17, lastAutoRetryAt: "2026-12-01T00:00:00Z", lastAutoRetryConvId: "c1" }
+  };
+  fs.writeFileSync(settingsPath, "\uFEFF" + JSON.stringify(original, null, 2) + "\n", "utf8");
+
+  const readBefore = readSettings(dir);
+  assert.equal(readBefore.planTier, "paid");
+  assert.equal(readBefore.boostEnabled, true);
+  assert.equal(readBefore.stats.totalAutoRetries, 17);
+
+  const updated = updateSettings(dir, { autoRetryMax: 4 });
+  assert.equal(updated.planTier, "paid");
+  assert.equal(updated.boostEnabled, true);
+  assert.equal(updated.autoRetryMax, 4);
+  assert.equal(updated.stats.totalAutoRetries, 17);
+
+  // UTF-8 BOM in session state file is also parsed cleanly
+  const statePath = path.join(dir, "sessions", "conv-bom.state.json");
+  fs.mkdirSync(path.dirname(statePath), { recursive: true });
+  fs.writeFileSync(statePath, "\uFEFF" + JSON.stringify({ userTurnCount: 5, lastContextTokens: 42000 }) + "\n", "utf8");
+  const st = readState(dir, "conv-bom");
+  assert.equal(st.userTurnCount, 5);
+  assert.equal(st.lastContextTokens, 42000);
+
+  // Malformed settings.json: readSettings fails open, but updateSettings refuses to overwrite and preserves bytes
+  const corruptRaw = "{ not valid json";
+  fs.writeFileSync(settingsPath, corruptRaw, "utf8");
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.throws(
+    () => updateSettings(dir, { autoRetryMax: 5 }),
+    (err) => err instanceof SettingsCorruptError && err.code === "SETTINGS_CORRUPT" && err.statusCode === 409
+  );
+  assert.equal(fs.readFileSync(settingsPath, "utf8"), corruptRaw);
+});
+
+test("Review #18: resolveConfigDir mirrors hook env precedence and formatRouterCliCommand appends --config-dir", (t) => {
+  const dir = makeTmpDir("agy-cmd-r18-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const antigravityCfg = path.join(dir, "agy-cfg");
+  const geminiCfg = path.join(dir, "gem-cfg");
+  const geminiHome = path.join(dir, "gem-home");
+  const userHome = path.join(dir, "home");
+
+  assert.equal(
+    resolveConfigDir({ ANTIGRAVITY_CONFIG_DIR: antigravityCfg, GEMINI_CONFIG_DIR: geminiCfg, GEMINI_HOME: geminiHome }),
+    path.resolve(antigravityCfg)
+  );
+  assert.equal(
+    resolveConfigDir({ ANTIGRAVITY_CONFIG_DIR: "relative/path", GEMINI_CONFIG_DIR: geminiCfg }),
+    path.resolve(geminiCfg)
+  );
+  assert.equal(
+    resolveConfigDir({ GEMINI_HOME: geminiHome }),
+    path.join(path.resolve(geminiHome), ".gemini", "config")
+  );
+  assert.equal(
+    resolveConfigDir({ GEMINI_HOME: path.join(geminiHome, ".gemini") }),
+    path.join(path.resolve(geminiHome), ".gemini", "config")
+  );
+  assert.equal(
+    resolveConfigDir({ USERPROFILE: userHome, HOME: userHome }, { homedir: () => userHome }),
+    path.join(path.resolve(userHome), ".gemini", "config")
+  );
+
+  const customPluginRoot = path.join(antigravityCfg, "plugins", "agy-cmd");
+  const cmd = formatRouterCliCommand("--install", {
+    pluginRoot: customPluginRoot,
+    configDir: antigravityCfg,
+    env: { USERPROFILE: userHome, HOME: userHome }
+  });
+  assert.ok(cmd.includes("--install"));
+  assert.ok(cmd.includes("--config-dir"));
+  assert.ok(cmd.includes(antigravityCfg));
 });

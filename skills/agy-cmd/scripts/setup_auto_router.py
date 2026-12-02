@@ -41,6 +41,10 @@ UPDATE_MARKER_NAME = ".update-in-progress"
 UPDATE_JOURNAL_NAME = "journal.json"
 UPDATE_WORK_PREFIX = ".agy-cmd-update-"
 UPDATE_STALE_MARKER_MS = 10 * 60 * 1000
+UPDATE_LOCK_DEAD_PID_GRACE_SEC = 0.2
+UPDATE_LOCK_DEFAULT_WAIT_SEC = 10.0
+BUNDLE_MANIFEST_REL = "sidecars/panel/bundle-manifest.json"
+STANDALONE_RECEIPT_NAME = ".agy-cmd-standalone-files.json"
 BUNDLE_ROOT_FILES = (
     "plugin.json",
     "hooks.json",
@@ -54,12 +58,65 @@ BUNDLE_ROOT_FILES = (
 )
 BUNDLE_DIRS = ("assets", "rules", "agents", "hooks", "sidecars", "skills", "test")
 PRESERVED_HIDDEN_FILES = {UPDATE_MARKER_NAME, ".gitignore"}
+REPLACE_TAIL_FILES = (
+    "skills/agy-cmd/scripts/setup_auto_router.py",
+    "sidecars/panel/server.mjs",
+    "plugin.json",
+)
+DEFAULT_STANDALONE_SKILL_FILES = (
+    "SKILL.md",
+    "references/desktop-commands-matrix.md",
+    "references/multi-agent-playbooks.md",
+    "scripts/setup_auto_router.py",
+)
+DEFAULT_REQUIRED_FILES = (
+    "plugin.json",
+    "package.json",
+    "hooks.json",
+    "rules/AGENTS.md",
+    "assets/logo.svg",
+    "sidecars/panel/sidecar.json",
+    "sidecars/panel/bundle-manifest.json",
+    "sidecars/panel/server.mjs",
+    "sidecars/panel/server-runtime.mjs",
+    "sidecars/panel/api-handler.mjs",
+    "sidecars/panel/index.html",
+    "sidecars/panel/host-liveness.mjs",
+    "sidecars/panel/version-check.mjs",
+    "sidecars/panel/update-archive.mjs",
+    "sidecars/panel/version-update.mjs",
+    "hooks/session-start.mjs",
+    "hooks/pre-tool-use.mjs",
+    "hooks/post-tool-use.mjs",
+    "hooks/pre-invocation.mjs",
+    "hooks/stop.mjs",
+    "hooks/lib/common.mjs",
+    "hooks/lib/fs-atomic.mjs",
+    "hooks/lib/detector.mjs",
+    "hooks/lib/detector-facts.mjs",
+    "hooks/lib/detector-ledger.mjs",
+    "hooks/lib/diagnostics.mjs",
+    "hooks/lib/plan-verification.mjs",
+    "hooks/lib/test-audit.mjs",
+    "hooks/lib/settings.mjs",
+    "hooks/lib/state.mjs",
+    "hooks/lib/transcript.mjs",
+    "skills/agy-cmd/SKILL.md",
+    "skills/agy-cmd/references/desktop-commands-matrix.md",
+    "skills/agy-cmd/references/multi-agent-playbooks.md",
+    "skills/agy-cmd/scripts/setup_auto_router.py",
+)
 CD_SEGMENT_RE = re.compile(r"^(?:cd(?:\s+/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$", re.IGNORECASE)
 
 
 class SettingsLockTimeoutError(RuntimeError):
     code = "SETTINGS_LOCK_TIMEOUT"
     retryable = True
+
+
+class SettingsCorruptError(RuntimeError):
+    code = "SETTINGS_CORRUPT"
+    retryable = False
 
 
 class UpdateTransactionError(RuntimeError):
@@ -121,13 +178,61 @@ def normalize_lf(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
+def _is_strict_absolute_path(raw: str) -> bool:
+    val = raw.strip()
+    if not val:
+        return False
+    p = Path(val)
+    if os.name == "nt":
+        return p.is_absolute() and bool(p.drive)
+    return p.is_absolute()
+
+
 def resolve_config_dir(custom_root: str | None) -> Path:
     if custom_root:
         root = Path(custom_root).expanduser().resolve()
         if root.exists() and not root.is_dir():
             raise SystemExit(f"ERROR：目标根路径已存在且不是目录：{root}")
         return root
-    return Path.home() / ".gemini" / "config"
+
+    resolved: Path | None = None
+    for env_key in ("ANTIGRAVITY_CONFIG_DIR", "GEMINI_CONFIG_DIR"):
+        raw = os.environ.get(env_key, "").strip()
+        if _is_strict_absolute_path(raw):
+            resolved = Path(raw).resolve()
+            break
+
+    if resolved is None:
+        gemini_home = os.environ.get("GEMINI_HOME", "").strip()
+        if _is_strict_absolute_path(gemini_home):
+            gh = Path(gemini_home).resolve()
+            if gh.name.lower() == ".gemini":
+                resolved = gh / "config"
+            else:
+                direct_cfg = gh / "config"
+                nested_cfg = gh / ".gemini" / "config"
+                if direct_cfg.is_dir() and not nested_cfg.exists():
+                    resolved = direct_cfg
+                else:
+                    resolved = nested_cfg
+
+    if resolved is None:
+        home_keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+        for key in home_keys:
+            raw_home = os.environ.get(key, "").strip()
+            if _is_strict_absolute_path(raw_home):
+                resolved = Path(raw_home).resolve() / ".gemini" / "config"
+                break
+
+    if resolved is None:
+        try:
+            resolved = Path.home() / ".gemini" / "config"
+        except RuntimeError:
+            resolved = Path(tempfile.gettempdir()) / ".gemini" / "config"
+
+    if resolved.exists() and not resolved.is_dir():
+        raise SystemExit(f"ERROR：目标根路径已存在且不是目录：{resolved}")
+    return resolved
 
 
 def resolve_state_dir(custom_state_dir: str | None = None) -> Path:
@@ -147,7 +252,10 @@ def resolve_state_dir(custom_state_dir: str | None = None) -> Path:
         resolved_home = Path(gemini_home).expanduser().resolve()
         gemini_root = resolved_home if resolved_home.name.lower() == ".gemini" else resolved_home / ".gemini"
         return gemini_root / "antigravity" / "plugin_data" / PLUGIN_NAME
-    return Path.home() / ".gemini" / "antigravity" / "plugin_data" / PLUGIN_NAME
+    try:
+        return Path.home() / ".gemini" / "antigravity" / "plugin_data" / PLUGIN_NAME
+    except RuntimeError:
+        return Path(tempfile.gettempdir()) / "agy-cmd-state"
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -159,13 +267,21 @@ def _is_pid_alive(pid: int) -> bool:
         PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
         STILL_ACTIVE = 259
         try:
-            kernel32 = ctypes.windll.kernel32
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+            kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
             handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
             if not handle:
                 err = ctypes.get_last_error()
                 return err == 5  # ERROR_ACCESS_DENIED => process exists
             try:
-                exit_code = ctypes.c_ulong(0)
+                exit_code = wintypes.DWORD(0)
                 if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
                     return exit_code.value == STILL_ACTIVE
                 return True
@@ -211,6 +327,8 @@ def _is_settings_lock_stale(
     lock_path: Path,
     stale_sec: float,
     pid_alive_fn,
+    *,
+    dead_pid_grace_sec: float = SETTINGS_LOCK_DEAD_PID_GRACE_SEC,
 ) -> tuple[bool, str | None]:
     try:
         st = lock_path.stat()
@@ -222,12 +340,13 @@ def _is_settings_lock_stale(
     if info and isinstance(info.get("pid"), int) and not isinstance(info.get("pid"), bool):
         pid = info["pid"]
         tok = info.get("token") if isinstance(info.get("token"), str) else None
-        raw_ts = info.get("ts")
-        ts_age = (now_sec - (float(raw_ts) / 1000.0)) if isinstance(raw_ts, (int, float)) else age_sec
-        if pid != os.getpid() and not pid_alive_fn(pid) and age_sec >= SETTINGS_LOCK_DEAD_PID_GRACE_SEC:
-            return True, tok
-        if ts_age > stale_sec and age_sec > stale_sec:
-            return True, tok
+        if pid == os.getpid():
+            return False, tok
+        if not pid_alive_fn(pid):
+            if age_sec >= dead_pid_grace_sec:
+                return True, tok
+            return False, tok
+        # Holder PID is alive: never steal the lock purely due to elapsed stale_sec.
         return False, tok
     if age_sec > stale_sec:
         return True, None
@@ -239,8 +358,12 @@ def _try_reclaim_stale_settings_lock(
     expected_token: str | None,
     stale_sec: float,
     pid_alive_fn,
+    *,
+    dead_pid_grace_sec: float = SETTINGS_LOCK_DEAD_PID_GRACE_SEC,
 ) -> bool:
-    stale, cur_token = _is_settings_lock_stale(lock_path, stale_sec, pid_alive_fn)
+    stale, cur_token = _is_settings_lock_stale(
+        lock_path, stale_sec, pid_alive_fn, dead_pid_grace_sec=dead_pid_grace_sec
+    )
     if not stale:
         return False
     if expected_token is not None and cur_token != expected_token:
@@ -274,11 +397,23 @@ def _with_settings_lock(
             try:
                 record = json.dumps({"pid": os.getpid(), "token": token, "ts": int(time.time() * 1000)}) + "\n"
                 os.write(lock_fd, record.encode("utf-8"))
-            finally:
+            except Exception:
                 try:
                     os.close(lock_fd)
                 except OSError:
                     pass
+                lock_fd = -1
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                raise
+            finally:
+                if lock_fd >= 0:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
             acquired = True
             break
         except FileExistsError:
@@ -456,6 +591,40 @@ def normalize_star_prompt_state(raw: object) -> dict:
     }
 
 
+def _is_escaped_by_backslash(s: str, idx: int) -> bool:
+    count = 0
+    j = idx - 1
+    while j >= 0 and s[j] == "\\":
+        count += 1
+        j -= 1
+    return (count % 2) == 1
+
+
+def _collapse_unquoted_whitespace(raw: str) -> str:
+    if not isinstance(raw, str) or not raw:
+        return ""
+    out: list[str] = []
+    quote = ""
+    pending_space = False
+    for i, ch in enumerate(raw):
+        if quote:
+            out.append(ch)
+            if ch == quote and (quote == "'" or not _is_escaped_by_backslash(raw, i)):
+                quote = ""
+            continue
+        if ch in (" ", "\t"):
+            if out:
+                pending_space = True
+            continue
+        if pending_space:
+            out.append(" ")
+            pending_space = False
+        if ch in ('"', "'"):
+            quote = ch
+        out.append(ch)
+    return "".join(out)
+
+
 def _parse_strict_and_chain(raw_cmd: str) -> tuple[list[str] | None, str]:
     s = raw_cmd.strip()
     if not s:
@@ -470,7 +639,7 @@ def _parse_strict_and_chain(raw_cmd: str) -> tuple[list[str] | None, str]:
         ch = s[i]
         if quote:
             cur.append(ch)
-            if ch == quote and (quote == "'" or (i > 0 and s[i - 1] != "\\")):
+            if ch == quote and (quote == "'" or not _is_escaped_by_backslash(s, i)):
                 quote = ""
             i += 1
             continue
@@ -533,7 +702,7 @@ def inspect_delivery_test_command(raw: object) -> tuple[bool, str, str]:
         return False, "", "--delivery-test-cmd 必须是字符串。"
     if re.search(r"[\x00-\x08\x0a-\x1f\x7f]", raw):
         return False, "", "--delivery-test-cmd 仅支持单行命令，不能包含换行或控制字符。"
-    cleaned = re.sub(r"[ \t]+", " ", raw.strip())
+    cleaned = _collapse_unquoted_whitespace(raw)
     if not cleaned:
         return True, "", ""
     if len(cleaned) > MAX_DELIVERY_CMD_LEN:
@@ -568,8 +737,8 @@ def sanitize_delivery_test_command(raw: object, *, strict: bool = False) -> str:
         return cleaned
     if not isinstance(raw, str):
         return ""
-    cleaned = re.sub(r"[\x00-\x1f\x7f]+", " ", raw).strip()
-    return re.sub(r"[ \t]+", " ", cleaned)[:MAX_DELIVERY_CMD_LEN]
+    cleaned = re.sub(r"[\x00-\x08\x0a-\x1f\x7f]+", " ", raw)
+    return _collapse_unquoted_whitespace(cleaned)[:MAX_DELIVERY_CMD_LEN]
 
 
 def _is_valid_current_settings_version(raw_version: object) -> bool:
@@ -657,28 +826,51 @@ def _clamp_retry_max(val: object, fallback: int = DEFAULT_RETRY_MAX) -> int:
     return min(MAX_RETRY_MAX, max(MIN_RETRY_MAX, int(math.floor(n))))
 
 
-def load_settings(state_dir: Path) -> dict:
+def load_settings(state_dir: Path, *, strict: bool = False) -> dict:
     base = default_settings()
     settings_path = state_dir / "settings.json"
     raw = None
+    last_exc: Exception | None = None
     for attempt in range(4):
         try:
-            if not settings_path.is_file():
-                return base
-            text = settings_path.read_text(encoding="utf-8")
-            if not text.strip() and attempt < 3:
-                time.sleep(0.008 * (attempt + 1))
-                continue
+            text = settings_path.read_text(encoding="utf-8").lstrip("\ufeff")
+            if not text.strip():
+                if attempt < 3:
+                    time.sleep(0.008 * (attempt + 1))
+                    continue
+                if strict:
+                    raise SettingsCorruptError(
+                        f"设置文件为空或暂不可读（为避免覆盖已有配置已中止）：{settings_path}"
+                    )
+                return default_settings()
             raw = json.loads(text)
             break
-        except PermissionError:
+        except FileNotFoundError:
+            return base
+        except PermissionError as exc:
+            last_exc = exc
             if attempt < 3:
                 time.sleep(0.008 * (attempt + 1))
                 continue
+            if strict:
+                raise SettingsCorruptError(
+                    f"无法读取设置文件（为避免覆盖已有配置已中止）：{settings_path}（{exc}）"
+                ) from exc
             return default_settings()
-        except Exception:
+        except SettingsCorruptError:
+            raise
+        except Exception as exc:
+            last_exc = exc
+            if strict:
+                raise SettingsCorruptError(
+                    f"设置文件 JSON 无法解析（为避免覆盖已有配置已保留原文件）：{settings_path}（{exc}）"
+                ) from exc
             return default_settings()
     if not isinstance(raw, dict):
+        if strict:
+            raise SettingsCorruptError(
+                f"设置文件根节点不是 JSON 对象（为避免覆盖已有配置已保留原文件）：{settings_path}"
+            )
         return default_settings()
 
     base.update({k: v for k, v in raw.items() if k not in ("stats", "starPrompt", "autoUpdateState")})
@@ -754,12 +946,12 @@ def migrate_legacy_settings_if_needed(state_dir: Path) -> bool:
         with _with_settings_lock(state_dir):
             if not settings_path.is_file():
                 return False
-            raw = json.loads(settings_path.read_text(encoding="utf-8"))
+            raw = json.loads(settings_path.read_text(encoding="utf-8").lstrip("\ufeff"))
             if not isinstance(raw, dict):
                 return False
             if _is_valid_current_settings_version(raw.get("version")):
                 return False
-            migrated = load_settings(state_dir)
+            migrated = load_settings(state_dir, strict=True)
             save_json_atomic(settings_path, migrated)
             return True
     except Exception:
@@ -859,7 +1051,7 @@ def apply_settings_cli(
     reset_stats: bool = False,
 ) -> dict:
     with _with_settings_lock(state_dir):
-        current = load_settings(state_dir)
+        current = load_settings(state_dir, strict=True)
         prev_tier = current["planTier"]
         if auto_retry is not None:
             mode, count_val = parse_auto_retry_arg(auto_retry)
@@ -934,7 +1126,7 @@ def load_config_json(config_path: Path) -> tuple[dict, bool]:
     if not config_path.is_file():
         return {}, False
     try:
-        raw = config_path.read_text(encoding="utf-8")
+        raw = config_path.read_text(encoding="utf-8").lstrip("\ufeff")
         data = json.loads(raw)
     except Exception as exc:
         raise SystemExit(f"ERROR：无法解析 {config_path}（为避免损坏配置已中止）：{exc}") from exc
@@ -948,7 +1140,7 @@ def get_plugin_enabled_state(config_dir: Path) -> tuple[bool, str | None]:
     if not config_path.is_file():
         return True, None
     try:
-        data = json.loads(config_path.read_text(encoding="utf-8"))
+        data = json.loads(config_path.read_text(encoding="utf-8").lstrip("\ufeff"))
     except Exception as exc:
         return True, f"config.json 解析失败（{config_path}）：{exc}"
     if not isinstance(data, dict):
@@ -964,7 +1156,7 @@ def validate_hooks_json(plugin_dir: Path, hooks_path: Path) -> list[str]:
     if not hooks_path.is_file():
         return [f"缺少钩子配置文件：{hooks_path}"]
     try:
-        data = json.loads(hooks_path.read_text(encoding="utf-8"))
+        data = json.loads(hooks_path.read_text(encoding="utf-8").lstrip("\ufeff"))
     except Exception as exc:
         return [f"钩子配置文件 JSON 无效（{hooks_path}）：{exc}"]
     if not isinstance(data, dict) or not data:
@@ -1019,6 +1211,25 @@ def validate_hooks_json(plugin_dir: Path, hooks_path: Path) -> list[str]:
     return issues
 
 
+def _load_bundle_manifest(root: Path | None = None) -> dict | None:
+    candidates: list[Path] = []
+    if root is not None:
+        candidates.append(root / BUNDLE_MANIFEST_REL)
+    source_root = Path(__file__).resolve().parents[3]
+    src_candidate = source_root / BUNDLE_MANIFEST_REL
+    if src_candidate not in candidates:
+        candidates.append(src_candidate)
+    for fp in candidates:
+        if fp.is_file() and not fp.is_symlink():
+            try:
+                data = json.loads(fp.read_text(encoding="utf-8").lstrip("\ufeff"))
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                continue
+    return None
+
+
 def validate_sidecar(plugin_dir: Path) -> list[str]:
     issues: list[str] = []
     panel_dir = plugin_dir / "sidecars" / "panel"
@@ -1027,7 +1238,7 @@ def validate_sidecar(plugin_dir: Path) -> list[str]:
         if not fp.is_file():
             issues.append(f"缺少右侧边栏面板文件：{fp}")
     checked_sources: list[str] = []
-    for entry_name in ("server.mjs", "api-handler.mjs", "version-update.mjs"):
+    for entry_name in ("server.mjs", "server-runtime.mjs", "api-handler.mjs", "version-update.mjs"):
         entry_fp = panel_dir / entry_name
         if entry_fp.is_file():
             try:
@@ -1035,9 +1246,47 @@ def validate_sidecar(plugin_dir: Path) -> list[str]:
             except OSError:
                 pass
     joined_src = "\n".join(checked_sources)
-    for dep_name in ("api-handler.mjs", "host-liveness.mjs", "version-check.mjs", "update-archive.mjs", "version-update.mjs"):
+    for dep_name in (
+        "server-runtime.mjs",
+        "bundle-manifest.json",
+        "api-handler.mjs",
+        "host-liveness.mjs",
+        "version-check.mjs",
+        "update-archive.mjs",
+        "version-update.mjs",
+    ):
         if dep_name in joined_src and not (panel_dir / dep_name).is_file():
             issues.append(f"缺少右侧边栏面板文件：{panel_dir / dep_name}")
+    return issues
+
+
+def validate_required_files(plugin_dir: Path) -> list[str]:
+    manifest_fp = plugin_dir / "plugin.json"
+    if not manifest_fp.is_file():
+        return [f"缺少核心运行文件：{manifest_fp}"]
+    try:
+        manifest_obj = json.loads(manifest_fp.read_text(encoding="utf-8").lstrip("\ufeff"))
+    except Exception:
+        return [f"插件清单 JSON 无效：{manifest_fp}"]
+    if not isinstance(manifest_obj, dict) or "version" not in manifest_obj:
+        # Synthetic minimal skeleton without version metadata
+        return []
+
+    bundle_manifest = _load_bundle_manifest(plugin_dir)
+    req_list: list[str] = list(DEFAULT_REQUIRED_FILES)
+    if bundle_manifest and isinstance(bundle_manifest.get("requiredFiles"), list):
+        for rel in bundle_manifest["requiredFiles"]:
+            if isinstance(rel, str) and _is_safe_rel_posix(rel) and rel not in req_list:
+                req_list.append(rel)
+
+    issues: list[str] = []
+    for rel in req_list:
+        fp = plugin_dir / rel
+        try:
+            if fp.is_symlink() or not fp.is_file() or fp.stat().st_size <= 0:
+                issues.append(f"缺少或为空的核心运行文件：{fp}")
+        except OSError:
+            issues.append(f"缺少或无法读取核心运行文件：{fp}")
     return issues
 
 
@@ -1051,7 +1300,7 @@ def validate_bundle_sync(plugin_dir: Path) -> list[str]:
     if not manifest_fp.is_file():
         return []
     try:
-        manifest_obj = json.loads(manifest_fp.read_text(encoding="utf-8"))
+        manifest_obj = json.loads(manifest_fp.read_text(encoding="utf-8").lstrip("\ufeff"))
     except Exception:
         return [f"插件清单 JSON 无效：{manifest_fp}"]
     if not isinstance(manifest_obj, dict) or "version" not in manifest_obj:
@@ -1438,6 +1687,162 @@ def _read_plugin_version(root: Path) -> str:
         return ""
 
 
+def _unlink_with_win_retry(file_path: Path) -> None:
+    last_err: Exception | None = None
+    max_attempts = 6 if os.name == "nt" else 1
+    for attempt in range(max_attempts):
+        try:
+            file_path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            last_err = exc
+            if attempt + 1 >= max_attempts:
+                raise
+            time.sleep(0.012 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
+def _get_update_lock_path(plugin_dir: Path) -> Path:
+    return plugin_dir.parent / f".{plugin_dir.name}-update.lock"
+
+
+@contextmanager
+def _with_update_lock(
+    plugin_dir: Path,
+    *,
+    op: str = "recover",
+    max_wait_sec: float = UPDATE_LOCK_DEFAULT_WAIT_SEC,
+    stale_sec: float = SETTINGS_LOCK_STALE_SEC,
+    pid_alive_fn=None,
+):
+    lock_path = _get_update_lock_path(plugin_dir)
+    alive_fn = pid_alive_fn or _is_pid_alive
+    token = secrets.token_hex(8)
+    acquired = False
+
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, float(max_wait_sec))
+    while True:
+        try:
+            lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            try:
+                record = json.dumps({"pid": os.getpid(), "token": token, "ts": int(time.time() * 1000), "op": op}) + "\n"
+                os.write(lock_fd, record.encode("utf-8"))
+            except Exception:
+                try:
+                    os.close(lock_fd)
+                except OSError:
+                    pass
+                lock_fd = -1
+                try:
+                    lock_path.unlink()
+                except OSError:
+                    pass
+                raise
+            finally:
+                if lock_fd >= 0:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
+            acquired = True
+            break
+        except FileExistsError:
+            stale, stale_tok = _is_settings_lock_stale(
+                lock_path, stale_sec, alive_fn, dead_pid_grace_sec=UPDATE_LOCK_DEAD_PID_GRACE_SEC
+            )
+            if stale and _try_reclaim_stale_settings_lock(
+                lock_path, stale_tok, stale_sec, alive_fn, dead_pid_grace_sec=UPDATE_LOCK_DEAD_PID_GRACE_SEC
+            ):
+                continue
+            if time.monotonic() >= deadline:
+                raise UpdateTransactionError("busy", "检测到另一进程正在恢复或更新 agy-cmd 插件，请稍后再试。")
+            time.sleep(0.015)
+
+    try:
+        yield
+    finally:
+        if acquired:
+            try:
+                cur = _read_lock_info(lock_path)
+                if cur and cur.get("token") == token:
+                    lock_path.unlink()
+            except OSError:
+                pass
+
+
+def _write_recovery_marker_if_owned(marker_path: Path, expected_token: str, record: dict) -> bool:
+    if not marker_path.is_file() or marker_path.is_symlink():
+        return False
+    try:
+        raw = marker_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    current = _parse_update_marker(raw)
+    if expected_token and current and isinstance(current.get("token"), str) and current.get("token") != expected_token:
+        return False
+    payload = dict(record)
+    payload["phase"] = "recovery"
+    _write_update_marker(marker_path, payload)
+    return True
+
+
+def _unlink_marker_if_owned(marker_path: Path, expected_token: str) -> None:
+    if not marker_path.is_file() or marker_path.is_symlink():
+        return
+    try:
+        raw = marker_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    current = _parse_update_marker(raw)
+    if expected_token and current and isinstance(current.get("token"), str) and current.get("token") != expected_token:
+        return
+    _unlink_with_win_retry(marker_path)
+
+
+def _assert_not_git_checkout(target_plugin_dir: Path) -> None:
+    def _has_git_entry(d: Path) -> bool:
+        git_entry = d / ".git"
+        return git_entry.exists() or git_entry.is_symlink()
+
+    if _has_git_entry(target_plugin_dir):
+        raise UpdateTransactionError(
+            "gitCheckout",
+            f"检测到目标目录为 Git 检出仓库（含 .git）：{target_plugin_dir}。"
+            "为防止覆盖安装删除 Git 历史或本地未跟踪工作，已中止安装；请使用 git pull 更新，或先迁移本地改动。",
+        )
+    if target_plugin_dir.exists():
+        resolved = target_plugin_dir.resolve()
+        if _has_git_entry(resolved):
+            raise UpdateTransactionError(
+                "gitCheckout",
+                f"检测到目标目录为 Git 检出仓库（含 .git）：{resolved}。"
+                "为防止覆盖安装删除 Git 历史或本地未跟踪工作，已中止安装；请使用 git pull 更新，或先迁移本地改动。",
+            )
+        is_standard_slot = resolved.name == PLUGIN_NAME and resolved.parent.name == "plugins"
+        if not is_standard_slot:
+            try:
+                home_dir = Path.home().resolve()
+            except RuntimeError:
+                home_dir = None
+            cur = resolved.parent
+            while True:
+                if home_dir is not None and cur == home_dir:
+                    break
+                if cur.parent == cur:
+                    break
+                if _has_git_entry(cur):
+                    raise UpdateTransactionError(
+                        "gitCheckout",
+                        f"检测到目标路径位于 Git 仓库检出目录内（{cur}）。"
+                        "为防止覆盖安装影响本地 Git 历史与工作区，已中止安装；请使用 git pull 更新或先迁移本地工作。",
+                    )
+                cur = cur.parent
+
+
 def _rollback_from_journal(root: Path, work_dir: Path, journal: dict) -> None:
     ordered_install = journal.get("orderedInstall")
     obsolete_files = journal.get("obsoleteFiles")
@@ -1451,6 +1856,11 @@ def _rollback_from_journal(root: Path, work_dir: Path, journal: dict) -> None:
     stage_dir = work_dir / "next"
     prev_dir = work_dir / "backup" / "prev"
     obsolete_dir = work_dir / "backup" / "obsolete"
+    tail_set = set(REPLACE_TAIL_FILES)
+    preexisting = journal.get("preexistingPaths")
+    preexisting_tail = {
+        rel for rel in tail_set if isinstance(preexisting, list) and rel in preexisting
+    }
 
     for rel in reversed(obsolete_files):
         saved = obsolete_dir / rel
@@ -1466,6 +1876,29 @@ def _rollback_from_journal(root: Path, work_dir: Path, journal: dict) -> None:
         has_stage = stage_file.exists() or stage_file.is_symlink()
         has_prev = prev_file.exists() or prev_file.is_symlink()
         has_live = live_file.exists() or live_file.is_symlink()
+        if rel in preexisting_tail and not has_prev:
+            # Older clients consumed the backup after restoring live, then moved it back to next/ on retry.
+            if not has_live:
+                if not has_stage:
+                    raise UpdateTransactionError("recovery", f"恢复入口缺少原文件和备份：{rel}")
+                _assert_no_intermediate_symlink(root, rel)
+                _move_path(stage_file, live_file)
+            continue
+        if rel in tail_set and not has_stage and has_prev:
+            _assert_no_intermediate_symlink(root, rel)
+            live_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_restore = live_file.parent / f".{live_file.name}.{os.getpid()}.{secrets.token_hex(4)}.restore.tmp"
+            try:
+                shutil.copy2(prev_file, tmp_restore)
+                _move_path(tmp_restore, live_file)
+            except Exception:
+                try:
+                    tmp_restore.unlink()
+                except OSError:
+                    pass
+                raise
+            # Keep the original in prev/ until the entire transaction is cleaned up.
+            continue
         if not has_stage and has_live:
             _move_path(live_file, stage_file)
         if has_prev and not (live_file.exists() or live_file.is_symlink()):
@@ -1479,7 +1912,7 @@ def _rollback_from_journal(root: Path, work_dir: Path, journal: dict) -> None:
             raise UpdateTransactionError("recovery", "回滚后 plugin.json 版本核验失败。")
 
 
-def recover_interrupted_update(
+def _recover_interrupted_update_unlocked(
     plugin_dir: Path,
     *,
     reclaim_stale: bool = True,
@@ -1511,10 +1944,7 @@ def recover_interrupted_update(
             return {"status": state}
         if work_dir is not None:
             shutil.rmtree(work_dir, ignore_errors=True)
-        try:
-            marker_path.unlink()
-        except FileNotFoundError:
-            pass
+        _unlink_with_win_retry(marker_path)
         return {"status": "cleaned_committed" if state == "committed_stale" else "cleaned_stale"}
 
     journal: dict | None = None
@@ -1526,6 +1956,7 @@ def recover_interrupted_update(
                 if (
                     isinstance(j_obj, dict)
                     and isinstance(j_obj.get("orderedInstall"), list)
+                    and isinstance(j_obj.get("obsoleteFiles"), list)
                     and (not parsed or not parsed.get("token") or j_obj.get("token") == parsed.get("token"))
                 ):
                     journal = j_obj
@@ -1533,12 +1964,13 @@ def recover_interrupted_update(
                 journal = None
 
     cur_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+    expected_token = str(parsed.get("token") or "") if parsed else ""
     if work_dir is None or journal is None:
         if state == "interrupted":
             rec = dict(parsed or {})
             rec.update({"schemaVersion": 2, "pid": os.getpid(), "startedAt": cur_ms, "phase": "recovery"})
             try:
-                _write_update_marker(marker_path, rec)
+                _write_recovery_marker_if_owned(marker_path, expected_token, rec)
             except OSError:
                 pass
         raise UpdateTransactionError(
@@ -1548,10 +1980,7 @@ def recover_interrupted_update(
 
     try:
         _rollback_from_journal(plugin_dir, work_dir, journal)
-        try:
-            marker_path.unlink()
-        except FileNotFoundError:
-            pass
+        _unlink_with_win_retry(marker_path)
         shutil.rmtree(work_dir, ignore_errors=True)
         return {"status": "recovered", "restoredVersion": journal.get("previousVersion") or ""}
     except Exception as exc:
@@ -1567,10 +1996,28 @@ def recover_interrupted_update(
             }
         )
         try:
-            _write_update_marker(marker_path, rec)
+            _write_recovery_marker_if_owned(marker_path, expected_token, rec)
         except OSError:
             pass
         raise UpdateTransactionError("recovery", f"中断安装恢复失败，已保留备份目录：{exc}") from exc
+
+
+def recover_interrupted_update(
+    plugin_dir: Path,
+    *,
+    reclaim_stale: bool = True,
+    pid_alive_fn=None,
+    now_ms: float | None = None,
+    _lock_held: bool = False,
+) -> dict:
+    if _lock_held:
+        return _recover_interrupted_update_unlocked(
+            plugin_dir, reclaim_stale=reclaim_stale, pid_alive_fn=pid_alive_fn, now_ms=now_ms
+        )
+    with _with_update_lock(plugin_dir, op="recover", pid_alive_fn=pid_alive_fn):
+        return _recover_interrupted_update_unlocked(
+            plugin_dir, reclaim_stale=reclaim_stale, pid_alive_fn=pid_alive_fn, now_ms=now_ms
+        )
 
 
 def check_update_marker_issues(plugin_dir: Path, *, pid_alive_fn=None) -> list[str]:
@@ -1592,17 +2039,45 @@ def check_update_marker_issues(plugin_dir: Path, *, pid_alive_fn=None) -> list[s
     return []
 
 
-def sync_plugin_bundle_if_needed(target_plugin_dir: Path, *, _fail_after_moves: int | None = None) -> bool:
+def sync_plugin_bundle_if_needed(
+    target_plugin_dir: Path,
+    *,
+    _fail_after_moves: int | None = None,
+    recovery_info: dict | None = None,
+) -> bool:
     """Atomically sync runtime files from a source checkout into target_plugin_dir using the shared update journal."""
     source_root = Path(__file__).resolve().parents[3]
+    same_dir = source_root.resolve() == target_plugin_dir.resolve()
+    marker_path = target_plugin_dir / UPDATE_MARKER_NAME
+    has_marker = marker_path.exists() or marker_path.is_symlink()
+
+    if same_dir:
+        # In-place recovery: ALWAYS inspect and recover any unfinished update transaction before returning.
+        if has_marker:
+            rec = recover_interrupted_update(target_plugin_dir, reclaim_stale=True)
+            if isinstance(recovery_info, dict):
+                recovery_info.update(rec)
+            if marker_path.exists() or marker_path.is_symlink():
+                raise UpdateTransactionError("recovery", f"恢复后更新标记仍未清除：{marker_path}")
+        return (source_root / "plugin.json").is_file()
+
     if not (source_root / "plugin.json").is_file():
+        if has_marker:
+            rec = recover_interrupted_update(target_plugin_dir, reclaim_stale=True)
+            if isinstance(recovery_info, dict):
+                recovery_info.update(rec)
+            if marker_path.exists() or marker_path.is_symlink():
+                raise UpdateTransactionError("recovery", f"恢复后更新标记仍未清除：{marker_path}")
         return False
-    if source_root.resolve() == target_plugin_dir.resolve():
-        return True
+
+    # Protect Git source checkouts and local untracked work BEFORE creating temp dirs, markers, or moving any files.
+    _assert_not_git_checkout(target_plugin_dir)
 
     target_plugin_dir.parent.mkdir(parents=True, exist_ok=True)
-    if target_plugin_dir.exists():
-        recover_interrupted_update(target_plugin_dir, reclaim_stale=True)
+    if target_plugin_dir.exists() and has_marker:
+        rec = recover_interrupted_update(target_plugin_dir, reclaim_stale=True)
+        if isinstance(recovery_info, dict):
+            recovery_info.update(rec)
 
     installed_sidecar: dict | None = None
     installed_sidecar_path = target_plugin_dir / "sidecars" / "panel" / "sidecar.json"
@@ -1658,7 +2133,6 @@ def sync_plugin_bundle_if_needed(target_plugin_dir: Path, *, _fail_after_moves: 
                 selected_rel_paths.append(rel_posix)
 
         target_plugin_dir.mkdir(parents=True, exist_ok=True)
-        marker_path = target_plugin_dir / UPDATE_MARKER_NAME
         token = secrets.token_hex(8)
         base_marker = {
             "schemaVersion": 2,
@@ -1671,58 +2145,70 @@ def sync_plugin_bundle_if_needed(target_plugin_dir: Path, *, _fail_after_moves: 
             "workDirName": work_dir.name,
             "journalFile": UPDATE_JOURNAL_NAME,
         }
+        with _with_update_lock(target_plugin_dir, op="update"):
+            if marker_path.exists() or marker_path.is_symlink():
+                recover_interrupted_update(target_plugin_dir, reclaim_stale=True, _lock_held=True)
+            try:
+                _write_update_marker(marker_path, {**base_marker, "phase": "staging"}, exclusive=True)
+            except FileExistsError as exc:
+                raise UpdateTransactionError("busy", "检测到另一进程正在更新 agy-cmd 插件，请稍后再试。") from exc
+
+        replacing_started = False
+        committed = False
+        journal: dict | None = None
         try:
-            _write_update_marker(marker_path, {**base_marker, "phase": "staging"}, exclusive=True)
-        except FileExistsError as exc:
-            raise UpdateTransactionError("busy", "检测到另一进程正在更新 agy-cmd 插件，请稍后再试。") from exc
+            case_insensitive = os.name == "nt" or sys.platform == "darwin"
+            norm_key = (lambda p: p.lower()) if case_insensitive else (lambda p: p)
+            selected_keys = {norm_key(rel) for rel in selected_rel_paths}
+            live_files = _list_live_files(target_plugin_dir)
+            obsolete_files = [rel for rel in live_files if norm_key(rel) not in selected_keys]
 
-        case_insensitive = os.name == "nt" or sys.platform == "darwin"
-        norm_key = (lambda p: p.lower()) if case_insensitive else (lambda p: p)
-        selected_keys = {norm_key(rel) for rel in selected_rel_paths}
-        live_files = _list_live_files(target_plugin_dir)
-        obsolete_files = [rel for rel in live_files if norm_key(rel) not in selected_keys]
+            for rel in selected_rel_paths:
+                _assert_no_intermediate_symlink(target_plugin_dir, rel)
 
-        for rel in selected_rel_paths:
-            _assert_no_intermediate_symlink(target_plugin_dir, rel)
+            tail_set = set(REPLACE_TAIL_FILES)
+            selected_set = set(selected_rel_paths)
+            tail_ordered = [rel for rel in REPLACE_TAIL_FILES if rel in selected_set]
+            ordered_install = [rel for rel in selected_rel_paths if rel not in tail_set] + tail_ordered
+            preexisting_paths: list[str] = []
+            for rel in ordered_install:
+                live = target_plugin_dir / rel
+                if live.exists() or live.is_symlink():
+                    if live.is_dir() and not live.is_symlink():
+                        raise UpdateTransactionError("pathConflict", f"目标文件位置已被目录占用：{rel}")
+                    preexisting_paths.append(rel)
 
-        tail = {"sidecars/panel/server.mjs", "plugin.json"}
-        ordered_install = [rel for rel in selected_rel_paths if rel not in tail] + [
-            rel for rel in selected_rel_paths if rel in tail
-        ]
-        preexisting_paths: list[str] = []
-        for rel in ordered_install:
-            live = target_plugin_dir / rel
-            if live.exists() or live.is_symlink():
-                if live.is_dir() and not live.is_symlink():
-                    raise UpdateTransactionError("pathConflict", f"目标文件位置已被目录占用：{rel}")
-                preexisting_paths.append(rel)
+            journal = {
+                "schemaVersion": 2,
+                "token": token,
+                "source": "python-cli",
+                "previousVersion": previous_version,
+                "targetVersion": target_version,
+                "freshInstall": fresh_install,
+                "orderedInstall": ordered_install,
+                "preexistingPaths": preexisting_paths,
+                "obsoleteFiles": obsolete_files,
+            }
+            _write_text_lf_atomic(work_dir / UPDATE_JOURNAL_NAME, json.dumps(journal, indent=2, ensure_ascii=False) + "\n")
+            _write_update_marker(marker_path, {**base_marker, "phase": "replacing"})
+            replacing_started = True
 
-        journal = {
-            "schemaVersion": 2,
-            "token": token,
-            "source": "python-cli",
-            "previousVersion": previous_version,
-            "targetVersion": target_version,
-            "freshInstall": fresh_install,
-            "orderedInstall": ordered_install,
-            "preexistingPaths": preexisting_paths,
-            "obsoleteFiles": obsolete_files,
-        }
-        _write_text_lf_atomic(work_dir / UPDATE_JOURNAL_NAME, json.dumps(journal, indent=2, ensure_ascii=False) + "\n")
-        _write_update_marker(marker_path, {**base_marker, "phase": "replacing"})
-
-        moves_done = 0
-        try:
+            moves_done = 0
             for rel in ordered_install:
                 incoming = stage_dir / rel
                 live = target_plugin_dir / rel
                 if live.exists() or live.is_symlink():
                     if live.is_dir() and not live.is_symlink():
                         raise UpdateTransactionError("pathConflict", f"目标文件位置已被目录占用：{rel}")
-                    _move_path(live, backup_dir / "prev" / rel)
-                    moves_done += 1
-                    if _fail_after_moves is not None and moves_done >= _fail_after_moves:
-                        raise RuntimeError("Injected move failure for recovery testing")
+                    saved = backup_dir / "prev" / rel
+                    if rel in tail_set:
+                        saved.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(live, saved)
+                    else:
+                        _move_path(live, saved)
+                        moves_done += 1
+                        if _fail_after_moves is not None and moves_done >= _fail_after_moves:
+                            raise RuntimeError("Injected move failure for recovery testing")
                 _move_path(incoming, live)
                 moves_done += 1
                 if _fail_after_moves is not None and moves_done >= _fail_after_moves:
@@ -1739,23 +2225,25 @@ def sync_plugin_bundle_if_needed(target_plugin_dir: Path, *, _fail_after_moves: 
             _remove_empty_dirs_recursive(target_plugin_dir, target_plugin_dir)
             _clean_pycache_dirs(target_plugin_dir)
             _write_update_marker(marker_path, {**base_marker, "phase": "committed"})
+            committed = True
             try:
-                marker_path.unlink()
-            except FileNotFoundError:
-                pass
+                _unlink_with_win_retry(marker_path)
+            except OSError as exc:
+                raise UpdateTransactionError("locked", f"更新已提交，但清理更新标记失败：{marker_path}（{exc}）") from exc
             return True
         except Exception as exc:
+            if committed:
+                raise
             try:
-                _rollback_from_journal(target_plugin_dir, work_dir, journal)
-                try:
-                    marker_path.unlink()
-                except FileNotFoundError:
-                    pass
+                if replacing_started and journal is not None:
+                    _rollback_from_journal(target_plugin_dir, work_dir, journal)
+                _unlink_marker_if_owned(marker_path, token)
             except Exception as rb_exc:
                 keep_work_dir = True
                 try:
-                    _write_update_marker(
+                    _write_recovery_marker_if_owned(
                         marker_path,
+                        token,
                         {**base_marker, "startedAt": int(time.time() * 1000), "phase": "recovery"},
                     )
                 except OSError:
@@ -1769,21 +2257,110 @@ def sync_plugin_bundle_if_needed(target_plugin_dir: Path, *, _fail_after_moves: 
             shutil.rmtree(work_dir, ignore_errors=True)
 
 
+def _iter_skill_files(skill_root: Path) -> list[Path]:
+    if not skill_root.is_dir():
+        return []
+    files: list[Path] = []
+    for fp in sorted(skill_root.rglob("*")):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        if "__pycache__" in fp.parts or fp.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        files.append(fp)
+    return files
+
+
 def sync_skill_if_needed(config_dir: Path) -> str | None:
     skill_source = Path(__file__).resolve().parent.parent
     target_skill_dir = config_dir / "skills" / PLUGIN_NAME
     if skill_source.resolve() == target_skill_dir.resolve():
         return None
-    if (skill_source / "SKILL.md").is_file() and not (target_skill_dir / "SKILL.md").is_file():
-        target_skill_dir.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(
-            skill_source,
-            target_skill_dir,
-            dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.pyo"),
-        )
-        return str(target_skill_dir)
-    return None
+    if not (skill_source / "SKILL.md").is_file():
+        return None
+    if target_skill_dir.is_symlink():
+        raise UpdateTransactionError("pathConflict", f"独立 Skill 目录是符号链接，拒绝覆盖：{target_skill_dir}")
+    if (target_skill_dir / ".git").exists() or (target_skill_dir / ".git").is_symlink():
+        raise UpdateTransactionError("gitCheckout", f"独立 Skill 目录位于 Git 仓库中，拒绝覆盖：{target_skill_dir}")
+
+    receipt = config_dir / STANDALONE_RECEIPT_NAME
+    with _with_update_lock(target_skill_dir, op="standalone"):
+        try:
+            previous = json.loads(receipt.read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            previous = {}
+        if not isinstance(previous, dict):
+            previous = {}
+        installed: dict[str, str] = {}
+        for src_fp in _iter_skill_files(skill_source):
+            rel_posix = src_fp.relative_to(skill_source).as_posix()
+            _assert_no_intermediate_symlink(target_skill_dir, rel_posix)
+            dst_fp = target_skill_dir / rel_posix
+            dst_fp.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                text = normalize_lf(src_fp.read_text(encoding="utf-8"))
+                _write_text_lf_atomic(dst_fp, text)
+            except UnicodeDecodeError:
+                if dst_fp.is_symlink():
+                    raise UpdateTransactionError("pathConflict", f"独立 Skill 文件是符号链接，拒绝覆盖：{dst_fp}")
+                shutil.copy2(src_fp, dst_fp)
+            installed[rel_posix] = hashlib.sha256(dst_fp.read_bytes()).hexdigest()
+
+        # Remove retired files only when the last install recorded these exact bytes.
+        for rel, digest in previous.items():
+            if rel in installed or not _is_safe_rel_posix(rel) or Path(rel).drive or rel == ".gitignore":
+                continue
+            obsolete = target_skill_dir / rel
+            if not obsolete.is_file() or obsolete.is_symlink():
+                continue
+            # samefile also handles case-only renames on case-insensitive volumes.
+            case_variants = (current for current in installed if current.casefold() == rel.casefold())
+            if any(obsolete.samefile(target_skill_dir / current) for current in case_variants):
+                continue
+            _assert_no_intermediate_symlink(target_skill_dir, rel)
+            if hashlib.sha256(obsolete.read_bytes()).hexdigest() == digest:
+                obsolete.unlink()
+        save_json_atomic(receipt, installed)
+    return str(target_skill_dir)
+
+
+def validate_standalone_skill(config_dir: Path) -> list[str]:
+    issues: list[str] = []
+    skill_source = Path(__file__).resolve().parent.parent
+    target_skill_dir = config_dir / "skills" / PLUGIN_NAME
+    if not target_skill_dir.is_dir():
+        return [f"缺少独立 Skill 目录：{target_skill_dir}"]
+
+    if skill_source.resolve() != target_skill_dir.resolve() and (skill_source / "SKILL.md").is_file():
+        for src_fp in _iter_skill_files(skill_source):
+            rel = src_fp.relative_to(skill_source)
+            dst_fp = target_skill_dir / rel
+            if not dst_fp.is_file() or dst_fp.is_symlink():
+                issues.append(f"缺少独立 Skill 文件：{dst_fp}")
+                continue
+            try:
+                src_txt = normalize_lf(src_fp.read_text(encoding="utf-8").lstrip("\ufeff"))
+                dst_txt = normalize_lf(dst_fp.read_text(encoding="utf-8").lstrip("\ufeff"))
+                if src_txt != dst_txt:
+                    issues.append(f"独立 Skill 文件与当前版本存在漂移：{dst_fp}")
+            except UnicodeDecodeError:
+                if src_fp.read_bytes() != dst_fp.read_bytes():
+                    issues.append(f"独立 Skill 文件与当前版本存在漂移：{dst_fp}")
+        return issues
+
+    bundle_manifest = _load_bundle_manifest()
+    req_skill_files = list(DEFAULT_STANDALONE_SKILL_FILES)
+    if bundle_manifest and isinstance(bundle_manifest.get("standaloneSkillFiles"), list):
+        for rel in bundle_manifest["standaloneSkillFiles"]:
+            if isinstance(rel, str) and _is_safe_rel_posix(rel) and rel not in req_skill_files:
+                req_skill_files.append(rel)
+    for rel in req_skill_files:
+        fp = target_skill_dir / rel
+        try:
+            if fp.is_symlink() or not fp.is_file() or fp.stat().st_size <= 0:
+                issues.append(f"缺少或为空的独立 Skill 文件：{fp}")
+        except OSError:
+            issues.append(f"缺少或无法读取独立 Skill 文件：{fp}")
+    return issues
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1903,7 +2480,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--config-dir",
         default=None,
-        help="可选：指定自定义配置根目录（默认使用 ~/.gemini/config）",
+        help="可选：指定自定义配置根目录（默认依次读取 ANTIGRAVITY_CONFIG_DIR / GEMINI_CONFIG_DIR / GEMINI_HOME / ~/.gemini/config）",
     )
     parser.add_argument(
         "--state-dir",
@@ -1988,6 +2565,22 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print(f"ERROR：{exc}", file=sys.stderr)
             return 3
+        except SettingsCorruptError as exc:
+            if args.json:
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "code": exc.code,
+                            "retryable": False,
+                            "error": str(exc),
+                        },
+                        ensure_ascii=False,
+                    )
+                )
+            else:
+                print(f"ERROR：{exc}", file=sys.stderr)
+            return 2
         if not args.json:
             print(f"已更新 agy-cmd 运行设置（{state_dir / 'settings.json'}）：")
             print(f"  {format_settings_summary(updated)}")
@@ -2020,13 +2613,14 @@ def main(argv: list[str] | None = None) -> int:
         if has_plugin:
             enabled, cfg_warning = get_plugin_enabled_state(config_dir)
             rule_ok = plugin_rule_path.is_file() and normalize_lf(
-                plugin_rule_path.read_text(encoding="utf-8")
+                plugin_rule_path.read_text(encoding="utf-8").lstrip("\ufeff")
             ) == normalize_lf(RULE_BODY)
             hook_issues = validate_hooks_json(plugin_dir, plugin_hooks_path)
             sidecar_issues = validate_sidecar(plugin_dir)
             drift_issues = (
                 check_update_marker_issues(plugin_dir)
                 + validate_verifier(plugin_dir)
+                + validate_required_files(plugin_dir)
                 + validate_bundle_sync(plugin_dir)
             )
             warnings = list(hook_issues) + list(sidecar_issues) + list(drift_issues)
@@ -2078,29 +2672,34 @@ def main(argv: list[str] | None = None) -> int:
                 print_star_followup_hint(mode="status")
             return 0
         if standalone_rule_path.is_file():
-            synced = normalize_lf(standalone_rule_path.read_text(encoding="utf-8")) == normalize_lf(
+            synced = normalize_lf(standalone_rule_path.read_text(encoding="utf-8").lstrip("\ufeff")) == normalize_lf(
                 RULE_CONTENT
             )
+            skill_issues = validate_standalone_skill(config_dir)
+            standalone_issues = ([] if synced else [f"独立规则存在漂移：{standalone_rule_path}"]) + skill_issues
+            standalone_ok = synced and not skill_issues
             if args.json:
                 print(
                     json.dumps(
                         {
-                            "ok": synced,
+                            "ok": standalone_ok,
                             "installed": True,
                             "mode": "standalone",
                             "enabled": True,
                             "ruleSynced": synced,
                             "rulePath": str(standalone_rule_path),
-                            "issues": [] if synced else [f"独立规则存在漂移：{standalone_rule_path}"],
+                            "issues": standalone_issues,
                         },
                         ensure_ascii=False,
                     )
                 )
                 return 0
             print(
-                f"模式：独立规则 | 状态：已启用（{'已同步' if synced else '存在漂移'}，{standalone_rule_path}）"
+                f"模式：独立规则 | 状态：已启用（{'已同步' if standalone_ok else '存在漂移或缺失'}，{standalone_rule_path}）"
             )
-            if synced:
+            for issue in standalone_issues:
+                print(f"警告：{issue}")
+            if standalone_ok:
                 print_star_followup_hint(mode="status")
             return 0
         if args.json:
@@ -2126,7 +2725,7 @@ def main(argv: list[str] | None = None) -> int:
             if not plugin_rule_path.is_file():
                 issues.append(f"缺少插件规则文件：{plugin_rule_path}")
             else:
-                disk = normalize_lf(plugin_rule_path.read_text(encoding="utf-8"))
+                disk = normalize_lf(plugin_rule_path.read_text(encoding="utf-8").lstrip("\ufeff"))
                 if disk != normalize_lf(RULE_BODY):
                     issues.append(f"插件规则与脚本 RULE_BODY 存在漂移：{plugin_rule_path}")
             if standalone_rule_path.is_file():
@@ -2137,6 +2736,7 @@ def main(argv: list[str] | None = None) -> int:
             issues.extend(validate_hooks_json(plugin_dir, plugin_hooks_path))
             issues.extend(validate_sidecar(plugin_dir))
             issues.extend(validate_verifier(plugin_dir))
+            issues.extend(validate_required_files(plugin_dir))
             issues.extend(validate_bundle_sync(plugin_dir))
             if args.json:
                 print(
@@ -2176,8 +2776,12 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             print(f"FAIL：独立规则不存在：{standalone_rule_path}")
             return 1
-        disk = normalize_lf(standalone_rule_path.read_text(encoding="utf-8"))
+        standalone_issues: list[str] = []
+        disk = normalize_lf(standalone_rule_path.read_text(encoding="utf-8").lstrip("\ufeff"))
         if disk != normalize_lf(RULE_CONTENT):
+            standalone_issues.append(f"独立规则与脚本 RULE_CONTENT 存在漂移：{standalone_rule_path}")
+        standalone_issues.extend(validate_standalone_skill(config_dir))
+        if standalone_issues:
             if args.json:
                 print(
                     json.dumps(
@@ -2185,13 +2789,15 @@ def main(argv: list[str] | None = None) -> int:
                             "ok": False,
                             "installed": True,
                             "mode": "standalone",
-                            "issues": [f"独立规则与脚本 RULE_CONTENT 存在漂移：{standalone_rule_path}"],
+                            "rulePath": str(standalone_rule_path),
+                            "issues": standalone_issues,
                         },
                         ensure_ascii=False,
                     )
                 )
                 return 2
-            print(f"FAIL：独立规则与脚本 RULE_CONTENT 存在漂移：{standalone_rule_path}")
+            for item in standalone_issues:
+                print(f"FAIL：{item}")
             return 2
         if args.json:
             print(
@@ -2262,16 +2868,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.install:
         source_root = Path(__file__).resolve().parents[3]
         has_source_bundle = (source_root / "plugin.json").is_file()
-        if not args.standalone and (has_plugin or has_source_bundle):
-            role_issues = validate_verifier(source_root if has_source_bundle else plugin_dir)
-            if role_issues:
-                if args.json:
-                    print(json.dumps({"ok": False, "issues": role_issues}, ensure_ascii=False))
-                else:
-                    print(role_issues[0], file=sys.stderr)
-                return 2
+        has_update_marker = (plugin_dir / UPDATE_MARKER_NAME).exists() or (plugin_dir / UPDATE_MARKER_NAME).is_symlink()
+        if not args.standalone and (has_plugin or has_source_bundle or has_update_marker):
+            same_dir = source_root.resolve() == plugin_dir.resolve()
+            if not same_dir and has_source_bundle:
+                role_issues = validate_verifier(source_root)
+                if role_issues:
+                    if args.json:
+                        print(json.dumps({"ok": False, "issues": role_issues}, ensure_ascii=False))
+                    else:
+                        print(role_issues[0], file=sys.stderr)
+                    return 2
+            recovery_info: dict = {}
             try:
-                synced_bundle = sync_plugin_bundle_if_needed(plugin_dir)
+                synced_bundle = sync_plugin_bundle_if_needed(plugin_dir, recovery_info=recovery_info)
             except UpdateTransactionError as exc:
                 if args.json:
                     print(
@@ -2283,7 +2893,16 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     print(f"ERROR：{exc}", file=sys.stderr)
                 return 3 if exc.reason == "busy" else 2
-            if not synced_bundle or source_root.resolve() == plugin_dir.resolve():
+            if same_dir or not has_source_bundle:
+                role_issues = validate_verifier(plugin_dir)
+                if role_issues:
+                    if args.json:
+                        print(json.dumps({"ok": False, "issues": role_issues}, ensure_ascii=False))
+                    else:
+                        print(role_issues[0], file=sys.stderr)
+                    return 2
+            recovered_update = recovery_info.get("status") == "recovered"
+            if (not synced_bundle or same_dir) and not (recovered_update and plugin_rule_path.is_file()):
                 _write_text_lf_atomic(plugin_rule_path, RULE_BODY)
             cfg = set_plugin_enabled(config_dir, True)
             migrate_legacy_settings_if_needed(state_dir)
@@ -2301,6 +2920,11 @@ def main(argv: list[str] | None = None) -> int:
                             "pluginDir": str(plugin_dir),
                             "configPath": str(cfg),
                             "syncedBundle": synced_bundle,
+                            **(
+                                {"recoveredUpdate": recovery_info.get("status")}
+                                if recovery_info.get("status")
+                                else {}
+                            ),
                         },
                         ensure_ascii=False,
                     )
@@ -2320,7 +2944,14 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         _write_text_lf_atomic(standalone_rule_path, RULE_CONTENT)
-        synced = sync_skill_if_needed(config_dir)
+        try:
+            synced = sync_skill_if_needed(config_dir)
+        except UpdateTransactionError as exc:
+            if args.json:
+                print(json.dumps({"ok": False, "reason": exc.reason, "error": str(exc)}, ensure_ascii=False))
+            else:
+                print(f"ERROR：{exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(
                 json.dumps(

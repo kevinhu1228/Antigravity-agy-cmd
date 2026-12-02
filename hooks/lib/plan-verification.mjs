@@ -747,7 +747,7 @@ function parseStrictAndChain(rawCmd, { maxParts = MAX_CHAIN_PARTS } = {}) {
     const ch = s[i];
     if (quote) {
       cur += ch;
-      if (ch === quote && (quote === "'" || s[i - 1] !== "\\")) quote = "";
+      if (ch === quote && (quote === "'" || !isEscapedByBackslash(s, i))) quote = "";
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -874,6 +874,50 @@ function parseStrictAndChain(rawCmd, { maxParts = MAX_CHAIN_PARTS } = {}) {
   return { ok: true, parts, errorCode: "", error: "" };
 }
 
+function isEscapedByBackslash(str, idx) {
+  let count = 0;
+  for (let j = idx - 1; j >= 0 && str[j] === "\\"; j--) count++;
+  return count % 2 === 1;
+}
+
+export function collapseUnquotedWhitespace(raw) {
+  if (typeof raw !== "string" || !raw) return "";
+  let out = "";
+  let quote = "";
+  let pendingSpace = false;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote && (quote === "'" || !isEscapedByBackslash(raw, i))) {
+        quote = "";
+      }
+      continue;
+    }
+    if (ch === " " || ch === "\t") {
+      if (out.length > 0) pendingSpace = true;
+      continue;
+    }
+    if (pendingSpace) {
+      out += " ";
+      pendingSpace = false;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+function formatCdTargetForDisplay(dir) {
+  if (!dir) return "";
+  if (/[\s'"]/.test(dir)) {
+    return `"${dir.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+  }
+  return dir;
+}
+
 function splitStrictAndChain(rawCmd) {
   const res = parseStrictAndChain(rawCmd);
   return res.ok ? res.parts : null;
@@ -884,7 +928,8 @@ function parseCdTarget(segment) {
   if (!m) return null;
   const rawTarget = m[1].trim();
   if (!rawTarget || rawTarget === "-" || /[$%`*?<>|;]/.test(rawTarget)) return undefined;
-  return rawTarget.replace(/^(['"])([\s\S]+)\1$/, "$2").trim();
+  const quoted = /^(['"])([\s\S]+)\1$/.exec(rawTarget);
+  return quoted ? quoted[2] : rawTarget.trim();
 }
 
 export function splitChainedCommands(rawCmd) {
@@ -930,7 +975,7 @@ function resolveExecutedSegments(rawCmd, initialDir) {
 }
 
 export function normalizeCustomSegment(segment) {
-  const cleaned = stripLeadingCdAndRedirect(segment).replace(/[ \t]+/g, " ").trim();
+  const cleaned = collapseUnquotedWhitespace(stripLeadingCdAndRedirect(segment));
   if (!cleaned) return "";
   let norm = cleaned
     .replace(/^(npm|pnpm|yarn|bun|npx|pytest|go|cargo|node)(?:\.cmd|\.exe)?(?=\s|$)/i, (_, bin) => bin.toLowerCase())
@@ -966,7 +1011,7 @@ export function inspectCustomCheckCommand(raw, { maxLen = MAX_CUSTOM_CMD_LEN } =
       error: "deliveryTestCommand must be a single-line command without control characters"
     };
   }
-  const normalized = raw.trim().replace(/[ \t]+/g, " ");
+  const normalized = collapseUnquotedWhitespace(raw);
   if (!normalized) {
     return { ok: true, empty: true, normalized: "", spec: null, errorCode: "", error: "" };
   }
@@ -1037,7 +1082,11 @@ export function inspectCustomCheckCommand(raw, { maxLen = MAX_CUSTOM_CMD_LEN } =
     const dedupKey = `${pathKey(curSubDir)}\0${key}`;
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
-    segments.push({ raw: curSubDir ? `cd ${curSubDir} && ${rawSeg}` : rawSeg, key, subDir: curSubDir });
+    segments.push({
+      raw: curSubDir && curSubDir !== "." ? `cd ${formatCdTargetForDisplay(curSubDir)} && ${rawSeg}` : rawSeg,
+      key,
+      subDir: curSubDir
+    });
   }
   if (!segments.length) {
     return {
@@ -1459,6 +1508,8 @@ export function evaluateDeliveryGateStatus(gate, customCommand = "") {
 
   const customSpec = customCheck.ok && !customCheck.empty ? customCheck.spec : null;
   const receipts = Object.values(gate.customReceipts || {});
+  const seenFailedChecks = new Set();
+  const seenPendingChecks = new Set();
 
   for (const [sKey, scope] of Object.entries(gate.scopes || {})) {
     const edits = deliveryEditOrders(scope);
@@ -1470,6 +1521,8 @@ export function evaluateDeliveryGateStatus(gate, customCommand = "") {
     if (customSpec) {
       const missingSegs = [];
       const failedSegs = [];
+      let missingHasSubDir = false;
+      let failedHasSubDir = false;
       for (const seg of customSpec.segments) {
         const expectedSubDirKey = seg.subDir ? pathKey(location(seg.subDir, scope.root || dir)) : "";
         let best = null;
@@ -1483,18 +1536,35 @@ export function evaluateDeliveryGateStatus(gate, customCommand = "") {
           best = mergeReceipt(best, r);
         }
         const status = receiptStatus(best, edits);
-        if (status === "failed") failedSegs.push(seg.raw);
-        if (status === "pending") missingSegs.push(seg.raw);
+        if (status === "failed") {
+          failedSegs.push(seg.raw);
+          if (seg.subDir) failedHasSubDir = true;
+        }
+        if (status === "pending") {
+          missingSegs.push(seg.raw);
+          if (seg.subDir) missingHasSubDir = true;
+        }
       }
+      const anyCustomSubDir = customSpec.segments.some((seg) => Boolean(seg.subDir));
       if (failedSegs.length > 0) {
-        const label =
-          failedSegs.length === customSpec.segments.length ? customSpec.raw : failedSegs.join(" && ");
-        failedChecks.push({ dir, command: label, failed: true, isCustom: true });
+        const fullFailed = failedSegs.length === customSpec.segments.length;
+        const label = fullFailed ? customSpec.raw : failedSegs.join(" && ");
+        const targetDir = (fullFailed ? anyCustomSubDir : failedHasSubDir) ? scope.root || dir : dir;
+        const dedupKey = `${pathKey(targetDir)}\0${label}`;
+        if (!seenFailedChecks.has(dedupKey)) {
+          seenFailedChecks.add(dedupKey);
+          failedChecks.push({ dir: targetDir, command: label, failed: true, isCustom: true });
+        }
       }
       if (missingSegs.length > 0) {
-        const label =
-          missingSegs.length === customSpec.segments.length ? customSpec.raw : missingSegs.join(" && ");
-        pendingChecks.push({ dir, command: label, failed: false, isCustom: true });
+        const fullMissing = missingSegs.length === customSpec.segments.length;
+        const label = fullMissing ? customSpec.raw : missingSegs.join(" && ");
+        const targetDir = (fullMissing ? anyCustomSubDir : missingHasSubDir) ? scope.root || dir : dir;
+        const dedupKey = `${pathKey(targetDir)}\0${label}`;
+        if (!seenPendingChecks.has(dedupKey)) {
+          seenPendingChecks.add(dedupKey);
+          pendingChecks.push({ dir: targetDir, command: label, failed: false, isCustom: true });
+        }
       }
       continue;
     }

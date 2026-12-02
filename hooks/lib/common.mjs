@@ -3,6 +3,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+export { getUpdateMarkerStatus, hasActiveUpdateMarker, UPDATE_MARKER_NAME } from "./fs-atomic.mjs";
+
+const LEADING_COMPACT_SLASH_RE = /^\s*\/compact(?=$|\s)/i;
+const COMPACT_USAGE_QUERY_TAIL_RE =
+  /^(?:(?:命令|指令)\s*)?(?:有什么(?:用|作用|区别|效果|影响)|是什么(?:意思|作用|功能)?|什么意思|怎么用|如何用|干什么(?:的|用)?|用来干(?:嘛|什么)|介绍|解释|说明|用法|文档|和\s*\/?\w+|与\s*\/?\w+|vs\.?\s*\/?\w+|\b(?:what\s+(?:is|does)|how\s+(?:does|to)|explain|meaning|usage|help)\b)/i;
+const COMPACT_QUESTION_WORD_RE =
+  /(?:吗|呢|什么|怎么|如何|为何|为什么|是否|能否|可不可以|\b(?:what|why|how|does|can|is|are|should)\b)/i;
 
 const SUBAGENT_ROLE_RE =
   /(?:^|[-_\s/])(?:sub[-_]?agent|worker|research(?:er)?|verifier|review(?:er)?|explor(?:er|e)|audit(?:or)?|investigat(?:or)?|monitor|narrator|swarm[-_]?(?:worker|member))(?:$|[-_\s/])/i;
@@ -166,6 +173,53 @@ export function sanitizeConversationId(convId) {
   }
   const digest = crypto.createHash("sha256").update(raw).digest("hex").slice(0, 24);
   return `h_${digest}`;
+}
+
+export function isStrictAbsolutePath(rawPath, platform = process.platform) {
+  const value = nonEmptyString(rawPath);
+  if (!value) return false;
+  if (platform === "win32") {
+    return path.win32.isAbsolute(value) && Boolean(path.win32.parse(value).root.slice(1));
+  }
+  return path.posix.isAbsolute(value);
+}
+
+export function resolveConfigDir(env = process.env, { platform = process.platform, homedir = os.homedir } = {}) {
+  const e = env && typeof env === "object" ? env : {};
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  for (const candidate of [e.ANTIGRAVITY_CONFIG_DIR, e.GEMINI_CONFIG_DIR]) {
+    const trimmed = nonEmptyString(candidate);
+    if (isStrictAbsolutePath(trimmed, platform)) {
+      return pathMod.resolve(trimmed);
+    }
+  }
+  const geminiHome = nonEmptyString(e.GEMINI_HOME);
+  if (isStrictAbsolutePath(geminiHome, platform)) {
+    const resolved = pathMod.resolve(geminiHome);
+    if (pathMod.basename(resolved).toLowerCase() === ".gemini") {
+      return pathMod.join(resolved, "config");
+    }
+    const directConfig = pathMod.join(resolved, "config");
+    const nestedConfig = pathMod.join(resolved, ".gemini", "config");
+    try {
+      if (fs.existsSync(directConfig) && fs.statSync(directConfig).isDirectory() && !fs.existsSync(nestedConfig)) {
+        return directConfig;
+      }
+    } catch {}
+    return nestedConfig;
+  }
+  let sysHome = "";
+  try {
+    sysHome = nonEmptyString(typeof homedir === "function" ? homedir() : "");
+  } catch {}
+  const homeCandidates = platform === "win32" ? [e.USERPROFILE, e.HOME, sysHome] : [e.HOME, e.USERPROFILE, sysHome];
+  for (const rawHome of homeCandidates) {
+    const trimmed = nonEmptyString(rawHome);
+    if (isStrictAbsolutePath(trimmed, platform)) {
+      return pathMod.join(pathMod.resolve(trimmed), ".gemini", "config");
+    }
+  }
+  return pathMod.join(pathMod.resolve(sysHome || os.tmpdir()), ".gemini", "config");
 }
 
 export function resolveStateDir(env = process.env) {
@@ -443,6 +497,20 @@ export function extractActiveSlashCommands(text) {
   return found;
 }
 
+export function isCompactSlashCommand(rawText) {
+  const unwrapped = unwrapUserRequestText(rawText);
+  if (!unwrapped) return false;
+  const match = LEADING_COMPACT_SLASH_RE.exec(unwrapped);
+  if (!match) return false;
+  const tail = unwrapped.slice(match[0].length).trim();
+  if (!tail) return true;
+  if (COMPACT_USAGE_QUERY_TAIL_RE.test(tail)) return false;
+  if (/[?？]\s*$/.test(tail) && COMPACT_QUESTION_WORD_RE.test(tail)) {
+    return false;
+  }
+  return true;
+}
+
 export function redactBasicSecrets(text) {
   if (typeof text !== "string" || !text) return "";
   return text
@@ -500,18 +568,31 @@ export function isDirectRun(metaUrl, argv1 = process.argv[1]) {
   return isSameFilePath(argv1, fileURLToPath(metaUrl));
 }
 
-export function resolveRouterCliScriptPath() {
-  const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-  return path.join(pluginRoot, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
+export function resolvePluginRootDir() {
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+}
+
+export function resolveRouterCliScriptPath(pluginRoot = "") {
+  const root = nonEmptyString(pluginRoot) || resolvePluginRootDir();
+  return path.join(root, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
 }
 
 export function formatRouterCliCommand(
   subArgs = "--status",
-  { platform = process.platform, scriptPath } = {}
+  { platform = process.platform, scriptPath, pluginRoot, configDir, env = process.env } = {}
 ) {
-  const resolvedScript = nonEmptyString(scriptPath) || resolveRouterCliScriptPath();
+  const resolvedScript = nonEmptyString(scriptPath) || resolveRouterCliScriptPath(pluginRoot);
   const pyBin = platform === "win32" ? "python" : "python3";
   const quotedScript = `"${resolvedScript.replace(/"/g, '\\"')}"`;
-  const suffix = nonEmptyString(subArgs);
+  let suffix = nonEmptyString(subArgs);
+  const explicitCfg = nonEmptyString(configDir);
+  if (explicitCfg && !/(?:^|\s)--config-dir(?:\s|=|$)/.test(suffix)) {
+    const homeOnlyEnv = { USERPROFILE: env?.USERPROFILE, HOME: env?.HOME };
+    const defaultCfg = resolveConfigDir(homeOnlyEnv, { platform });
+    if (!isSameFilePath(explicitCfg, defaultCfg)) {
+      const quotedCfg = `"${explicitCfg.replace(/"/g, '\\"')}"`;
+      suffix = suffix ? `${suffix} --config-dir ${quotedCfg}` : `--config-dir ${quotedCfg}`;
+    }
+  }
   return suffix ? `${pyBin} ${quotedScript} ${suffix}` : `${pyBin} ${quotedScript}`;
 }

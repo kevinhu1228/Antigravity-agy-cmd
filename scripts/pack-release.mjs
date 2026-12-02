@@ -17,24 +17,20 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
+import { isDirectRun } from "../hooks/lib/common.mjs";
 import { computeCrc32, readReleaseArchive, verifyArchiveSha256 } from "../sidecars/panel/update-archive.mjs";
-import { shouldPreserveExecutableMode } from "../sidecars/panel/version-update.mjs";
+import {
+  BUNDLE_MANIFEST,
+  prepareReleaseFiles,
+  REQUIRED_FILES,
+  shouldPreserveExecutableMode
+} from "../sidecars/panel/version-update.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const BUNDLE_ROOT_FILES = [
-  "plugin.json",
-  "hooks.json",
-  "package.json",
-  "README.md",
-  "README.zh-CN.md",
-  "install.ps1",
-  "install.sh",
-  "LICENSE",
-  "SECURITY.md"
-];
-const BUNDLE_DIRS = ["assets", "rules", "agents", "hooks", "sidecars", "skills", "test"];
+const BUNDLE_ROOT_FILES = [...BUNDLE_MANIFEST.bundleRootFiles];
+const BUNDLE_DIRS = [...BUNDLE_MANIFEST.bundleDirs];
 
 function collectBundleEntries(repoRoot) {
   const entries = [];
@@ -152,23 +148,27 @@ function buildDeterministicZip(topDir, fileEntries) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-async function main() {
-  const args = process.argv.slice(2);
-  const outIdx = args.indexOf("--out-dir");
-  const pkg = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8"));
-  const manifest = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "plugin.json"), "utf8"));
+export async function packRelease({ repoRoot = REPO_ROOT, outDir = null } = {}) {
+  const resolvedRepoRoot = path.resolve(repoRoot);
+  const pkg = JSON.parse(fs.readFileSync(path.join(resolvedRepoRoot, "package.json"), "utf8").replace(/^\uFEFF/, ""));
+  const manifest = JSON.parse(
+    fs.readFileSync(path.join(resolvedRepoRoot, "plugin.json"), "utf8").replace(/^\uFEFF/, "")
+  );
   if (!pkg.version || pkg.version !== manifest.version) {
     throw new Error(`Version mismatch: package.json=${pkg.version} vs plugin.json=${manifest.version}`);
   }
   const version = pkg.version;
   const tag = `v${version}`;
-  const outDir =
-    outIdx >= 0 && args[outIdx + 1]
-      ? path.resolve(args[outIdx + 1])
-      : path.resolve(REPO_ROOT, "..", "agy-cmd-releases", tag);
+  const resolvedOutDir = outDir
+    ? path.resolve(outDir)
+    : path.resolve(resolvedRepoRoot, "..", "agy-cmd-releases", tag);
 
-  const entries = collectBundleEntries(REPO_ROOT);
+  const entries = collectBundleEntries(resolvedRepoRoot);
   const byRel = new Map(entries.map((e) => [e.rel, e.bytes]));
+  const missingRequired = REQUIRED_FILES.filter((rel) => !byRel.get(rel)?.length);
+  if (missingRequired.length > 0) {
+    throw new Error(`Missing or empty required bundle files: ${missingRequired.join(", ")}`);
+  }
   const installSh = byRel.get("install.sh");
   const installPs1 = byRel.get("install.ps1");
   if (!installSh || installSh.includes(0x0d)) {
@@ -183,42 +183,50 @@ async function main() {
   const zipBuf = buildDeterministicZip(topDir, entries);
   const sha256 = createHash("sha256").update(zipBuf).digest("hex");
 
-  // Self-verify round-trip extraction & SHA-256 integrity before writing output
+  // Self-verify round-trip extraction, SHA-256 integrity, and full updater release validation before writing output
   verifyArchiveSha256(zipBuf, sha256);
   const extracted = await readReleaseArchive(zipBuf);
   if (extracted.size !== entries.length) {
     throw new Error(`Archive entry count mismatch: expected ${entries.length}, extracted ${extracted.size}`);
   }
-  const extractedManifest = JSON.parse(extracted.get("plugin.json").toString("utf8"));
+  prepareReleaseFiles(extracted, version);
+  const extractedManifest = JSON.parse(extracted.get("plugin.json").toString("utf8").replace(/^\uFEFF/, ""));
   if (extractedManifest.version !== version) {
     throw new Error(`Extracted plugin.json version mismatch: ${extractedManifest.version}`);
   }
 
-  fs.mkdirSync(outDir, { recursive: true });
-  const zipPath = path.join(outDir, assetName);
-  const sumsPath = path.join(outDir, "SHA256SUMS.txt");
+  fs.mkdirSync(resolvedOutDir, { recursive: true });
+  const zipPath = path.join(resolvedOutDir, assetName);
+  const sumsPath = path.join(resolvedOutDir, "SHA256SUMS.txt");
   fs.writeFileSync(zipPath, zipBuf);
   fs.writeFileSync(sumsPath, `${sha256}  ${assetName}\n`, "utf8");
 
-  console.log(
-    JSON.stringify(
-      {
-        ok: true,
-        version,
-        assetName,
-        zipPath,
-        sumsPath,
-        bytes: zipBuf.length,
-        entries: entries.length,
-        sha256
-      },
-      null,
-      2
-    )
-  );
+  return {
+    ok: true,
+    version,
+    assetName,
+    zipPath,
+    sumsPath,
+    bytes: zipBuf.length,
+    entries: entries.length,
+    sha256
+  };
 }
 
-main().catch((err) => {
-  console.error(`ERROR: ${err?.message || err}`);
-  process.exit(1);
-});
+async function main() {
+  const args = process.argv.slice(2);
+  const outIdx = args.indexOf("--out-dir");
+  const repoIdx = args.indexOf("--repo-root");
+  const result = await packRelease({
+    repoRoot: repoIdx >= 0 && args[repoIdx + 1] ? args[repoIdx + 1] : REPO_ROOT,
+    outDir: outIdx >= 0 && args[outIdx + 1] ? args[outIdx + 1] : null
+  });
+  console.log(JSON.stringify(result, null, 2));
+}
+
+if (isDirectRun(import.meta.url)) {
+  main().catch((err) => {
+    console.error(`ERROR: ${err?.message || err}`);
+    process.exit(1);
+  });
+}

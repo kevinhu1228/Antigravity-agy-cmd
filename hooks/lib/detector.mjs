@@ -9,6 +9,7 @@ import {
   extractActiveSlashCommands,
   formatRouterCliCommand,
   isBareResumeNormalSessionRequest,
+  isCompactSlashCommand,
   isResumeNormalSessionRequest,
   isSubagentPayload,
   nonEmptyString,
@@ -106,14 +107,22 @@ function hasReadableTranscriptTail(transcriptTail) {
  * - `false` if transcript tail is readable and confirms no post-request `research` call
  * - `null`  if evidence is unreadable, rolled over, or lacks baseline metadata (fail-open)
  */
+function parseStepKeyNumber(stepKey) {
+  const m = /^step:(\d+)$/.exec(nonEmptyString(stepKey));
+  return m ? Number.parseInt(m[1], 10) : null;
+}
+
 function hasPostRequestResearchInvoke(plan, transcriptTail) {
   if (!plan?.reviewRequested) return null;
   if (plan.reviewCompleted === true) return true;
+  const baselineExplicitlyInvalid = plan.reviewRequestedBaselineValid === false;
   const hasBaseline =
-    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedResearchCount") ||
-    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchStep") ||
-    Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchKey");
-  if (!hasBaseline) return null;
+    !baselineExplicitlyInvalid &&
+    (plan.reviewRequestedBaselineValid === true ||
+      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedResearchCount") ||
+      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchStep") ||
+      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchKey"));
+  if (!hasBaseline && !baselineExplicitlyInvalid) return null;
   if (
     !hasReadableTranscriptTail(transcriptTail) ||
     transcriptTail.adapter?.readStatus === "empty" ||
@@ -121,24 +130,39 @@ function hasPostRequestResearchInvoke(plan, transcriptTail) {
   ) {
     return null;
   }
+  const curCount = Number.isFinite(Number(transcriptTail.researchInvokeCountSinceUserInput))
+    ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
+    : 0;
+  // A research invocation prior to the latest USER_INPUT can never satisfy post-request blind review.
+  if (curCount <= 0) {
+    return false;
+  }
   const curStep = Number.isSafeInteger(transcriptTail.latestResearchInvokeStep)
     ? transcriptTail.latestResearchInvokeStep
     : null;
+  const curUserKey = nonEmptyString(transcriptTail.latestUserInputKey);
+  const curUserStep = parseStepKeyNumber(curUserKey);
+  const stepIsInCurrentTurn = curStep !== null && (curUserStep === null || curStep > curUserStep);
+
+  if (baselineExplicitlyInvalid) {
+    const minStep = Number.isSafeInteger(plan.reviewRequestedMinStep) ? plan.reviewRequestedMinStep : null;
+    if (minStep !== null && stepIsInCurrentTurn) {
+      return curStep >= minStep;
+    }
+    return null;
+  }
+
   const baseStep = Number.isSafeInteger(plan.reviewRequestedLatestResearchStep)
     ? plan.reviewRequestedLatestResearchStep
     : null;
-  if (curStep !== null && (baseStep === null || curStep > baseStep)) {
+  if (stepIsInCurrentTurn && (baseStep === null || curStep > baseStep)) {
     return true;
   }
   const curKey = nonEmptyString(transcriptTail.latestResearchInvokeKey);
   const baseKey = nonEmptyString(plan.reviewRequestedLatestResearchKey);
-  const curCount = Number.isFinite(Number(transcriptTail.researchInvokeCountSinceUserInput))
-    ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
-    : 0;
   const baseCount = Number.isFinite(Number(plan.reviewRequestedResearchCount))
     ? Math.max(0, Math.floor(Number(plan.reviewRequestedResearchCount)))
     : 0;
-  const curUserKey = nonEmptyString(transcriptTail.latestUserInputKey);
   const baseUserKey = nonEmptyString(plan.reviewRequestedUserInputKey);
   if (curUserKey && baseUserKey && curUserKey !== baseUserKey) {
     if (curCount > 0 || (curKey && curKey !== baseKey)) {
@@ -576,7 +600,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     );
     stateChanged = true;
 
-    if (activeSlash.has("compact")) {
+    if (isCompactSlashCommand(rawLastUserInput)) {
       nextState.freePlan = null;
       nextState.deliveryGate = null;
       nextState.swarmActive = false;
@@ -1225,19 +1249,36 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   );
   if ((plan?.wroteSource || lightExecutorCompleted) && effSettings.freePlanReviewEnabled && !uiOnly && !plan.reviewRequested &&
       !plan.skipReview && !activeSlash.size && !activePlanBlock && !transcriptTail?.awaitingUserApprovalOrQuestion) {
+    const canCaptureBaseline = Boolean(
+      hasReadableTranscriptTail(transcriptTail) &&
+        transcriptTail.adapter?.readStatus !== "empty" &&
+        !transcriptTail.tailRolledOverWithoutUserInput
+    );
+    const maxEventStep = effectiveEvents.reduce((acc, ev) => {
+      const s = parseNonNegInt(ev?.stepIdx);
+      return s !== null && (acc === null || s > acc) ? s : acc;
+    }, null);
+    const reviewRequestedMinStep =
+      initialNumSteps !== null ? initialNumSteps : maxEventStep !== null ? maxEventStep + 1 : null;
     nextState.freePlan = {
       ...plan,
       reviewRequested: true,
       reviewReminded: false,
       reviewCompleted: false,
-      reviewRequestedUserInputKey: nonEmptyString(transcriptTail?.latestUserInputKey),
-      reviewRequestedResearchCount: Number.isFinite(Number(transcriptTail?.researchInvokeCountSinceUserInput))
-        ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
-        : 0,
-      reviewRequestedLatestResearchStep: Number.isSafeInteger(transcriptTail?.latestResearchInvokeStep)
-        ? transcriptTail.latestResearchInvokeStep
-        : null,
-      reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail?.latestResearchInvokeKey)
+      reviewRequestedBaselineValid: canCaptureBaseline,
+      ...(reviewRequestedMinStep !== null ? { reviewRequestedMinStep } : {}),
+      ...(canCaptureBaseline
+        ? {
+            reviewRequestedUserInputKey: nonEmptyString(transcriptTail?.latestUserInputKey),
+            reviewRequestedResearchCount: Number.isFinite(Number(transcriptTail?.researchInvokeCountSinceUserInput))
+              ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
+              : 0,
+            reviewRequestedLatestResearchStep: Number.isSafeInteger(transcriptTail?.latestResearchInvokeStep)
+              ? transcriptTail.latestResearchInvokeStep
+              : null,
+            reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail?.latestResearchInvokeKey)
+          }
+        : {})
     };
     let auditExtra = "";
     if (activeTestWeakening) {

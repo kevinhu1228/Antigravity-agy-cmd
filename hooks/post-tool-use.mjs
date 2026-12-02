@@ -7,15 +7,19 @@
  * artifact write refusals with zero steady-state token overhead.
  * Always outputs `{}` and never blocks tool execution.
  */
+import path from "node:path";
 import {
+  hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
   parseHookPayload,
   readStdin,
   resolveConversationId,
-  resolveStateDir
+  resolvePluginRootDir,
+  resolveStateDir,
+  UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
-import { classifyToolEvents, isTrackableToolPayload } from "./lib/detector-facts.mjs";
+import { classifyToolEvents, isTrackableToolPayload, parseNonNegInt } from "./lib/detector-facts.mjs";
 import { readSettings } from "./lib/settings.mjs";
 import { appendEvents, readState } from "./lib/state.mjs";
 import {
@@ -25,6 +29,9 @@ import {
 } from "./lib/transcript.mjs";
 
 export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.now()) {
+  if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
+    return {};
+  }
   const payload = parseHookPayload(rawInput);
   if (!payload || isSubagentPayload(payload, env) || !isTrackableToolPayload(payload)) {
     return {};
@@ -47,9 +54,7 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
     preloadedTailRaw = workerId._tailRaw || null;
   }
 
-  const stepIdx = Number.isFinite(Number(payload.stepIdx ?? payload.step_idx))
-    ? Math.floor(Number(payload.stepIdx ?? payload.step_idx))
-    : null;
+  const stepIdx = parseNonNegInt(payload.stepIdx ?? payload.step_idx);
   const hasInlineResponse = Boolean(
     payload.toolResponse || payload.tool_response || payload.response || payload.result || payload.output
   );

@@ -1,6 +1,19 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import {
+  copyFile,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  rmdir,
+  unlink,
+  writeFile
+} from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
@@ -14,51 +27,22 @@ const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
 const PLUGIN_NAME = "agy-cmd";
 const SIDECAR_REL_DIR = "sidecars/panel";
 const SIDECAR_MANIFEST = `${SIDECAR_REL_DIR}/sidecar.json`;
+const BUNDLE_MANIFEST_REL = `${SIDECAR_REL_DIR}/bundle-manifest.json`;
 const STALE_MARKER_MS = 10 * 60_000;
+const UPDATE_LOCK_STALE_MS = 2000;
+const UPDATE_LOCK_DEAD_PID_GRACE_MS = 200;
+const UPDATE_LOCK_DEFAULT_WAIT_MS = 10_000;
+const UPDATE_LOCK_STEP_MS = 15;
 
-const REQUIRED_FILES = [
-  "plugin.json",
-  "package.json",
-  "hooks.json",
-  "rules/AGENTS.md",
-  SIDECAR_MANIFEST,
-  `${SIDECAR_REL_DIR}/server.mjs`,
-  `${SIDECAR_REL_DIR}/api-handler.mjs`,
-  `${SIDECAR_REL_DIR}/index.html`,
-  "hooks/session-start.mjs",
-  "hooks/pre-tool-use.mjs",
-  "hooks/post-tool-use.mjs",
-  "hooks/pre-invocation.mjs",
-  "hooks/stop.mjs",
-  "hooks/lib/common.mjs",
-  "hooks/lib/fs-atomic.mjs",
-  "hooks/lib/detector.mjs",
-  "hooks/lib/detector-facts.mjs",
-  "hooks/lib/detector-ledger.mjs",
-  "hooks/lib/diagnostics.mjs",
-  "hooks/lib/plan-verification.mjs",
-  "hooks/lib/test-audit.mjs",
-  "hooks/lib/settings.mjs",
-  "hooks/lib/state.mjs",
-  "hooks/lib/transcript.mjs",
-  "skills/agy-cmd/SKILL.md",
-  "skills/agy-cmd/scripts/setup_auto_router.py"
-];
-
-const BUNDLE_ROOT_FILES = new Set([
-  "plugin.json",
-  "hooks.json",
-  "package.json",
-  "README.md",
-  "README.zh-CN.md",
-  "install.ps1",
-  "install.sh",
-  "LICENSE",
-  "SECURITY.md"
-]);
-
-const BUNDLE_DIRS = new Set(["assets", "rules", "agents", "hooks", "sidecars", "skills", "test"]);
-const PRESERVED_HIDDEN_FILES = new Set([UPDATE_MARKER_NAME, ".gitignore"]);
+export const BUNDLE_MANIFEST = Object.freeze(
+  JSON.parse(readFileSync(new URL("./bundle-manifest.json", import.meta.url), "utf8").replace(/^\uFEFF/, ""))
+);
+export const REQUIRED_FILES = Object.freeze([...BUNDLE_MANIFEST.requiredFiles]);
+export const BUNDLE_ROOT_FILES = new Set(BUNDLE_MANIFEST.bundleRootFiles);
+export const BUNDLE_DIRS = new Set(BUNDLE_MANIFEST.bundleDirs);
+export const REPLACE_TAIL_FILES = Object.freeze([...BUNDLE_MANIFEST.replaceTailFiles]);
+const REPLACE_TAIL_SET = new Set(REPLACE_TAIL_FILES);
+const PRESERVED_HIDDEN_FILES = new Set(BUNDLE_MANIFEST.preservedHiddenFiles);
 const FILE_ERROR_REASONS = { EACCES: "permission", EBUSY: "locked", EPERM: "locked", ETXTBSY: "locked" };
 
 class InstallError extends UpdateError {
@@ -129,20 +113,167 @@ function isSafeRelPosixPath(rel) {
   return parts.every((part) => part && part !== "." && part !== "..");
 }
 
+async function writeTextAtomicAsync(filePath, serialized) {
+  const tmpPath = `${filePath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmpPath, serialized, "utf8");
+    await renameWithWinRetry(tmpPath, filePath);
+  } catch (err) {
+    await unlink(tmpPath).catch(() => {});
+    throw err;
+  }
+}
+
+async function sleepAsync(ms) {
+  if (ms <= 0) return;
+  await new Promise((resolveTimer) => setTimeout(resolveTimer, ms));
+}
+
+async function renameWithWinRetry(from, to, moveFn = rename) {
+  const maxAttempts = process.platform === "win32" && moveFn === rename ? 5 : 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await moveFn(from, to);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const retryable =
+        attempt + 1 < maxAttempts &&
+        (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES");
+      if (!retryable) throw err;
+      await sleepAsync(12 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+async function unlinkWithWinRetry(filePath) {
+  const maxAttempts = process.platform === "win32" ? 5 : 1;
+  let lastErr = null;
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    try {
+      await unlink(filePath);
+      return;
+    } catch (err) {
+      if (err?.code === "ENOENT") return;
+      lastErr = err;
+      const retryable =
+        attempt + 1 < maxAttempts &&
+        (err?.code === "EPERM" || err?.code === "EBUSY" || err?.code === "EACCES");
+      if (!retryable) throw err;
+      await sleepAsync(12 * (attempt + 1));
+    }
+  }
+  throw lastErr;
+}
+
+export function getUpdateLockPath(root) {
+  return join(dirname(root), `.${basename(root)}-update.lock`);
+}
+
+async function readUpdateLockInfo(lockPath) {
+  try {
+    const raw = await readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+async function isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now }) {
+  const st = await safeLstat(lockPath);
+  if (!st) return { stale: false, token: null };
+  const ageMs = now() - st.mtimeMs;
+  const info = await readUpdateLockInfo(lockPath);
+  if (info && Number.isInteger(info.pid)) {
+    const token = typeof info.token === "string" ? info.token : null;
+    if (info.pid === process.pid || isPidAlive(info.pid)) {
+      return { stale: false, token };
+    }
+    return { stale: ageMs >= deadPidGraceMs, token };
+  }
+  return { stale: ageMs > staleMs, token: null };
+}
+
+async function withUpdateLock(
+  root,
+  fn,
+  {
+    op = "recover",
+    lockWaitMs = UPDATE_LOCK_DEFAULT_WAIT_MS,
+    staleMs = UPDATE_LOCK_STALE_MS,
+    deadPidGraceMs = UPDATE_LOCK_DEAD_PID_GRACE_MS,
+    stepMs = UPDATE_LOCK_STEP_MS,
+    isPidAlive = defaultIsPidAlive,
+    now = Date.now
+  } = {}
+) {
+  const lockPath = getUpdateLockPath(root);
+  await mkdir(dirname(lockPath), { recursive: true });
+  const token = randomBytes(8).toString("hex");
+  const deadlineNs =
+    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
+  let acquired = false;
+
+  while (true) {
+    try {
+      const payload = JSON.stringify({ pid: process.pid, token, ts: now(), op }) + "\n";
+      await writeFile(lockPath, payload, { flag: "wx", encoding: "utf8" });
+      acquired = true;
+      break;
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      const check = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
+      if (check.stale) {
+        const recheck = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
+        if (recheck.stale && (check.token === null || recheck.token === check.token)) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      }
+      if (process.hrtime.bigint() >= deadlineNs) {
+        throw new UpdateError("busy");
+      }
+      await sleepAsync(stepMs);
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    if (acquired) {
+      const current = await readUpdateLockInfo(lockPath);
+      if (current && current.token === token) {
+        await unlink(lockPath).catch(() => {});
+      }
+    }
+  }
+}
+
 async function writeMarkerAtomic(markerPath, record, { exclusive = false } = {}) {
   const serialized = JSON.stringify(record) + "\n";
   if (exclusive) {
     await writeFile(markerPath, serialized, { flag: "wx" });
     return;
   }
-  const tmpPath = `${markerPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  try {
-    await writeFile(tmpPath, serialized, "utf8");
-    await rename(tmpPath, markerPath);
-  } catch (err) {
-    await unlink(tmpPath).catch(() => {});
-    throw err;
+  await writeTextAtomicAsync(markerPath, serialized);
+}
+
+async function writeRecoveryMarkerIfOwned(markerPath, expectedToken, record) {
+  const st = await safeLstat(markerPath);
+  if (!st || !st.isFile() || st.isSymbolicLink()) {
+    return false;
   }
+  const raw = await readFile(markerPath, "utf8").catch(() => "");
+  const current = parseMarkerJson(raw);
+  if (expectedToken && current?.token && current.token !== expectedToken) {
+    return false;
+  }
+  await writeMarkerAtomic(markerPath, { ...record, phase: "recovery" });
+  return true;
 }
 
 function evaluateMarkerState(
@@ -206,8 +337,32 @@ async function resolveSiblingWorkDir(root, workDirName) {
   return candidate;
 }
 
+export function readRecoveryJournal(root, marker) {
+  if (!isSafeWorkDirName(marker?.workDirName)) return null;
+  const workDir = join(dirname(root), marker.workDirName);
+  try {
+    if (!lstatSync(workDir).isDirectory()) return null;
+    const journalPath = join(workDir, UPDATE_JOURNAL_NAME);
+    if (!lstatSync(journalPath).isFile()) return null;
+    const journal = JSON.parse(readFileSync(journalPath, "utf8").replace(/^\uFEFF/, ""));
+    if (
+      !Array.isArray(journal?.orderedInstall) ||
+      !journal.orderedInstall.every(isSafeRelPosixPath) ||
+      !Array.isArray(journal.obsoleteFiles) ||
+      !journal.obsoleteFiles.every(isSafeRelPosixPath) ||
+      (marker.token && journal.token !== marker.token)
+    ) {
+      return null;
+    }
+    return { workDir, journal };
+  } catch {
+    return null;
+  }
+}
+
 async function rollbackFromJournal(root, workDir, journal, move) {
   const orderedInstall = Array.isArray(journal?.orderedInstall) ? journal.orderedInstall : [];
+  const preexisting = new Set(Array.isArray(journal?.preexistingPaths) ? journal.preexistingPaths : []);
   const obsoleteFiles = Array.isArray(journal?.obsoleteFiles) ? journal.obsoleteFiles : [];
   if (!orderedInstall.every(isSafeRelPosixPath) || !obsoleteFiles.every(isSafeRelPosixPath)) {
     throw new UpdateError("recovery");
@@ -238,16 +393,42 @@ async function rollbackFromJournal(root, workDir, journal, move) {
       const hasPrev = Boolean(await safeLstat(prevFile));
       const hasLive = Boolean(await safeLstat(liveFile));
 
+      if (REPLACE_TAIL_SET.has(rel) && preexisting.has(rel) && !hasPrev) {
+        // Older rollback code consumed the backup, then could move the restored entry into next on retry.
+        if (!hasLive) {
+          if (!hasStage) throw new UpdateError("recovery");
+          await assertNoIntermediateSymlink(root, rel);
+          await mkdir(dirname(liveFile), { recursive: true });
+          await renameWithWinRetry(stageFile, liveFile, move);
+        }
+        continue;
+      }
+
+      if (REPLACE_TAIL_SET.has(rel) && !hasStage && hasPrev) {
+        // Keep the backup until the entire transaction succeeds so this restore can be replayed.
+        await assertNoIntermediateSymlink(root, rel);
+        await mkdir(dirname(liveFile), { recursive: true });
+        const tmpRestore = `${liveFile}.${process.pid}.${randomBytes(4).toString("hex")}.restore.tmp`;
+        try {
+          await copyFile(prevFile, tmpRestore);
+          await renameWithWinRetry(tmpRestore, liveFile, move);
+        } catch (restoreErr) {
+          await unlink(tmpRestore).catch(() => {});
+          throw restoreErr;
+        }
+        continue;
+      }
+
       if (!hasStage && hasLive) {
         await mkdir(dirname(stageFile), { recursive: true });
-        await move(liveFile, stageFile);
+        await renameWithWinRetry(liveFile, stageFile, move);
       }
       if (hasPrev) {
         const liveAfter = await safeLstat(liveFile);
         if (!liveAfter) {
           await assertNoIntermediateSymlink(root, rel);
           await mkdir(dirname(liveFile), { recursive: true });
-          await move(prevFile, liveFile);
+          await renameWithWinRetry(prevFile, liveFile, move);
         }
       }
     }
@@ -265,11 +446,7 @@ async function rollbackFromJournal(root, workDir, journal, move) {
   }
 }
 
-/**
- * Inspect `.update-in-progress` and deterministically recover an interrupted update
- * using its persisted sibling journal & backup directory, or transition explicitly to `recovery`.
- */
-export async function recoverInterruptedUpdate(
+async function recoverInterruptedUpdateUnlocked(
   root,
   { markerOptions = {}, move = rename, reclaimStale = true } = {}
 ) {
@@ -296,7 +473,7 @@ export async function recoverInterruptedUpdate(
     if (workDir) {
       await rm(workDir, { recursive: true, force: true }).catch(() => {});
     }
-    await unlink(markerPath).catch((err) => {
+    await unlinkWithWinRetry(markerPath).catch((err) => {
       if (err?.code !== "ENOENT") throw new InstallError(err, UPDATE_MARKER_NAME);
     });
     return { status: state === "committed_stale" ? "cleaned_committed" : "cleaned_stale" };
@@ -304,62 +481,62 @@ export async function recoverInterruptedUpdate(
 
   // `interrupted` (dead-PID replacing) or `recovery` with an intact sibling journal
   const markerNow = markerOptions.now || Date.now;
-  const workDir = parsed?.workDirName ? await resolveSiblingWorkDir(root, parsed.workDirName) : null;
-  let journal = null;
-  if (workDir) {
-    const journalPath = join(workDir, UPDATE_JOURNAL_NAME);
-    const jSt = await safeLstat(journalPath);
-    if (jSt?.isFile() && !jSt.isSymbolicLink()) {
-      try {
-        const jObj = JSON.parse((await readFile(journalPath, "utf8")).replace(/^\uFEFF/, ""));
-        if (
-          jObj &&
-          typeof jObj === "object" &&
-          !Array.isArray(jObj) &&
-          Array.isArray(jObj.orderedInstall) &&
-          (!parsed.token || jObj.token === parsed.token)
-        ) {
-          journal = jObj;
-        }
-      } catch {}
-    }
-  }
-
-  if (!workDir || !journal) {
+  const recovery = readRecoveryJournal(root, parsed);
+  if (!recovery) {
     if (state === "interrupted") {
-      await writeMarkerAtomic(markerPath, {
+      await writeRecoveryMarkerIfOwned(markerPath, parsed?.token || "", {
         ...(parsed || {}),
         schemaVersion: 2,
         pid: process.pid,
-        startedAt: markerNow(),
-        phase: "recovery"
+        startedAt: markerNow()
       }).catch(() => {});
     }
     throw new UpdateError("recovery");
   }
 
+  const { workDir, journal } = recovery;
   try {
     await rollbackFromJournal(root, workDir, journal, move);
-    await unlink(markerPath).catch((err) => {
-      if (err?.code !== "ENOENT") throw err;
-    });
+    await unlinkWithWinRetry(markerPath);
     await rm(workDir, { recursive: true, force: true }).catch(() => {});
     return {
       status: "recovered",
       restoredVersion: journal.previousVersion || ""
     };
   } catch (err) {
-    await writeMarkerAtomic(markerPath, {
+    await writeRecoveryMarkerIfOwned(markerPath, parsed?.token || "", {
       ...(parsed || {}),
       schemaVersion: 2,
       pid: process.pid,
       startedAt: markerNow(),
-      phase: "recovery",
       workDirName: parsed.workDirName,
       journalFile: UPDATE_JOURNAL_NAME
     }).catch(() => {});
     throw err instanceof UpdateError ? err : new InstallError(err, UPDATE_MARKER_NAME, { recovery: true });
   }
+}
+
+/**
+ * Inspect `.update-in-progress` under a cross-process lock and deterministically recover
+ * an interrupted update using its sibling journal & backup directory, or transition to `recovery`.
+ */
+export async function recoverInterruptedUpdate(
+  root,
+  { markerOptions = {}, move = rename, reclaimStale = true, _lockHeld = false } = {}
+) {
+  if (_lockHeld) {
+    return recoverInterruptedUpdateUnlocked(root, { markerOptions, move, reclaimStale });
+  }
+  return withUpdateLock(
+    root,
+    () => recoverInterruptedUpdateUnlocked(root, { markerOptions, move, reclaimStale }),
+    {
+      op: "recover",
+      lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
+      isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
+      now: markerOptions.now || Date.now
+    }
+  );
 }
 
 async function checkUpdateMarker(markerPath, markerOptions, reclaimStale = false, move = rename) {
@@ -493,7 +670,7 @@ export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
     posix.basename(command) === "node";
   if (isWindowsNode || isPosixNode) {
     try {
-      const sidecar = JSON.parse(sidecarBuf.toString("utf8"));
+      const sidecar = JSON.parse(sidecarBuf.toString("utf8").replace(/^\uFEFF/, ""));
       sidecar.command = command;
       return Buffer.from(JSON.stringify(sidecar, null, 2) + "\n", "utf8");
     } catch {
@@ -622,8 +799,28 @@ function selectBundleFiles(archiveFiles) {
   return selected;
 }
 
-function prepareReleaseFiles(archiveFiles, expectedVersion, context = {}) {
-  if (REQUIRED_FILES.some((rel) => !archiveFiles.get(rel)?.length)) {
+export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {}) {
+  const requiredSet = new Set(REQUIRED_FILES);
+  const incomingManifestBytes = archiveFiles.get(BUNDLE_MANIFEST_REL);
+  if (incomingManifestBytes?.length) {
+    try {
+      const incomingManifest = JSON.parse(incomingManifestBytes.toString("utf8").replace(/^\uFEFF/, ""));
+      if (!Array.isArray(incomingManifest?.requiredFiles)) {
+        throw new UpdateError("incomplete");
+      }
+      for (const rel of incomingManifest.requiredFiles) {
+        if (typeof rel !== "string" || !isSafeRelPosixPath(rel)) {
+          throw new UpdateError("incomplete");
+        }
+        requiredSet.add(rel);
+      }
+    } catch (err) {
+      if (err instanceof UpdateError) throw err;
+      throw new UpdateError("incomplete");
+    }
+  }
+  const effectiveRequired = Array.from(requiredSet);
+  if (effectiveRequired.some((rel) => !archiveFiles.get(rel)?.length)) {
     throw new UpdateError("incomplete");
   }
 
@@ -671,7 +868,7 @@ function prepareReleaseFiles(archiveFiles, expectedVersion, context = {}) {
   }
 
   const selectedFiles = selectBundleFiles(archiveFiles);
-  for (const rel of REQUIRED_FILES) {
+  for (const rel of effectiveRequired) {
     if (!selectedFiles.has(rel)) {
       selectedFiles.set(rel, archiveFiles.get(rel));
     }
@@ -749,8 +946,6 @@ async function replaceInstalledFiles(
 ) {
   await mkdir(backupDir, { recursive: true });
   const markerPath = join(root, UPDATE_MARKER_NAME);
-  await checkUpdateMarker(markerPath, markerOptions, true, move);
-
   const markerNow = markerOptions.now || Date.now;
   const token = randomBytes(8).toString("hex");
   const resolvedWorkDirName = workDirName || basename(dirname(stageDir));
@@ -769,21 +964,30 @@ async function replaceInstalledFiles(
     journalFile: UPDATE_JOURNAL_NAME
   };
 
-  try {
-    await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "staging" }, { exclusive: true });
-  } catch (err) {
-    if (err?.code === "EEXIST") throw new UpdateError("busy");
-    throw new InstallError(err, UPDATE_MARKER_NAME);
-  }
+  await withUpdateLock(
+    root,
+    async () => {
+      await recoverInterruptedUpdate(root, { markerOptions, move, reclaimStale: true, _lockHeld: true });
+      try {
+        await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "staging" }, { exclusive: true });
+      } catch (err) {
+        if (err?.code === "EEXIST") throw new UpdateError("busy");
+        throw new InstallError(err, UPDATE_MARKER_NAME);
+      }
+    },
+    {
+      op: "update",
+      lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
+      isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
+      now: markerNow
+    }
+  );
 
-  const changes = [];
   let activePath = "plugin.json";
-
-  async function moveTracked(from, to) {
-    await mkdir(dirname(to), { recursive: true });
-    await move(from, to);
-    changes.push({ path: activePath, from, to });
-  }
+  let replacingStarted = false;
+  let mutatedLive = false;
+  let journalRecord = null;
+  let committed = false;
 
   try {
     const localManifest = await readDiskJson(root, "plugin.json");
@@ -802,11 +1006,12 @@ async function replaceInstalledFiles(
       await assertNoIntermediateSymlink(root, rel);
     }
 
-    // Order replacements so server.mjs and plugin.json land last.
-    const tail = new Set([`${SIDECAR_REL_DIR}/server.mjs`, "plugin.json"]);
+    // Order replacements so bootstrap entrypoints (`server.mjs`, `plugin.json`) land last.
+    const selectedSet = new Set(selectedRelPaths);
+    const tailOrdered = REPLACE_TAIL_FILES.filter((rel) => selectedSet.has(rel));
     const orderedInstall = [
-      ...selectedRelPaths.filter((rel) => !tail.has(rel)),
-      ...selectedRelPaths.filter((rel) => tail.has(rel))
+      ...selectedRelPaths.filter((rel) => !REPLACE_TAIL_SET.has(rel)),
+      ...tailOrdered
     ];
 
     const preexistingPaths = [];
@@ -818,8 +1023,8 @@ async function replaceInstalledFiles(
       }
     }
 
-    // Persist crash-recovery journal BEFORE transitioning marker to `replacing` and mutating live files.
-    const journalRecord = {
+    // Persist crash-recovery journal atomically BEFORE transitioning marker to `replacing` and mutating live files.
+    journalRecord = {
       schemaVersion: 2,
       token,
       source: "sidecar",
@@ -830,8 +1035,9 @@ async function replaceInstalledFiles(
       preexistingPaths,
       obsoleteFiles
     };
-    await writeFile(journalPath, JSON.stringify(journalRecord, null, 2) + "\n", "utf8");
+    await writeTextAtomicAsync(journalPath, JSON.stringify(journalRecord, null, 2) + "\n");
     await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "replacing" });
+    replacingStarted = true;
 
     for (const rel of orderedInstall) {
       activePath = rel;
@@ -841,9 +1047,18 @@ async function replaceInstalledFiles(
       if (existing) {
         if (existing.isDirectory()) throw new UpdateError("pathConflict");
         const saved = join(backupDir, "prev", rel);
-        await moveTracked(live, saved);
+        await mkdir(dirname(saved), { recursive: true });
+        if (REPLACE_TAIL_SET.has(rel)) {
+          // Copy bootstrap/manifest files to backup before atomic rename so they never disappear from disk.
+          await copyFile(live, saved);
+        } else {
+          await renameWithWinRetry(live, saved, move);
+          mutatedLive = true;
+        }
       }
-      await moveTracked(incoming, live);
+      await mkdir(dirname(live), { recursive: true });
+      await renameWithWinRetry(incoming, live, move);
+      mutatedLive = true;
     }
 
     for (const rel of obsoleteFiles) {
@@ -852,30 +1067,33 @@ async function replaceInstalledFiles(
       const existing = await safeLstat(live);
       if (existing && !existing.isDirectory()) {
         const saved = join(backupDir, "obsolete", rel);
-        await moveTracked(live, saved);
+        await mkdir(dirname(saved), { recursive: true });
+        await renameWithWinRetry(live, saved, move);
+        mutatedLive = true;
       }
     }
 
     await removeEmptyDirsRecursive(root, root).catch(() => {});
     await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "committed" });
+    committed = true;
     activePath = UPDATE_MARKER_NAME;
-    await unlink(markerPath);
+    await unlinkWithWinRetry(markerPath);
   } catch (err) {
+    if (committed) {
+      throw new InstallError(err, activePath);
+    }
     const failedPath = activePath;
-    const restored = changes.length > 0;
+    const restored = mutatedLive;
     try {
-      for (const { path: relPath, from, to } of [...changes].reverse()) {
-        activePath = relPath;
-        await mkdir(dirname(from), { recursive: true });
-        await move(to, from);
+      if (replacingStarted && mutatedLive && journalRecord) {
+        await rollbackFromJournal(root, workDir, journalRecord, move);
       }
       activePath = UPDATE_MARKER_NAME;
-      await unlink(markerPath);
+      await unlinkWithWinRetry(markerPath);
     } catch (rollbackErr) {
-      await writeMarkerAtomic(markerPath, {
+      await writeRecoveryMarkerIfOwned(markerPath, token, {
         ...baseMarker,
-        startedAt: markerNow(),
-        phase: "recovery"
+        startedAt: markerNow()
       }).catch(() => {});
       throw new InstallError(rollbackErr, activePath, { recovery: true });
     }

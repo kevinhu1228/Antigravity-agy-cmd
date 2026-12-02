@@ -5,13 +5,17 @@
  * silently bypassing user plan approval after artifact `write_file` was denied.
  * Always fails open (`{"decision":"allow"}`) on errors or non-target tools.
  */
+import path from "node:path";
 import {
+  hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
   parseHookPayload,
   readStdin,
   resolveConversationId,
-  resolveStateDir
+  resolvePluginRootDir,
+  resolveStateDir,
+  UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { evaluatePreToolUse } from "./lib/detector.mjs";
 import { readSettings } from "./lib/settings.mjs";
@@ -23,6 +27,9 @@ import {
 } from "./lib/transcript.mjs";
 
 export async function runPreToolUse(rawInput, env = process.env) {
+  if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
+    return { decision: "allow" };
+  }
   const payload = parseHookPayload(rawInput);
   if (!payload || isSubagentPayload(payload, env)) {
     return { decision: "allow" };

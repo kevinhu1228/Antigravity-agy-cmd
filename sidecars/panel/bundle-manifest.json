@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "bundleRootFiles": [
+    "plugin.json",
+    "hooks.json",
+    "package.json",
+    "README.md",
+    "README.zh-CN.md",
+    "install.ps1",
+    "install.sh",
+    "LICENSE",
+    "SECURITY.md"
+  ],
+  "bundleDirs": [
+    "assets",
+    "rules",
+    "agents",
+    "hooks",
+    "sidecars",
+    "skills",
+    "test"
+  ],
+  "preservedHiddenFiles": [
+    ".update-in-progress",
+    ".gitignore"
+  ],
+  "replaceTailFiles": [
+    "skills/agy-cmd/scripts/setup_auto_router.py",
+    "sidecars/panel/server.mjs",
+    "plugin.json"
+  ],
+  "standaloneSkillFiles": [
+    "SKILL.md",
+    "references/desktop-commands-matrix.md",
+    "references/multi-agent-playbooks.md",
+    "scripts/setup_auto_router.py"
+  ],
+  "requiredFiles": [
+    "plugin.json",
+    "package.json",
+    "hooks.json",
+    "rules/AGENTS.md",
+    "assets/logo.svg",
+    "sidecars/panel/sidecar.json",
+    "sidecars/panel/bundle-manifest.json",
+    "sidecars/panel/server.mjs",
+    "sidecars/panel/server-runtime.mjs",
+    "sidecars/panel/api-handler.mjs",
+    "sidecars/panel/index.html",
+    "sidecars/panel/host-liveness.mjs",
+    "sidecars/panel/version-check.mjs",
+    "sidecars/panel/update-archive.mjs",
+    "sidecars/panel/version-update.mjs",
+    "hooks/session-start.mjs",
+    "hooks/pre-tool-use.mjs",
+    "hooks/post-tool-use.mjs",
+    "hooks/pre-invocation.mjs",
+    "hooks/stop.mjs",
+    "hooks/lib/common.mjs",
+    "hooks/lib/fs-atomic.mjs",
+    "hooks/lib/detector.mjs",
+    "hooks/lib/detector-facts.mjs",
+    "hooks/lib/detector-ledger.mjs",
+    "hooks/lib/diagnostics.mjs",
+    "hooks/lib/plan-verification.mjs",
+    "hooks/lib/test-audit.mjs",
+    "hooks/lib/settings.mjs",
+    "hooks/lib/state.mjs",
+    "hooks/lib/transcript.mjs",
+    "skills/agy-cmd/SKILL.md",
+    "skills/agy-cmd/references/desktop-commands-matrix.md",
+    "skills/agy-cmd/references/multi-agent-playbooks.md",
+    "skills/agy-cmd/scripts/setup_auto_router.py"
+  ]
+}

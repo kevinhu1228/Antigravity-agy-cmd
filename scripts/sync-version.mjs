@@ -86,10 +86,13 @@ function buildTargets(version) {
       check: (txt) =>
         txt.includes(`Antigravity-agy-cmd/${tag}/install.ps1`) &&
         txt.includes(`Antigravity-agy-cmd/${tag}/install.sh`) &&
-        txt.includes(`agy-cmd-${tag}.zip`),
+        txt.includes(`agy-cmd-${tag}.zip`) &&
+        txt.includes(`Antigravity-agy-cmd/blob/${tag}/docs/research/multi-agent-routing-best-practices.md`) &&
+        txt.includes(`Antigravity-agy-cmd/blob/${tag}/docs/proposals/free-tier-v2.3.md`),
       update: (txt) =>
         txt
           .replace(/Antigravity-agy-cmd\/v\d+\.\d+\.\d+\/install\.(ps1|sh)/g, `Antigravity-agy-cmd/${tag}/install.$1`)
+          .replace(/Antigravity-agy-cmd\/blob\/v\d+\.\d+\.\d+\/docs\//g, `Antigravity-agy-cmd/blob/${tag}/docs/`)
           .replace(/agy-cmd-v\d+\.\d+\.\d+\.zip/g, `agy-cmd-${tag}.zip`)
     },
     {
@@ -97,10 +100,13 @@ function buildTargets(version) {
       check: (txt) =>
         txt.includes(`Antigravity-agy-cmd/${tag}/install.ps1`) &&
         txt.includes(`Antigravity-agy-cmd/${tag}/install.sh`) &&
-        txt.includes(`agy-cmd-${tag}.zip`),
+        txt.includes(`agy-cmd-${tag}.zip`) &&
+        txt.includes(`Antigravity-agy-cmd/blob/${tag}/docs/research/multi-agent-routing-best-practices.md`) &&
+        txt.includes(`Antigravity-agy-cmd/blob/${tag}/docs/proposals/free-tier-v2.3.md`),
       update: (txt) =>
         txt
           .replace(/Antigravity-agy-cmd\/v\d+\.\d+\.\d+\/install\.(ps1|sh)/g, `Antigravity-agy-cmd/${tag}/install.$1`)
+          .replace(/Antigravity-agy-cmd\/blob\/v\d+\.\d+\.\d+\/docs\//g, `Antigravity-agy-cmd/blob/${tag}/docs/`)
           .replace(/agy-cmd-v\d+\.\d+\.\d+\.zip/g, `agy-cmd-${tag}.zip`)
     }
   ];

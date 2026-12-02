@@ -11,14 +11,18 @@
  *   3. Background task guard: allow when `fullyIdle === false`
  *   4. Subagent & explicit `/goal` isolation
  */
+import path from "node:path";
 import {
   detectHostSurface,
+  hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
   parseHookPayload,
   readStdin,
   resolveConversationId,
-  resolveStateDir
+  resolvePluginRootDir,
+  resolveStateDir,
+  UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { evaluateStop } from "./lib/detector.mjs";
 import { detectHostVersion, recordHostDiagnostic } from "./lib/diagnostics.mjs";
@@ -31,6 +35,9 @@ import {
 } from "./lib/transcript.mjs";
 
 export async function runStop(rawInput, env = process.env, nowMs = Date.now()) {
+  if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
+    return { decision: "allow" };
+  }
   const payload = parseHookPayload(rawInput);
   if (!payload || isSubagentPayload(payload, env)) {
     return { decision: "allow" };

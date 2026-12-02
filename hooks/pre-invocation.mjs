@@ -10,15 +10,19 @@
  *   3. Explicit unattended fix-until-green request -> suggest `/goal`
  *   4. Repo-wide multi-day migration/rewrite -> suggest `/teamwork`
  */
+import path from "node:path";
 import {
   detectHostSurface,
+  hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
   isUiOnlyMode,
   parseHookPayload,
   readStdin,
   resolveConversationId,
-  resolveStateDir
+  resolvePluginRootDir,
+  resolveStateDir,
+  UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { evaluatePreInvocation } from "./lib/detector.mjs";
 import { detectHostVersion, recordHostDiagnostic } from "./lib/diagnostics.mjs";
@@ -39,6 +43,9 @@ import {
 } from "./lib/transcript.mjs";
 
 export async function runPreInvocation(rawInput, env = process.env, nowMs = Date.now()) {
+  if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
+    return {};
+  }
   const payload = parseHookPayload(rawInput);
   if (!payload || isSubagentPayload(payload, env)) {
     return {};

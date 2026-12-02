@@ -763,7 +763,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.13.4</span>
+        <span class="ver-pill">v2.13.5</span>
       </div>
     </div>
 
@@ -796,8 +796,8 @@
     <div id="recovery-banner" class="onboard-card hidden" role="alert" hidden>
       <div class="onboard-title">⚠️ 检测到上次插件更新未完成（待恢复）</div>
       <p class="onboard-desc">
-        为防止加载混版脚本，部分钩子已自动切入中性保护模式。请重启 Antigravity 自动恢复，或在终端运行：
-        <code id="recovery-cmd-text">python skills/agy-cmd/scripts/setup_auto_router.py --install</code>
+        <span id="recovery-desc-text"></span>
+        <code id="recovery-cmd-text" hidden></code>
       </p>
     </div>
 
@@ -1118,8 +1118,14 @@
       let deliveryCmdEditSeq = 0;
       let apiMutationSeq = 0;
       let latestAppliedMutationSeq = 0;
+      let mutationQueue = Promise.resolve();
+      let pendingMutations = 0;
+      let lastRenderedData = null;
       let currentPluginVersion = "";
+      let currentServerInstanceId = "";
       let autoUpdateInstallEnabled = false;
+      let autoUpdateInstallPreference = false;
+      let autoUpdateInstallOverrideReason = "";
       let autoVersionCheckDone = false;
       let autoVersionCheckTimer = null;
       let versionReloadTimer = null;
@@ -1587,8 +1593,12 @@
         return checkForUpdates(true);
       }
 
-      function pollForUpdatedRestart(targetVersion, attempt = 0) {
-        if (attempt >= 12) {
+      function pollForUpdatedRestart(targetVersion, attempt = 0, prevInstanceId = currentServerInstanceId) {
+        if (versionReloadTimer !== null) {
+          clearTimeout(versionReloadTimer);
+          versionReloadTimer = null;
+        }
+        if (attempt >= 16) {
           versionCheckState.reloadPending = false;
           renderVersionUpdateUi();
           return;
@@ -1597,15 +1607,25 @@
           versionReloadTimer = null;
           try {
             const st = await callApi("/api/state", {});
-            const rawVer = typeof st?.version === "string" ? st.version.replace(/^v/, "") : "";
-            if (rawVer === targetVersion) {
+            const runningVer =
+              typeof st?.runningVersion === "string" && st.runningVersion
+                ? st.runningVersion.replace(/^v/, "")
+                : typeof st?.version === "string"
+                  ? st.version.replace(/^v/, "")
+                  : "";
+            const nextInstanceId = typeof st?.serverInstanceId === "string" ? st.serverInstanceId : "";
+            const restarted =
+              prevInstanceId && nextInstanceId
+                ? nextInstanceId !== prevInstanceId && runningVer === targetVersion
+                : runningVer === targetVersion;
+            if (restarted) {
               if (typeof window?.location?.reload === "function") {
                 window.location.reload();
                 return;
               }
             }
           } catch {}
-          pollForUpdatedRestart(targetVersion, attempt + 1);
+          pollForUpdatedRestart(targetVersion, attempt + 1, prevInstanceId);
         }, 750);
       }
 
@@ -1638,7 +1658,7 @@
             versionCheckState.reloadPending = Boolean(window?.sidecar);
             setVersionPillText(nextVer);
             if (versionCheckState.reloadPending) {
-              pollForUpdatedRestart(nextVer, 0);
+              pollForUpdatedRestart(nextVer, 0, currentServerInstanceId);
             }
           }
           return data;
@@ -1849,15 +1869,33 @@
 
       function render(data) {
         if (!data?.settings) return;
+        lastRenderedData = data;
         const s = data.settings;
+        if (typeof data.serverInstanceId === "string" && data.serverInstanceId) {
+          currentServerInstanceId = data.serverInstanceId;
+        }
         if (typeof data.version === "string" && data.version) {
           setVersionPillText(data.version);
         }
 
         const needsRecovery = data.updateRecoveryNeeded === true;
         setElementHidden(recoveryBannerEl, !needsRecovery);
-        if (needsRecovery && recoveryCmdTextEl && typeof data.recoveryCliCommand === "string" && data.recoveryCliCommand) {
-          recoveryCmdTextEl.textContent = data.recoveryCliCommand;
+        if (needsRecovery) {
+          const recoveryDescEl = $("recovery-desc-text");
+          if (recoveryDescEl) {
+            if (data.updateRecoveryHasJournal === false) {
+              const source = data.recoveryPluginDir ? `「${data.recoveryPluginDir}」` : "当前 agy-cmd 插件目录";
+              const configHint = data.recoveryConfigDir ? `，并用 --config-dir 指定「${data.recoveryConfigDir}」` : "";
+              recoveryDescEl.textContent = `事务日志缺失或无法读取。请先记下路径并退出所有 Antigravity 窗口，将${source}整个移到 plugins 目录外备份，再用原安装方式重新安装。使用发行包时，请从新解压的发行包运行安装脚本${configHint}。`;
+            } else {
+              recoveryDescEl.textContent = "请重启 Antigravity 恢复上次更新，也可以在终端运行以下命令。";
+            }
+          }
+          if (recoveryCmdTextEl) {
+            const command = data.updateRecoveryHasJournal !== false ? data.recoveryCliCommand : "";
+            recoveryCmdTextEl.textContent = command || "";
+            setElementHidden(recoveryCmdTextEl, !command);
+          }
         }
 
         onboardCard.hidden = Boolean(s.configuredByUser);
@@ -1905,12 +1943,47 @@
         const paidBoostPlanConflict =
           !isFree && Boolean(s.boostEnabled) && s.boostAfterPlanApproval === true && lightMode !== "off";
         setElementHidden(lightExecBoostWarn, !paidBoostPlanConflict);
-        if (chkAutoUpdateCheck) chkAutoUpdateCheck.checked = s.autoUpdateCheck !== false;
-        autoUpdateInstallEnabled = s.autoUpdateInstall === true;
+        const checkEffective =
+          typeof data.autoUpdateCheckEffective === "boolean"
+            ? data.autoUpdateCheckEffective
+            : s.autoUpdateCheck !== false;
+        const checkOverrideReason =
+          typeof data.autoUpdateCheckOverrideReason === "string" ? data.autoUpdateCheckOverrideReason : "";
+        const overrideReason =
+          typeof data.autoUpdateInstallOverrideReason === "string"
+            ? data.autoUpdateInstallOverrideReason
+            : s.autoUpdateCheck === false
+              ? "check_disabled"
+              : "";
+        const installEffective =
+          typeof data.autoUpdateInstallEffective === "boolean"
+            ? data.autoUpdateInstallEffective
+            : checkEffective && s.autoUpdateInstall === true;
+        autoUpdateInstallPreference = s.autoUpdateInstall === true;
+        autoUpdateInstallOverrideReason = overrideReason;
+        autoUpdateInstallEnabled = installEffective;
+        if (chkAutoUpdateCheck) {
+          chkAutoUpdateCheck.checked = checkEffective;
+          chkAutoUpdateCheck.disabled =
+            checkOverrideReason === "env_disabled" || checkOverrideReason === "env_enabled";
+        }
         if (autoUpdateInstallBtn) {
-          autoUpdateInstallBtn.textContent = autoUpdateInstallEnabled ? "自动更新：开" : "自动更新：关";
-          autoUpdateInstallBtn.classList.toggle("is-on", autoUpdateInstallEnabled);
-          autoUpdateInstallBtn.setAttribute("aria-pressed", autoUpdateInstallEnabled ? "true" : "false");
+          autoUpdateInstallBtn.textContent = installEffective ? "自动更新：开" : "自动更新：关";
+          autoUpdateInstallBtn.classList.toggle("is-on", installEffective);
+          autoUpdateInstallBtn.setAttribute("aria-pressed", installEffective ? "true" : "false");
+          const envLocked = overrideReason === "env_disabled" || overrideReason === "env_enabled";
+          autoUpdateInstallBtn.disabled = envLocked;
+          if (overrideReason === "env_disabled") {
+            autoUpdateInstallBtn.title = "当前已被环境变量禁用自动静默更新（已保留你的偏好设置）";
+          } else if (overrideReason === "env_enabled") {
+            autoUpdateInstallBtn.title = "当前已被环境变量强制开启自动静默更新";
+          } else if (overrideReason === "check_disabled") {
+            autoUpdateInstallBtn.title = autoUpdateInstallPreference
+              ? "自动检查更新已关闭，静默更新暂不生效（已保留你的开启偏好；点击将同步开启自动检查并恢复生效）"
+              : "自动检查更新已关闭，点击开启静默更新将同步开启自动检查更新";
+          } else {
+            autoUpdateInstallBtn.title = "开启后仅自动安装同主版本且通过 SHA-256 校验的正式版";
+          }
         }
         if (data.autoUpdateNotice && data.autoUpdateNotice.version) {
           if (versionCheckState.dismissedAutoNoticeVersion !== data.autoUpdateNotice.version) {
@@ -1970,18 +2043,39 @@
         renderStarMilestoneBanner(data.starPrompt || s.starPrompt);
       }
 
-      async function savePatch(patch, toastText = "设置已实时生效") {
+      function enqueueMutation(taskFn) {
+        pendingMutations += 1;
+        const run = async () => {
+          try {
+            return await taskFn();
+          } finally {
+            pendingMutations = Math.max(0, pendingMutations - 1);
+          }
+        };
+        const nextPromise = mutationQueue.catch(() => {}).then(run);
+        mutationQueue = nextPromise;
+        return nextPromise;
+      }
+
+      function savePatch(patchOrFactory, toastText = "设置已实时生效") {
         const mutSeq = ++apiMutationSeq;
-        try {
-          const data = await callApi("/api/settings", patch);
-          if (mutSeq < latestAppliedMutationSeq) return;
-          latestAppliedMutationSeq = mutSeq;
-          render(data);
-          const resolvedToast = typeof toastText === "function" ? toastText(data) : toastText;
-          showToast(resolvedToast);
-        } catch (err) {
-          showToast(`保存失败：${err.message}`);
-        }
+        return enqueueMutation(async () => {
+          try {
+            const patch = typeof patchOrFactory === "function" ? patchOrFactory() : patchOrFactory;
+            if (!patch || typeof patch !== "object") return;
+            const data = await callApi("/api/settings", patch);
+            if (mutSeq < latestAppliedMutationSeq) return;
+            latestAppliedMutationSeq = mutSeq;
+            render(data);
+            const resolvedToast = typeof toastText === "function" ? toastText(data) : toastText;
+            showToast(resolvedToast);
+          } catch (err) {
+            showToast(`保存失败：${err.message}`);
+            if (mutSeq === apiMutationSeq && lastRenderedData) {
+              render(lastRenderedData);
+            }
+          }
+        });
       }
 
       retryModeBtns.forEach((btn) => {
@@ -1997,15 +2091,17 @@
       });
 
       btnDec.addEventListener("click", () => {
-        const cur = Number(inpMax.value) || 3;
-        const next = Math.max(1, cur - 1);
-        return savePatch({ autoRetryMode: "count", autoRetryMax: next });
+        return savePatch(() => {
+          const cur = Number(lastRenderedData?.settings?.autoRetryMax ?? inpMax.value) || 3;
+          return { autoRetryMode: "count", autoRetryMax: Math.max(1, cur - 1) };
+        });
       });
 
       btnInc.addEventListener("click", () => {
-        const cur = Number(inpMax.value) || 3;
-        const next = Math.min(50, cur + 1);
-        return savePatch({ autoRetryMode: "count", autoRetryMax: next });
+        return savePatch(() => {
+          const cur = Number(lastRenderedData?.settings?.autoRetryMax ?? inpMax.value) || 3;
+          return { autoRetryMode: "count", autoRetryMax: Math.min(50, cur + 1) };
+        });
       });
 
       inpMax.addEventListener("change", () => {
@@ -2090,19 +2186,34 @@
       if (chkAutoUpdateCheck) {
         chkAutoUpdateCheck.addEventListener("change", () => {
           const on = chkAutoUpdateCheck.checked;
-          return savePatch(
-            { autoUpdateCheck: on },
-            on ? "已开启打开面板自动检查更新" : "已关闭自动检查更新（仍可手动检查）"
-          );
+          return savePatch({ autoUpdateCheck: on }, (data) => {
+            if (on) return "已开启打开面板自动检查更新";
+            return data?.settings?.autoUpdateInstall === true
+              ? "已关闭自动检查更新（自动静默更新同步暂停，仍保留偏好）"
+              : "已关闭自动检查更新（仍可手动检查）";
+          });
         });
       }
 
       if (autoUpdateInstallBtn) {
         autoUpdateInstallBtn.addEventListener("click", () => {
-          const next = !autoUpdateInstallEnabled;
           return savePatch(
-            { autoUpdateInstall: next },
-            next ? "已开启自动静默更新（仅同主版本 + SHA-256）" : "已关闭自动静默更新（改回手动点击更新）"
+            () => ({ autoUpdateInstall: !autoUpdateInstallEnabled }),
+            (data) => {
+              const eff =
+                typeof data?.autoUpdateInstallEffective === "boolean"
+                  ? data.autoUpdateInstallEffective
+                  : data?.settings?.autoUpdateCheck !== false && data?.settings?.autoUpdateInstall === true;
+              if (data?.autoUpdateInstallOverrideReason === "env_disabled") {
+                return "偏好已保存，但当前环境变量禁用了自动静默更新";
+              }
+              if (data?.autoUpdateInstallOverrideReason === "env_enabled") {
+                return "偏好已保存，但当前环境变量强制开启了自动静默更新";
+              }
+              return eff
+                ? "已开启自动静默更新（仅同主版本 + SHA-256）"
+                : "已关闭自动静默更新（改回手动点击更新）";
+            }
           );
         });
       }
@@ -2117,26 +2228,28 @@
         });
       }
 
-      async function saveDeliveryCmd(rawVal, toastText) {
+      function saveDeliveryCmd(rawVal, toastText) {
         const mutSeq = ++apiMutationSeq;
         const editSeqAtStart = deliveryCmdEditSeq;
-        try {
-          const data = await callApi("/api/settings", { deliveryTestCommand: rawVal });
-          if (mutSeq < latestAppliedMutationSeq) return;
-          latestAppliedMutationSeq = mutSeq;
-          if (editSeqAtStart === deliveryCmdEditSeq) {
-            deliveryCmdDirty = false;
-            if (inpDeliveryCmd) {
-              inpDeliveryCmd.value = typeof data.settings?.deliveryTestCommand === "string"
-                ? data.settings.deliveryTestCommand
-                : "";
+        return enqueueMutation(async () => {
+          try {
+            const data = await callApi("/api/settings", { deliveryTestCommand: rawVal });
+            if (mutSeq < latestAppliedMutationSeq) return;
+            latestAppliedMutationSeq = mutSeq;
+            if (editSeqAtStart === deliveryCmdEditSeq) {
+              deliveryCmdDirty = false;
+              if (inpDeliveryCmd) {
+                inpDeliveryCmd.value = typeof data.settings?.deliveryTestCommand === "string"
+                  ? data.settings.deliveryTestCommand
+                  : "";
+              }
             }
+            render(data);
+            showToast(toastText);
+          } catch (err) {
+            showToast(`保存失败：${err.message}`);
           }
-          render(data);
-          showToast(toastText);
-        } catch (err) {
-          showToast(`保存失败：${err.message}`);
-        }
+        });
       }
 
       if (inpDeliveryCmd) {
@@ -2170,17 +2283,19 @@
         });
       }
 
-      btnAckOnboard.addEventListener("click", async () => {
+      btnAckOnboard.addEventListener("click", () => {
         const mutSeq = ++apiMutationSeq;
-        try {
-          const data = await callApi("/api/dismiss-onboarding", {});
-          if (mutSeq < latestAppliedMutationSeq) return;
-          latestAppliedMutationSeq = mutSeq;
-          render(data);
-          showToast("已确认当前设置");
-        } catch (err) {
-          showToast(`操作失败：${err.message}`);
-        }
+        return enqueueMutation(async () => {
+          try {
+            const data = await callApi("/api/dismiss-onboarding", {});
+            if (mutSeq < latestAppliedMutationSeq) return;
+            latestAppliedMutationSeq = mutSeq;
+            render(data);
+            showToast("已确认当前设置");
+          } catch (err) {
+            showToast(`操作失败：${err.message}`);
+          }
+        });
       });
 
       btnResetStats.addEventListener("click", () => {
@@ -2188,32 +2303,36 @@
       });
 
       if (btnResumeNormal) {
-        btnResumeNormal.addEventListener("click", async () => {
+        btnResumeNormal.addEventListener("click", () => {
           const mutSeq = ++apiMutationSeq;
-          try {
-            const data = await callApi("/api/resume-normal-session", {});
-            if (mutSeq < latestAppliedMutationSeq) return;
-            latestAppliedMutationSeq = mutSeq;
-            render(data);
-            showToast("已恢复普通会话护栏");
-          } catch (err) {
-            showToast(`操作失败：${err.message}`);
-          }
+          return enqueueMutation(async () => {
+            try {
+              const data = await callApi("/api/resume-normal-session", {});
+              if (mutSeq < latestAppliedMutationSeq) return;
+              latestAppliedMutationSeq = mutSeq;
+              render(data);
+              showToast("已恢复普通会话护栏");
+            } catch (err) {
+              showToast(`操作失败：${err.message}`);
+            }
+          });
         });
       }
 
       if (btnResetDiagnostics) {
-        btnResetDiagnostics.addEventListener("click", async () => {
+        btnResetDiagnostics.addEventListener("click", () => {
           const mutSeq = ++apiMutationSeq;
-          try {
-            const data = await callApi("/api/reset-diagnostics", {});
-            if (mutSeq < latestAppliedMutationSeq) return;
-            latestAppliedMutationSeq = mutSeq;
-            render(data);
-            showToast("本地诊断计数已清零");
-          } catch (err) {
-            showToast(`操作失败：${err.message}`);
-          }
+          return enqueueMutation(async () => {
+            try {
+              const data = await callApi("/api/reset-diagnostics", {});
+              if (mutSeq < latestAppliedMutationSeq) return;
+              latestAppliedMutationSeq = mutSeq;
+              render(data);
+              showToast("本地诊断计数已清零");
+            } catch (err) {
+              showToast(`操作失败：${err.message}`);
+            }
+          });
         });
       }
 
@@ -2240,10 +2359,11 @@
       }
 
       async function refresh() {
+        if (pendingMutations > 0) return;
         const mutAtStart = apiMutationSeq;
         try {
           const data = await callApi("/api/state", {});
-          if (mutAtStart !== apiMutationSeq) return;
+          if (mutAtStart !== apiMutationSeq || pendingMutations > 0) return;
           render(data);
         } catch {}
       }
