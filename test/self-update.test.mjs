@@ -2566,3 +2566,76 @@ test("Review #24: standalone HTTP runtime installs eligible silent updates on to
   assert.ok(updateCalls >= 1, "standalone runtime must invoke pluginUpdater when autoUpdateInstall enabled");
   assert.equal(isPluginUpdateBusy(), false, "unsupervised standalone update must not wedge _updateRestartScheduled");
 });
+
+
+test("multi-source static manifest: language prioritization, zero GitHub API calls on hit, and SHA-256 fallback", async () => {
+  const {
+    buildVersionCheckCandidates,
+    LATEST_MANIFEST_JSDELIVR_URL,
+    LATEST_MANIFEST_RAW_URL
+  } = await import("../sidecars/panel/version-check.mjs");
+  const {
+    buildDownloadCandidates,
+    downloadArchiveWithFallback
+  } = await import("../sidecars/panel/update-archive.mjs");
+
+  const cnCandidates = buildVersionCheckCandidates({ source: "auto", lang: "zh-CN", useStaticManifest: true });
+  assert.equal(cnCandidates[0].url, LATEST_MANIFEST_JSDELIVR_URL);
+  assert.equal(cnCandidates[cnCandidates.length - 1].url, LATEST_RELEASE_API);
+
+  const enCandidates = buildVersionCheckCandidates({ source: "auto", lang: "en-US", useStaticManifest: true });
+  assert.equal(enCandidates[0].url, LATEST_MANIFEST_RAW_URL);
+  assert.equal(enCandidates[1].url, LATEST_MANIFEST_JSDELIVR_URL);
+
+  const sha = createHash("sha256").update(Buffer.from("valid-zip-bytes")).digest("hex");
+  const seenUrls = [];
+  const checker = createVersionChecker({
+    getCurrentVersion: () => "2.13.4",
+    useStaticManifest: true,
+    fetchImpl: async (url) => {
+      seenUrls.push(url);
+      if (url === LATEST_MANIFEST_JSDELIVR_URL) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            version: "2.13.5",
+            tag: "v2.13.5",
+            assetName: "agy-cmd-v2.13.5.zip",
+            assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
+            assetSha256: sha,
+            assetFormat: "zip"
+          })
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }
+  });
+  const res = await checker("manual", { fresh: true, source: "auto", lang: "zh" });
+  assert.equal(res.status, "update");
+  assert.equal(res.latestVersion, "2.13.5");
+  assert.deepEqual(seenUrls, [LATEST_MANIFEST_JSDELIVR_URL]);
+
+  // Download fallback: first mirror returns corrupted bytes (SHA-256 mismatch), second mirror succeeds
+  const officialUrl = `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`;
+  const dlCandidates = buildDownloadCandidates(officialUrl, { source: "cn", lang: "zh" });
+  assert.ok(dlCandidates[0].startsWith("https://ghfast.top/"));
+  assert.equal(dlCandidates[dlCandidates.length - 1], officialUrl);
+
+  const dlSeen = [];
+  const buf = await downloadArchiveWithFallback(officialUrl, {
+    source: "cn",
+    lang: "zh",
+    expectedSha256: sha,
+    fetchImpl: async (url) => {
+      dlSeen.push(url);
+      if (dlSeen.length === 1) {
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => Buffer.from("tampered") };
+      }
+      return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => Buffer.from("valid-zip-bytes") };
+    }
+  });
+  assert.equal(buf.toString(), "valid-zip-bytes");
+  assert.equal(dlSeen.length, 2);
+});

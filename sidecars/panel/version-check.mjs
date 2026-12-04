@@ -5,8 +5,83 @@ import { fileURLToPath } from "node:url";
 export const REPO = "zou172866/Antigravity-agy-cmd";
 export const RELEASES_URL = `https://github.com/${REPO}/releases`;
 export const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
+export const LATEST_MANIFEST_RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/latest.json`;
+export const LATEST_MANIFEST_JSDELIVR_URL = `https://cdn.jsdelivr.net/gh/${REPO}@main/latest.json`;
+export const CN_MIRROR_PREFIXES = Object.freeze([
+  "https://ghfast.top/",
+  "https://gh-proxy.com/"
+]);
+export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 export const VERSION_ROUTE = "/api/version";
 const RELEASE_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+
+export function normalizeUpdateSource(source) {
+  return typeof source === "string" && VALID_UPDATE_SOURCES.has(source.trim())
+    ? source.trim()
+    : "auto";
+}
+
+export function resolveEffectiveUpdateSource(source = "auto", lang = "zh") {
+  const normalized = normalizeUpdateSource(source);
+  if (normalized === "cn" || normalized === "official") return normalized;
+  return typeof lang === "string" && lang.trim().toLowerCase().startsWith("en")
+    ? "official"
+    : "cn";
+}
+
+export function buildVersionCheckCandidates({ source = "auto", lang = "zh", useStaticManifest = true } = {}) {
+  if (!useStaticManifest) {
+    return [{ kind: "githubApi", url: LATEST_RELEASE_API }];
+  }
+  const effective = resolveEffectiveUpdateSource(source, lang);
+  if (effective === "cn") {
+    return [
+      { kind: "manifest", url: LATEST_MANIFEST_JSDELIVR_URL },
+      ...CN_MIRROR_PREFIXES.map((prefix) => ({ kind: "manifest", url: `${prefix}${LATEST_MANIFEST_RAW_URL}` })),
+      { kind: "manifest", url: LATEST_MANIFEST_RAW_URL },
+      { kind: "githubApi", url: LATEST_RELEASE_API }
+    ];
+  }
+  return [
+    { kind: "manifest", url: LATEST_MANIFEST_RAW_URL },
+    { kind: "manifest", url: LATEST_MANIFEST_JSDELIVR_URL },
+    { kind: "githubApi", url: LATEST_RELEASE_API }
+  ];
+}
+
+export function parseStaticReleaseManifest(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const rawTag = typeof data.tag === "string" ? data.tag.trim() : "";
+  const rawVer = typeof data.version === "string" ? data.version.trim() : rawTag;
+  const parsed = parseVersion(rawVer);
+  if (!parsed || parsed.pre.length > 0) return null;
+  const releaseTag = rawTag || `v${parsed.version}`;
+  const parsedTag = parseVersion(releaseTag);
+  if (!parsedTag || parsedTag.version !== parsed.version) return null;
+  const releaseUrl = `${RELEASES_URL}/tag/${encodeURIComponent(releaseTag)}`;
+  const assetName = typeof data.assetName === "string" ? data.assetName.trim() : "";
+  const assetUrl = typeof data.assetUrl === "string" ? data.assetUrl.trim() : "";
+  const assetSha256 = typeof data.assetSha256 === "string" ? data.assetSha256.trim().toLowerCase() : "";
+  const allowedNames = new Set([`agy-cmd-v${parsed.version}.zip`, `agy-cmd-${parsed.version}.zip`]);
+  const hasValidAsset =
+    allowedNames.has(assetName) &&
+    assetUrl.startsWith(RELEASE_DOWNLOAD_PREFIX) &&
+    /^[0-9a-f]{64}$/.test(assetSha256);
+  return {
+    latestVersion: parsed.version,
+    releaseTag,
+    releaseUrl,
+    publishedAt: typeof data.publishedAt === "string" ? data.publishedAt : "",
+    ...(hasValidAsset
+      ? {
+          assetName,
+          assetUrl,
+          assetSha256,
+          assetFormat: "zip"
+        }
+      : {})
+  };
+}
 
 const MAX_UNSPECIFIED_RATE_LIMITS = 4;
 const MANUAL_DEDUPE_MS = 5000;
@@ -135,6 +210,9 @@ export function selectReleasePackageAsset(assets, version) {
  */
 export function createVersionChecker({
   getCurrentVersion = () => readLocalVersion(),
+  getUpdateSource = () => "auto",
+  getLang = () => "zh",
+  useStaticManifest = false,
   fetchImpl = (...args) => fetch(...args),
   now = Date.now,
   successTtlMs = 6 * 60 * 60_000,
@@ -142,13 +220,13 @@ export function createVersionChecker({
   timeoutMs = 5000
 } = {}) {
   let cached = null;
+  let cachedSourceKey = "";
   let nextAutoAt = 0;
   let manualReuseUntil = 0;
   let inFlight = null;
   let unspecifiedRateLimits = 0;
 
-  async function load(currentVersion) {
-    const signal = AbortSignal.timeout(timeoutMs);
+  async function load(currentVersion, { source, lang } = {}) {
     const makeResult = (status, fields = {}) => ({
       ok: status !== "error",
       status,
@@ -156,65 +234,108 @@ export function createVersionChecker({
       ...fields
     });
     const makeError = (reason, fields = {}) => makeResult("error", { reason, ...fields });
+    const candidates = buildVersionCheckCandidates({
+      source: source ?? getUpdateSource?.() ?? "auto",
+      lang: lang ?? getLang?.() ?? "zh",
+      useStaticManifest
+    });
 
-    try {
-      const res = await fetchImpl(LATEST_RELEASE_API, {
-        headers: {
-          Accept: "application/vnd.github+json",
-          "User-Agent": "agy-cmd"
-        },
-        redirect: "error",
-        signal
-      });
-      if (!res.ok) {
-        if (
-          res.status === 429 ||
-          (res.status === 403 &&
-            (getHeader(res.headers, "retry-after") ||
-              getHeader(res.headers, "x-ratelimit-remaining") === "0" ||
-              /\bsecondary rate limit\b/i.test((await res.json().catch(() => null))?.message || "")))
-        ) {
-          return makeError("rateLimit", { retryAt: getRetryAt(res.headers, now()) });
+    let lastError = null;
+    for (const candidate of candidates) {
+      const signal = AbortSignal.timeout(timeoutMs);
+      try {
+        if (candidate.kind === "manifest") {
+          const res = await fetchImpl(candidate.url, {
+            headers: {
+              Accept: "application/json",
+              "User-Agent": "agy-cmd"
+            },
+            redirect: "follow",
+            signal
+          });
+          if (!res.ok) {
+            lastError = makeError(res.status === 404 ? "noRelease" : "http", { httpStatus: res.status });
+            continue;
+          }
+          const data = await res.json();
+          const parsed = parseStaticReleaseManifest(data);
+          if (!parsed) {
+            lastError = makeError("invalidRelease");
+            continue;
+          }
+          const isNewer = compareVersions(parsed.latestVersion, currentVersion) > 0;
+          if (isNewer) {
+            return makeResult("update", parsed);
+          }
+          return makeResult("current", {
+            latestVersion: parsed.latestVersion,
+            releaseTag: parsed.releaseTag,
+            releaseUrl: parsed.releaseUrl
+          });
         }
-        if (res.status === 404) return makeError("noRelease");
-        return makeError("http", { httpStatus: res.status });
-      }
 
-      const data = await res.json();
-      const latest = parseVersion(data?.tag_name);
-      if (!latest || latest.pre.length > 0 || data?.draft || data?.prerelease) {
-        return makeError("invalidRelease");
-      }
-      const releaseTag = data.tag_name.trim();
-      const releaseUrl = `${RELEASES_URL}/tag/${encodeURIComponent(releaseTag)}`;
-      const isNewer = compareVersions(latest.version, currentVersion) > 0;
-      const pkgAsset = selectReleasePackageAsset(data?.assets, latest.version);
-      if (isNewer) {
-        return makeResult("update", {
+        const res = await fetchImpl(candidate.url, {
+          headers: {
+            Accept: "application/vnd.github+json",
+            "User-Agent": "agy-cmd"
+          },
+          redirect: "error",
+          signal
+        });
+        if (!res.ok) {
+          if (
+            res.status === 429 ||
+            (res.status === 403 &&
+              (getHeader(res.headers, "retry-after") ||
+                getHeader(res.headers, "x-ratelimit-remaining") === "0" ||
+                /\bsecondary rate limit\b/i.test((await res.json().catch(() => null))?.message || "")))
+          ) {
+            return makeError("rateLimit", { retryAt: getRetryAt(res.headers, now()) });
+          }
+          if (res.status === 404) return makeError("noRelease");
+          return makeError("http", { httpStatus: res.status });
+        }
+
+        const data = await res.json();
+        const latest = parseVersion(data?.tag_name);
+        if (!latest || latest.pre.length > 0 || data?.draft || data?.prerelease) {
+          return makeError("invalidRelease");
+        }
+        const releaseTag = data.tag_name.trim();
+        const releaseUrl = `${RELEASES_URL}/tag/${encodeURIComponent(releaseTag)}`;
+        const isNewer = compareVersions(latest.version, currentVersion) > 0;
+        const pkgAsset = selectReleasePackageAsset(data?.assets, latest.version);
+        if (isNewer) {
+          return makeResult("update", {
+            latestVersion: latest.version,
+            releaseTag,
+            releaseUrl,
+            publishedAt: typeof data?.published_at === "string" ? data.published_at : "",
+            ...(pkgAsset ? pkgAsset : {})
+          });
+        }
+        return makeResult("current", {
           latestVersion: latest.version,
           releaseTag,
-          releaseUrl,
-          publishedAt: typeof data?.published_at === "string" ? data.published_at : "",
-          ...(pkgAsset ? pkgAsset : {})
+          releaseUrl
         });
+      } catch (err) {
+        const reason =
+          signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError"
+            ? "timeout"
+            : err instanceof SyntaxError
+              ? "invalidRelease"
+              : "network";
+        lastError = makeError(reason);
+        if (candidate.kind === "githubApi") {
+          return lastError;
+        }
       }
-      return makeResult("current", {
-        latestVersion: latest.version,
-        releaseTag,
-        releaseUrl
-      });
-    } catch (err) {
-      const reason =
-        signal.aborted || err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? "timeout"
-          : err instanceof SyntaxError
-            ? "invalidRelease"
-            : "network";
-      return makeError(reason);
     }
+    return lastError || makeError("network");
   }
 
-  return async function check(mode = "manual", { fresh = false } = {}) {
+  return async function check(mode = "manual", { fresh = false, source, lang } = {}) {
     const currentVersion = String(getCurrentVersion?.() || "").trim();
     if (mode !== "manual" && mode !== "auto") {
       return { ok: false, status: "error", currentVersion, reason: "invalidMode" };
@@ -224,6 +345,16 @@ export function createVersionChecker({
       return automatic
         ? { ok: true, status: "idle", currentVersion }
         : { ok: false, status: "error", currentVersion, reason: "localVersion" };
+    }
+
+    const effectiveSource = resolveEffectiveUpdateSource(
+      source ?? getUpdateSource?.() ?? "auto",
+      lang ?? getLang?.() ?? "zh"
+    );
+    const sourceChanged = Boolean(cachedSourceKey && cachedSourceKey !== effectiveSource);
+    if (sourceChanged) {
+      cached = null;
+      manualReuseUntil = 0;
     }
 
     if (
@@ -250,7 +381,7 @@ export function createVersionChecker({
       (!automatic || !cached || cached.currentVersion !== currentVersion || now() >= nextAutoAt);
 
     if (shouldFetch) {
-      inFlight = load(currentVersion)
+      inFlight = load(currentVersion, { source, lang })
         .then((value) => {
           unspecifiedRateLimits =
             value.reason === "rateLimit" && value.retryAt === null
@@ -262,6 +393,7 @@ export function createVersionChecker({
             normalized = { ...value, retryAt };
           }
           cached = normalized;
+          cachedSourceKey = effectiveSource;
           nextAutoAt =
             normalized.retryAt ?? now() + (normalized.status === "error" ? failureTtlMs : successTtlMs);
           return normalized;

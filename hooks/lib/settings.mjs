@@ -20,6 +20,7 @@ export const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]
 export const VALID_PLAN_TIERS = new Set(["free", "paid"]);
 export const VALID_LIGHT_EXECUTOR_MODES = new Set(["off", "plan_approved", "auto"]);
 export const VALID_LIGHT_EXECUTOR_MODELS = new Set(["flash", "flash_lite"]);
+export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 
 const CN_DIGIT_MAP = {
   零: 0,
@@ -70,6 +71,7 @@ export function createDefaultSettings() {
     planFallbackEnabled: true,
     autoUpdateCheck: true,
     autoUpdateInstall: false,
+    updateSource: "auto",
     autoUpdateState: normalizeAutoUpdateState(null),
     configuredByUser: false,
     onboardingShown: false,
@@ -296,6 +298,9 @@ export function normalizeSettings(raw = {}) {
   const autoUpdateCheck =
     typeof src.autoUpdateCheck === "boolean" ? src.autoUpdateCheck : def.autoUpdateCheck;
   const autoUpdateInstall = src.autoUpdateInstall === true;
+  const updateSource = VALID_UPDATE_SOURCES.has(src.updateSource)
+    ? src.updateSource
+    : def.updateSource;
   const configuredByUser =
     typeof src.configuredByUser === "boolean" ? src.configuredByUser : def.configuredByUser;
   const onboardingShown =
@@ -338,6 +343,7 @@ export function normalizeSettings(raw = {}) {
     planFallbackEnabled,
     autoUpdateCheck,
     autoUpdateInstall,
+    updateSource,
     autoUpdateState: normalizeAutoUpdateState(src.autoUpdateState),
     configuredByUser,
     onboardingShown,
@@ -607,6 +613,15 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       }
     }
 
+    if ("updateSource" in patch) {
+      if (typeof patch.updateSource !== "string" || !VALID_UPDATE_SOURCES.has(patch.updateSource)) {
+        const err = new Error("updateSource must be one of: auto, official, cn");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.updateSource = patch.updateSource;
+    }
+
     if ("configuredByUser" in patch && typeof patch.configuredByUser === "boolean") {
       next.configuredByUser = patch.configuredByUser;
     } else if (options.markConfigured !== false) {
@@ -836,55 +851,55 @@ export function formatRetrySummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
   const scopeLabel =
     s.autoRetryScope === "all_failures"
-      ? "所有失败均触发"
+      ? "失败就重试"
       : s.autoRetryScope === "goal_only"
         ? "仅口令触发"
-        : "智能无感触发";
+        : "智能判断";
   if (s.autoRetryMode === "off") {
-    return "不用重试（已关闭）";
+    return "自动重试：关闭";
   }
   if (s.autoRetryMode === "infinite") {
-    return `一直重试直至全绿（${scopeLabel}）`;
+    return `自动重试：一直重试至全绿（${scopeLabel}）`;
   }
-  return `最多重试 ${s.autoRetryMax} 次（${scopeLabel}）`;
+  return `自动重试：最多 ${s.autoRetryMax} 次（${scopeLabel}）`;
 }
 
 export function formatDeliveryGateSummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
   if (!s.deliveryTestGateEnabled) {
-    return "交付测试门禁：关闭（按默认防停机策略运行）";
+    return "交付前测试：关闭";
   }
   if (s.deliveryTestCommand) {
     const err = getDeliveryCommandValidationError(s);
     if (err) {
-      return `交付测试门禁：已开启 · 自定义命令无效（需修正：${err}）`;
+      return `交付前测试：已开启 · 自定义命令无效（需修正：${err}）`;
     }
-    return `交付测试门禁：已开启 · 自定义命令：${s.deliveryTestCommand}`;
+    return `交付前测试：已开启 · 命令：${s.deliveryTestCommand}`;
   }
-  return "交付测试门禁：已开启 · 自动探测项目测试（无测项保守放行并说明）";
+  return "交付前测试：已开启 · 自动探测项目测试";
 }
 
 export function formatLightExecutorSummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
   if (s.lightExecutorMode === "off") {
-    return "强规划 · 轻执行：关闭（主会话直接执行）";
+    return "强规划 · 轻执行：关闭";
   }
-  const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "仅计划获批后派工";
-  return `强规划 · 轻执行：${modeLabel} · 内置 self（${s.lightExecutorModel}，1× 原价）`;
+  const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "获批后派工";
+  return `强规划 · 轻执行：${modeLabel} · ${s.lightExecutorModel}（1×）`;
 }
 
 export function formatPrePlanReviewSummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
   if (s.prePlanReviewEnabled) {
-    return "写码前计划冷审（1× research）：已开启（全套餐 · 审批/轻执行前 1 轮）";
+    return "写码前计划冷审：已开启";
   }
-  return "写码前计划冷审（1× research）：关闭";
+  return "写码前计划冷审：关闭";
 }
 
 export function formatPlanReviewSummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
   if (s.freePlanReviewEnabled) {
-    return "独立盲审（1× research）：已开启（全套餐 · 计划/轻执行完工后触发）";
+    return "完工后独立盲审：已开启";
   }
-  return "独立盲审（1× research）：关闭";
+  return "完工后独立盲审：关闭";
 }

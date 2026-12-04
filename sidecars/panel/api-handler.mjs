@@ -45,8 +45,8 @@ export const RESET_DIAGNOSTICS_ROUTE = "/api/reset-diagnostics";
 
 const STAR_PROMPT_ALLOWED_KEYS = new Set(["state"]);
 const STAR_PROMPT_ALLOWED_STATES = new Set(STAR_PROMPT_TERMINAL_STATES);
-const VERSION_CHECK_ALLOWED_KEYS = new Set(["mode", "fresh"]);
-const PLUGIN_UPDATE_ALLOWED_KEYS = new Set(["version", "assetName", "assetUrl", "assetSha256"]);
+const VERSION_CHECK_ALLOWED_KEYS = new Set(["mode", "fresh", "lang"]);
+const PLUGIN_UPDATE_ALLOWED_KEYS = new Set(["version", "assetName", "assetUrl", "assetSha256", "lang"]);
 const AUTO_UPDATE_ACK_ALLOWED_KEYS = new Set(["dismissNotice"]);
 const RESUME_NORMAL_ALLOWED_KEYS = new Set(["conversationId"]);
 const NON_CIRCUIT_AUTO_FAIL_REASONS = new Set(["gitCheckout", "notInstalled", "managedByHost", "busy", "releaseChanged"]);
@@ -142,7 +142,8 @@ export function getAutoUpdateInstallOverrideReason(stateDir, env = process.env, 
 export function getDefaultVersionChecker() {
   if (!_defaultVersionChecker) {
     _defaultVersionChecker = createVersionChecker({
-      getCurrentVersion: () => readLocalVersion()
+      getCurrentVersion: () => readLocalVersion(),
+      useStaticManifest: true
     });
   }
   return _defaultVersionChecker;
@@ -367,10 +368,10 @@ export function buildPanelStatePayload(
     deliveryCommandError: getDeliveryCommandValidationError(settings),
     boostStatusZh:
       settings.planTier === "paid" && settings.boostEnabled
-        ? "Pro/Ultra 会员 · 已开启 /boost 自动接入"
+        ? "Pro/Ultra 会员 · /boost 自动接入：开启"
         : settings.planTier === "paid"
-          ? "Pro/Ultra 会员 · 已手动关闭 /boost 自动接入"
-          : "免费版安全模式 · 已屏蔽付费口令防报错",
+          ? "Pro/Ultra 会员 · /boost 自动接入：关闭"
+          : "免费版安全模式 · 已跳过付费指令",
     trackedSessions,
     activeSession,
     hostDiagnostics: readHostDiagnostics(stateDir)
@@ -483,7 +484,11 @@ export async function handleVersionCheck(
     };
   }
   const resolvedChecker = checker || getDefaultVersionChecker();
-  const result = await resolvedChecker(mode, { fresh: Boolean(data.fresh) });
+  const checkOpts = { fresh: Boolean(data.fresh) };
+  const savedSource = stateDir ? readSettings(stateDir)?.updateSource : "";
+  if (savedSource && savedSource !== "auto") checkOpts.source = savedSource;
+  if (typeof data.lang === "string" && data.lang.trim()) checkOpts.lang = data.lang.trim();
+  const result = await resolvedChecker(mode, checkOpts);
   return {
     status: 200,
     body: result
@@ -515,7 +520,7 @@ export async function handlePluginUpdate(
       body: { ok: false, error: "Invalid or missing 'version' SemVer string" }
     };
   }
-  const hasAsset = Object.keys(rawData).some((key) => key !== "version");
+  const hasAsset = Object.keys(rawData).some((key) => key !== "version" && key !== "lang");
   const expectedAsset = hasAsset ? verifiedAssetIdentity(rawData, { strictNameMatch: true }) : undefined;
   if (hasAsset && !expectedAsset) {
     return {
@@ -524,10 +529,14 @@ export async function handlePluginUpdate(
     };
   }
   const resolvedUpdater = updater || getDefaultPluginUpdater();
+  const updateOpts = { expectedAsset };
+  const savedUpdateSource = stateDir ? readSettings(stateDir)?.updateSource : "";
+  if (savedUpdateSource && savedUpdateSource !== "auto") updateOpts.source = savedUpdateSource;
+  if (typeof rawData.lang === "string" && rawData.lang.trim()) updateOpts.lang = rawData.lang.trim();
   let result;
   _updateInFlight = true;
   try {
-    result = await resolvedUpdater(parsed.version, { expectedAsset });
+    result = await resolvedUpdater(parsed.version, updateOpts);
   } finally {
     _updateInFlight = false;
   }
@@ -636,7 +645,8 @@ export async function runAutoUpdateCycle({
       return { ok: true, action: "skipped", reason: "checkDisabled" };
     }
     const resolvedChecker = checker || getDefaultVersionChecker();
-    const release = await resolvedChecker("auto");
+    const cycleSource = stateDir ? readSettings(stateDir)?.updateSource || "auto" : "auto";
+    const release = await resolvedChecker("auto", { source: cycleSource });
     if (!isAutoUpdateInstallEnabled(stateDir, env)) {
       return { ok: true, action: "checked", release, autoInstallSkipped: "installDisabled" };
     }

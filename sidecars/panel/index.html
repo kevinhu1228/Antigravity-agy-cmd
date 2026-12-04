@@ -273,6 +273,60 @@
       flex-wrap: wrap;
       gap: 6px;
     }
+    .update-source-fold {
+      margin: 4px 0 8px;
+      padding: 0 2px;
+      font-size: 12px;
+      color: var(--text-secondary, #6b7280);
+    }
+    .update-source-fold > summary {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      user-select: none;
+      padding: 2px 4px;
+      border-radius: 6px;
+      transition: background 0.15s ease;
+    }
+    .update-source-fold > summary::-webkit-details-marker {
+      display: none;
+    }
+    .update-source-fold > summary:hover {
+      background: rgba(127, 127, 127, 0.1);
+    }
+    .update-source-fold .fold-arrow {
+      display: inline-block;
+      font-size: 10px;
+      transition: transform 0.15s ease;
+    }
+    .update-source-fold[open] .fold-arrow {
+      transform: rotate(90deg);
+    }
+    .update-source-pills {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-top: 6px;
+      padding-left: 14px;
+    }
+    .update-source-pill {
+      border: 1px solid rgba(127, 127, 127, 0.28);
+      background: transparent;
+      color: inherit;
+      font-family: inherit;
+      font-size: 11.5px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .update-source-pill.is-active {
+      border-color: var(--accent, #4f46e5);
+      background: rgba(79, 70, 229, 0.12);
+      color: var(--accent, #4f46e5);
+      font-weight: 600;
+    }
     .update-btn-primary {
       display: inline-flex;
       align-items: center;
@@ -540,6 +594,73 @@
       background: var(--accent-soft);
     }
 
+    .toggle-item {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+    }
+    .toggle-item:hover { border-color: var(--border-strong); }
+    .toggle-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .rule-fold {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+    .rule-fold > summary {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      user-select: none;
+      color: var(--text-muted);
+      font-weight: 500;
+      padding: 1px 4px;
+      margin-left: -4px;
+      border-radius: 5px;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .rule-fold > summary::-webkit-details-marker { display: none; }
+    .rule-fold > summary:hover {
+      background: var(--bg-subtle);
+      color: var(--text-primary);
+    }
+    .rule-fold .fold-arrow {
+      display: inline-block;
+      font-size: 10px;
+      transition: transform 0.15s ease;
+    }
+    .rule-fold[open] .fold-arrow {
+      transform: rotate(90deg);
+    }
+    .rule-fold-body {
+      margin-top: 5px;
+      padding: 6px 8px;
+      border-radius: 6px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-size: 11px;
+      line-height: 1.5;
+    }
+    .rule-fold-body p {
+      margin: 0;
+    }
+    .rule-fold-body p + p {
+      margin-top: 4px;
+    }
+
     .row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; }
     .row-text b { font-size: 12.5px; font-weight: 650; color: var(--text-primary); }
     .row-text small { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
@@ -763,7 +884,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.13.5</span>
+        <span class="ver-pill">v2.13.6</span>
       </div>
     </div>
 
@@ -802,11 +923,11 @@
     </div>
 
     <div id="onboard-card" class="onboard-card" hidden>
-      <div class="onboard-title">⚠️ 安装后首次确认提醒</div>
+      <div class="onboard-title">⚠️ 首次使用提示</div>
       <p class="onboard-desc">
-        为防止免费号误触付费指令报错，初始默认已设为<strong>「免费版（关闭 Boost 自动接入）」</strong>及<strong>「最多自动重试 3 次」</strong>。请按你的实际账号与习惯在下方手动切换，改动即时生效。
+        默认按<strong>「免费版 + 最多自动重试 3 次」</strong>开启，避免免费账号误触付费功能；下方随时可改，立即生效。
       </p>
-      <button id="btn-ack-onboard" class="onboard-btn" type="button">已知晓，保留当前默认设置</button>
+      <button id="btn-ack-onboard" class="onboard-btn" type="button">知道了，先用默认</button>
     </div>
 
     <!-- 达标一次性 GitHub Star 横幅（默认隐藏；累计自动续跑 ≥3 次触发，操作后永久收起） -->
@@ -831,17 +952,17 @@
       </div>
     </section>
 
-    <!-- 卡片 1：自动续跑监工 (Stop 钩子) -->
+    <!-- 卡片 1：失败自动重试 -->
     <section class="card">
       <div class="card-head">
-        <h2 class="card-title">1. 防停机自动重试（Stop 监工）</h2>
+        <h2 class="card-title">1. 失败自动重试</h2>
       </div>
-      <p class="card-sub">当验证/测试未通过而 AI 试图提前收工时，自动拦截并督促继续修复</p>
+      <p class="card-sub">测试或命令没跑通时，自动拦住 AI 继续修，不让它提前收工。</p>
 
       <div class="seg-grid" role="radiogroup" aria-label="自动重试模式">
         <button class="seg-btn" data-retry-mode="off" type="button">
           <strong>不用重试</strong>
-          <span>关闭 (0 次)</span>
+          <span>关闭</span>
         </button>
         <button class="seg-btn" data-retry-mode="count" type="button">
           <strong>指定次数</strong>
@@ -849,7 +970,7 @@
         </button>
         <button class="seg-btn" data-retry-mode="infinite" type="button">
           <strong>一直重试</strong>
-          <span>直到全绿 (∞)</span>
+          <span>修到全绿</span>
         </button>
       </div>
 
@@ -872,38 +993,46 @@
       <div class="scope-list">
         <label id="scope-smart" class="radio-row">
           <div class="row-text">
-            <b>智能无感触发（推荐）</b>
-            <small>免口令免声明：改代码或修错未绿时自动续跑；问原因、排查分析、查看测试或环境自动放行</small>
+            <b>智能判断（推荐）</b>
+            <small>改代码或修错没跑通时自动续跑；纯问答和排查分析直接放行。</small>
           </div>
           <input type="radio" name="retry-scope" value="smart">
         </label>
         <label id="scope-all" class="radio-row">
           <div class="row-text">
-            <b>所有命令失败均触发</b>
-            <small>只要当轮跑过非只读命令且最后一次仍失败，一律强制续跑</small>
+            <b>失败就重试</b>
+            <small>只要本轮跑过非只读命令且最后仍失败，就继续修。</small>
           </div>
           <input type="radio" name="retry-scope" value="all_failures">
         </label>
         <label id="scope-goal" class="radio-row">
           <div class="row-text">
-            <b>仅口令按需触发</b>
-            <small>平时不介入，仅在说出“修到全绿 / 一直修别停 / 重试 N 次”时激活</small>
+            <b>仅口令触发</b>
+            <small>平时不介入，只有你说「修到全绿 / 别停 / 重试 N 次」时才开启。</small>
           </div>
           <input type="radio" name="retry-scope" value="goal_only">
         </label>
       </div>
 
       <div class="gate-section">
-        <label class="toggle-row" id="row-delivery-gate">
-          <div class="row-text">
-            <b id="delivery-gate-label">交付前强制测试门禁（改后必测，全绿交付）</b>
-            <small id="delivery-gate-help">默认关闭。开启后，改完源码必须先跑通全量测试才允许交付；项目无现成测试时保守放行并强制说明缺测。</small>
-          </div>
-          <input id="chk-delivery-gate" type="checkbox" role="switch" aria-labelledby="delivery-gate-label" aria-describedby="delivery-gate-help">
-        </label>
+        <div class="toggle-item" id="row-delivery-gate">
+          <label class="toggle-head" for="chk-delivery-gate">
+            <div class="row-text">
+              <b id="delivery-gate-label">交付前必跑测试</b>
+              <small id="delivery-gate-help">改完代码后必须先跑通测试才能收工（默认关闭）。</small>
+            </div>
+            <input id="chk-delivery-gate" type="checkbox" role="switch" aria-labelledby="delivery-gate-label" aria-describedby="delivery-gate-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>未填自定义命令时自动探测项目测试；项目本身没有现成测试时会保守放行，但要求 AI 说明缺测。</p>
+            </div>
+          </details>
+        </div>
 
         <div id="delivery-gate-box" class="gate-box" hidden>
-          <label class="gate-cmd-label" for="inp-delivery-cmd">自定义验证命令（可选，留空自动探测项目测试）</label>
+          <label class="gate-cmd-label" for="inp-delivery-cmd">自定义测试命令（选填，留空自动探测）</label>
           <div class="cmd-row">
             <input
               id="inp-delivery-cmd"
@@ -918,79 +1047,103 @@
             <button id="btn-clear-delivery-cmd" class="cmd-btn-ghost" type="button" hidden>清空</button>
           </div>
           <div class="gate-sub-hint">
-            支持单条或最多 8 段 <code>&amp;&amp;</code> 组合命令；保存后优先生效，关闭门禁仍保留已填命令。
+            可用 <code>&amp;&amp;</code> 串联最多 8 条命令；关闭开关时已填命令会保留。
           </div>
           <div id="delivery-cmd-error" class="gate-warn-note" hidden></div>
           <div id="delivery-off-warn" class="gate-warn-note" hidden>
-            当前「自动重试」已关闭：未跑测试时最多提醒补跑 1 次，测挂后不会自动修复；如需修到全绿，请在上方改选「指定次数」或「一直重试」。
+            当前「自动重试」已关闭：漏测最多提醒补跑 1 次，测挂后不会自动续修；想修到全绿请在上方开启自动重试。
           </div>
         </div>
       </div>
 
       <div class="hint-foot">
-        安全刹车：即使选「一直重试」，手动点击停止按钮、AI 停下向你提问（无新命令/改动）或触及宿主安全上限时仍会立即停机。
+        安全刹车：手动点停止、AI 停下向你提问，或触及宿主上限时，都会立即停下。
       </div>
     </section>
 
-    <!-- 卡片 2：账号套餐与 Boost 接入 -->
+    <!-- 卡片 2：账号档位与计划执行 -->
     <section class="card">
       <div class="card-head">
         <h2 class="card-title">2. 账号档位与计划执行</h2>
       </div>
-      <p class="card-sub">按当前账号选择档位，设置计划实施后的复核方式。</p>
+      <p class="card-sub">选好账号档位，再按需开启写码前后审查与省额执行。</p>
 
       <div class="seg-grid-2" role="radiogroup" aria-label="账号套餐档位">
         <button class="seg-btn" data-tier="free" type="button">
-          <strong>免费版 (默认)</strong>
-          <span>默认单会话实施</span>
+          <strong>免费版（默认）</strong>
+          <span>主会话顺序执行</span>
         </button>
         <button class="seg-btn" data-tier="paid" type="button">
           <strong>Pro / Ultra 会员</strong>
-          <span>可接入会员 Boost</span>
+          <span>可用会员 Boost</span>
         </button>
       </div>
 
       <div id="free-note" class="free-lock-note">
-        <strong>免费版安全模式</strong>默认由主会话实施。插件跳过付费指令，并按顺序分批处理任务，节省多代理并发消耗的配额。
+        <strong>免费版安全模式：</strong>自动跳过付费指令，按顺序在主会话完成任务，帮免费号省配额。
       </div>
 
       <div class="toggle-list">
-        <label class="toggle-row" id="row-pre-plan-review">
-          <div class="row-text">
-            <b id="pre-plan-review-label">写码前计划冷审（全套餐 · 1× research）</b>
-            <small id="pre-plan-review-help">默认关闭。≥3 文件/高风险方案等待审批前，或「强规划·轻执行」派发轻模型前，先调用 1 轮内置只读 <code>research</code> 零聊天历史盲审（排查隐含假设、遗漏需求、边界矛盾并独立全仓检索跨文件引用方）；单轮说「跳过计划审查」可豁免。</small>
-          </div>
-          <input id="chk-pre-plan-review" type="checkbox" role="switch" aria-labelledby="pre-plan-review-label" aria-describedby="pre-plan-review-help">
-        </label>
+        <div class="toggle-item" id="row-pre-plan-review">
+          <label class="toggle-head" for="chk-pre-plan-review">
+            <div class="row-text">
+              <b id="pre-plan-review-label">写码前计划冷审</b>
+              <small id="pre-plan-review-help">大改动动工前，先让独立只读助手挑一遍刺，排查漏项和风险；单轮说「跳过计划审查」可跳过。</small>
+            </div>
+            <input id="chk-pre-plan-review" type="checkbox" role="switch" aria-labelledby="pre-plan-review-label" aria-describedby="pre-plan-review-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>默认关闭，全套餐可用。改 ≥3 个文件/高风险方案待审前，或「强规划·轻执行」派工前触发 1 轮内置只读 <code>research</code> 零聊天历史盲审（核查隐含假设、遗漏需求、边界矛盾并全仓检索跨文件引用方），消耗 1× 配额。</p>
+            </div>
+          </details>
+        </div>
 
-        <label class="toggle-row" id="row-free-plan-review">
-          <div class="row-text">
-            <b id="free-plan-review-label">计划 / 轻执行后独立盲审（全套餐 · 1× research）</b>
-            <small id="free-plan-review-help">默认关闭。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 次内置只读 <code>research</code> 做零历史盲审（存在已批准方案时按条款 vs Diff 逐条核销「已实现 / 遗漏 / 偏离原方案」，强制独立全仓搜索被改符号的跨文件引用方、保留测试断言弱化审计与原始终端证据核验，并在 Stop 阶段核验真实调起、漏调最多提醒 1 次），消耗 1× 配额。</small>
-          </div>
-          <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
-        </label>
+        <div class="toggle-item" id="row-free-plan-review">
+          <label class="toggle-head" for="chk-free-plan-review">
+            <div class="row-text">
+              <b id="free-plan-review-label">完工后独立盲审</b>
+              <small id="free-plan-review-help">计划或轻执行改完代码后，派独立只读助手按原方案核对改动、引用方与测试结果。</small>
+            </div>
+            <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>默认关闭，全套餐可用。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 轮内置只读 <code>research</code> 零历史盲审：逐条核销「已实现 / 遗漏 / 偏离原方案」、全仓搜索被改符号的跨文件引用方、核查测试断言弱化与原始终端证据，并在 Stop 阶段校验真实调起（漏调最多提醒 1 次），消耗 1× 配额。</p>
+            </div>
+          </details>
+        </div>
 
         <label class="toggle-row" id="row-boost" hidden>
           <div class="row-text">
             <b>开启 <code>/boost</code> 自动接入</b>
-            <small>排查竞态、死锁等疑难任务，或多次修复仍失败时，自动调用 Boost 子智能体</small>
+            <small>遇到死锁、竞态等难题，或反复修错仍失败时，自动切入会员 Boost 协助。</small>
           </div>
           <input id="chk-boost" type="checkbox">
         </label>
 
-        <label class="toggle-row" id="row-plan-boost" hidden>
-          <div class="row-text">
-            <b id="plan-boost-label">计划获批后自动使用 Boost</b>
-            <small id="plan-boost-help">默认关闭。按需开启；会员 Boost 接入开启时，点「批准」或回复「按计划执行」即可触发（适合单点深度/高耦合计划；多模块独立并行建议改用 <code>/swarm execute our plan</code>）。</small>
-          </div>
-          <input id="chk-plan-boost" type="checkbox" role="switch" aria-labelledby="plan-boost-label" aria-describedby="plan-boost-help">
-        </label>
+        <div class="toggle-item" id="row-plan-boost" hidden>
+          <label class="toggle-head" for="chk-plan-boost">
+            <div class="row-text">
+              <b id="plan-boost-label">计划获批后自动用 Boost</b>
+              <small id="plan-boost-help">开启后，点「批准」或回复「按计划执行」时自动交给会员 Boost 执行。</small>
+            </div>
+            <input id="chk-plan-boost" type="checkbox" role="switch" aria-labelledby="plan-boost-label" aria-describedby="plan-boost-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>默认关闭，需同时开启上方 <code>/boost</code> 自动接入。适合单点深度或高耦合计划；多模块独立并行更建议用 <code>/swarm execute our plan</code>。</p>
+            </div>
+          </details>
+        </div>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>卡壳时自动换视角排查（全套餐可用）</b>
-            <small>反复修错未果时，指示 AI 停止盲改并派独立子智能体核查根因</small>
+            <b>卡壳时自动换视角排查</b>
+            <small>反复修错没进展时，先停手不再盲改，派独立只读助手查清根因。</small>
           </div>
           <input id="chk-free-fb" type="checkbox">
         </label>
@@ -998,7 +1151,7 @@
         <label class="toggle-row">
           <div class="row-text">
             <b>只读 Plan Mode 审批兜底</b>
-            <small>Plan Mode 拒绝写方案文件时，强制正文输出方案等确认，防绕过审批</small>
+            <small>只读模式写不了方案文件时，直接在对话里输出方案等你确认，防止跳过审批。</small>
           </div>
           <input id="chk-plan-fb" type="checkbox">
         </label>
@@ -1006,18 +1159,26 @@
 
       <div class="gate-section">
         <div class="row-text">
-          <b>强规划 · 轻执行（内置 <code>self</code>，1× 原价）</b>
-          <small>高思考单模型定方案后，仅划算时委派官方内置 <code>self</code>（附 <code>OWNS / DONE_WHEN</code> 与同错 2 次熔断）落地改码：有价差时多文件/大任务直派，全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k），同价模型仅 ≥120k 才隔离；原生 Orchestrator、小改与紧耦合排错自动留主会话（仅用内置 <code>self</code>，避自定义 Agent 历史 4× 溢价风险）</small>
+          <b>强规划 · 轻执行</b>
+          <small>强模型定好方案后，划算时把纯改码交给内置轻量助手执行，省额度也更快；小改动和复杂排错自动留在主会话。</small>
         </div>
+        <details class="rule-fold">
+          <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+          <div class="rule-fold-body">
+            <p>仅派发官方内置 <code>self</code>（1× 原价，避开自定义 Agent 历史 4× 溢价），附带 <code>OWNS / DONE_WHEN</code> 边界与同错 2 次熔断。</p>
+            <p>划算判定：有价差时多文件/大任务直派，全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k）；同价模型仅 ≥120k 才隔离。</p>
+            <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
+          </div>
+        </details>
 
         <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
           <button class="seg-btn" data-light-exec-mode="off" type="button">
             <strong>关闭</strong>
-            <span>主会话直执</span>
+            <span>主会话自己做</span>
           </button>
           <button class="seg-btn" data-light-exec-mode="plan_approved" type="button">
             <strong>获批后派工</strong>
-            <span>先审方案再轻执</span>
+            <span>你批准后再派</span>
           </button>
           <button class="seg-btn" data-light-exec-mode="auto" type="button">
             <strong>全自动一条龙</strong>
@@ -1026,7 +1187,7 @@
         </div>
 
         <div id="light-exec-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">执行档位（仅限官方内置 <code>self</code> 1× 原价）</div>
+          <div class="gate-cmd-label">轻量助手档位（内置 <code>self</code>，1× 原价）</div>
           <div class="seg-grid-2" role="radiogroup" aria-label="轻执行模型档位">
             <button class="seg-btn" data-light-exec-model="flash" type="button">
               <strong>flash（推荐）</strong>
@@ -1038,10 +1199,10 @@
             </button>
           </div>
           <div class="gate-sub-hint">
-            提示：使用官方原生 Orchestrator 时将自动跳过以避免套娃；<code>self</code> 会携带主会话规则与工具冷启动，单模型旗舰重任务推荐「获批后派工 + flash」。
+            推荐「获批后派工 + flash」；使用原生 Orchestrator 时自动跳过防套娃。
           </div>
           <div id="light-exec-boost-warn" class="gate-warn-note" hidden>
-            当前已开启「计划获批后自动使用 Boost」：计划获批节点将优先走 DeepCoder；如需改用轻量 self 执行，请关闭上方该开关。
+            已开启「计划获批后自动用 Boost」，批准计划时会优先走 Boost；想改用轻量执行请先关闭上方该开关。
           </div>
         </div>
       </div>
@@ -1087,12 +1248,23 @@
       <label class="toggle-row" id="row-auto-update-check">
         <div class="row-text">
           <b id="auto-update-check-label">打开面板时自动检查更新</b>
-          <small id="auto-update-check-help">默认开启，仅在面板内检查 GitHub Releases；关闭后仍可随时手动点击顶部「检查更新」。</small>
+          <small id="auto-update-check-help">仅检查新版本，关闭后仍可点顶部「检查更新」手动查看。</small>
         </div>
         <input id="chk-auto-update-check" type="checkbox" role="switch" checked aria-labelledby="auto-update-check-label" aria-describedby="auto-update-check-help">
       </label>
+      <details id="update-source-fold" class="update-source-fold">
+        <summary>
+          <span class="fold-arrow" aria-hidden="true">▸</span>
+          <span>更新源：<strong id="lbl-update-source-current">自动</strong></span>
+        </summary>
+        <div class="update-source-pills" role="radiogroup" aria-label="更新源">
+          <button type="button" class="update-source-pill is-active" data-update-source="auto" aria-pressed="true">自动（按语言）</button>
+          <button type="button" class="update-source-pill" data-update-source="official" aria-pressed="false">官方直连</button>
+          <button type="button" class="update-source-pill" data-update-source="cn" aria-pressed="false">国内镜像</button>
+        </div>
+      </details>
       <div class="hint-foot">
-        💡 单轮临时口令：在任意提问里顺带说 <code>这次最多重试 5 次</code>、<code>这次一直重试</code>、<code>这次不用重试</code>、<code>这次跳过测试</code> 或 <code>跳过计划审查</code> 即可仅对当轮生效。
+        💡 单轮口令：消息里顺带说 <code>这次最多重试 5 次</code>、<code>这次不用重试</code>、<code>这次跳过测试</code> 或 <code>跳过计划审查</code>，仅本轮生效。
       </div>
     </section>
   </div>
@@ -1538,6 +1710,8 @@
         try {
           const payload = { mode: manual ? "manual" : "auto" };
           if (fresh) payload.fresh = true;
+          const uiLang = (document.documentElement.lang || navigator.language || "").trim();
+          if (uiLang && !uiLang.toLowerCase().startsWith("zh")) payload.lang = uiLang.slice(0, 16);
           const res = await callVersionApi("/api/version", payload);
           const data = res?.data;
           if (!data || typeof data.status !== "string" || !["update", "current", "idle", "error"].includes(data.status)) {
@@ -1967,6 +2141,15 @@
           chkAutoUpdateCheck.disabled =
             checkOverrideReason === "env_disabled" || checkOverrideReason === "env_enabled";
         }
+        const updateSourceVal = ["auto", "official", "cn"].includes(s.updateSource) ? s.updateSource : "auto";
+        const updateSourceLabels = { auto: "自动", official: "官方直连", cn: "国内镜像" };
+        const lblUpdateSource = $("lbl-update-source-current");
+        if (lblUpdateSource) lblUpdateSource.textContent = updateSourceLabels[updateSourceVal] || "自动";
+        document.querySelectorAll("[data-update-source]").forEach((btn) => {
+          const active = btn.getAttribute("data-update-source") === updateSourceVal;
+          btn.classList.toggle("is-active", active);
+          btn.setAttribute("aria-pressed", active ? "true" : "false");
+        });
         if (autoUpdateInstallBtn) {
           autoUpdateInstallBtn.textContent = installEffective ? "自动更新：开" : "自动更新：关";
           autoUpdateInstallBtn.classList.toggle("is-on", installEffective);
@@ -2143,7 +2326,7 @@
           const on = chkPrePlanReview.checked;
           return savePatch(
             { prePlanReviewEnabled: on },
-            on ? "已开启写码前计划冷审（1× research，最多 1 轮）" : "已关闭写码前计划冷审"
+            on ? "已开启写码前计划冷审" : "已关闭写码前计划冷审"
           );
         });
       }
@@ -2165,10 +2348,10 @@
           const mode = btn.dataset.lightExecMode;
           const msg =
             mode === "auto"
-              ? "已开启全自动「强规划·轻执行」（内置 self，1× 原价）"
+              ? "已开启全自动「强规划·轻执行」"
               : mode === "plan_approved"
-                ? "已设为计划获批后派内置 self 执行（1× 原价）"
-                : "已关闭轻模型执行（恢复主会话直接执行）";
+                ? "已设为计划获批后派轻量助手执行"
+                : "已关闭强规划·轻执行";
           return savePatch({ lightExecutorMode: mode }, msg);
         });
       });
@@ -2178,7 +2361,7 @@
           const model = btn.dataset.lightExecModel;
           return savePatch(
             { lightExecutorModel: model },
-            `已切换内置 self 执行档位：${model}（1× 原价）`
+            `已切换轻执行模型：${model}`
           );
         });
       });
@@ -2223,10 +2406,19 @@
           const on = chkDeliveryGate.checked;
           return savePatch(
             { deliveryTestGateEnabled: on },
-            on ? "已开启交付前强制测试门禁" : "已关闭交付前强制测试门禁"
+            on ? "已开启交付前必跑测试" : "已关闭交付前必跑测试"
           );
         });
       }
+
+      document.querySelectorAll("[data-update-source]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const src = btn.getAttribute("data-update-source");
+          if (!src) return;
+          const labels = { auto: "自动（按语言）", official: "官方直连", cn: "国内镜像" };
+          return savePatch({ updateSource: src }, `更新源已切换为：${labels[src] || src}`);
+        });
+      });
 
       function saveDeliveryCmd(rawVal, toastText) {
         const mutSeq = ++apiMutationSeq;

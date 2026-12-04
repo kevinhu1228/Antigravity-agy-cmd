@@ -544,7 +544,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
     assert.ok(html.includes(csrf));
-    assert.ok(html.includes("安装后首次确认提醒"));
+    assert.ok(html.includes("首次使用提示"));
     assert.ok(html.includes('id="chk-free-plan-review"'));
     assert.ok(html.includes('id="chk-delivery-gate"'));
     assert.ok(html.includes('id="inp-delivery-cmd"'));
@@ -595,8 +595,8 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal(stData.settings.freePlanReviewEnabled, false);
     assert.equal(stData.settings.deliveryTestGateEnabled, false);
     assert.equal(stData.settings.deliveryTestCommand, "");
-    assert.match(stData.deliveryGateStatusZh, /交付测试门禁：关闭/);
-    assert.match(stData.planReviewStatusZh, /独立盲审（1× research）：关闭/);
+    assert.match(stData.deliveryGateStatusZh, /交付前测试：关闭/);
+    assert.match(stData.planReviewStatusZh, /完工后独立盲审：关闭/);
     assert.equal(stData.settings.configuredByUser, false);
 
     const reviewPatch = (value) => fetch(`${base}/api/settings`, {
@@ -612,7 +612,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal(reviewed.freePlanReviewEnabled, true);
     assert.equal(reviewed.planTier, "free");
     assert.equal(reviewed.boostEnabled, false);
-    assert.match(enabledReviewBody.planReviewStatusZh, /独立盲审（1× research）：已开启/);
+    assert.match(enabledReviewBody.planReviewStatusZh, /完工后独立盲审：已开启/);
     assert.equal(readSettings(dir).freePlanReviewEnabled, true);
     // 4. Invalid autoRetryMax rejected with 400
     const badPatch = await fetch(`${base}/api/settings`, {
@@ -644,7 +644,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.equal(gateOnData.settings.deliveryTestCommand, "npm run typecheck && npm test");
     assert.equal(gateOnData.settings.planTier, "free");
     assert.equal(gateOnData.settings.boostEnabled, false);
-    assert.match(gateOnData.deliveryGateStatusZh, /自定义命令：npm run typecheck && npm test/);
+    assert.match(gateOnData.deliveryGateStatusZh, /命令：npm run typecheck && npm test/);
 
     const gateOffRes = await gatePost({ deliveryTestGateEnabled: false });
     assert.equal(gateOffRes.status, 200);
@@ -761,7 +761,7 @@ test("Sidecar UI index.html: Delivery Test Gate toggle, custom command save/clea
   // Initial render: gate OFF, custom box hidden
   assert.equal(getEl("chk-delivery-gate").checked, false);
   assert.equal(getEl("delivery-gate-box").hidden, true);
-  assert.match(getEl("lbl-gate-status").textContent, /交付测试门禁：关闭/);
+  assert.match(getEl("lbl-gate-status").textContent, /交付前测试：关闭/);
 
   // Toggle gate ON -> custom box opens
   getEl("chk-delivery-gate").checked = true;
@@ -782,7 +782,7 @@ test("Sidecar UI index.html: Delivery Test Gate toggle, custom command save/clea
   // Save custom command via Save button -> persists and updates status
   await getEl("btn-save-delivery-cmd").trigger("click");
   assert.equal(readSettings(dir).deliveryTestCommand, "npm run typecheck && npm test");
-  assert.match(getEl("lbl-gate-status").textContent, /自定义命令：npm run typecheck && npm test/);
+  assert.match(getEl("lbl-gate-status").textContent, /命令：npm run typecheck && npm test/);
 
   // External autoRetryMode=off update -> poll shows warning banner when gate is ON
   updateSettings(dir, { autoRetryMode: "off" });
@@ -1673,7 +1673,7 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
   assert.match(getEl("lbl-light-exec-status").textContent, /强规划 · 轻执行：关闭/);
   assert.equal(getEl("row-free-plan-review").hidden, false);
-  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：关闭/);
+  assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：关闭/);
 
   // Toggle chk-free-plan-review on free tier -> updates lbl-plan-review-status without changing tier/boost
   getEl("chk-free-plan-review").checked = true;
@@ -1681,7 +1681,7 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).freePlanReviewEnabled, true);
   assert.equal(readSettings(dir).planTier, "free");
   assert.equal(readSettings(dir).boostEnabled, false);
-  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：已开启/);
+  assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：已开启/);
 
   // Click "plan_approved" -> sub-box opens, flash active
   await modeBtns[1].trigger("click");
@@ -1690,7 +1690,7 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(modelBtns[0].classList.contains("active"), true);
   assert.equal(getEl("light-exec-box").hidden, false);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
-  assert.match(getEl("lbl-light-exec-status").textContent, /仅计划获批后派工.*self（flash，1× 原价）/);
+  assert.match(getEl("lbl-light-exec-status").textContent, /获批后派工 · flash（1×）/);
 
   // Switch to "flash_lite" & "auto"
   await modelBtns[1].trigger("click");
@@ -1698,14 +1698,14 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(modelBtns[1].classList.contains("active"), true);
   await modeBtns[2].trigger("click");
   assert.equal(readSettings(dir).lightExecutorMode, "auto");
-  assert.match(getEl("lbl-light-exec-status").textContent, /全自动一条龙.*self（flash_lite，1× 原价）/);
+  assert.match(getEl("lbl-light-exec-status").textContent, /全自动一条龙 · flash_lite（1×）/);
 
   // Enable paid + boostEnabled + boostAfterPlanApproval -> Boost priority warning appears, row-free-plan-review STAYS visible
   updateSettings(dir, { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true });
   await modeBtns[1].trigger("click");
   assert.equal(getEl("light-exec-boost-warn").hidden, false);
   assert.equal(getEl("row-free-plan-review").hidden, false);
-  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：已开启/);
+  assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：已开启/);
 
   // Toggle chk-free-plan-review off on paid tier -> updates status without changing paid/boost
   getEl("chk-free-plan-review").checked = false;
@@ -1713,7 +1713,7 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).freePlanReviewEnabled, false);
   assert.equal(readSettings(dir).planTier, "paid");
   assert.equal(readSettings(dir).boostEnabled, true);
-  assert.match(getEl("lbl-plan-review-status").textContent, /独立盲审（1× research）：关闭/);
+  assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：关闭/);
 
   // Switch back to "off" -> sub-box and warning hide cleanly
   await modeBtns[0].trigger("click");
@@ -1751,7 +1751,7 @@ test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy norm
   assert.equal(okRes.body.settings.prePlanReviewEnabled, true);
   assert.equal(okRes.body.settings.planTier, "free");
   assert.equal(okRes.body.settings.boostEnabled, false);
-  assert.match(okRes.body.prePlanReviewStatusZh, /写码前计划冷审（1× research）：已开启/);
+  assert.match(okRes.body.prePlanReviewStatusZh, /写码前计划冷审：已开启/);
 
   // Reset to default off for VM UI interaction test
   updateSettings(dir, { prePlanReviewEnabled: false });
@@ -1831,7 +1831,7 @@ test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy norm
 
   assert.equal(getEl("row-pre-plan-review").hidden, false);
   assert.equal(getEl("chk-pre-plan-review").checked, false);
-  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：关闭/);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审：关闭/);
 
   // Toggle ON on free tier
   getEl("chk-pre-plan-review").checked = true;
@@ -1839,7 +1839,7 @@ test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy norm
   assert.equal(readSettings(dir).prePlanReviewEnabled, true);
   assert.equal(readSettings(dir).planTier, "free");
   assert.equal(readSettings(dir).boostEnabled, false);
-  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：已开启/);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审：已开启/);
   assert.match(getEl("toast").textContent, /写码前计划冷审/);
 
   // Switch to paid tier and toggle OFF without affecting paid/boost
@@ -1849,7 +1849,7 @@ test("Sidecar API & UI index.html: prePlanReviewEnabled default off, legacy norm
   assert.equal(readSettings(dir).prePlanReviewEnabled, false);
   assert.equal(readSettings(dir).planTier, "paid");
   assert.equal(readSettings(dir).boostEnabled, true);
-  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审（1× research）：关闭/);
+  assert.match(getEl("lbl-pre-plan-review-status").textContent, /写码前计划冷审：关闭/);
 });
 
 test("Review #22, #23 & #3: UI serializes rapid toggles, reflects effective auto-update state, and passes --config-dir in recovery command", async (t) => {
@@ -2042,4 +2042,81 @@ test("Review #22, #23 & #3: UI serializes rapid toggles, reflects effective auto
   assert.equal(getEl("recovery-cmd-text").hidden, true);
   assert.equal(getEl("recovery-cmd-text").textContent, "");
   ctx.window.fetch = origFetch;
+});
+
+test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> and preserve detailed rules alongside simplified status lines", (t) => {
+  const dir = makeTmpDir("agy-cmd-rule-fold-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const html = renderPanelHtml("csrf-rule-fold");
+  const folds = [...html.matchAll(/<details class="rule-fold">[\s\S]*?<\/details>/g)];
+  assert.equal(folds.length, 5, "Expected 5 collapsible rule-fold sections across Card 1 and Card 2");
+
+  // None of the <details class="rule-fold"> elements may be nested inside a <label>,
+  // otherwise clicking "详细规则" would toggle the associated switch.
+  for (const labelMatch of html.matchAll(/<label\b[^>]*>[\s\S]*?<\/label>/g)) {
+    assert.doesNotMatch(labelMatch[0], /class="rule-fold"|<details\b/, "rule-fold must sit outside <label>");
+  }
+
+  // Every toggle-item wrapper keeps its original row-* id and pairs a <label class="toggle-head" for="..."> with sibling <details class="rule-fold">
+  for (const [rowId, chkId] of [
+    ["row-delivery-gate", "chk-delivery-gate"],
+    ["row-pre-plan-review", "chk-pre-plan-review"],
+    ["row-free-plan-review", "chk-free-plan-review"],
+    ["row-plan-boost", "chk-plan-boost"]
+  ]) {
+    const pattern = new RegExp(
+      `<div class="toggle-item" id="${rowId}"[^>]*>\\s*<label class="toggle-head" for="${chkId}">[\\s\\S]*?<\\/label>\\s*<details class="rule-fold">`
+    );
+    assert.match(html, pattern, `${rowId} must pair toggle-head label with sibling rule-fold`);
+  }
+
+  // Core technical details stay available inside collapsed rule-fold blocks
+  const allFoldText = folds.map((m) => m[0]).join("\n");
+  assert.match(allFoldText, /自动探测项目测试/);
+  assert.match(allFoldText, /research/);
+  assert.match(allFoldText, /已实现 \/ 遗漏 \/ 偏离原方案/);
+  assert.match(allFoldText, /\/swarm execute our plan/);
+  assert.match(allFoldText, /XHigh ≥60k \/ 常规 ≥100k/);
+  assert.match(allFoldText, /同价模型仅 ≥120k 才隔离/);
+  assert.match(allFoldText, /原生 Orchestrator/);
+
+  // Simplified status lines across free & paid modes
+  const freeState = dispatchPanelApi("/api/state", {}, { stateDir: dir }).body;
+  assert.equal(freeState.summaryZh, "自动重试：最多 3 次（智能判断）");
+  assert.equal(freeState.boostStatusZh, "免费版安全模式 · 已跳过付费指令");
+  assert.equal(freeState.deliveryGateStatusZh, "交付前测试：关闭");
+  assert.equal(freeState.lightExecutorStatusZh, "强规划 · 轻执行：关闭");
+  assert.equal(freeState.prePlanReviewStatusZh, "写码前计划冷审：关闭");
+  assert.equal(freeState.planReviewStatusZh, "完工后独立盲审：关闭");
+
+  const paidOn = dispatchPanelApi(
+    "/api/settings",
+    {
+      autoRetryMode: "infinite",
+      autoRetryScope: "all_failures",
+      planTier: "paid",
+      boostEnabled: true,
+      deliveryTestGateEnabled: true,
+      lightExecutorMode: "plan_approved",
+      lightExecutorModel: "flash",
+      prePlanReviewEnabled: true,
+      freePlanReviewEnabled: true
+    },
+    { stateDir: dir }
+  ).body;
+  assert.equal(paidOn.summaryZh, "自动重试：一直重试至全绿（失败就重试）");
+  assert.equal(paidOn.boostStatusZh, "Pro/Ultra 会员 · /boost 自动接入：开启");
+  assert.equal(paidOn.deliveryGateStatusZh, "交付前测试：已开启 · 自动探测项目测试");
+  assert.equal(paidOn.lightExecutorStatusZh, "强规划 · 轻执行：获批后派工 · flash（1×）");
+  assert.equal(paidOn.prePlanReviewStatusZh, "写码前计划冷审：已开启");
+  assert.equal(paidOn.planReviewStatusZh, "完工后独立盲审：已开启");
+
+  const paidBoostOff = dispatchPanelApi(
+    "/api/settings",
+    { autoRetryMode: "off", boostEnabled: false },
+    { stateDir: dir }
+  ).body;
+  assert.equal(paidBoostOff.summaryZh, "自动重试：关闭");
+  assert.equal(paidBoostOff.boostStatusZh, "Pro/Ultra 会员 · /boost 自动接入：关闭");
 });

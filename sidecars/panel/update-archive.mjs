@@ -9,12 +9,21 @@ export class UpdateError extends Error {
   }
 }
 
+export const CN_DOWNLOAD_MIRROR_PREFIXES = Object.freeze([
+  "https://ghfast.top/",
+  "https://gh-proxy.com/"
+]);
+
 const ALLOWED_HOSTS = new Set([
   "api.github.com",
   "github.com",
   "codeload.github.com",
   "objects.githubusercontent.com",
-  "release-assets.githubusercontent.com"
+  "release-assets.githubusercontent.com",
+  "raw.githubusercontent.com",
+  "cdn.jsdelivr.net",
+  "ghfast.top",
+  "gh-proxy.com"
 ]);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const inflateRawAsync = promisify(inflateRaw);
@@ -171,6 +180,44 @@ export async function downloadArchive(
       signal.aborted || error?.name === "TimeoutError" || error?.name === "AbortError" ? "timeout" : "download"
     );
   }
+}
+
+export function buildDownloadCandidates(assetUrl, { source = "auto", lang = "zh" } = {}) {
+  const cleanUrl = typeof assetUrl === "string" ? assetUrl.trim() : "";
+  if (!cleanUrl) return [];
+  const effective =
+    source === "cn" || source === "official"
+      ? source
+      : typeof lang === "string" && lang.trim().toLowerCase().startsWith("en")
+        ? "official"
+        : "cn";
+  const mirrors = cleanUrl.startsWith("https://github.com/")
+    ? CN_DOWNLOAD_MIRROR_PREFIXES.map((prefix) => `${prefix}${cleanUrl}`)
+    : [];
+  return effective === "cn" ? [...mirrors, cleanUrl] : [cleanUrl, ...mirrors];
+}
+
+/**
+ * Download a release archive across ordered mirror/official candidates.
+ * Falls back to the next candidate on network, HTTP, timeout, or SHA-256 integrity failure.
+ */
+export async function downloadArchiveWithFallback(
+  assetUrl,
+  { source = "auto", lang = "zh", ...downloadOpts } = {}
+) {
+  const candidates = buildDownloadCandidates(assetUrl, { source, lang });
+  if (!candidates.length) {
+    throw new UpdateError("download");
+  }
+  let lastError = null;
+  for (const url of candidates) {
+    try {
+      return await downloadArchive(url, downloadOpts);
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  throw lastError || new UpdateError("download");
 }
 
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

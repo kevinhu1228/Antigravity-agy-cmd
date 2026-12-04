@@ -17,7 +17,7 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
-import { downloadArchive, readReleaseArchive, UpdateError } from "./update-archive.mjs";
+import { downloadArchive, downloadArchiveWithFallback, readReleaseArchive, UpdateError } from "./update-archive.mjs";
 
 export const UPDATE_ROUTE = "/api/update";
 export const UPDATE_MARKER_NAME = ".update-in-progress";
@@ -1180,7 +1180,7 @@ export function createPluginUpdater({
     diagnostics: { step, ...details }
   });
 
-  return async function update(expectedVersion, { expectedAsset } = {}) {
+  return async function update(expectedVersion, { expectedAsset, source, lang } = {}) {
     if (busy) return failure("busy", "start");
     busy = true;
     let workDir;
@@ -1206,7 +1206,12 @@ export function createPluginUpdater({
       const installedSidecar = await readDiskJson(root, SIDECAR_MANIFEST);
 
       step = "verify-release";
-      const release = await checkVersion("manual", { fresh: true });
+      const checkOpts = {
+        fresh: true,
+        ...(source !== undefined ? { source } : {}),
+        ...(lang !== undefined ? { lang } : {})
+      };
+      const release = await checkVersion("manual", checkOpts);
       if (release?.reason === "rateLimit") {
         return { ...failure("rateLimit", step), retryAt: release.retryAt };
       }
@@ -1236,10 +1241,18 @@ export function createPluginUpdater({
       }
 
       step = "download";
-      const archiveBuffer = await downloadArchive(asset.assetUrl, {
-        ...downloadOptions,
-        expectedSha256: asset.assetSha256
-      });
+      const archiveBuffer =
+        source !== undefined || lang !== undefined
+          ? await downloadArchiveWithFallback(asset.assetUrl, {
+              ...downloadOptions,
+              source: source ?? "auto",
+              lang: lang ?? "zh",
+              expectedSha256: asset.assetSha256
+            })
+          : await downloadArchive(asset.assetUrl, {
+              ...downloadOptions,
+              expectedSha256: asset.assetSha256
+            });
 
       step = "validate-archive";
       const archiveFiles = await readReleaseArchive(archiveBuffer);
