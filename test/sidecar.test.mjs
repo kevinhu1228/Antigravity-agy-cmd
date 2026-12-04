@@ -2120,3 +2120,549 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
   assert.equal(paidBoostOff.summaryZh, "自动重试：关闭");
   assert.equal(paidBoostOff.boostStatusZh, "Pro/Ultra 会员 · /boost 自动接入：关闭");
 });
+
+test("Sidecar UI Macaron palette: default macaron, anti-FOUC init, dual-script CSP nonce, toggle & persistence, and host color-scheme orthogonality", async (t) => {
+  const dir = makeTmpDir("agy-cmd-macaron-ui-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const htmlSource = renderPanelHtml("vm-csrf-macaron");
+
+  // 1. Markup, orthogonal attributes, preserved classic vars, macaron vars, and open-source font compliance
+  assert.match(htmlSource, /<html lang="zh-CN" data-color-scheme="light" data-palette="macaron">/);
+  assert.ok(htmlSource.includes('id="palette-toggle-btn"'));
+  assert.ok(htmlSource.includes('id="palette-toggle-label"'));
+  assert.ok(htmlSource.includes(":root[data-color-scheme=\"light\"]"));
+  assert.ok(htmlSource.includes("--bg-canvas: #f6f8fa;"));
+  assert.ok(htmlSource.includes("--accent: #4338ca;"));
+  assert.ok(htmlSource.includes(":root[data-color-scheme=\"dark\"]"));
+  assert.ok(htmlSource.includes("--bg-canvas: #0f172a;"));
+  assert.ok(htmlSource.includes(":root[data-palette=\"macaron\"][data-color-scheme=\"light\"]"));
+  assert.ok(htmlSource.includes(":root[data-palette=\"macaron\"][data-color-scheme=\"dark\"]"));
+  assert.doesNotMatch(htmlSource, /rgba\(79,\s*70,\s*229,\s*0\.12\)/);
+
+  const macaronRules = [...htmlSource.matchAll(/:root\[data-palette="macaron"\][^{]*\{[^}]*\}/g)].map((m) => m[0]);
+  assert.ok(macaronRules.length >= 10, `Expected scoped macaron CSS rules, found ${macaronRules.length}`);
+  const allMacaronCss = macaronRules.join("\n");
+  assert.ok(allMacaronCss.includes("color-scheme: light;"));
+  assert.ok(allMacaronCss.includes("color-scheme: dark;"));
+  assert.ok(allMacaronCss.includes("'Source Han Sans CN', sans-serif"));
+  assert.ok(allMacaronCss.includes("lining-nums tabular-nums"));
+  const fontDecls = [...allMacaronCss.matchAll(/font-family\s*:\s*([^;]+);/gi)].map((m) => m[1].trim());
+  assert.ok(fontDecls.length >= 2, "Expected explicit font-family declarations in macaron CSS");
+  for (const decl of fontDecls) {
+    assert.match(
+      decl,
+      /^(?:'Source Han Sans CN',\s*sans-serif(?:\s*!important)?|inherit)$/i,
+      `Unexpected font-family in macaron CSS: ${decl}`
+    );
+  }
+
+  // 2. Standalone HTTP server injects matching per-request CSP nonce into BOTH inline scripts
+  const csrf = "macaron-csp-csrf";
+  const server = createStandaloneServer({ stateDir: dir, csrfToken: csrf });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const resp = await fetch(`${base}/`);
+  assert.equal(resp.status, 200);
+  const csp = resp.headers.get("content-security-policy") || "";
+  const nonceMatch = /script-src\s+'self'\s+'nonce-([A-Za-z0-9+/=_-]+)'/.exec(csp);
+  assert.ok(nonceMatch, `Expected script-src nonce in CSP header, got: ${csp}`);
+  const servedHtml = await resp.text();
+  const nonce = nonceMatch[1];
+  assert.ok(servedHtml.includes(`<script data-palette-init nonce="${nonce}">`), "Head anti-FOUC script must carry CSP nonce");
+  assert.ok(servedHtml.includes(`<script nonce="${nonce}">`), "Main body script must carry CSP nonce");
+  const inlineTags = [...servedHtml.matchAll(/<script(?![^>]*\bsrc=)([^>]*)>/gi)];
+  assert.equal(inlineTags.length, 2, "Expected exactly 2 inline script tags");
+  for (const tag of inlineTags) {
+    assert.ok(tag[1].includes(`nonce="${nonce}"`), `Inline script tag missing CSP nonce: ${tag[0]}`);
+  }
+
+  // 3. Anti-FOUC head script tests (default macaron, invalid fallback, stored classic, SecurityError fallback)
+  const headInitMatch = /<script\s+data-palette-init>([\s\S]*?)<\/script>/i.exec(htmlSource);
+  assert.ok(headInitMatch, "Expected <script data-palette-init> block in <head>");
+  const headInitScript = headInitMatch[1];
+
+  const runHeadInit = (storageImpl) => {
+    const attrs = { "data-color-scheme": "light", "data-palette": "macaron" };
+    const ctx = {
+      window: { localStorage: storageImpl },
+      document: {
+        documentElement: {
+          setAttribute(k, v) { attrs[k] = String(v); },
+          getAttribute(k) { return attrs[k] ?? null; }
+        }
+      }
+    };
+    vm.runInNewContext(headInitScript, ctx);
+    return attrs["data-palette"];
+  };
+  const makeStorage = (initial = {}) => {
+    const store = new Map(Object.entries(initial));
+    return {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => { store.set(k, String(v)); },
+      _store: store
+    };
+  };
+
+  assert.equal(runHeadInit(makeStorage()), "macaron");
+  assert.equal(runHeadInit(makeStorage({ "agy-cmd-ui-palette": "invalid-theme" })), "macaron");
+  assert.equal(runHeadInit(makeStorage({ "agy-cmd-ui-palette": "sakura" })), "sakura");
+  assert.equal(runHeadInit(makeStorage({ "agy-cmd-ui-palette": "classic" })), "classic");
+  assert.equal(
+    runHeadInit({ getItem() { throw new Error("SecurityError"); } }),
+    "macaron"
+  );
+
+  // 4. Main UI script: default macaron, orthogonal host theme sync, toggle classic <-> macaron & reload persistence
+  const bareScriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  assert.equal(bareScriptBlocks.length, 1, "Bare <script> extractor must still match only the main body script");
+  const mainScript = bareScriptBlocks[0][1];
+
+  const bootPanelVm = async (storage, initialHostBg = "") => {
+    const attrs = { "data-color-scheme": "light", "data-palette": "macaron" };
+    const winListeners = new Map();
+    const elements = new Map();
+    const makeEl = (id) => {
+      const listeners = new Map();
+      return {
+        id,
+        hidden: id === "toast",
+        disabled: false,
+        checked: false,
+        value: id === "inp-max" ? "3" : "",
+        textContent: "",
+        title: "",
+        dataset: {},
+        attributes: {},
+        style: { getPropertyValue: () => "" },
+        classList: {
+          _s: new Set(),
+          add(c) { this._s.add(c); },
+          remove(c) { this._s.delete(c); },
+          toggle(c, force) {
+            const on = force === undefined ? !this._s.has(c) : Boolean(force);
+            if (on) this._s.add(c);
+            else this._s.delete(c);
+            return on;
+          },
+          contains(c) { return this._s.has(c); }
+        },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+        getAttribute(k) { return this.attributes[k] ?? null; },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        async trigger(type, ev = { preventDefault() {} }) {
+          for (const fn of listeners.get(type) || []) {
+            await fn(ev);
+          }
+        }
+      };
+    };
+    const getEl = (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    };
+
+    let hostBg = initialHostBg;
+    const ctx = {
+      document: {
+        hidden: false,
+        activeElement: null,
+        documentElement: {
+          style: { getPropertyValue: (prop) => (prop === "--background" ? hostBg : "") },
+          setAttribute(k, v) { attrs[k] = String(v); },
+          getAttribute(k) { return attrs[k] ?? null; }
+        },
+        getElementById: getEl,
+        querySelectorAll: () => []
+      },
+      window: {
+        localStorage: storage,
+        addEventListener(type, fn) {
+          if (!winListeners.has(type)) winListeners.set(type, []);
+          winListeners.get(type).push(fn);
+        },
+        fetch: async (urlPath, opts = {}) => {
+          const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+          return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+        }
+      },
+      navigator: {},
+      requestAnimationFrame: (fn) => fn(),
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1
+    };
+    ctx.window.window = ctx.window;
+
+    // Run anti-FOUC head script first, then main body script
+    vm.runInNewContext(headInitScript, ctx);
+    vm.runInNewContext(mainScript, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+
+    return {
+      attrs,
+      getEl,
+      setHostBg(val) {
+        hostBg = val;
+        for (const fn of winListeners.get("message") || []) {
+          fn({ data: { type: "theme-change" } });
+        }
+      },
+      dispatchStorage(ev) {
+        for (const fn of winListeners.get("storage") || []) {
+          fn(ev);
+        }
+      }
+    };
+  };
+
+  const sharedStorage = makeStorage();
+  const vm1 = await bootPanelVm(sharedStorage);
+  assert.equal(vm1.attrs["data-palette"], "macaron");
+  assert.equal(vm1.attrs["data-color-scheme"], "light");
+  assert.equal(vm1.getEl("palette-toggle-label").textContent, "马卡龙");
+  assert.equal(vm1.getEl("palette-toggle-btn").attributes["aria-pressed"], "true");
+  assert.equal(vm1.getEl("palette-toggle-btn").attributes["data-palette"], "macaron");
+  assert.equal(vm1.getEl("palette-toggle-btn").classList.contains("is-macaron"), true);
+  assert.equal(vm1.getEl("palette-toggle-btn").classList.contains("is-sakura"), false);
+  assert.equal(vm1.getEl("palette-toggle-btn").title, "当前：马卡龙主题（点击切换至樱花粉雪）");
+
+  // Host theme flip to dark must NOT alter data-palette
+  vm1.setHostBg("#111827");
+  assert.equal(vm1.attrs["data-color-scheme"], "dark");
+  assert.equal(vm1.attrs["data-palette"], "macaron");
+
+  // Click 1: #palette-toggle-btn switches macaron -> sakura, persists, preserves dark color-scheme
+  await vm1.getEl("palette-toggle-btn").trigger("click");
+  assert.equal(vm1.attrs["data-palette"], "sakura");
+  assert.equal(vm1.attrs["data-color-scheme"], "dark");
+  assert.equal(sharedStorage.getItem("agy-cmd-ui-palette"), "sakura");
+  assert.equal(vm1.getEl("palette-toggle-label").textContent, "樱花粉雪");
+  assert.equal(vm1.getEl("palette-toggle-btn").attributes["aria-pressed"], "true");
+  assert.equal(vm1.getEl("palette-toggle-btn").attributes["data-palette"], "sakura");
+  assert.equal(vm1.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+  assert.equal(vm1.getEl("palette-toggle-btn").classList.contains("is-sakura"), true);
+  assert.equal(vm1.getEl("palette-toggle-btn").title, "当前：樱花粉雪主题（点击切回经典配色）");
+  assert.equal(vm1.getEl("toast").textContent, "已切换至樱花粉雪主题");
+
+  // Simulated reload with persisted sakura boots directly into sakura and stays orthogonal to host dark/light flips
+  const vmSakura = await bootPanelVm(sharedStorage, "#111827");
+  assert.equal(vmSakura.attrs["data-palette"], "sakura");
+  assert.equal(vmSakura.attrs["data-color-scheme"], "dark");
+  assert.equal(vmSakura.getEl("palette-toggle-label").textContent, "樱花粉雪");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").attributes["aria-pressed"], "true");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").attributes["data-palette"], "sakura");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").classList.contains("is-sakura"), true);
+  assert.equal(vmSakura.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+  vmSakura.setHostBg("#ffffff");
+  assert.equal(vmSakura.attrs["data-color-scheme"], "light");
+  assert.equal(vmSakura.attrs["data-palette"], "sakura");
+  vmSakura.setHostBg("#111827");
+  assert.equal(vmSakura.attrs["data-color-scheme"], "dark");
+  assert.equal(vmSakura.attrs["data-palette"], "sakura");
+
+  // Click 2: #palette-toggle-btn switches sakura -> classic, persists, preserves dark color-scheme
+  await vmSakura.getEl("palette-toggle-btn").trigger("click");
+  assert.equal(vmSakura.attrs["data-palette"], "classic");
+  assert.equal(vmSakura.attrs["data-color-scheme"], "dark");
+  assert.equal(sharedStorage.getItem("agy-cmd-ui-palette"), "classic");
+  assert.equal(vmSakura.getEl("palette-toggle-label").textContent, "经典");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").attributes["aria-pressed"], "false");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").attributes["data-palette"], "classic");
+  assert.equal(vmSakura.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+  assert.equal(vmSakura.getEl("palette-toggle-btn").classList.contains("is-sakura"), false);
+  assert.equal(vmSakura.getEl("palette-toggle-btn").title, "当前：经典主题（点击切回马卡龙配色）");
+  assert.equal(vmSakura.getEl("toast").textContent, "已切回经典主题");
+
+  // Simulated reload with persisted storage boots directly into classic
+  const vm2 = await bootPanelVm(sharedStorage);
+  assert.equal(vm2.attrs["data-palette"], "classic");
+  assert.equal(vm2.getEl("palette-toggle-label").textContent, "经典");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["aria-pressed"], "false");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["data-palette"], "classic");
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-sakura"), false);
+
+  // Click 3: classic -> restores macaron and persists
+  await vm2.getEl("palette-toggle-btn").trigger("click");
+  assert.equal(vm2.attrs["data-palette"], "macaron");
+  assert.equal(sharedStorage.getItem("agy-cmd-ui-palette"), "macaron");
+  assert.equal(vm2.getEl("palette-toggle-label").textContent, "马卡龙");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["aria-pressed"], "true");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["data-palette"], "macaron");
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-macaron"), true);
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-sakura"), false);
+  assert.equal(vm2.getEl("palette-toggle-btn").title, "当前：马卡龙主题（点击切换至樱花粉雪）");
+  assert.equal(vm2.getEl("toast").textContent, "已切换至马卡龙主题");
+
+  // Cross-tab storage sync: accepts macaron/sakura/classic, falls back invalid/null to macaron, ignores unrelated keys
+  vm2.dispatchStorage({ key: "unrelated-key", newValue: "sakura" });
+  assert.equal(vm2.attrs["data-palette"], "macaron");
+
+  vm2.dispatchStorage({ key: "agy-cmd-ui-palette", newValue: "sakura" });
+  assert.equal(vm2.attrs["data-palette"], "sakura");
+  assert.equal(vm2.getEl("palette-toggle-label").textContent, "樱花粉雪");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["aria-pressed"], "true");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["data-palette"], "sakura");
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-sakura"), true);
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+
+  vm2.dispatchStorage({ key: "agy-cmd-ui-palette", newValue: "classic" });
+  assert.equal(vm2.attrs["data-palette"], "classic");
+  assert.equal(vm2.getEl("palette-toggle-label").textContent, "经典");
+  assert.equal(vm2.getEl("palette-toggle-btn").attributes["aria-pressed"], "false");
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-sakura"), false);
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-macaron"), false);
+
+  vm2.dispatchStorage({ key: "agy-cmd-ui-palette", newValue: "bogus-palette" });
+  assert.equal(vm2.attrs["data-palette"], "macaron");
+  assert.equal(vm2.getEl("palette-toggle-label").textContent, "马卡龙");
+  assert.equal(vm2.getEl("palette-toggle-btn").classList.contains("is-macaron"), true);
+
+  vm2.dispatchStorage({ key: "agy-cmd-ui-palette", newValue: "sakura" });
+  assert.equal(vm2.attrs["data-palette"], "sakura");
+  vm2.dispatchStorage({ key: "agy-cmd-ui-palette", newValue: null });
+  assert.equal(vm2.attrs["data-palette"], "macaron");
+});
+
+test("Sidecar UI S19 Sakura palette: light/dark tokens, pure Source Han Sans CN font, zero-green palette, and WCAG AA >= 4.5:1 contrast", () => {
+  const htmlSource = renderPanelHtml("vm-csrf-sakura");
+
+  const extractBlock = (selector) => {
+    const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const m = new RegExp(`${escaped}\\s*\\{([^}]*)\\}`).exec(htmlSource);
+    assert.ok(m, `Expected CSS block for ${selector}`);
+    return m[1];
+  };
+
+  const parseVars = (blockBody) => {
+    const vars = {};
+    for (const m of blockBody.matchAll(/(--[a-z0-9-]+)\s*:\s*([^;]+);/gi)) {
+      vars[m[1]] = m[2].trim();
+    }
+    return vars;
+  };
+
+  const lightBlock = extractBlock(':root[data-palette="sakura"][data-color-scheme="light"]');
+  const darkBlock = extractBlock(':root[data-palette="sakura"][data-color-scheme="dark"]');
+  assert.ok(lightBlock.includes("color-scheme: light;"));
+  assert.ok(darkBlock.includes("color-scheme: dark;"));
+
+  const lightVars = parseVars(lightBlock);
+  const darkVars = parseVars(darkBlock);
+
+  const expectedLight = {
+    "--bg-canvas": "#FFF5F8",
+    "--bg-card": "#FFE5EC",
+    "--bg-subtle": "#FFF9FB",
+    "--bg-hover": "#FFD6E1",
+    "--border": "#FFC2D1",
+    "--border-strong": "#F4A5BA",
+    "--text-primary": "#733146",
+    "--text-secondary": "#7E3A50",
+    "--text-muted": "#85455A",
+    "--accent": "#8F2447",
+    "--accent-soft": "#FFD6E1",
+    "--accent-border": "#FF8FAB",
+    "--ok-dot": "#E87498",
+    "--ok-text": "#8C2B4B",
+    "--ok-soft": "#FFEAF0",
+    "--ok-border": "#FFB3C6",
+    "--warn-text": "#8A3E2D",
+    "--warn-soft": "#FFF0EB",
+    "--warn-border": "#F2B8A6",
+    "--warn-btn-bg": "#FF8FAB",
+    "--danger-text": "#8E1B3A",
+    "--danger-soft": "#FFE0E9",
+    "--danger-border": "#E87A98",
+    "--star-glyph": "#C74B77",
+    "--btn-primary-bg": "#FF8FAB",
+    "--btn-primary-hover": "#F57596",
+    "--btn-primary-fg": "#4E182A",
+    "--radius": "12px"
+  };
+
+  const expectedDark = {
+    "--bg-canvas": "#1A0E14",
+    "--bg-card": "#25141C",
+    "--bg-subtle": "#301A24",
+    "--bg-hover": "#3A202D",
+    "--border": "#5C2E42",
+    "--border-strong": "#7C3F59",
+    "--text-primary": "#FCEAF0",
+    "--text-secondary": "#E2BAC8",
+    "--text-muted": "#C48EA2",
+    "--accent": "#FFA6BE",
+    "--accent-soft": "rgba(255, 143, 171, 0.16)",
+    "--accent-border": "#FF8FAB",
+    "--ok-dot": "#FF8FAB",
+    "--ok-text": "#FF9BB4",
+    "--ok-soft": "rgba(255, 143, 171, 0.16)",
+    "--ok-border": "rgba(255, 143, 171, 0.48)",
+    "--warn-text": "#F7BCA4",
+    "--warn-soft": "rgba(247, 188, 164, 0.15)",
+    "--warn-border": "rgba(247, 188, 164, 0.45)",
+    "--warn-btn-bg": "#FF8FAB",
+    "--danger-text": "#FF7F9F",
+    "--danger-soft": "rgba(224, 82, 123, 0.18)",
+    "--danger-border": "#E0527B",
+    "--star-glyph": "#FFA6BE",
+    "--btn-primary-bg": "#FF8FAB",
+    "--btn-primary-hover": "#FFA6BE",
+    "--btn-primary-fg": "#2B0D18",
+    "--radius": "12px"
+  };
+
+  for (const [k, v] of Object.entries(expectedLight)) {
+    assert.equal(lightVars[k], v, `Sakura light ${k} mismatch`);
+  }
+  for (const [k, v] of Object.entries(expectedDark)) {
+    assert.equal(darkVars[k], v, `Sakura dark ${k} mismatch`);
+  }
+
+  // Scoped Sakura rules & strict Source Han Sans CN open-source font compliance
+  const sakuraRules = [...htmlSource.matchAll(/:root\[data-palette="sakura"\][^{]*\{[^}]*\}/g)].map((m) => m[0]);
+  assert.ok(sakuraRules.length >= 15, `Expected scoped sakura CSS rules, found ${sakuraRules.length}`);
+  const allSakuraCss = sakuraRules.join("\n");
+
+  assert.match(
+    allSakuraCss,
+    /:root\[data-palette="sakura"\],\s*:root\[data-palette="sakura"\]\s+body,\s*:root\[data-palette="sakura"\]\s+button,\s*:root\[data-palette="sakura"\]\s+input\s*\{[^}]*font-family:\s*'Source Han Sans CN',\s*sans-serif\s*!important;/
+  );
+  assert.ok(allSakuraCss.includes("font-variant-numeric: lining-nums tabular-nums;"));
+
+  const sakuraFontDecls = [...allSakuraCss.matchAll(/font-family\s*:\s*([^;]+);/gi)].map((m) => m[1].trim());
+  assert.ok(sakuraFontDecls.length >= 2, "Expected explicit font-family declarations in sakura CSS");
+  for (const decl of sakuraFontDecls) {
+    assert.match(
+      decl,
+      /^'Source Han Sans CN',\s*sans-serif(?:\s*!important)?$/i,
+      `Unexpected font-family in sakura CSS: ${decl}`
+    );
+  }
+
+  // Verify key milkshake component styles
+  const lightRadioActive = extractBlock(':root[data-palette="sakura"][data-color-scheme="light"] .radio-row.active');
+  const darkRadioActive = extractBlock(':root[data-palette="sakura"][data-color-scheme="dark"] .radio-row.active');
+  assert.match(lightRadioActive, /background:\s*#FFD6E2;/i);
+  assert.match(darkRadioActive, /background:\s*#3A1E2B;/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] .onboard-card'), /border-left:\s*3\.5px solid #FF8FAB;/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] .palette-dot'), /background:\s*#FF8FAB;/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] .brand-icon'), /background:\s*#FF8FAB;[\s\S]*color:\s*var\(--btn-primary-fg\);/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] .onboard-btn'), /background:\s*#FF8FAB;[\s\S]*color:\s*var\(--btn-primary-fg\);/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] input[role="switch"]:checked'), /background:\s*#FF8FAB;/i);
+  assert.match(extractBlock(':root[data-palette="sakura"] input[role="switch"]:checked::before'), /background:\s*var\(--btn-primary-fg\);/i);
+
+  const lightToastBlock = extractBlock(':root[data-palette="sakura"][data-color-scheme="light"] .toast');
+  const darkToastBlock = extractBlock(':root[data-palette="sakura"][data-color-scheme="dark"] .toast');
+  const extractProp = (block, prop) => {
+    const m = new RegExp(`${prop}\\s*:\\s*([^;]+);`, "i").exec(block);
+    assert.ok(m, `Expected ${prop} in block`);
+    return m[1].trim();
+  };
+
+  // Color parser + WCAG 2.1 contrast ratio helper
+  const parseColor = (raw) => {
+    if (raw.startsWith("#")) {
+      const h = raw.slice(1);
+      return [
+        parseInt(h.slice(0, 2), 16),
+        parseInt(h.slice(2, 4), 16),
+        parseInt(h.slice(4, 6), 16),
+        1
+      ];
+    }
+    const m = /^rgba?\(([^)]+)\)$/i.exec(raw);
+    assert.ok(m, `Unparseable color: ${raw}`);
+    const parts = m[1].split(",").map((s) => Number(s.trim()));
+    return [parts[0], parts[1], parts[2], parts.length > 3 ? parts[3] : 1];
+  };
+  const compositeOver = (fg, bg) => {
+    const a = fg[3];
+    return [
+      fg[0] * a + bg[0] * (1 - a),
+      fg[1] * a + bg[1] * (1 - a),
+      fg[2] * a + bg[2] * (1 - a),
+      1
+    ];
+  };
+  const relLum = ([r, g, b]) => {
+    const lin = (c) => {
+      const v = c / 255;
+      return v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+    };
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
+  };
+  const contrastRatio = (fgStr, bgStr, baseStr) => {
+    let bg = parseColor(bgStr);
+    if (bg[3] < 1) bg = compositeOver(bg, parseColor(baseStr));
+    let fg = parseColor(fgStr);
+    if (fg[3] < 1) fg = compositeOver(fg, bg);
+    const l1 = relLum(fg);
+    const l2 = relLum(bg);
+    return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+  };
+
+  // Pure pink-berry zero-green verification across all color tokens in both modes
+  for (const [modeName, vars] of [["light", lightVars], ["dark", darkVars]]) {
+    for (const [token, val] of Object.entries(vars)) {
+      if (!val.startsWith("#") && !val.startsWith("rgb")) continue;
+      const [r, g, b] = parseColor(val);
+      assert.ok(!(g > r && g > b), `Sakura ${modeName} ${token} (${val}) must not be green-dominant`);
+    }
+  }
+
+  // WCAG AA >= 4.5:1 checks across all Light & Dark foreground/background pairs
+  const wcagPairs = [
+    ["light text-primary / bg-canvas", lightVars["--text-primary"], lightVars["--bg-canvas"]],
+    ["light text-primary / bg-card", lightVars["--text-primary"], lightVars["--bg-card"]],
+    ["light text-primary / bg-subtle", lightVars["--text-primary"], lightVars["--bg-subtle"]],
+    ["light text-primary / bg-hover", lightVars["--text-primary"], lightVars["--bg-hover"]],
+    ["light text-primary / radio-row.active", lightVars["--text-primary"], "#FFD6E2"],
+    ["light text-secondary / bg-card", lightVars["--text-secondary"], lightVars["--bg-card"]],
+    ["light text-secondary / bg-subtle", lightVars["--text-secondary"], lightVars["--bg-subtle"]],
+    ["light text-secondary / radio-row.active", lightVars["--text-secondary"], "#FFD6E2"],
+    ["light text-muted / bg-canvas", lightVars["--text-muted"], lightVars["--bg-canvas"]],
+    ["light text-muted / bg-card", lightVars["--text-muted"], lightVars["--bg-card"]],
+    ["light text-muted / bg-subtle", lightVars["--text-muted"], lightVars["--bg-subtle"]],
+    ["light accent / bg-card", lightVars["--accent"], lightVars["--bg-card"]],
+    ["light accent / accent-soft", lightVars["--accent"], lightVars["--accent-soft"]],
+    ["light ok-text / ok-soft", lightVars["--ok-text"], lightVars["--ok-soft"]],
+    ["light ok-text / bg-card", lightVars["--ok-text"], lightVars["--bg-card"]],
+    ["light warn-text / warn-soft", lightVars["--warn-text"], lightVars["--warn-soft"]],
+    ["light warn-text / bg-card", lightVars["--warn-text"], lightVars["--bg-card"]],
+    ["light danger-text / danger-soft", lightVars["--danger-text"], lightVars["--danger-soft"]],
+    ["light btn-primary-fg / btn-primary-bg", lightVars["--btn-primary-fg"], lightVars["--btn-primary-bg"]],
+    ["light btn-primary-fg / btn-primary-hover", lightVars["--btn-primary-fg"], lightVars["--btn-primary-hover"]],
+    ["light toast", extractProp(lightToastBlock, "color"), extractProp(lightToastBlock, "background")],
+    ["dark text-primary / bg-canvas", darkVars["--text-primary"], darkVars["--bg-canvas"]],
+    ["dark text-primary / bg-card", darkVars["--text-primary"], darkVars["--bg-card"]],
+    ["dark text-primary / bg-subtle", darkVars["--text-primary"], darkVars["--bg-subtle"]],
+    ["dark text-primary / bg-hover", darkVars["--text-primary"], darkVars["--bg-hover"]],
+    ["dark text-primary / radio-row.active", darkVars["--text-primary"], "#3A1E2B"],
+    ["dark text-secondary / bg-card", darkVars["--text-secondary"], darkVars["--bg-card"]],
+    ["dark text-secondary / bg-subtle", darkVars["--text-secondary"], darkVars["--bg-subtle"]],
+    ["dark text-secondary / radio-row.active", darkVars["--text-secondary"], "#3A1E2B"],
+    ["dark text-muted / bg-canvas", darkVars["--text-muted"], darkVars["--bg-canvas"]],
+    ["dark text-muted / bg-card", darkVars["--text-muted"], darkVars["--bg-card"]],
+    ["dark text-muted / bg-subtle", darkVars["--text-muted"], darkVars["--bg-subtle"]],
+    ["dark accent / bg-card", darkVars["--accent"], darkVars["--bg-card"]],
+    ["dark accent / accent-soft", darkVars["--accent"], darkVars["--accent-soft"], darkVars["--bg-card"]],
+    ["dark ok-text / ok-soft", darkVars["--ok-text"], darkVars["--ok-soft"], darkVars["--bg-card"]],
+    ["dark warn-text / warn-soft", darkVars["--warn-text"], darkVars["--warn-soft"], darkVars["--bg-card"]],
+    ["dark danger-text / danger-soft", darkVars["--danger-text"], darkVars["--danger-soft"], darkVars["--bg-card"]],
+    ["dark btn-primary-fg / btn-primary-bg", darkVars["--btn-primary-fg"], darkVars["--btn-primary-bg"]],
+    ["dark btn-primary-fg / btn-primary-hover", darkVars["--btn-primary-fg"], darkVars["--btn-primary-hover"]],
+    ["dark toast", extractProp(darkToastBlock, "color"), extractProp(darkToastBlock, "background")]
+  ];
+
+  for (const [label, fg, bg, base] of wcagPairs) {
+    const ratio = contrastRatio(fg, bg, base);
+    assert.ok(ratio >= 4.5, `WCAG AA failed for ${label}: ${ratio.toFixed(2)}:1 (< 4.5:1)`);
+  }
+});
