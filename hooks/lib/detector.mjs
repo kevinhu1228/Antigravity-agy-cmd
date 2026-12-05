@@ -613,6 +613,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       allowsTestWeakening(rawLastUserInput) || inheritedPlanSignals?.allowTestWeakening
     );
     nextState.turnAutoRetries = 0;
+    nextState.lastDanglingAskRetryStepKey = "";
+    nextState.lastDanglingAskRetryAskCount = -1;
+    nextState.lastDanglingAskRetryUserKey = "";
     nextState.turnBaseExecutionNum = null;
     nextState.lastContinueEventSig = "";
     nextState.testAuditNoticedSig = "";
@@ -2277,6 +2280,27 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   );
   const turnFloorTs = nextState.lastTurnStartTs > 0 ? nextState.lastTurnStartTs - 1000 : 0;
   const metrics = analyzeEventMetrics(effectiveEvents, turnFloorTs);
+  const danglingAsk = transcriptTail?.danglingAskQuestion;
+  if (danglingAsk && turnOverride?.mode !== "off") {
+    // The bounded tail can lose the opening USER_INPUT between two Stop calls.
+    const userKey = transcriptTail.latestUserInputKey || nextState.lastDanglingAskRetryUserKey || nextState.lastTurnUserInputKey;
+    const askCount = transcriptTail.askQuestionCountSinceUserInput;
+    if (nextState.lastDanglingAskRetryStepKey === danglingAsk.stepKey ||
+        (nextState.lastDanglingAskRetryUserKey === userKey && askCount <= nextState.lastDanglingAskRetryAskCount)) {
+      return finalizeStop({
+        decision: "allow", reason: "", reasonCode: "dangling_ask_already_retried", nextState, stateChanged, metrics
+      }, "not_run");
+    }
+    nextState.lastDanglingAskRetryStepKey = danglingAsk.stepKey;
+    nextState.lastDanglingAskRetryAskCount = askCount;
+    nextState.lastDanglingAskRetryUserKey = userKey;
+    return finalizeStop({
+      decision: "continue",
+      reason: "[agy-cmd 追问补弹] 检测到你刚输出的追问回复以冒号收尾但漏掉了 ask_question 工具调用，导致询问卡片未弹出。请立即直接调用 ask_question 弹出刚才要确认的选项卡片（不要重复刚才已输出的正文）；若无需弹窗确认，请直接用完整句号回复说明并停下（无需再调用工具）。",
+      reasonCode: "dangling_grill_me_missing_ask_question",
+      nextState, stateChanged: true, metrics
+    }, "not_run");
+  }
   // Automatic pause recognition: never interrupt /plan approval or /grill-me ask_question waits
   if (transcriptTail?.awaitingUserApprovalOrQuestion) {
     return finalizeStop(

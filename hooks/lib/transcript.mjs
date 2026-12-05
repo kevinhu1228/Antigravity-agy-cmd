@@ -45,6 +45,9 @@ export function isHostRateLimitErrorStep(step) {
 const STRUCTURED_PLAN_MARKER_RE = /<!--\s*agy-cmd:awaiting-(?:plan-approval|user-input)\s*-->/i;
 const INLINE_PLAN_HEADING_RE =
   /(?:^|\n)[ \t]*#{1,3}[ \t]*(?:\*\*)?(?:(?:实施计划|修改方案|变更方案)(?=$|[\r\n\s:：\-—–(（\[【*])|(?:Implementation Plan|Proposed Plan)\b)/i;
+const GRILL_BADGE_RE = /\[agy-cmd\s*→\s*\/grill-me\s*追问\]/;
+const QUESTION_LEAD_IN_RE =
+  /问题|拍板|确认|对齐|方向|选项|选择|边界|细节|节点|范围|粒度|力度|偏好|取舍|决策|卡片|选完|敲定|\b(?:questions?|options?|choices?|clarif(?:y|ying|ications?)|confirm(?:ation)?|decide|choose)\b/i;
 
 const MESSAGE_SENDER_RE = /\[Message\]\s+timestamp=\S+(?:[ \t]+(?!content=|sender=)[\w-]+=\S+)*[ \t]+sender=([^\s\]]+)/i;
 const HOST_IDLE_WAKEUP_NOTICE_RE = /^\[Notice\]\s+The conversation has been idle for \d+m with background tasks or subagents still running\.(?: You can check their status or stop anything that is stuck or no longer needed\.)?$/;
@@ -204,15 +207,15 @@ function stripLeadingBlockquoteMarkers(line) {
   return { depth, rest };
 }
 
-function stripMarkdownCodeForMarkers(text) {
+function stripMarkdownCodeForMarkers(text, { finalLineOnly = false } = {}) {
   if (typeof text !== "string" || !text) return "";
   const lines = text.split(/\r?\n/);
   const proseLines = [];
   let fenceChar = "";
   let fenceLen = 0;
-  for (const line of lines) {
+  for (const [i, line] of lines.entries()) {
     const { depth: quoteDepth, rest: unquoted } = stripLeadingBlockquoteMarkers(line);
-    if (quoteDepth > 0) {
+    if (quoteDepth > 0 && !finalLineOnly) {
       continue;
     }
     if (fenceChar) {
@@ -236,9 +239,26 @@ function stripMarkdownCodeForMarkers(text) {
         continue;
       }
     }
-    proseLines.push(unquoted);
+    if (!finalLineOnly || i === lines.length - 1) proseLines.push(unquoted);
   }
   return stripInlineCodeSpans(proseLines.join("\n"));
+}
+
+function detectDanglingAskQuestion(content, { userTurnHasGrillSlash, sawAskInTurn }) {
+  const text = content.trimEnd();
+  if (!/[:：][*_]*$/.test(text)) return null;
+  const line = stripMarkdownCodeForMarkers(text, { finalLineOnly: true })
+    .trim().replace(/[*_]+$/, "");
+  if (!/[:：]$/.test(line)) return null;
+  // A protocol, path, number or standalone technical label can also end in a colon.
+  if (/(?:\b(?:https?|ftp|file|sidecar|[a-z])|:\/\/\S*|\b[a-z]:[\\/]\S*):$/i.test(line)) return null;
+  const leadIn = QUESTION_LEAD_IN_RE.test(line);
+  if (!leadIn && /^[*_]*[\w.+-]+[:：]$/.test(line)) return null;
+  const firstLine = text.trimStart().split(/\r?\n/, 1)[0];
+  if (GRILL_BADGE_RE.test(firstLine)) return "badge_colon";
+  const lastLine = text.slice(text.lastIndexOf("\n") + 1);
+  if (userTurnHasGrillSlash || sawAskInTurn || /\/grill-me(?![\w-])/i.test(lastLine)) return "grill_colon";
+  return leadIn ? "leadin_colon" : null;
 }
 
 export function extractGoalEndReason(text) {
@@ -765,6 +785,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestGoalEndReason: "",
     hasUserInputAfterGoalEnd: false,
     tailRolledOverWithoutUserInput: false,
+    askQuestionCountSinceUserInput: 0,
+    danglingAskQuestion: null,
     awaitingUserApprovalOrQuestion: false,
     hostRateLimitStop: false,
     latestModel: "",
@@ -816,6 +838,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let wrotePlanArtifactInTurn = false;
   let isPlanRevisionTurn = false;
   let lastPlannerStep = null;
+  let askQuestionCountSinceUserInput = 0;
+  let userTurnHasGrillSlash = false;
+  let danglingAskQuestion = null;
   let awaitingUserApprovalOrQuestion = false;
   let waitingForPlanReply = false;
   let latestInputFollowsPlan = false;
@@ -878,6 +903,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       wrotePlanArtifactInTurn = false;
       pendingSwarmTeardownCheck = false;
       const stepContent = typeof step.content === "string" ? step.content : "";
+      askQuestionCountSinceUserInput = 0;
+      userTurnHasGrillSlash = false;
+      danglingAskQuestion = null;
       isPlanRevisionTurn = Boolean(
         prevWasWaitingForPlan && isPlanRevisionFeedback(stepContent, { followsPlan: true })
       );
@@ -911,6 +939,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           orchestratorDetectedInTail = classifyModelTier(settingsModel).tier === "orchestrator";
         }
         const unwrapped = unwrapUserRequestText(step.content);
+        userTurnHasGrillSlash = extractActiveSlashCommands(unwrapped).has("grill-me");
         if (isCompactSlashCommand(unwrapped)) {
           swarmLifecycle = "none";
           latestSwarmEndKey = stepKey;
@@ -962,6 +991,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       continue;
     }
 
+    if (step.type === "ERROR_MESSAGE") danglingAskQuestion = null;
     if (isHostRateLimitErrorStep(step)) {
       rateLimitCount += 1;
       lastRateLimitStepIdx = idx;
@@ -1012,8 +1042,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           : [];
       let sawSwarmCall = false;
       let sawTeardownProbeCall = false;
+      let calledAskQuestion = false;
       for (const c of pCalls) {
         const name = nonEmptyString(c?.name);
+        if (name === "ask_question") {
+          calledAskQuestion = true;
+          askQuestionCountSinceUserInput += 1;
+          continue;
+        }
         if (name === "invoke_subagent") {
           const cArgs = parseToolCallArgs(c?.args);
           const subType = nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase();
@@ -1057,7 +1093,6 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         latestSwarmActivityStep = idx;
         pendingSwarmTeardownCheck = sawTeardownProbeCall;
       }
-      const calledAskQuestion = pCalls.some((c) => nonEmptyString(c?.name) === "ask_question");
       const structuredAwaitFlag = Boolean(
         step.awaiting_user_approval === true ||
           step.awaitingUserApproval === true ||
@@ -1109,9 +1144,16 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         }
       }
       const calledPlanWrite = pCalls.some((c) => isPlanWriteToolCall(c));
-      const hasApprovalOrGrillBadge =
-        /\[agy-cmd\s*→\s*\/(?:plan\s*审批|grill-me\s*追问)\]/.test(pContent);
-      if (calledAskQuestion || calledPlanWrite || structuredAwaitFlag || inlinePlanAfterDenial || hasApprovalOrGrillBadge) {
+      const hasApprovalBadge = /\[agy-cmd\s*→\s*\/plan\s*审批\]/.test(pContent);
+      const isPlanApprovalStep = waitingForPlanReply || hasApprovalBadge;
+      const reason = pCalls.length === 0 && !isPlanApprovalStep
+        ? detectDanglingAskQuestion(pContent, { userTurnHasGrillSlash, sawAskInTurn: askQuestionCountSinceUserInput > 0 })
+        : null;
+      danglingAskQuestion = reason ? { stepKey, stepIdx: idx, reason } : null;
+      if (danglingAskQuestion) {
+        // A previous card in this turn cannot satisfy the new question.
+        awaitingUserApprovalOrQuestion = false;
+      } else if (calledAskQuestion || calledPlanWrite || structuredAwaitFlag || inlinePlanAfterDenial || hasApprovalBadge || GRILL_BADGE_RE.test(pContent)) {
         awaitingUserApprovalOrQuestion = true;
       } else if (pCalls.length > 0) {
         // Subsequent non-plan/non-question tool calls mean execution resumed after user answered
@@ -1152,6 +1194,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     }
 
     if (step.type === "GENERIC") {
+      danglingAskQuestion = null;
       if (idx !== null) {
         stepsByIndex.set(idx, step);
       }
@@ -1281,6 +1324,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestGoalEndReason,
     hasUserInputAfterGoalEnd,
     tailRolledOverWithoutUserInput,
+    askQuestionCountSinceUserInput,
+    danglingAskQuestion,
     awaitingUserApprovalOrQuestion,
     hostRateLimitStop,
     latestModel,

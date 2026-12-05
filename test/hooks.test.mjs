@@ -1377,6 +1377,152 @@ function writeTranscript(dir, name, lines) {
   return txPath;
 }
 
+test("dangling ask_question recognizes badge, native and ordinary question lead-ins without code edits", t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [prompt, content, reason] of [
+    ["聊聊", "> **[agy-cmd → /grill-me 追问]**\n先看这里：", "badge_colon"],
+    ["<USER_REQUEST>\n/grill-me 讨论设计\n</USER_REQUEST>", "先看这里：", "grill_colon"],
+    ["聊聊", "进入 /grill-me：", "grill_colon"],
+    ["聊聊", "接下来走 `/grill-me`：", "grill_colon"],
+    ["聊聊", "先把方向敲定：", "leadin_colon"],
+    ["聊聊", "Question 1:", "leadin_colon"],
+    ["聊聊", "~~~js\nconst x = 1;\n~~~\n**Please choose an option:**", "leadin_colon"]
+  ]) {
+    const tx = writeTranscript(dir, "ask.jsonl", [
+      { type: "USER_INPUT", step_index: 0, content: prompt },
+      { type: "PLANNER_RESPONSE", step_index: 1, content }
+    ]);
+    const transcriptTail = inspectTranscriptTail(tx);
+    assert.deepEqual(transcriptTail.danglingAskQuestion, { stepKey: "step:1", stepIdx: 1, reason }, content);
+    assert.equal(transcriptTail.awaitingUserApprovalOrQuestion, false);
+    for (const settings of [{ autoRetryScope: "smart" }, { autoRetryMode: "off" }]) {
+      const stop = evaluateStop({ terminationReason: "MODEL_STOP" }, [], null, { transcriptTail, settings });
+      assert.equal(stop.decision, "continue");
+      assert.equal(stop.reasonCode, "dangling_grill_me_missing_ask_question");
+      assert.equal(stop.verificationStatus, "not_run");
+    }
+  }
+});
+
+test("dangling ask_question excludes completed responses, code, technical colons and plan approval", t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const planner of [
+    { content: "" }, { content: "普通回复。" },
+    { content: "[agy-cmd → /grill-me 追问]\n请选择：\nA. 第一项。\nB. 第二项。" },
+    { content: "确认以下选项：", toolCalls: [{ name: "ask_question" }] },
+    { content: "确认以下选项：", tool_calls: [{ name: "read_file" }] },
+    { content: "[agy-cmd → /plan 审批]\n请确认范围：" },
+    { content: "请确认范围：", metadata: { waitingForUser: true } },
+    { content: "确认协议 https:" }, { content: "file:" }, { content: "sidecar:" }, { content: "debug:" },
+    { content: "目标盘 C:" }, { content: "12:" }, { content: "确认地址 https://example.test:" },
+    { content: "示例\n    options:" }, { content: "~~~yaml\noptions:" },
+    { content: "````md\n```\n问题：" }, { content: "```js\nchoose:\n```" }
+  ]) {
+    const tx = writeTranscript(dir, "no-card.jsonl", [
+      { type: "USER_INPUT", step_index: 0, content: "/grill-me" },
+      { type: "PLANNER_RESPONSE", step_index: 1, ...planner }
+    ]);
+    const transcriptTail = inspectTranscriptTail(tx);
+    assert.equal(transcriptTail.danglingAskQuestion, null, planner.content);
+    const stop = evaluateStop({ terminationReason: "NO_TOOL_CALL" }, [], null, { transcriptTail });
+    assert.equal(stop.decision, "allow", planner.content);
+  }
+});
+
+test("dangling ask_question clears stale candidates and yields to existing Stop brakes", t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const rows = [
+    { type: "USER_INPUT", content: "聊聊" },
+    { type: "PLANNER_RESPONSE", content: "有个问题：" }
+  ];
+  const tx = writeTranscript(dir, "ask.jsonl", rows);
+  const transcriptTail = inspectTranscriptTail(tx);
+  assert.match(transcriptTail.danglingAskQuestion.stepKey, /^byte:\d+$/);
+  const payload = { fullyIdle: true, terminationReason: "NO_TOOL_CALL" };
+  for (const [extra, state, tail] of [
+    [{ terminationReason: "USER_CANCELED" }], [{ terminationReason: "ERROR" }],
+    [{ terminationReason: "MAX_INVOCATIONS" }], [{ terminationReason: "TERMINAL_CUSTOM_HOOK" }],
+    [{ fullyIdle: false }], [{ fully_idle: false }], [{ isSubagent: true }],
+    [{ lastUserInput: "/goal 完成任务" }], [{}, { swarmActive: true }],
+    [{}, {}, { hostRateLimitStop: true }], [{ lastUserInput: "这轮别重试" }]
+  ]) {
+    const stop = evaluateStop({ ...payload, ...extra }, [], state, { transcriptTail: { ...transcriptTail, ...tail } });
+    assert.equal(stop.decision, "allow", JSON.stringify([extra, state, tail]));
+    assert.equal(stop.nextState.lastDanglingAskRetryAskCount, -1);
+  }
+  for (const next of [
+    { type: "GENERIC" }, { type: "ERROR_MESSAGE" }, { type: "USER_INPUT", content: "下一轮" },
+    { type: "PLANNER_RESPONSE", content: "已经说明。" },
+    { type: "PLANNER_RESPONSE", tool_calls: [{ name: "read_file" }] }
+  ]) {
+    writeTranscript(dir, "ask.jsonl", [...rows, next]);
+    assert.equal(inspectTranscriptTail(tx).danglingAskQuestion, null, next.type);
+  }
+  const priorCard = [
+    rows[0],
+    { type: "PLANNER_RESPONSE", toolCalls: [{ name: "ask_question" }] },
+    { type: "GENERIC", content: "A" }
+  ];
+  const followUp = { type: "PLANNER_RESPONSE", content: "再看这里：" };
+  writeTranscript(dir, "ask.jsonl", [...priorCard, followUp]);
+  assert.equal(inspectTranscriptTail(tx).danglingAskQuestion.reason, "grill_colon");
+  writeTranscript(dir, "ask.jsonl", [...priorCard, { type: "USER_INPUT", content: "下一轮" }, followUp]);
+  assert.equal(inspectTranscriptTail(tx).danglingAskQuestion, null);
+});
+
+test("dangling ask_question persists one reminder until an actual card call and rearms for the next question", async t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = makeEnv(dir);
+  const tx = writeTranscript(dir, "ask.jsonl", [{ type: "USER_INPUT", step_index: 0, content: "/grill-me" }]);
+  const conversationId = "grill-turn";
+  const base = { conversationId, transcriptPath: tx };
+  const stop = () => runStop({ ...base, fullyIdle: true, terminationReason: "NO_TOOL_CALL" }, env);
+  const state = () => readState(dir, conversationId);
+  const pre = initialNumSteps => runPreInvocation({ ...base, initialNumSteps, invocationNum: 0 }, env);
+  await pre(1);
+  appendTranscript(tx, [{ type: "PLANNER_RESPONSE", step_index: 1, content: "先看这一点：" }]);
+  assert.match((await stop()).reason, /追问补弹.*ask_question/);
+  assert.equal(state().lastDanglingAskRetryStepKey, "step:1");
+  assert.equal(state().lastDanglingAskRetryUserKey, "step:0");
+  assert.equal(state().lastDanglingAskRetryAskCount, 0);
+  assert.deepEqual(await stop(), { decision: "allow" });
+  appendTranscript(tx, [{ type: "PLANNER_RESPONSE", step_index: 2, content: "我再问一次：" }]);
+  assert.deepEqual(await stop(), { decision: "allow" });
+
+  appendTranscript(tx, [
+    { type: "PLANNER_RESPONSE", step_index: 3, tool_calls: [{ name: "ask_question" }] },
+    { type: "GENERIC", step_index: 4, content: "用户选择了 A。" }
+  ]);
+  assert.equal(inspectTranscriptTail(tx).awaitingUserApprovalOrQuestion, true);
+  assert.deepEqual(await stop(), { decision: "allow" });
+  appendTranscript(tx, [{ type: "PLANNER_RESPONSE", step_index: 5, content: "再看这一点：" }]);
+  assert.equal(inspectTranscriptTail(tx).awaitingUserApprovalOrQuestion, false);
+  assert.match((await stop()).reason, /追问补弹/);
+  assert.equal(state().lastDanglingAskRetryStepKey, "step:5");
+  assert.equal(state().lastDanglingAskRetryAskCount, 1);
+  assert.deepEqual(await stop(), { decision: "allow" });
+  assert.equal(state().turnAutoRetries, 0);
+  assert.equal(readSettings(dir).stats.totalAutoRetries, 0);
+
+  for (const [index, content] of [[6, "下一轮"], [8, "/compact"]]) {
+    appendTranscript(tx, [{ type: "USER_INPUT", step_index: index, content }]);
+    await pre(index + 1);
+    const reset = state();
+    assert.equal(reset.lastDanglingAskRetryStepKey, "");
+    assert.equal(reset.lastDanglingAskRetryUserKey, "");
+    assert.equal(reset.lastDanglingAskRetryAskCount, -1);
+    assert.equal(inspectTranscriptTail(tx).askQuestionCountSinceUserInput, 0);
+    if (index === 6) {
+      appendTranscript(tx, [{ type: "PLANNER_RESPONSE", step_index: 7, content: "请选择：" }]);
+      assert.match((await stop()).reason, /追问补弹/);
+    }
+  }
+});
+
 test("host idle notices leave turn, Boost, retry, active goal and event state intact across PreInvocation and Stop", async t => {
   const dir = makeTmpDir();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
