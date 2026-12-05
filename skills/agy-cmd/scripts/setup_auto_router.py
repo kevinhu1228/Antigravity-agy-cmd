@@ -203,6 +203,11 @@ def resolve_config_dir(custom_root: str | None) -> Path:
             break
 
     if resolved is None:
+        antigravity_gemini_dir = os.environ.get("ANTIGRAVITY_GEMINI_DIR", "").strip()
+        if _is_strict_absolute_path(antigravity_gemini_dir):
+            resolved = Path(antigravity_gemini_dir).resolve() / "config"
+
+    if resolved is None:
         gemini_home = os.environ.get("GEMINI_HOME", "").strip()
         if _is_strict_absolute_path(gemini_home):
             gh = Path(gemini_home).resolve()
@@ -247,6 +252,9 @@ def resolve_state_dir(custom_state_dir: str | None = None) -> Path:
         if resolved.parent.name.lower() == "plugin_data" and resolved.name.lower() != PLUGIN_NAME:
             return resolved.parent / PLUGIN_NAME
         return resolved
+    antigravity_gemini_dir = os.environ.get("ANTIGRAVITY_GEMINI_DIR", "").strip()
+    if _is_strict_absolute_path(antigravity_gemini_dir):
+        return Path(antigravity_gemini_dir).resolve() / "antigravity" / "plugin_data" / PLUGIN_NAME
     gemini_home = os.environ.get("GEMINI_HOME", "").strip()
     if gemini_home:
         resolved_home = Path(gemini_home).expanduser().resolve()
@@ -2480,7 +2488,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--config-dir",
         default=None,
-        help="可选：指定自定义配置根目录（默认依次读取 ANTIGRAVITY_CONFIG_DIR / GEMINI_CONFIG_DIR / GEMINI_HOME / ~/.gemini/config）",
+        help="可选：指定自定义配置根目录（默认依次读取 ANTIGRAVITY_CONFIG_DIR / GEMINI_CONFIG_DIR / ANTIGRAVITY_GEMINI_DIR / GEMINI_HOME / ~/.gemini/config）",
     )
     parser.add_argument(
         "--state-dir",

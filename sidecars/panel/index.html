@@ -234,10 +234,14 @@
       padding: 0 !important;
       background-color: var(--bg-canvas) !important;
       color: var(--text-primary) !important;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif !important;
+      font-family: 'Source Han Sans CN', sans-serif !important;
+      font-synthesis-weight: none;
       font-size: 13px;
       line-height: 1.5;
       -webkit-font-smoothing: antialiased;
+    }
+    button, input {
+      font-family: inherit;
     }
 
     .wrap {
@@ -906,7 +910,8 @@
       border: 1px solid var(--border);
       background: var(--bg-card);
       color: var(--text-primary);
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-family: 'Source Han Sans CN', sans-serif;
+      font-variant-numeric: lining-nums tabular-nums;
       font-size: 11.5px;
     }
     .cmd-input:focus {
@@ -991,7 +996,8 @@
       background: var(--bg-subtle);
       border: 1px solid var(--border);
       color: var(--text-primary);
-      font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+      font-family: 'Source Han Sans CN', sans-serif;
+      font-variant-numeric: lining-nums tabular-nums;
       font-size: 11px;
     }
 
@@ -1556,7 +1562,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.14.3</span>
+        <span class="ver-pill">v2.14.4</span>
       </div>
     </div>
 
@@ -2019,12 +2025,36 @@
 
       function syncHostTheme() {
         const root = document.documentElement;
-        const hostBg =
-          root.style.getPropertyValue("--background") ||
-          root.style.getPropertyValue("--vscode-sideBar-background") ||
-          root.style.getPropertyValue("--vscode-editor-background") ||
-          "";
-        const lum = parseLuminance(hostBg);
+        let computed = null;
+        try {
+          if (typeof window.getComputedStyle === "function") {
+            computed = window.getComputedStyle(root);
+          } else if (typeof getComputedStyle === "function") {
+            computed = getComputedStyle(root);
+          }
+        } catch {}
+        const hostVars = [
+          "--background",
+          "--surface-bg",
+          "--vscode-sideBar-background",
+          "--vscode-editor-background"
+        ];
+        let lum = null;
+        for (const varName of hostVars) {
+          const inlineVal =
+            root.style && typeof root.style.getPropertyValue === "function"
+              ? String(root.style.getPropertyValue(varName) || "").trim()
+              : "";
+          const computedVal =
+            !inlineVal && computed && typeof computed.getPropertyValue === "function"
+              ? String(computed.getPropertyValue(varName) || "").trim()
+              : "";
+          const parsed = parseLuminance(inlineVal || computedVal);
+          if (parsed !== null) {
+            lum = parsed;
+            break;
+          }
+        }
         if (lum !== null) {
           root.setAttribute("data-color-scheme", lum < 0.42 ? "dark" : "light");
         } else {
@@ -3334,6 +3364,13 @@
 
       refresh();
       scheduleAutoVersionCheck();
+      if (typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", () => {
+          if (!document.hidden && document.activeElement !== inpMax) {
+            refresh();
+          }
+        });
+      }
       setInterval(() => {
         if (!document.hidden && document.activeElement !== inpMax) {
           refresh();

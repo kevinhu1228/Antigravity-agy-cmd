@@ -716,10 +716,14 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             self.assertTrue(router.validate_verifier(p_dir))
 
             # 4. resolve_state_dir honors GEMINI_HOME (both parent and .gemini forms)
-            old_env = {k: os.environ.get(k) for k in ("AGY_CMD_STATE_DIR", "PLUGIN_DATA", "GEMINI_HOME")}
+            old_env = {
+                k: os.environ.get(k)
+                for k in ("AGY_CMD_STATE_DIR", "PLUGIN_DATA", "ANTIGRAVITY_GEMINI_DIR", "GEMINI_HOME")
+            }
             try:
                 os.environ.pop("AGY_CMD_STATE_DIR", None)
                 os.environ.pop("PLUGIN_DATA", None)
+                os.environ.pop("ANTIGRAVITY_GEMINI_DIR", None)
                 custom_home = Path(tmp) / "custom-home"
                 os.environ["GEMINI_HOME"] = str(custom_home)
                 self.assertEqual(
@@ -1591,6 +1595,204 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             )
             self.assertEqual(r_rel_status.returncode, 0, r_rel_status.stdout)
             self.assertTrue(json.loads(r_rel_status.stdout)["installed"])
+
+    def test_antigravity_gemini_dir_config_and_state_parity(self) -> None:
+        env_keys = (
+            "ANTIGRAVITY_CONFIG_DIR",
+            "GEMINI_CONFIG_DIR",
+            "ANTIGRAVITY_GEMINI_DIR",
+            "GEMINI_HOME",
+            "AGY_CMD_STATE_DIR",
+            "PLUGIN_DATA",
+            "USERPROFILE",
+            "HOME",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agy_cfg = root / "agy-cfg"
+            gem_cfg = root / "gem-cfg"
+            agy_gemini = root / "custom-gemini"
+            gem_home = root / "gem-home"
+            user_home = root / "user-home"
+            custom_state = root / "custom-state"
+            plugin_data_sibling = root / "plugin_data" / "agy-dart"
+
+            base_clean = {k: v for k, v in os.environ.items() if k not in env_keys}
+            base_clean["USERPROFILE"] = str(user_home)
+            base_clean["HOME"] = str(user_home)
+
+            # 1. resolve_config_dir precedence & strict-absolute validation
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_CONFIG_DIR": str(agy_cfg),
+                    "GEMINI_CONFIG_DIR": str(gem_cfg),
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_config_dir(None), agy_cfg.resolve())
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "GEMINI_CONFIG_DIR": str(gem_cfg),
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_config_dir(None), gem_cfg.resolve())
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_config_dir(None), agy_gemini.resolve() / "config")
+
+            # Relative ANTIGRAVITY_GEMINI_DIR falls through to GEMINI_HOME, then USERPROFILE/HOME
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_GEMINI_DIR": "relative/gemini",
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_config_dir(None), gem_home.resolve() / ".gemini" / "config")
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_GEMINI_DIR": "./relative-only",
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_config_dir(None), user_home.resolve() / ".gemini" / "config")
+
+            if os.name == "nt":
+                with patch.dict(
+                    os.environ,
+                    {
+                        **base_clean,
+                        "ANTIGRAVITY_GEMINI_DIR": r"\drive-relative\gemini",
+                        "GEMINI_HOME": str(gem_home),
+                    },
+                    clear=True,
+                ):
+                    self.assertEqual(router.resolve_config_dir(None), gem_home.resolve() / ".gemini" / "config")
+
+            # 2. resolve_state_dir precedence & strict-absolute validation
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "AGY_CMD_STATE_DIR": str(custom_state),
+                    "PLUGIN_DATA": str(plugin_data_sibling),
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_state_dir(), custom_state.resolve())
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "PLUGIN_DATA": str(plugin_data_sibling),
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(router.resolve_state_dir(), root.resolve() / "plugin_data" / "agy-cmd")
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_GEMINI_DIR": str(agy_gemini),
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(
+                    router.resolve_state_dir(),
+                    agy_gemini.resolve() / "antigravity" / "plugin_data" / "agy-cmd",
+                )
+
+            with patch.dict(
+                os.environ,
+                {
+                    **base_clean,
+                    "ANTIGRAVITY_GEMINI_DIR": "relative/gemini",
+                    "GEMINI_HOME": str(gem_home),
+                },
+                clear=True,
+            ):
+                self.assertEqual(
+                    router.resolve_state_dir(),
+                    gem_home.resolve() / ".gemini" / "antigravity" / "plugin_data" / "agy-cmd",
+                )
+
+            if os.name == "nt":
+                with patch.dict(
+                    os.environ,
+                    {
+                        **base_clean,
+                        "ANTIGRAVITY_GEMINI_DIR": r"\drive-relative\gemini",
+                        "GEMINI_HOME": str(gem_home),
+                    },
+                    clear=True,
+                ):
+                    self.assertEqual(
+                        router.resolve_state_dir(),
+                        gem_home.resolve() / ".gemini" / "antigravity" / "plugin_data" / "agy-cmd",
+                    )
+
+            # 3. Direct JS/Python parity check via hooks/lib/common.mjs
+            js_url = (PLUGIN_ROOT / "hooks" / "lib" / "common.mjs").resolve().as_uri()
+            js_code = (
+                f"import {{ resolveConfigDir, resolveStateDir }} from {json.dumps(js_url)};"
+                "const agyGem = process.argv[1];"
+                "const gemHome = process.argv[2];"
+                "console.log(JSON.stringify({"
+                "  cfgAbs: resolveConfigDir({ ANTIGRAVITY_GEMINI_DIR: agyGem, GEMINI_HOME: gemHome }),"
+                "  cfgRel: resolveConfigDir({ ANTIGRAVITY_GEMINI_DIR: 'relative/gemini', GEMINI_HOME: gemHome }),"
+                "  stateAbs: resolveStateDir({ ANTIGRAVITY_GEMINI_DIR: agyGem, GEMINI_HOME: gemHome }),"
+                "  stateRel: resolveStateDir({ ANTIGRAVITY_GEMINI_DIR: 'relative/gemini', GEMINI_HOME: gemHome })"
+                "}));"
+            )
+            js_run = subprocess.run(
+                ["node", "--input-type=module", "-e", js_code, str(agy_gemini), str(gem_home)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(js_run.returncode, 0, js_run.stderr)
+            js_res = json.loads(js_run.stdout)
+            self.assertEqual(Path(js_res["cfgAbs"]).resolve(), agy_gemini.resolve() / "config")
+            self.assertEqual(Path(js_res["cfgRel"]).resolve(), gem_home.resolve() / ".gemini" / "config")
+            self.assertEqual(
+                Path(js_res["stateAbs"]).resolve(),
+                agy_gemini.resolve() / "antigravity" / "plugin_data" / "agy-cmd",
+            )
+            self.assertEqual(
+                Path(js_res["stateRel"]).resolve(),
+                gem_home.resolve() / ".gemini" / "antigravity" / "plugin_data" / "agy-cmd",
+            )
 
 
 if __name__ == "__main__":

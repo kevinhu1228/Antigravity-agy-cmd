@@ -10552,3 +10552,123 @@ test("Review #18: resolveConfigDir mirrors hook env precedence and formatRouterC
   assert.ok(cmd.includes("--config-dir"));
   assert.ok(cmd.includes(antigravityCfg));
 });
+
+test("PR #63 P1: resolveConfigDir and resolveStateDir honor strict-absolute ANTIGRAVITY_GEMINI_DIR with exact precedence", (t) => {
+  const dir = makeTmpDir("agy-cmd-gemini-dir-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const antigravityCfg = path.join(dir, "agy-cfg");
+  const geminiCfg = path.join(dir, "gem-cfg");
+  const agyGeminiDir = path.join(dir, "custom-gemini-root");
+  const geminiHome = path.join(dir, "gem-home");
+  const userHome = path.join(dir, "home");
+  const customStateDir = path.join(dir, "custom-state");
+  const pluginDataSibling = path.join(dir, "plugin_data", "agy-dart");
+
+  // resolveConfigDir precedence:
+  // ANTIGRAVITY_CONFIG_DIR > GEMINI_CONFIG_DIR > ANTIGRAVITY_GEMINI_DIR > GEMINI_HOME > USERPROFILE/HOME
+  assert.equal(
+    resolveConfigDir({
+      ANTIGRAVITY_CONFIG_DIR: antigravityCfg,
+      GEMINI_CONFIG_DIR: geminiCfg,
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome
+    }),
+    path.resolve(antigravityCfg)
+  );
+  assert.equal(
+    resolveConfigDir({
+      GEMINI_CONFIG_DIR: geminiCfg,
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome
+    }),
+    path.resolve(geminiCfg)
+  );
+  assert.equal(
+    resolveConfigDir({
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome,
+      USERPROFILE: userHome,
+      HOME: userHome
+    }),
+    path.join(path.resolve(agyGeminiDir), "config")
+  );
+  // Relative ANTIGRAVITY_GEMINI_DIR is rejected and falls through to GEMINI_HOME / home
+  assert.equal(
+    resolveConfigDir({
+      ANTIGRAVITY_GEMINI_DIR: "relative/gemini-dir",
+      GEMINI_HOME: geminiHome
+    }),
+    path.join(path.resolve(geminiHome), ".gemini", "config")
+  );
+  assert.equal(
+    resolveConfigDir(
+      { ANTIGRAVITY_GEMINI_DIR: "./relative-gemini", USERPROFILE: userHome, HOME: userHome },
+      { homedir: () => userHome }
+    ),
+    path.join(path.resolve(userHome), ".gemini", "config")
+  );
+  // Cross-platform strict absolute checks (drive-relative rejected on win32, POSIX absolute honored on linux)
+  assert.equal(
+    resolveConfigDir(
+      { ANTIGRAVITY_GEMINI_DIR: "\\drive-relative\\gemini", GEMINI_HOME: "C:\\GemHome" },
+      { platform: "win32", homedir: () => "C:\\Users\\Alice" }
+    ),
+    "C:\\GemHome\\.gemini\\config"
+  );
+  assert.equal(
+    resolveConfigDir(
+      { ANTIGRAVITY_GEMINI_DIR: "/opt/antigravity/.gemini", GEMINI_HOME: "/opt/gem-home" },
+      { platform: "linux", homedir: () => "/home/alice" }
+    ),
+    "/opt/antigravity/.gemini/config"
+  );
+
+  // resolveStateDir precedence:
+  // AGY_CMD_STATE_DIR > PLUGIN_DATA (sibling redirect) > ANTIGRAVITY_GEMINI_DIR > GEMINI_HOME > homedir
+  assert.equal(
+    resolveStateDir({
+      AGY_CMD_STATE_DIR: customStateDir,
+      PLUGIN_DATA: pluginDataSibling,
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome
+    }),
+    path.resolve(customStateDir)
+  );
+  assert.equal(
+    resolveStateDir({
+      PLUGIN_DATA: pluginDataSibling,
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome
+    }),
+    path.join(path.resolve(dir), "plugin_data", "agy-cmd")
+  );
+  assert.equal(
+    resolveStateDir({
+      ANTIGRAVITY_GEMINI_DIR: agyGeminiDir,
+      GEMINI_HOME: geminiHome
+    }),
+    path.join(path.resolve(agyGeminiDir), "antigravity", "plugin_data", "agy-cmd")
+  );
+  // Relative (and Windows drive-relative) ANTIGRAVITY_GEMINI_DIR falls through to GEMINI_HOME / homedir
+  assert.equal(
+    resolveStateDir({
+      ANTIGRAVITY_GEMINI_DIR: "relative/gemini-dir",
+      GEMINI_HOME: geminiHome
+    }),
+    path.join(path.resolve(geminiHome), ".gemini", "antigravity", "plugin_data", "agy-cmd")
+  );
+  if (process.platform === "win32") {
+    assert.equal(
+      resolveStateDir({
+        ANTIGRAVITY_GEMINI_DIR: "\\drive-relative\\gemini",
+        GEMINI_HOME: geminiHome
+      }),
+      path.join(path.resolve(geminiHome), ".gemini", "antigravity", "plugin_data", "agy-cmd")
+    );
+  }
+  assert.equal(
+    resolveStateDir({ ANTIGRAVITY_GEMINI_DIR: "./relative-only" }),
+    path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agy-cmd")
+  );
+});

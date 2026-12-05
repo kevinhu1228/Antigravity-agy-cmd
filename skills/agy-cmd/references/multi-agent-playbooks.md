@@ -42,7 +42,7 @@
 - **伴生角色**：若当前技能列表含 `swarm_narrator` / `swarm_monitor`，建群同轮必须用原名 `narrator` / `monitor` 一并 `add`（不传 `model`，不派业务任务）；服务重启后发 `@monitor resume`；整体完工向用户汇报前先在板面发一条**无 `@` 的 `[done] <summary>`** 使 `monitor` 休眠。
 - **建群首轮与展示板面**：`post_message` / `read_board` / `swarm_wait` 在首次 `swarm add` 后**下一轮**才出现——首轮一次性 `add` 完所有成员，回复末尾单独一行原样输出最新 `add`/`status` 返回的 `open_board` 值后直接结束本轮等待。
 - **`#seq` 序号引用禁复制**：跨成员流转一律引用帖子序号（如 `@verifier check #4 and #6`），**严禁把某 Worker 的汇报复制粘贴或复述给其他成员**。
-- **热上下文分叉与大群频道**：排障分叉或替换被 `kill` 的成员时优先 `fork:"<member>"` / `fork:"coordinator"`；成员 > 8 或含 ≥ 2 个独立业务域时用 `swarm(action:"channel", op:"create", ...)` 分频道并用 `@#channel` 跨区呼叫、完工后 `op:"archive"`，保持 `main` 安静。
+- **热上下文分叉与大群频道**：排障分叉或替换被 `kill` 的成员时优先 `fork:"<member>"` / `fork:"coordinator"`。成员 > 8 或含 ≥ 2 个独立业务域时，先查当前会话的 `swarm` 工具声明。若支持 `action:"channel"` 和 `op:"create" / "archive"`，可建频道、用 `@#channel` 跨区呼叫并在完工后归档。未提供这些操作时，在 `main` 用 `@成员名` 协调。
 
 ---
 

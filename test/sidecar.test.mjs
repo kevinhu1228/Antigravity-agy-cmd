@@ -2666,3 +2666,216 @@ test("Sidecar UI S19 Sakura palette: light/dark tokens, pure Source Han Sans CN 
     assert.ok(ratio >= 4.5, `WCAG AA failed for ${label}: ${ratio.toFixed(2)}:1 (< 4.5:1)`);
   }
 });
+
+test("PR #63 P1: index.html enforces zero commercial/OS fonts, supports --surface-bg + computed host theme, and refreshes on visibilitychange", async (t) => {
+  const dir = makeTmpDir("agy-cmd-p1-panel-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const htmlSource = renderPanelHtml("vm-csrf-p1-panel");
+
+  // 1. Strict open-source font compliance across the ENTIRE index.html
+  const forbiddenFonts = [
+    "Segoe UI",
+    "Microsoft YaHei",
+    "Microsoft YaHei UI",
+    "微软雅黑",
+    "PingFang SC",
+    "Hiragino Sans GB",
+    "STSong",
+    "STZhongsong",
+    "Songti SC",
+    "SimSun",
+    "SimHei",
+    "FangSong",
+    "KaiTi",
+    "DengXian",
+    "Bahnschrift",
+    "Consolas",
+    "Arial",
+    "Helvetica",
+    "Helvetica Neue",
+    "Times New Roman",
+    "Cambria",
+    "Georgia",
+    "DIN Alternate",
+    "SF Pro",
+    "SF Mono",
+    "SFMono-Regular",
+    "Menlo",
+    "Monaco",
+    "-apple-system",
+    "BlinkMacSystemFont",
+    "ui-monospace",
+    "monospace"
+  ];
+  for (const fontName of forbiddenFonts) {
+    const escaped = fontName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    assert.doesNotMatch(
+      htmlSource,
+      new RegExp(`(?<![A-Za-z0-9-])${escaped}(?![A-Za-z0-9-])`, "i"),
+      `Forbidden font reference found in sidecars/panel/index.html: ${fontName}`
+    );
+  }
+
+  const allFontDecls = [...htmlSource.matchAll(/font-family\s*:\s*([^;]+);/gi)].map((m) => m[1].trim());
+  assert.ok(allFontDecls.length >= 6, `Expected font-family declarations in index.html, found ${allFontDecls.length}`);
+  for (const decl of allFontDecls) {
+    assert.match(
+      decl,
+      /^(?:'Source Han Sans CN',\s*sans-serif(?:\s*!important)?|inherit)$/i,
+      `Disallowed font-family declaration in index.html: ${decl}`
+    );
+  }
+
+  // Verify base html/body, .cmd-input, and code rules explicitly use Source Han Sans CN
+  assert.match(
+    htmlSource,
+    /html,\s*body\s*\{[^}]*font-family:\s*'Source Han Sans CN',\s*sans-serif\s*!important;[^}]*font-synthesis-weight:\s*none;/
+  );
+  assert.match(
+    htmlSource,
+    /\.cmd-input\s*\{[^}]*font-family:\s*'Source Han Sans CN',\s*sans-serif;[^}]*font-variant-numeric:\s*lining-nums tabular-nums;/
+  );
+  assert.match(
+    htmlSource,
+    /(?:^|\n)\s*code\s*\{[^}]*font-family:\s*'Source Han Sans CN',\s*sans-serif;[^}]*font-variant-numeric:\s*lining-nums tabular-nums;/
+  );
+
+  // 2. Static checks for --surface-bg order in syncHostTheme and visibilitychange binding
+  const syncFnMatch = /function\s+syncHostTheme\s*\(\)\s*\{([\s\S]*?)\n      \}/.exec(htmlSource);
+  assert.ok(syncFnMatch, "Expected syncHostTheme() in index.html");
+  const syncBody = syncFnMatch[1];
+  const idxBg = syncBody.indexOf("--background");
+  const idxSurface = syncBody.indexOf("--surface-bg");
+  const idxSideBar = syncBody.indexOf("--vscode-sideBar-background");
+  const idxEditor = syncBody.indexOf("--vscode-editor-background");
+  assert.ok(idxBg >= 0 && idxSurface > idxBg && idxSideBar > idxSurface && idxEditor > idxSideBar);
+  assert.ok(syncBody.includes("getComputedStyle"));
+  assert.match(htmlSource, /document\.addEventListener\(\s*["']visibilitychange["']/);
+
+  // 3. Runtime VM tests for syncHostTheme (--surface-bg + getComputedStyle fallback) and visibilitychange refresh
+  const bareScriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = bareScriptBlocks[0][1];
+
+  const attrs = { "data-color-scheme": "light", "data-palette": "macaron" };
+  const docListeners = new Map();
+  const winListeners = new Map();
+  const elements = new Map();
+  const makeEl = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "toast",
+      disabled: false,
+      checked: false,
+      value: id === "inp-max" ? "3" : "",
+      textContent: "",
+      title: "",
+      dataset: {},
+      attributes: {},
+      style: { getPropertyValue: () => "" },
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._s.has(c) : Boolean(force);
+          if (on) this._s.add(c);
+          else this._s.delete(c);
+          return on;
+        },
+        contains(c) { return this._s.has(c); }
+      },
+      setAttribute(k, v) { this.attributes[k] = String(v); },
+      getAttribute(k) { return this.attributes[k] ?? null; },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+
+  let inlineVars = {};
+  let computedVars = { "--surface-bg": "#18181b" };
+  let stateFetchCount = 0;
+
+  const docObj = {
+    hidden: false,
+    activeElement: null,
+    documentElement: {
+      style: { getPropertyValue: (prop) => inlineVars[prop] || "" },
+      setAttribute(k, v) { attrs[k] = String(v); },
+      getAttribute(k) { return attrs[k] ?? null; }
+    },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener(type, fn) {
+      if (!docListeners.has(type)) docListeners.set(type, []);
+      docListeners.get(type).push(fn);
+    }
+  };
+  const ctx = {
+    document: docObj,
+    window: {
+      getComputedStyle: () => ({ getPropertyValue: (prop) => computedVars[prop] || "" }),
+      addEventListener(type, fn) {
+        if (!winListeners.has(type)) winListeners.set(type, []);
+        winListeners.get(type).push(fn);
+      },
+      fetch: async (urlPath, opts = {}) => {
+        if (urlPath === "/api/state") stateFetchCount += 1;
+        const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+        return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Initial boot picks up host-injected computed :root --surface-bg (#18181b -> dark)
+  assert.equal(attrs["data-color-scheme"], "dark");
+
+  // Inline --surface-bg light overrides computed dark
+  inlineVars = { "--surface-bg": "#f8fafc" };
+  for (const fn of winListeners.get("message") || []) fn({ data: { type: "theme-change" } });
+  assert.equal(attrs["data-color-scheme"], "light");
+
+  // Inline --background takes precedence over inline --surface-bg
+  inlineVars = { "--background": "#0f172a", "--surface-bg": "#ffffff" };
+  for (const fn of winListeners.get("message") || []) fn({ data: { type: "theme-change" } });
+  assert.equal(attrs["data-color-scheme"], "dark");
+
+  // visibilitychange handler refreshes immediately only when visible and inpMax not focused
+  const visHandlers = docListeners.get("visibilitychange") || [];
+  assert.equal(visHandlers.length, 1);
+
+  const countAfterBoot = stateFetchCount;
+  docObj.hidden = true;
+  for (const fn of visHandlers) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(stateFetchCount, countAfterBoot, "Hidden document must not refresh on visibilitychange");
+
+  docObj.hidden = false;
+  docObj.activeElement = getEl("inp-max");
+  for (const fn of visHandlers) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(stateFetchCount, countAfterBoot, "Focused inp-max must not refresh on visibilitychange");
+
+  updateSettings(dir, { autoRetryMax: 9 });
+  docObj.activeElement = null;
+  for (const fn of visHandlers) fn();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(stateFetchCount, countAfterBoot + 1, "Visible unfocused document must refresh immediately on visibilitychange");
+  assert.equal(getEl("inp-max").value, "9");
+});

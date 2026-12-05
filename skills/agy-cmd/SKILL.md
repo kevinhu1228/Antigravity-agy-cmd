@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow 等内置指令（禁混 CLI 专属命令）。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v2.14.3）
+# agy-cmd：高阶能力自动路由与指令参谋（v2.14.4）
 
 四项能力：**常驻精简规则**（`rules/AGENTS.md`）、**零稳态开销钩子**（`hooks.json`：`SessionStart` / `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop`）、**右侧 Sidecar 面板**（`sidecar://agy-cmd/panel/`）与**按需指令参谋**。
 
@@ -18,7 +18,7 @@ description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠�
 
 ### 模式 A：面板调参、门禁与自检
 
-App（含 SSH 转发）点击 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 调节；IDE/CLI 或聊天口令调参运行 [scripts/setup_auto_router.py](scripts/setup_auto_router.py)（Linux/macOS/SSH 用 `python3`，Windows 可用 `python`）：
+App（含 SSH 转发）可在 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 调节。IDE/CLI 或聊天口令调参使用 [scripts/setup_auto_router.py](scripts/setup_auto_router.py)。下列命令从本 `SKILL.md` 所在目录运行，在其他目录请传入脚本的绝对路径。Linux/macOS/SSH 用 `python3`，Windows 可用 `python`。
 
 ```bash
 # 自动重试次数（可选：off / 1..50 / infinite）与触发范围（可选：smart 默认 / all_failures / goal_only）

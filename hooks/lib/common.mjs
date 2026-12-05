@@ -193,6 +193,10 @@ export function resolveConfigDir(env = process.env, { platform = process.platfor
       return pathMod.resolve(trimmed);
     }
   }
+  const antigravityGeminiDir = nonEmptyString(e.ANTIGRAVITY_GEMINI_DIR);
+  if (isStrictAbsolutePath(antigravityGeminiDir, platform)) {
+    return pathMod.join(pathMod.resolve(antigravityGeminiDir), "config");
+  }
   const geminiHome = nonEmptyString(e.GEMINI_HOME);
   if (isStrictAbsolutePath(geminiHome, platform)) {
     const resolved = pathMod.resolve(geminiHome);
@@ -236,6 +240,10 @@ export function resolveStateDir(env = process.env) {
       return path.join(path.dirname(resolved), "agy-cmd");
     }
     return resolved;
+  }
+  const antigravityGeminiDir = nonEmptyString(e.ANTIGRAVITY_GEMINI_DIR);
+  if (isStrictAbsolutePath(antigravityGeminiDir)) {
+    return path.join(path.resolve(antigravityGeminiDir), "antigravity", "plugin_data", "agy-cmd");
   }
   const geminiHome = nonEmptyString(e.GEMINI_HOME);
   if (geminiHome) {
