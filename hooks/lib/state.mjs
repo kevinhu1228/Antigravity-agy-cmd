@@ -153,6 +153,32 @@ function writeFileAtomic(filePath, content) {
   });
 }
 
+// Callers hold the session lock. Keep idle evidence separate from routing state and its revision.
+export function setIdleWakeupReceipt(stateDir, convId, receipt) {
+  const file = path.join(getSessionsDir(stateDir), sanitizeConversationId(convId) + ".idle-receipt");
+  try {
+    if (receipt) writeFileAtomic(file, JSON.stringify(receipt));
+    else fs.rmSync(file, { force: true });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function getIdleWakeupReceipt(stateDir, convId, nowMs) {
+  try {
+    const file = path.join(getSessionsDir(stateDir), sanitizeConversationId(convId) + ".idle-receipt");
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile() || stat.size > 8192) return null;
+    const receipt = JSON.parse(fs.readFileSync(file, "utf8"));
+    const age = nowMs - receipt.observedAt;
+    // The custom Stop from the same callback is immediate.
+    return age >= 0 && age <= 30_000 ? receipt : null;
+  } catch {
+    return null;
+  }
+}
+
 function readEventLogSnapshot(logPath) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
@@ -334,6 +360,7 @@ export function maybeGcStaleSessions(stateDir, nowMs = Date.now(), maxAgeMs = DE
       if (
         !entry.name.endsWith(".events.jsonl") &&
         !entry.name.endsWith(".state.json") &&
+        !entry.name.endsWith(".idle-receipt") &&
         !entry.name.endsWith(".lock")
       ) {
         continue;

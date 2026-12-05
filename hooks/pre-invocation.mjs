@@ -33,6 +33,7 @@ import {
   maybeGcStaleSessions,
   readEvents,
   readState,
+  setIdleWakeupReceipt,
   withSessionLock,
   writeState
 } from "./lib/state.mjs";
@@ -78,7 +79,9 @@ export async function runPreInvocation(rawInput, env = process.env, nowMs = Date
 
   try {
     const settings = readSettings(stateDir);
-    const transcriptTail = transcriptPath ? inspectTranscriptTail(transcriptPath, { preloadedTailRaw }) : null;
+    const invocation = payload.invocationNum ?? payload.invocation_num;
+    const idleConversationId = invocation === 0 || invocation === "0" ? convId : "";
+    const transcriptTail = transcriptPath ? inspectTranscriptTail(transcriptPath, { preloadedTailRaw, idleConversationId }) : null;
     if (transcriptTail?.adapter) {
       const st = transcriptTail.adapter.readStatus;
       if (st === "malformed" || st === "unreadable" || st === "truncated_empty") {
@@ -117,10 +120,16 @@ export async function runPreInvocation(rawInput, env = process.env, nowMs = Date
         settings,
         transcriptTail
       });
+      const observedPending = res.reasonCode === "host_idle_wakeup" && transcriptTail?.pendingIdleIds?.length &&
+        transcriptTail.idlePlannerBoundary;
+      const receiptUpdated = setIdleWakeupReceipt(stateDir, convId, observedPending ? {
+        boundary: transcriptTail.idlePlannerBoundary, rev: prevState.rev, observedAt: nowMs
+      } : null);
       if (res.shouldResetEvents) {
         clearEvents(stateDir, convId);
       }
-      if (res.stateChanged) {
+      // Invalidate stale evidence by revision if its file could not be removed.
+      if (res.stateChanged || (!observedPending && !receiptUpdated)) {
         writeState(stateDir, convId, res.nextState);
       }
       return res;

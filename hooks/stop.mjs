@@ -27,7 +27,7 @@ import {
 import { evaluateStop } from "./lib/detector.mjs";
 import { detectHostVersion, recordHostDiagnostic } from "./lib/diagnostics.mjs";
 import { readSettings, recordAutoRetryStat } from "./lib/settings.mjs";
-import { readEvents, readState, withSessionLock, writeState } from "./lib/state.mjs";
+import { getIdleWakeupReceipt, readEvents, readState, setIdleWakeupReceipt, withSessionLock, writeState } from "./lib/state.mjs";
 import {
   inspectTranscriptTail,
   resolveTranscriptPath,
@@ -65,7 +65,10 @@ export async function runStop(rawInput, env = process.env, nowMs = Date.now()) {
 
   try {
     const settings = readSettings(stateDir);
-    const transcriptTail = transcriptPath ? inspectTranscriptTail(transcriptPath, { preloadedTailRaw }) : null;
+    const term = String(payload.terminationReason ?? payload.termination_reason ?? "").toUpperCase();
+    const isCustomStop = term === "TERMINAL_CUSTOM_HOOK" || term === "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK";
+    const idleConversationId = isCustomStop ? convId : "";
+    const transcriptTail = transcriptPath ? inspectTranscriptTail(transcriptPath, { preloadedTailRaw, idleConversationId }) : null;
     if (transcriptTail?.adapter) {
       const st = transcriptTail.adapter.readStatus;
       if (st === "malformed" || st === "unreadable" || st === "truncated_empty") {
@@ -84,9 +87,12 @@ export async function runStop(rawInput, env = process.env, nowMs = Date.now()) {
         nowMs,
         env,
         settings,
+        idleStopEvidence: isCustomStop ? getIdleWakeupReceipt(stateDir, convId, nowMs) : null,
         transcriptTail
       });
-      if (res.stateChanged) {
+      const keepReceipt = isCustomStop && res.reasonCode === "term_terminal_custom_hook" && !res.stateChanged;
+      const receiptUpdated = keepReceipt || setIdleWakeupReceipt(stateDir, convId, null);
+      if (res.stateChanged || !receiptUpdated) {
         writeState(stateDir, convId, res.nextState);
       }
       return res;

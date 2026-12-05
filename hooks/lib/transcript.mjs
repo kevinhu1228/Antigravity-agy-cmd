@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
   classifyModelTier,
   extractActiveSlashCommands,
@@ -62,6 +63,63 @@ function isHostIdleNotice(step) {
   }
   text = text.replace(/^\[Message\]\s+timestamp=\S+\s+sender=system\s+(?:priority=\S+\s+)?content=/, "");
   return HOST_IDLE_WAKEUP_NOTICE_RE.test(text);
+}
+
+const messageIdPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+function pendingMessageIds(directory) {
+  const dir = fs.opendirSync(directory);
+  try {
+    const ids = [];
+    let entry;
+    while ((entry = dir.readSync())) {
+      if (ids.length >= 32 || !entry.isFile() || !messageIdPattern.test(entry.name) ||
+          fs.lstatSync(path.join(directory, entry.name)).size !== 0) return null;
+      ids.push(entry.name);
+    }
+    return ids.sort();
+  } finally {
+    dir.closeSync();
+  }
+}
+
+// hub 2.38 can invoke PreInvocation before appending a pending notice to either transcript.
+// Only the current queue is authoritative. Already-delivered messages must never suppress a turn.
+function inspectPendingIdleMessages(transcriptPath, conversationId, plannerTimestamp) {
+  const logs = path.dirname(transcriptPath);
+  const generated = path.dirname(logs);
+  if (!path.isAbsolute(transcriptPath) || !/^transcript(?:_full)?\.jsonl$/.test(path.basename(transcriptPath)) ||
+      path.basename(logs) !== "logs" || path.basename(generated) !== ".system_generated") return [];
+  if (path.basename(path.dirname(generated)) !== conversationId) return null;
+
+  const messages = path.join(generated, "messages");
+  const pending = path.join(messages, "undelivered");
+  try {
+    for (const directory of [messages, pending]) {
+      const stat = fs.lstatSync(directory, { throwIfNoEntry: false });
+      if (!stat) return [];
+      if (!stat.isDirectory()) return null;
+    }
+    const ids = pendingMessageIds(pending);
+    if (!ids) return null;
+    if (!ids.length) return [];
+
+    const plannerTime = Date.parse(plannerTimestamp);
+    if (!Number.isFinite(plannerTime)) return null;
+    for (const id of ids) {
+      const file = path.join(messages, id + ".json");
+      const stat = fs.lstatSync(file);
+      if (!stat.isFile() || stat.size > 16384 || stat.size === 0) return null;
+      const message = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (message?.id !== id || message.recipient !== conversationId || message.sender !== "system" ||
+          !(Date.parse(message.timestamp) > plannerTime) || typeof message.content !== "string" ||
+          !HOST_IDLE_WAKEUP_NOTICE_RE.test(message.content.trim())) return null;
+    }
+    // A delivery or concurrent enqueue during classification invalidates this observation.
+    return pendingMessageIds(pending)?.join(",") === ids.join(",") ? ids : null;
+  } catch {
+    return null;
+  }
 }
 
 const SWARM_WORKER_SYS_RE =
@@ -656,7 +714,7 @@ function requestsPlanFeedback(call) {
  * - latestPlanModeDenial: active PreToolUse-denied Plan Mode artifact write (cleared on `Plan mode is off.` or new USER_INPUT)
  * - latestUserInput: most recent USER_INPUT step content (fallback if payload.lastUserInput is omitted)
  */
-export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null } = {}) {
+export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null, idleConversationId = "" } = {}) {
   const buildAdapter = (readStatus, malformedLines = 0, unknownStepTypes = 0, states = {}) => ({
     schemaVersion: 1,
     readStatus,
@@ -1173,6 +1231,16 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   const hostRateLimitStop =
     rateLimitCount >= 2 || (rateLimitCount >= 1 && !hasPlannerResponseAfterRateLimit);
 
+  // A pending message may precede either transcript. Bind that evidence to this planner step.
+  const cleanIdleTail = idleTailClean && !malformedLines;
+  const pendingIdleIds = idleConversationId && cleanIdleTail
+    ? inspectPendingIdleMessages(transcriptPath, idleConversationId, lastPlannerStep?.created_at)
+    : [];
+  const idlePlannerBoundary = cleanIdleTail && pendingIdleIds && !sawTrailingIdleNotice &&
+    lastPlannerStep && lastFlushedStepIndex !== null && Date.parse(lastPlannerStep.created_at) > 0
+    ? JSON.stringify([path.dirname(transcriptPath), lastFlushedStepIndex, lastPlannerStep.created_at])
+    : "";
+
   return {
     stepsByIndex,
     taskResultsByStepIdx,
@@ -1194,7 +1262,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     hasBgTaskCompletionSinceUserInput,
     invokedSelfSubagentSinceUserInput,
     hasSubagentReplySinceUserInput,
-    trailingHostIdleWakeupOnly: idleTailClean && sawTrailingIdleNotice && !malformedLines,
+    trailingHostIdleWakeupOnly: cleanIdleTail && sawTrailingIdleNotice && pendingIdleIds !== null,
+    pendingIdleIds,
+    idlePlannerBoundary,
     lastFlushedStepIndex,
     hasSwarmActivity: swarmLifecycle === "active",
     swarmLifecycle,

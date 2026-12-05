@@ -322,8 +322,17 @@ export function resolveEffectiveRetryPolicy(
   };
 }
 
-function isPureIdleWakeup(payload, tail, previous) {
-  if (!tail?.trailingHostIdleWakeupOnly) return false;
+function isPureIdleWakeup(payload, tail, previous, stopEvidence = null) {
+  if (!tail?.trailingHostIdleWakeupOnly) {
+    if (!tail?.idlePlannerBoundary) return false;
+    const pending = Boolean(tail.pendingIdleIds?.length);
+    const observed = stopEvidence?.boundary === tail.idlePlannerBoundary && stopEvidence.rev === previous.rev;
+    if (!pending && !observed) return false;
+    const invocation = parseNonNegInt(payload.invocationNum ?? payload.invocation_num);
+    if (invocation !== null && invocation !== 0) return false;
+    const steps = parseNonNegInt(payload.initialNumSteps ?? payload.initial_num_steps);
+    if ((steps !== null || !stopEvidence) && steps !== tail.lastFlushedStepIndex + 1) return false;
+  }
   const expected = parseNonNegInt(payload.initialNumSteps ?? payload.initial_num_steps);
   if (expected !== null && (tail.lastFlushedStepIndex == null || expected > tail.lastFlushedStepIndex + 1)) return false;
   const raw = payload.lastUserInput ?? payload.last_user_input ?? "";
@@ -1939,7 +1948,8 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   // Safety Brake 1: Always honor user cancellation, errors, and host invocation/token ceilings
   const rawTerm = nonEmptyString(payload.terminationReason ?? payload.termination_reason) || "NO_TOOL_CALL";
   const termReason = rawTerm.toUpperCase();
-  if (termReason === "TERMINAL_CUSTOM_HOOK" && isPureIdleWakeup(payload, transcriptTail, prevState)) {
+  if (termReason.replace(/^EXECUTOR_TERMINATION_REASON_/, "") === "TERMINAL_CUSTOM_HOOK" &&
+      isPureIdleWakeup(payload, transcriptTail, prevState, options.idleStopEvidence || {})) {
     return { decision: "allow", reason: "", reasonCode: "term_terminal_custom_hook", verificationStatus: "not_run",
       exitReason: "term_terminal_custom_hook", nextState: prevState, stateChanged: false, metrics: null };
   }

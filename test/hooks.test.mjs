@@ -1425,6 +1425,81 @@ test("host idle notices leave turn, Boost, retry, active goal and event state in
   }
 });
 
+test("host idle pending mailbox precedes the transcript; a consumed notice preserves only its own custom Stop", async t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = makeEnv(dir);
+  const conv = "mailbox-goal";
+  const generated = path.join(dir, conv, ".system_generated");
+  const logs = path.join(generated, "logs");
+  const messages = path.join(generated, "messages");
+  const pending = path.join(messages, "undelivered");
+  fs.mkdirSync(logs, { recursive: true });
+  fs.mkdirSync(pending, { recursive: true });
+  const body = "[Notice] The conversation has been idle for 30m with background tasks or subagents still running.";
+  const prompt = "/goal finish the render";
+  const history = [
+    { step_index: 0, type: "USER_INPUT", content: prompt },
+    { step_index: 1, type: "PLANNER_RESPONSE", created_at: "2026-12-05T06:09:37Z" }
+  ];
+  const tx = writeTranscript(logs, "transcript_full.jsonl", history);
+  const id = "57885309-a824-4573-9fbe-3cff937281de";
+  const second = "22ef6533-a8ee-49fe-8094-cf301ff599ef";
+  const message = { id, recipient: conv, sender: "system", timestamp: "2026-12-05T06:39:40.755Z", content: body };
+  const enqueue = msg => {
+    fs.writeFileSync(path.join(messages, msg.id + ".json"), JSON.stringify(msg));
+    fs.writeFileSync(path.join(pending, msg.id), "");
+  };
+  const payload = { conversationId: conv, transcriptPath: tx, initialNumSteps: 2, invocationNum: 0, lastUserInput: prompt };
+  const stop = { ...payload, terminationReason: "TERMINAL_CUSTOM_HOOK" };
+  writeState(dir, conv, { ...readState(dir, conv), goalActive: true, userTurnCount: 1, turnAutoRetries: 2 });
+  const original = readState(dir, conv);
+  const reason = (overrides = {}, convId = conv) => evaluatePreInvocation({ ...payload, ...overrides }, [], original,
+    { transcriptTail: inspectTranscriptTail(tx, { idleConversationId: convId }), env }).reasonCode;
+
+  enqueue(message);
+  assert.equal(reason(), "host_idle_wakeup");
+  assert.notEqual(reason({ lastUserInput: "actual new message" }), "host_idle_wakeup");
+  assert.notEqual(reason({ initialNumSteps: 3 }), "host_idle_wakeup");
+  assert.notEqual(reason({}, "other-session"), "host_idle_wakeup");
+  for (const extra of [{ sender: "user" }, { sender: conv + "/task-3" }, { recipient: "other" },
+    { content: "[Notice] user force cancellation" }, { timestamp: "2026-12-01T00:00:00Z" }]) {
+    enqueue({ ...message, id: second, ...extra });
+    assert.notEqual(reason(), "host_idle_wakeup");
+  }
+  // Even an already flushed notice must yield to new queued traffic.
+  appendTranscript(tx, [{ type: "SYSTEM_MESSAGE", source: "SYSTEM", step_index: 2, content: body }]);
+  assert.notEqual(reason({ initialNumSteps: 3 }), "host_idle_wakeup");
+  writeTranscript(logs, "transcript_full.jsonl", history);
+  fs.unlinkSync(path.join(pending, second));
+
+  assert.deepEqual(await runPreInvocation(payload, env, 1000), {});
+  assert.deepEqual(readState(dir, conv), original);
+  fs.unlinkSync(path.join(pending, id));
+  assert.notEqual(reason(), "host_idle_wakeup");
+  assert.deepEqual(await runStop(stop, env, 1010), { decision: "allow" });
+  assert.deepEqual(await runStop({ ...stop, terminationReason: "EXECUTOR_TERMINATION_REASON_TERMINAL_CUSTOM_HOOK" }, env, 1020), { decision: "allow" });
+  assert.deepEqual(readState(dir, conv), original);
+
+  // A real new invocation at the same pre-flush boundary invalidates the earlier receipt.
+  await runPreInvocation({ ...payload, lastUserInput: "new requested work" }, env, 1030);
+  await runStop(stop, env, 1040);
+  assert.equal(readState(dir, conv).goalActive, false);
+
+  for (const scenario of ["expired", "newly queued user", "transcript advance"]) {
+    writeTranscript(logs, "transcript_full.jsonl", history);
+    writeState(dir, conv, { ...original, goalActive: true });
+    enqueue(message);
+    await runPreInvocation(payload, env, 2000);
+    fs.unlinkSync(path.join(pending, id));
+    if (scenario === "newly queued user") enqueue({ ...message, id: second, sender: "user" });
+    if (scenario === "transcript advance") appendTranscript(tx, [{ step_index: 2, type: "USER_INPUT", content: prompt }]);
+    await runStop(stop, env, scenario === "expired" ? 32_001 : 2010);
+    assert.equal(readState(dir, conv).goalActive, false, scenario);
+    fs.rmSync(path.join(pending, second), { force: true });
+  }
+});
+
 function appendTranscript(txPath, lines) {
   fs.appendFileSync(txPath, lines.map((obj) => JSON.stringify(obj)).join("\n") + "\n", "utf8");
 }
