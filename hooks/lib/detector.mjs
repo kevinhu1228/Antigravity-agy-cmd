@@ -322,10 +322,20 @@ export function resolveEffectiveRetryPolicy(
   };
 }
 
-/**
- * Pure PreInvocation decision engine.
- * Returns { nextState, injectStep, shouldResetEvents, reasonCode, stateChanged, metrics }.
- */
+function isPureIdleWakeup(payload, tail, previous) {
+  if (!tail?.trailingHostIdleWakeupOnly) return false;
+  const expected = parseNonNegInt(payload.initialNumSteps ?? payload.initial_num_steps);
+  if (expected !== null && (tail.lastFlushedStepIndex == null || expected > tail.lastFlushedStepIndex + 1)) return false;
+  const raw = payload.lastUserInput ?? payload.last_user_input ?? "";
+  if (typeof raw !== "string") return false;
+  if (isPlanApprovalNotice(raw) || extractModelFromSettingsChange(raw)) return false;
+  const input = unwrapUserRequestText(raw.trim());
+  if (!input) return true;
+  const prior = unwrapUserRequestText(nonEmptyString(tail.latestUserInput));
+  return prior ? input === prior : hashUserInput(input) === previous.lastUserInputHash;
+}
+
+/** Pure PreInvocation decision engine. */
 export function evaluatePreInvocation(payload, events = [], prevStateInput = null, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
   const env = options.env ?? process.env;
@@ -358,6 +368,10 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
   const initialNumSteps = parseNonNegInt(payload.initialNumSteps ?? payload.initial_num_steps);
   const invocationNum = parseNonNegInt(payload.invocationNum ?? payload.invocation_num);
+  if (invocationNum === 0 && isPureIdleWakeup(payload, transcriptTail, prevState)) {
+    return { nextState: prevState, injectStep: null, shouldResetEvents: false,
+      reasonCode: "host_idle_wakeup", stateChanged: false, metrics: null };
+  }
   const latestTranscriptInput = nonEmptyString(transcriptTail?.latestUserInput);
   const rawPayloadInput = nonEmptyString(payload.lastUserInput ?? payload.last_user_input);
   const inputEnvelope = rawPayloadInput || latestTranscriptInput;
@@ -1925,6 +1939,10 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   // Safety Brake 1: Always honor user cancellation, errors, and host invocation/token ceilings
   const rawTerm = nonEmptyString(payload.terminationReason ?? payload.termination_reason) || "NO_TOOL_CALL";
   const termReason = rawTerm.toUpperCase();
+  if (termReason === "TERMINAL_CUSTOM_HOOK" && isPureIdleWakeup(payload, transcriptTail, prevState)) {
+    return { decision: "allow", reason: "", reasonCode: "term_terminal_custom_hook", verificationStatus: "not_run",
+      exitReason: "term_terminal_custom_hook", nextState: prevState, stateChanged: false, metrics: null };
+  }
   const stopNowMs = Number.isFinite(Number(options.nowMs)) ? Number(options.nowMs) : Date.now();
   const finalizeStop = (res, verificationStatus, exitReason = res.reasonCode) => {
     const out = {

@@ -45,7 +45,25 @@ const STRUCTURED_PLAN_MARKER_RE = /<!--\s*agy-cmd:awaiting-(?:plan-approval|user
 const INLINE_PLAN_HEADING_RE =
   /(?:^|\n)[ \t]*#{1,3}[ \t]*(?:\*\*)?(?:(?:实施计划|修改方案|变更方案)(?=$|[\r\n\s:：\-—–(（\[【*])|(?:Implementation Plan|Proposed Plan)\b)/i;
 
-const SUBAGENT_MSG_RE = /\[Message\]\s+timestamp=[^\n]*\bsender=/;
+const MESSAGE_SENDER_RE = /\[Message\]\s+timestamp=\S+(?:[ \t]+(?!content=|sender=)[\w-]+=\S+)*[ \t]+sender=([^\s\]]+)/i;
+const HOST_IDLE_WAKEUP_NOTICE_RE = /^\[Notice\]\s+The conversation has been idle for \d+m with background tasks or subagents still running\.(?: You can check their status or stop anything that is stuck or no longer needed\.)?$/;
+const HOST_MESSAGE_PREAMBLE = "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.";
+
+function messageSender(content) {
+  return content.match(MESSAGE_SENDER_RE)?.[1]?.toLowerCase() || "";
+}
+
+function isHostIdleNotice(step) {
+  if (step?.type !== "SYSTEM_MESSAGE" || (step.source && step.source !== "SYSTEM") || typeof step.content !== "string") return false;
+  let text = step.content.trim();
+  if (text.startsWith(HOST_MESSAGE_PREAMBLE)) text = text.slice(HOST_MESSAGE_PREAMBLE.length).trim();
+  if (text.startsWith("<SYSTEM_MESSAGE>") && text.endsWith("</SYSTEM_MESSAGE>")) {
+    text = text.slice("<SYSTEM_MESSAGE>".length, -"</SYSTEM_MESSAGE>".length).trim();
+  }
+  text = text.replace(/^\[Message\]\s+timestamp=\S+\s+sender=system\s+(?:priority=\S+\s+)?content=/, "");
+  return HOST_IDLE_WAKEUP_NOTICE_RE.test(text);
+}
+
 const SWARM_WORKER_SYS_RE =
   /<swarm_worker\b|<\/swarm_worker>|You are the swarm's stall monitor|\[Swarm Worker\]/i;
 const SWARM_END_SYS_RE =
@@ -473,9 +491,11 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
       break;
     }
     if (step.type === "SYSTEM_MESSAGE") {
-      systemHeadCount += 1;
       const content = typeof step.content === "string" ? step.content : "";
-      if (SUBAGENT_MSG_RE.test(content)) {
+      const sender = messageSender(content);
+      if (sender === "system" || isHostIdleNotice(step)) continue;
+      systemHeadCount += 1;
+      if (sender) {
         hasSubagentMessage = true;
       }
     }
@@ -486,9 +506,10 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
     if (/"type"\s*:\s*"USER_INPUT"/.test(truncatedTail)) {
       hasUserInput = true;
     } else if (/"type"\s*:\s*"SYSTEM_MESSAGE"/.test(truncatedTail)) {
-      systemHeadCount += 1;
-      if (SUBAGENT_MSG_RE.test(truncatedTail)) {
-        hasSubagentMessage = true;
+      const sender = messageSender(truncatedTail);
+      if (sender !== "system") {
+        systemHeadCount += 1;
+        if (sender) hasSubagentMessage = true;
       }
     }
   }
@@ -669,6 +690,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     hasBgTaskCompletionSinceUserInput: false,
     invokedSelfSubagentSinceUserInput: false,
     hasSubagentReplySinceUserInput: false,
+    trailingHostIdleWakeupOnly: false,
+    lastFlushedStepIndex: null,
     hasSwarmActivity: false,
     swarmLifecycle: "none",
     latestSwarmActivityKey: "",
@@ -767,10 +790,23 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
   let latestContextTokens = 0;
   let sawCompactInTail = false;
   let unknownStepTypes = 0;
+  let idleTailClean = !truncated;
+  let sawTrailingIdleNotice = false;
+  let lastFlushedStepIndex = null;
 
   for (const { step, byteOffset } of entries) {
     const idx = parseNonNegStepIdx(step.step_index);
     const stepKey = idx !== null ? `step:${idx}` : `byte:${byteOffset}`;
+    if (step.type === "PLANNER_RESPONSE") {
+      idleTailClean = true;
+      sawTrailingIdleNotice = false;
+    } else if (isHostIdleNotice(step)) {
+      sawTrailingIdleNotice = true;
+      if (lastFlushedStepIndex !== null && idx !== null && idx !== lastFlushedStepIndex + 1) idleTailClean = false;
+    } else {
+      idleTailClean = false;
+    }
+    lastFlushedStepIndex = idx;
     if (typeof step.type === "string" && step.type && !KNOWN_STEP_TYPES.has(step.type)) {
       unknownStepTypes += 1;
     }
@@ -1050,7 +1086,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
           });
         }
       }
-      if (invokedSelfSubagentSinceUserInput && SUBAGENT_MSG_RE.test(content) && !BG_TASK_SENDER_RE.test(content)) {
+      const sender = messageSender(content);
+      if (invokedSelfSubagentSinceUserInput && sender && sender !== "system" && !BG_TASK_SENDER_RE.test(content)) {
         hasSubagentReplySinceUserInput = true;
       }
       continue;
@@ -1157,6 +1194,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null 
     hasBgTaskCompletionSinceUserInput,
     invokedSelfSubagentSinceUserInput,
     hasSubagentReplySinceUserInput,
+    trailingHostIdleWakeupOnly: idleTailClean && sawTrailingIdleNotice && !malformedLines,
+    lastFlushedStepIndex,
     hasSwarmActivity: swarmLifecycle === "active",
     swarmLifecycle,
     latestSwarmActivityKey,

@@ -1377,6 +1377,54 @@ function writeTranscript(dir, name, lines) {
   return txPath;
 }
 
+test("host idle notices leave turn, Boost, retry, active goal and event state intact across PreInvocation and Stop", async t => {
+  const dir = makeTmpDir();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = makeEnv(dir);
+  const conv = "idle-host-test";
+  const prompt = "/goal finish the long render";
+  const history = [
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>" + prompt + "</USER_REQUEST>" },
+    { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args: { TypeName: "self" } }] }
+  ];
+  const body = "[Notice] The conversation has been idle for 30m with background tasks or subagents still running. You can check their status or stop anything that is stuck or no longer needed.";
+  const header = "[Message] timestamp=2026-12-03T20:48:16Z sender=system priority=MESSAGE_PRIORITY_HIGH content=";
+  const notice = { step_index: 2, type: "SYSTEM_MESSAGE", source: "SYSTEM", content:
+    "The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n" + header + body + "\n</SYSTEM_MESSAGE>" };
+  const tx = writeTranscript(dir, "transcript.jsonl", [...history, notice]);
+  const before = { ...readState(dir, conv), userTurnCount: 4, goalActive: true, turnAutoRetries: 2, boostDetected: true };
+  writeState(dir, conv, before);
+  const payload = { conversationId: conv, transcriptPath: tx, cwd: dir, invocationNum: 0, initialNumSteps: 3, lastUserInput: prompt };
+  const tail = inspectTranscriptTail(tx);
+  assert.equal(tail.invokedSelfSubagentSinceUserInput, true);
+  assert.equal(tail.hasSubagentReplySinceUserInput, false);
+  assert.equal(tail.trailingHostIdleWakeupOnly, true);
+  const original = readState(dir, conv);
+  const withTail = { transcriptTail: tail, env };
+  assert.equal(evaluatePreInvocation(payload, [], original, withTail).reasonCode, "host_idle_wakeup");
+  assert.deepEqual(await runPreInvocation(payload, env), {});
+  assert.deepEqual(await runStop({ ...payload, terminationReason: "TERMINAL_CUSTOM_HOOK" }, env), { decision: "allow" });
+  assert.deepEqual(readState(dir, conv), original);
+
+  for (const next of [{ lastUserInput: "new request" }, { initialNumSteps: 4 }, { invocationNum: 1 }]) {
+    assert.notEqual(evaluatePreInvocation({ ...payload, ...next }, [], original, withTail).reasonCode, "host_idle_wakeup");
+  }
+  for (const extra of [{ type: "USER_INPUT", content: prompt }, { type: "SYSTEM_MESSAGE", content: header + "restart" }]) {
+    writeTranscript(dir, "transcript.jsonl", [...history, notice, { ...extra, step_index: 3 }]);
+    assert.equal(inspectTranscriptTail(tx).trailingHostIdleWakeupOnly, false);
+  }
+  for (const [sender, message, reply] of [
+    ["system", "[Notice] All your subagents and background tasks have been stopped due to server restart.", false],
+    ["system-worker", "review complete", true], ["worker-a", body, true], ["conv/task-4", "finished with result: ok", false]
+  ]) {
+    writeTranscript(dir, "transcript.jsonl", [...history, { ...notice, content: header.replace("sender=system ", "sender=" + sender + " ") + message }]);
+    const result = inspectTranscriptTail(tx);
+    assert.equal(result.hasSubagentReplySinceUserInput, reply, sender);
+    assert.equal(result.trailingHostIdleWakeupOnly, false, sender);
+    if (sender === "system") assert.deepEqual(await runPreInvocation({ ...payload, lastUserInput: "" }, env), {});
+  }
+});
+
 function appendTranscript(txPath, lines) {
   fs.appendFileSync(txPath, lines.map((obj) => JSON.stringify(obj)).join("\n") + "\n", "utf8");
 }
