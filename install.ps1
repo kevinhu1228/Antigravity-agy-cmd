@@ -3,15 +3,15 @@
   Pinned-release, SHA-256-verified Windows installer for agy-cmd.
   Supports:
     - Pinned remote release install:
-        irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14.4/install.ps1 | iex
+        irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14.5/install.ps1 | iex
     - Local checkout / extracted archive install:
         .\install.ps1
     - Offline SHA-256-verified ZIP install:
-        .\install.ps1 --archive .\agy-cmd-v2.14.4.zip --checksums .\SHA256SUMS.txt
+        .\install.ps1 --archive .\agy-cmd-v2.14.5.zip --checksums .\SHA256SUMS.txt
 #>
 $ErrorActionPreference = "Stop"
 $ScriptPath = $MyInvocation.MyCommand.Path
-$DefaultVersion = "v2.14.4"
+$DefaultVersion = "v2.14.5"
 $ReleaseDownloadBase = "https://github.com/zou172866/Antigravity-agy-cmd/releases/download"
 
 function Fail-Install([string]$Message, [int]$Code = 1) {
