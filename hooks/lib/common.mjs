@@ -509,7 +509,6 @@ export function isCompactSlashCommand(rawText) {
   return parseCompactSlashCommand(rawText).isCompact;
 }
 
-const COMPACT_FOCUS_ONLY_PREFIX_RE = /^(?:保留|preserve|keep|focus\s+on)\b/i;
 const COMPACT_AGY_DART_TAIL_RE = /(?:压缩后调用\s*ctx_resume\(\{\}\)\s*继续当前任务|call\s+ctx_resume\(\{\}\)\s+after\s+compacting\s+and\s+continue)/i;
 const COMPACT_CONTINUATION_ACTION_RE = /(?:(?:接下来|然后|接着)\s*(?:请|帮我|直接|去|把|修|改|加|实现|跑|运行|写|补|继续)|(?:^|[;；。.!\n])\s*(?:now|then)\s+(?:add|fix|implement|run|update|write|edit|refactor|continue)\b)/i;
 
@@ -526,10 +525,19 @@ export function parseCompactSlashCommand(rawText) {
   if (/[?？]\s*$/.test(tail) && COMPACT_QUESTION_WORD_RE.test(tail)) {
     return { isCompact: false, isBare: false, tail, hasContinuationAction: false };
   }
-  const tailWithoutDartNote = tail.replace(COMPACT_AGY_DART_TAIL_RE, "").trim();
-  const hasContinuationAction = Boolean(
-    tailWithoutDartNote && COMPACT_CONTINUATION_ACTION_RE.test(tailWithoutDartNote)
-  );
+  const dartTailMatch = COMPACT_AGY_DART_TAIL_RE.exec(tail);
+  let hasContinuationAction = false;
+  if (dartTailMatch) {
+    // agy-dart's generated `/compact` focus payload may quote constraints/tasks containing
+    // "接下来/然后/then"; only treat it as compact-and-continue if an action follows the tail.
+    const afterDartTail = tail
+      .slice(dartTailMatch.index + dartTailMatch[0].length)
+      .replace(/^[，,。.!！;；\s]+/, "")
+      .trim();
+    hasContinuationAction = Boolean(afterDartTail && COMPACT_CONTINUATION_ACTION_RE.test(afterDartTail));
+  } else {
+    hasContinuationAction = COMPACT_CONTINUATION_ACTION_RE.test(tail);
+  }
   return { isCompact: true, isBare: false, tail, hasContinuationAction };
 }
 

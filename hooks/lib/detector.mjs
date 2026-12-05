@@ -595,7 +595,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
   const hadCourtesyPending = Boolean(nextState.postCompactCourtesyPending);
   if (isNewUserTurn) {
-    nextState.postCompactCourtesyPending = false;
+    if (hasFreshInput) {
+      nextState.postCompactCourtesyPending = false;
+    }
     let maxEventStep = -1;
     for (const ev of effectiveEvents) {
       const st = parseNonNegInt(ev?.stepIdx);
@@ -631,6 +633,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
     const compactCmd = parseCompactSlashCommand(rawLastUserInput);
     if (compactCmd.isCompact) {
+      const fallbackCarryTs = Math.max(1, nowMs - 1);
+      const stripCarriedOrderStepIdx = (order) => {
+        if (!order || typeof order !== "object") return order;
+        const safeTs = Number.isFinite(order.ts) && order.ts > 0 ? order.ts : fallbackCarryTs;
+        return { ...order, stepIdx: null, ts: safeTs };
+      };
       let carriedDeliveryGate = null;
       if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate?.wroteSource) {
         const advancedBeforeCompact = advanceDeliveryGate(
@@ -646,25 +654,56 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           const carriedScopes = {};
           for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
             if (!scopeVal || typeof scopeVal !== "object") continue;
-            const nextEditOrder =
-              scopeVal.editOrder && typeof scopeVal.editOrder === "object"
-                ? { ...scopeVal.editOrder, stepIdx: null }
-                : scopeVal.editOrder;
-            carriedScopes[scopeKey] = {
+            const nextScope = {
               ...scopeVal,
-              editOrder: nextEditOrder,
               autoChecks: {}
             };
+            delete nextScope.editStep;
+            if (scopeVal.editOrder && typeof scopeVal.editOrder === "object") {
+              nextScope.editOrder = stripCarriedOrderStepIdx(scopeVal.editOrder);
+            } else if (Number.isSafeInteger(scopeVal.editStep) && scopeVal.editStep >= 0) {
+              nextScope.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
+            }
+            if (Array.isArray(scopeVal.editOrders) && scopeVal.editOrders.length > 0) {
+              nextScope.editOrders = scopeVal.editOrders.map(stripCarriedOrderStepIdx);
+            }
+            if (scopeVal.obligations && typeof scopeVal.obligations === "object") {
+              const nextObs = {};
+              for (const [obKey, obVal] of Object.entries(scopeVal.obligations)) {
+                if (!obVal || typeof obVal !== "object") continue;
+                const nextOb = { ...obVal };
+                delete nextOb.editStep;
+                if (obVal.editOrder && typeof obVal.editOrder === "object") {
+                  nextOb.editOrder = stripCarriedOrderStepIdx(obVal.editOrder);
+                } else if (Number.isSafeInteger(obVal.editStep) && obVal.editStep >= 0) {
+                  nextOb.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
+                }
+                if (Array.isArray(obVal.editOrders) && obVal.editOrders.length > 0) {
+                  nextOb.editOrders = obVal.editOrders.map(stripCarriedOrderStepIdx);
+                }
+                nextObs[obKey] = nextOb;
+              }
+              nextScope.obligations = nextObs;
+            }
+            carriedScopes[scopeKey] = nextScope;
           }
+          const carriedUnattributed = Array.isArray(advancedBeforeCompact.unattributedWrites)
+            ? advancedBeforeCompact.unattributedWrites.map((item) =>
+                item && typeof item === "object" && item.order && typeof item.order === "object"
+                  ? { ...item, order: stripCarriedOrderStepIdx(item.order) }
+                  : item
+              )
+            : undefined;
           carriedDeliveryGate = {
             ...advancedBeforeCompact,
             carriedAcrossCompact: true,
             noCmdNoticed: false,
             lastProgressStep: -1,
-            progressOrders: {},
+            progressOrders: [],
             customReceipts: {},
             consecutiveNoTestNudges: 0,
-            scopes: carriedScopes
+            scopes: carriedScopes,
+            ...(carriedUnattributed ? { unattributedWrites: carriedUnattributed } : {})
           };
         }
       }
@@ -688,13 +727,16 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastBoostPassTs = 0;
       nextState.lastPaidBoostTurn = null;
       nextState.lastBoostAlertEventTs = 0;
-      nextState.turnUnattendedGoal = false;
-      nextState.turnRetryOverride = null;
+      if (!compactCmd.hasContinuationAction) {
+        nextState.turnUnattendedGoal = false;
+        nextState.turnRetryOverride = null;
+        nextState.turnAllowTestWeakening = false;
+        nextState.lastTurnSignals = null;
+      }
       nextState.turnAutoRetries = 0;
       nextState.turnBaseExecutionNum = null;
       nextState.lastContinueEventSig = "";
       nextState.testAuditNoticedSig = "";
-      nextState.turnAllowTestWeakening = false;
       nextState.turnAuditFloorTs = 0;
       nextState.turnAuditFloorStep = -1;
       nextState.lastPlanBoostKey = "";
@@ -706,24 +748,39 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastLightExecTurn = 0;
       nextState.lastSettingsOverrideTailKey = "";
       nextState.lastContextTokens = 0;
-      nextState.lastTurnUserInputKey = "";
-      nextState.lastUserInputHash = "";
-      nextState.lastTurnSignals = null;
       nextState.resolvedSteps = {};
       nextState.postCompactCourtesyPending = !compactCmd.hasContinuationAction;
       shouldResetEvents = true;
-      if (compactCmd.hasContinuationAction && effSettings.deliveryTestGateEnabled && !nextState.deliveryGate) {
-        nextState.deliveryGate = {
-          key: `turn:${nextState.userTurnCount || 0}`,
-          skipCheck: false,
-          requested: null,
-          wroteSource: false,
-          noCmdNoticed: false,
-          lastProgressStep: -1,
-          consecutiveNoTestNudges: 0,
-          scopes: {},
-          customReceipts: {}
-        };
+      if (compactCmd.hasContinuationAction && effSettings.deliveryTestGateEnabled) {
+        const contGateKey = `turn:${nextState.userTurnCount || 0}`;
+        const contStripped = rawLastUserInput.replace(/```[\s\S]*?```/g, " ");
+        const contPrefs = planPreferences(contStripped);
+        const contAllowWeakening = allowsTestWeakening(rawLastUserInput);
+        const contRequested = requestedProjectCheck(rawLastUserInput, wsRoots);
+        if (nextState.deliveryGate) {
+          nextState.deliveryGate = {
+            ...nextState.deliveryGate,
+            key: contGateKey,
+            carriedAcrossCompact: false,
+            skipCheck: Boolean(contPrefs.skipCheck),
+            ...(contAllowWeakening ? { allowTestWeakening: true } : {}),
+            requested: contRequested || nextState.deliveryGate.requested || null
+          };
+        } else {
+          nextState.deliveryGate = {
+            key: contGateKey,
+            skipCheck: Boolean(contPrefs.skipCheck),
+            ...(contAllowWeakening ? { allowTestWeakening: true } : {}),
+            requested: contRequested,
+            wroteSource: false,
+            noCmdNoticed: false,
+            lastProgressStep: -1,
+            progressOrders: [],
+            consecutiveNoTestNudges: 0,
+            scopes: {},
+            customReceipts: {}
+          };
+        }
       }
       return {
         nextState,
@@ -802,7 +859,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState.deliveryGate = {
           ...nextState.deliveryGate,
           key: gateKey,
-          carriedAcrossCompact: false,
+          carriedAcrossCompact: !hasFreshInput,
           skipCheck: Boolean(gatePrefs.skipCheck || inheritedPlanSignals?.skipCheck),
           ...(gateAllowTestWeakening ? { allowTestWeakening: true } : {}),
           requested: gateRequested || nextState.deliveryGate.requested || null
@@ -846,12 +903,17 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     ? classifyPrePlanColdReviewSuppression({ rawText: rawLastUserInput, intentProse, activeSlash })
     : { suppress: Boolean(midTurnSignals?.suppressPrePlanColdReview), reason: "" };
   const suppressPrePlanColdReview = coldReviewSuppression.suppress;
+  const isFlushedCurrentTurnInTail =
+    Boolean(rawLastUserInput) &&
+    unwrapUserRequestText(latestTranscriptInput) === rawLastUserInput;
+  const isFirstPostCompactFromTail =
+    Boolean(transcriptTail?.sawCompactInTail) &&
+    (transcriptTail?.hasNonCompactUserInputAfterCompact === false ||
+      (transcriptTail?.nonCompactUserInputsAfterCompact === 1 && isFlushedCurrentTurnInTail));
   const isPostCompactCourtesyTurn =
     isNewUserTurn &&
     !isBgTaskWakeup &&
-    (hadCourtesyPending ||
-      (Boolean(transcriptTail?.sawCompactInTail) &&
-        transcriptTail?.hasNonCompactUserInputAfterCompact === false)) &&
+    (hadCourtesyPending || isFirstPostCompactFromTail) &&
     activeSlash.size === 0 &&
     coldReviewSuppression.reason !== "explicit_request" &&
     coldReviewSuppression.reason !== "replan_override" &&
@@ -2446,12 +2508,16 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const userSkipTests = Boolean(inputSkipCheck || deliveryGate?.skipCheck);
   const userSkipReview = Boolean(inputSkipReview || plan?.skipReview);
   const stopCompactCmd = hasFreshInput ? parseCompactSlashCommand(rawLastUserInput) : null;
+  const isCarriedCompactStop = Boolean(
+    deliveryGate?.carriedAcrossCompact === true && nextState.postCompactCourtesyPending === true
+  );
   const skipDeliveryGate =
     !deliveryGate ||
     userSkipTests ||
     turnOverride?.mode === "off" ||
     Boolean(transcriptTail?.latestPlanModeDenial) ||
-    Boolean(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction);
+    Boolean(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction) ||
+    isCarriedCompactStop;
   const gateStatus =
     deliveryGate && !skipDeliveryGate
       ? evaluateDeliveryGateStatus(deliveryGate, effSettings.deliveryTestCommand)

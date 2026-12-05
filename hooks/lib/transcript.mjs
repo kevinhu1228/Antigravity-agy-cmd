@@ -795,6 +795,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestContextTokens: 0,
     sawCompactInTail: false,
     hasNonCompactUserInputAfterCompact: false,
+    nonCompactUserInputsAfterCompact: 0,
     truncated: false,
     adapter: buildAdapter("missing")
   };
@@ -874,6 +875,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let latestContextTokens = 0;
   let sawCompactInTail = false;
   let hasNonCompactUserInputAfterCompact = false;
+  let nonCompactUserInputsAfterCompact = 0;
   let unknownStepTypes = 0;
   let idleTailClean = !truncated;
   let sawTrailingIdleNotice = false;
@@ -957,8 +959,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           latestContextTokens = 0;
           sawCompactInTail = true;
           hasNonCompactUserInputAfterCompact = false;
+          nonCompactUserInputsAfterCompact = 0;
         } else {
-          if (sawCompactInTail) hasNonCompactUserInputAfterCompact = true;
+          if (sawCompactInTail) {
+            hasNonCompactUserInputAfterCompact = true;
+            nonCompactUserInputsAfterCompact += 1;
+          }
           if (LEADING_SWARM_SLASH_RE.test(unwrapped)) {
             swarmLifecycle = "active";
             latestSwarmActivityKey = stepKey;
@@ -1338,6 +1344,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestContextTokens,
     sawCompactInTail,
     hasNonCompactUserInputAfterCompact,
+    nonCompactUserInputsAfterCompact,
     truncated: Boolean(truncated),
     adapter: buildAdapter(
       allUnknownTypes ? "malformed" : readStatus,

@@ -10881,3 +10881,262 @@ test("C3: background wakeup does not consume postCompactCourtesyPending and firs
   assert.equal(fallback.reasonCode, "post_compact_courtesy");
   assert.equal(fallback.injectStep, null);
 });
+
+test("C1 hotfix: carriedDeliveryGate progressOrders is an array, obligations/editOrders clear stepIdx, and post-compact pass clears gate", () => {
+  const s0 = createDefaultState();
+  const dirtyGate = {
+    key: "turn:1",
+    skipCheck: false,
+    requested: null,
+    wroteSource: true,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    consecutiveNoTestNudges: 0,
+    scopes: {
+      "e:/proj/app": {
+        dir: "e:/proj/app",
+        root: "e:/proj/app",
+        declared: "npm test",
+        family: "node",
+        editOrder: { stepIdx: 50, ts: 1000, sub: 0 },
+        editOrders: [{ stepIdx: 50, ts: 1000, sub: 0 }],
+        obligations: {
+          "node:test": {
+            family: "node",
+            declared: "npm test",
+            editOrder: { stepIdx: 50, ts: 1000, sub: 0 },
+            editOrders: [{ stepIdx: 50, ts: null, sub: 0 }]
+          }
+        },
+        autoChecks: {}
+      }
+    },
+    customReceipts: {}
+  };
+  const compactRes = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 60, invocationNum: 0, model: "gemini-4-neon" },
+    [],
+    { ...s0, userTurnCount: 1, deliveryGate: dirtyGate },
+    { nowMs: 1500, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+  );
+  assert.equal(compactRes.reasonCode, "compact_reset");
+  assert.ok(Array.isArray(compactRes.nextState.deliveryGate?.progressOrders));
+  const carriedScope = compactRes.nextState.deliveryGate.scopes["e:/proj/app"];
+  assert.equal(carriedScope.editOrder.stepIdx, null);
+  assert.equal(carriedScope.editOrders[0].stepIdx, null);
+  assert.equal(carriedScope.obligations["node:test"].editOrder.stepIdx, null);
+  assert.equal(carriedScope.obligations["node:test"].editOrders[0].stepIdx, null);
+  assert.ok(carriedScope.obligations["node:test"].editOrders[0].ts > 0);
+
+  // Bare /compact Stop still allows even when Stop payload omits lastUserInput
+  const bareStopNoInput = evaluateStop(
+    { lastUserInput: "", initialNumSteps: 61, fullyIdle: true, terminationReason: "NO_TOOL_CALL" },
+    [],
+    compactRes.nextState,
+    { settings: { deliveryTestGateEnabled: true }, transcriptTail: { latestUserInput: "" } }
+  );
+  assert.equal(bareStopNoInput.decision, "allow");
+  assert.equal(bareStopNoInput.nextState.deliveryGate?.carriedAcrossCompact, true);
+
+  // Next turn inherits gate, and a post-compact passing test with reset stepIdx (e.g. stepIdx: 3 < 50) clears cleanly without throwing
+  const nextTurn = evaluatePreInvocation(
+    { lastUserInput: "继续验证", initialNumSteps: 2, invocationNum: 0, model: "gemini-4-neon" },
+    [],
+    bareStopNoInput.nextState,
+    { nowMs: 2000, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+  );
+  // Note: initialNumSteps < prev triggers rewind in real host unless monotonically increasing; test with stepIdx reset inside events
+  const nextTurnMono = evaluatePreInvocation(
+    { lastUserInput: "继续验证", initialNumSteps: 62, invocationNum: 0, model: "gemini-4-neon" },
+    [],
+    bareStopNoInput.nextState,
+    { nowMs: 2000, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+  );
+  assert.equal(nextTurnMono.nextState.deliveryGate?.wroteSource, true);
+  assert.equal(nextTurnMono.nextState.deliveryGate?.carriedAcrossCompact, false);
+
+  const testPassEv = {
+    kind: "cmd",
+    terminal: true,
+    failed: false,
+    stepIdx: 3,
+    ts: 2500,
+    deliveryEvidence: {
+      key: nextTurnMono.nextState.deliveryGate.key,
+      wroteSource: false,
+      edited: [],
+      checked: [
+        { runDir: "e:/proj/app", root: "e:/proj/app", autoKey: "node:test", autoKeys: ["node:test"], segments: [] }
+      ]
+    }
+  };
+  const passStop = evaluateStop(
+    { lastUserInput: "继续验证", initialNumSteps: 65, fullyIdle: true, terminationReason: "NO_TOOL_CALL" },
+    [testPassEv],
+    nextTurnMono.nextState,
+    { nowMs: 2600, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+  );
+  assert.equal(passStop.decision, "allow");
+  assert.equal(passStop.reasonCode, "all_green_or_no_failure");
+  void nextTurn;
+});
+
+test("C1 hotfix: compact_continue does not re-trigger on Stop continuation and does not leak carriedAcrossCompact", () => {
+  const s0 = createDefaultState();
+  const dirtyGate = {
+    key: "turn:1",
+    skipCheck: false,
+    requested: null,
+    wroteSource: true,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    consecutiveNoTestNudges: 0,
+    scopes: {
+      "e:/proj/app": {
+        dir: "e:/proj/app",
+        root: "e:/proj/app",
+        declared: "npm test",
+        family: "node",
+        editOrder: { stepIdx: 5, ts: 1000, sub: 0 },
+        obligations: {
+          "node:test": { family: "node", declared: "npm test", editOrder: { stepIdx: 5, ts: 1000, sub: 0 } }
+        },
+        autoChecks: {}
+      }
+    },
+    customReceipts: {}
+  };
+  const contInput = "/compact 保留核心上下文，接下来请修复登录逻辑";
+  const contRes = evaluatePreInvocation(
+    { lastUserInput: contInput, initialNumSteps: 10, invocationNum: 0 },
+    [],
+    { ...s0, userTurnCount: 1, lastTurnInitialSteps: 5, deliveryGate: dirtyGate },
+    {
+      nowMs: 1500,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:10", latestUserInput: contInput }
+    }
+  );
+  assert.equal(contRes.reasonCode, "compact_continue");
+  assert.equal(contRes.nextState.deliveryGate?.carriedAcrossCompact, false);
+  assert.equal(contRes.nextState.deliveryGate?.key, `turn:${contRes.nextState.userTurnCount}`);
+  assert.ok(contRes.nextState.lastUserInputHash.length > 0);
+  assert.equal(contRes.nextState.lastTurnUserInputKey, "step:10");
+
+  // Forced Stop continuation with same input & transcript step key must NOT re-enter compact_continue or wipe turnAutoRetries
+  const forcedCont = evaluatePreInvocation(
+    { lastUserInput: contInput, initialNumSteps: 14, invocationNum: 0 },
+    [],
+    { ...contRes.nextState, turnAutoRetries: 1 },
+    {
+      nowMs: 1800,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:10", latestUserInput: contInput }
+    }
+  );
+  assert.notEqual(forcedCont.reasonCode, "compact_continue");
+  assert.equal(forcedCont.shouldResetEvents, false);
+  assert.equal(forcedCont.nextState.turnAutoRetries, 1);
+
+  // Next ordinary read-only turn must NOT inherit dirty wroteSource from compact_continue
+  const turnAfter = evaluatePreInvocation(
+    { lastUserInput: "解释一下刚才改了什么", initialNumSteps: 20, invocationNum: 0 },
+    [],
+    forcedCont.nextState,
+    {
+      nowMs: 2500,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:20", latestUserInput: "解释一下刚才改了什么" }
+    }
+  );
+  assert.equal(turnAfter.nextState.deliveryGate?.wroteSource, false);
+});
+
+test("C1/C2/C3 hotfix: agy-dart /compact payload not misclassified, flushed C3 fallback, real post-compact wakeup, and narrow ctx_resume", () => {
+  // 1. agy-dart generated `/compact` containing "然后运行" and "接下来实现" inside focus payload must stay focus-only
+  const dartCmdZh =
+    "/compact 保留：硬约束：改完代码然后运行 npm test；已改文件：src/a.js；当前待办：接下来实现登录校验；丢弃中间翻文件与旧试错日志；压缩后调用 ctx_resume({}) 继续当前任务。";
+  const parsedDartZh = parseCompactSlashCommand(dartCmdZh);
+  assert.equal(parsedDartZh.isCompact, true);
+  assert.equal(parsedDartZh.hasContinuationAction, false);
+
+  const dartCmdWithExtraAction = `${dartCmdZh} 接下来请直接修好 auth.js`;
+  assert.equal(parseCompactSlashCommand(dartCmdWithExtraAction).hasContinuationAction, true);
+
+  // 2. Normal coding task mentioning ctx_resume must NOT be suppressed as post_compact_resume
+  const normalCoding = classifyPrePlanColdReviewSuppression({
+    rawText: "帮我重构 agy-dart 的 ctx_resume 工具，修改 tools.js、handoff.js 和 config.js 三个模块并补单测"
+  });
+  assert.equal(normalCoding.suppress, false);
+  assert.notEqual(normalCoding.reason, "post_compact_resume");
+
+  const explicitCall = classifyPrePlanColdReviewSuppression({
+    rawText: "先调用 `ctx_resume({})` 恢复上下文"
+  });
+  assert.equal(explicitCall.suppress, true);
+  assert.equal(explicitCall.reason, "post_compact_resume");
+
+  // 3. Real compact_reset followed by background wakeup with non-rolled-over tail must NOT consume postCompactCourtesyPending
+  const compactTurn = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 10, invocationNum: 0 },
+    [],
+    { ...createDefaultState(), userTurnCount: 1 },
+    { transcriptTail: { latestUserInputKey: "step:10", latestUserInput: "/compact" } }
+  );
+  assert.equal(compactTurn.nextState.postCompactCourtesyPending, true);
+  const bgWakeupSameTail = evaluatePreInvocation(
+    { lastUserInput: "", initialNumSteps: 12, invocationNum: 0 },
+    [],
+    compactTurn.nextState,
+    { transcriptTail: { latestUserInputKey: "step:10", latestUserInput: "/compact", tailRolledOverWithoutUserInput: false } }
+  );
+  assert.equal(bgWakeupSameTail.nextState.postCompactCourtesyPending, true);
+  assert.equal(bgWakeupSameTail.nextState.userTurnCount, compactTurn.nextState.userTurnCount);
+
+  // 4. Stateless C3 fallback works when host already flushed the first post-compact USER_INPUT into transcript.jsonl
+  const flushedTail = inspectTranscriptTail("dummy-flushed", {
+    preloadedTailRaw: {
+      entries: [
+        { step: { step_index: 10, type: "USER_INPUT", content: "<USER_REQUEST>/compact</USER_REQUEST>" }, byteOffset: 0 },
+        { step: { step_index: 11, type: "PLANNER_RESPONSE", content: "compacted" }, byteOffset: 100 },
+        { step: { step_index: 12, type: "USER_INPUT", content: "<USER_REQUEST>继续</USER_REQUEST>" }, byteOffset: 200 }
+      ],
+      truncated: false,
+      fileSize: 300,
+      malformedLines: 0,
+      readStatus: "ok"
+    }
+  });
+  assert.equal(flushedTail.sawCompactInTail, true);
+  assert.equal(flushedTail.nonCompactUserInputsAfterCompact, 1);
+  const flushedCourtesy = evaluatePreInvocation(
+    { lastUserInput: "继续", initialNumSteps: 13, invocationNum: 0, model: "gemini-4-neon" },
+    [],
+    createDefaultState(),
+    { transcriptTail: flushedTail, settings: { prePlanReviewEnabled: true } }
+  );
+  assert.equal(flushedCourtesy.reasonCode, "post_compact_courtesy");
+
+  // Second non-compact turn after /compact must NOT stay in courtesy mode
+  const secondTurnTail = inspectTranscriptTail("dummy-second", {
+    preloadedTailRaw: {
+      entries: [
+        { step: { step_index: 10, type: "USER_INPUT", content: "<USER_REQUEST>/compact</USER_REQUEST>" }, byteOffset: 0 },
+        { step: { step_index: 12, type: "USER_INPUT", content: "<USER_REQUEST>继续</USER_REQUEST>" }, byteOffset: 100 },
+        { step: { step_index: 15, type: "USER_INPUT", content: "<USER_REQUEST>继续</USER_REQUEST>" }, byteOffset: 200 }
+      ],
+      truncated: false,
+      fileSize: 300,
+      malformedLines: 0,
+      readStatus: "ok"
+    }
+  });
+  assert.equal(secondTurnTail.nonCompactUserInputsAfterCompact, 2);
+  const secondTurn = evaluatePreInvocation(
+    { lastUserInput: "继续", initialNumSteps: 16, invocationNum: 0, model: "gemini-4-neon" },
+    [],
+    createDefaultState(),
+    { transcriptTail: secondTurnTail, settings: { prePlanReviewEnabled: true } }
+  );
+  assert.notEqual(secondTurn.reasonCode, "post_compact_courtesy");
+});

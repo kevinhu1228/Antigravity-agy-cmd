@@ -1281,7 +1281,8 @@ function evaluateLightExecutorGate({
   };
 }
 
-const POST_COMPACT_RESUME_RE = /(?:ctx_resume\s*\(\s*\{\s*\}\s*\)|\bctx_resume\b|\[agy-dart post-compact anchor\]|压缩后恢复|刚完成\s*\/compact)/i;
+const POST_COMPACT_RESUME_RE =
+  /(?:ctx_resume\s*\([^)\r\n]{0,120}\)|(?:调用|执行|运行|先用|先调|call|run|invoke)\s+[`"'‘“]?ctx_resume\b|\[agy-dart post-compact anchor\]|压缩后恢复|刚完成\s*\/compact|\b(?:after\s+compact(?:ing)?|post[- ]?compact)\b.{0,40}\b(?:resume|continue|ctx_resume)\b)/i;
 
 function stripFencedCodeKeepInline(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return "";
