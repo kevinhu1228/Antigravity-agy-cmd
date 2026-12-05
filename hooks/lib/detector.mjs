@@ -10,6 +10,7 @@ import {
   formatRouterCliCommand,
   isBareResumeNormalSessionRequest,
   isCompactSlashCommand,
+  parseCompactSlashCommand,
   isResumeNormalSessionRequest,
   isSubagentPayload,
   nonEmptyString,
@@ -592,7 +593,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       : prevSavedSignals
     : null;
 
+  const hadCourtesyPending = Boolean(nextState.postCompactCourtesyPending);
   if (isNewUserTurn) {
+    nextState.postCompactCourtesyPending = false;
     let maxEventStep = -1;
     for (const ev of effectiveEvents) {
       const st = parseNonNegInt(ev?.stepIdx);
@@ -626,9 +629,47 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     );
     stateChanged = true;
 
-    if (isCompactSlashCommand(rawLastUserInput)) {
+    const compactCmd = parseCompactSlashCommand(rawLastUserInput);
+    if (compactCmd.isCompact) {
+      let carriedDeliveryGate = null;
+      if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate?.wroteSource) {
+        const advancedBeforeCompact = advanceDeliveryGate(
+          nextState.deliveryGate,
+          effectiveEvents,
+          effSettings.deliveryTestCommand
+        );
+        const statusBeforeCompact = evaluateDeliveryGateStatus(
+          advancedBeforeCompact,
+          effSettings.deliveryTestCommand
+        );
+        if (!statusBeforeCompact.allPassed) {
+          const carriedScopes = {};
+          for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
+            if (!scopeVal || typeof scopeVal !== "object") continue;
+            const nextEditOrder =
+              scopeVal.editOrder && typeof scopeVal.editOrder === "object"
+                ? { ...scopeVal.editOrder, stepIdx: null }
+                : scopeVal.editOrder;
+            carriedScopes[scopeKey] = {
+              ...scopeVal,
+              editOrder: nextEditOrder,
+              autoChecks: {}
+            };
+          }
+          carriedDeliveryGate = {
+            ...advancedBeforeCompact,
+            carriedAcrossCompact: true,
+            noCmdNoticed: false,
+            lastProgressStep: -1,
+            progressOrders: {},
+            customReceipts: {},
+            consecutiveNoTestNudges: 0,
+            scopes: carriedScopes
+          };
+        }
+      }
       nextState.freePlan = null;
-      nextState.deliveryGate = null;
+      nextState.deliveryGate = carriedDeliveryGate;
       nextState.swarmActive = false;
       nextState.swarmLastActivityKey = "";
       nextState.swarmLastActivityStep = null;
@@ -669,12 +710,26 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastUserInputHash = "";
       nextState.lastTurnSignals = null;
       nextState.resolvedSteps = {};
+      nextState.postCompactCourtesyPending = !compactCmd.hasContinuationAction;
       shouldResetEvents = true;
+      if (compactCmd.hasContinuationAction && effSettings.deliveryTestGateEnabled && !nextState.deliveryGate) {
+        nextState.deliveryGate = {
+          key: `turn:${nextState.userTurnCount || 0}`,
+          skipCheck: false,
+          requested: null,
+          wroteSource: false,
+          noCmdNoticed: false,
+          lastProgressStep: -1,
+          consecutiveNoTestNudges: 0,
+          scopes: {},
+          customReceipts: {}
+        };
+      }
       return {
         nextState,
         injectStep: null,
         shouldResetEvents,
-        reasonCode: "compact_reset",
+        reasonCode: compactCmd.hasContinuationAction ? "compact_continue" : "compact_reset",
         stateChanged: true,
         metrics
       };
@@ -743,18 +798,29 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             null
         : null;
       const gateRequested = requestedProjectCheck(rawLastUserInput, wsRoots) || inheritedRequested;
-      nextState.deliveryGate = {
-        key: gateKey,
-        skipCheck: Boolean(gatePrefs.skipCheck || inheritedPlanSignals?.skipCheck),
-        ...(gateAllowTestWeakening ? { allowTestWeakening: true } : {}),
-        requested: gateRequested,
-        wroteSource: false,
-        noCmdNoticed: false,
-        lastProgressStep: -1,
-        consecutiveNoTestNudges: 0,
-        scopes: {},
-        customReceipts: {}
-      };
+      if (isNewUserTurn && nextState.deliveryGate?.carriedAcrossCompact === true) {
+        nextState.deliveryGate = {
+          ...nextState.deliveryGate,
+          key: gateKey,
+          carriedAcrossCompact: false,
+          skipCheck: Boolean(gatePrefs.skipCheck || inheritedPlanSignals?.skipCheck),
+          ...(gateAllowTestWeakening ? { allowTestWeakening: true } : {}),
+          requested: gateRequested || nextState.deliveryGate.requested || null
+        };
+      } else {
+        nextState.deliveryGate = {
+          key: gateKey,
+          skipCheck: Boolean(gatePrefs.skipCheck || inheritedPlanSignals?.skipCheck),
+          ...(gateAllowTestWeakening ? { allowTestWeakening: true } : {}),
+          requested: gateRequested,
+          wroteSource: false,
+          noCmdNoticed: false,
+          lastProgressStep: -1,
+          consecutiveNoTestNudges: 0,
+          scopes: {},
+          customReceipts: {}
+        };
+      }
       stateChanged = true;
     }
     if (nextState.deliveryGate) {
@@ -776,9 +842,21 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const skipPrePlanReview = hasFreshInput
     ? skipsPrePlanReview(rawLastUserInput)
     : Boolean(midTurnSignals?.skipPrePlanReview);
-  const suppressPrePlanColdReview = hasFreshInput
-    ? classifyPrePlanColdReviewSuppression({ rawText: rawLastUserInput, intentProse, activeSlash }).suppress
-    : Boolean(midTurnSignals?.suppressPrePlanColdReview);
+  const coldReviewSuppression = hasFreshInput
+    ? classifyPrePlanColdReviewSuppression({ rawText: rawLastUserInput, intentProse, activeSlash })
+    : { suppress: Boolean(midTurnSignals?.suppressPrePlanColdReview), reason: "" };
+  const suppressPrePlanColdReview = coldReviewSuppression.suppress;
+  const isPostCompactCourtesyTurn =
+    isNewUserTurn &&
+    !isBgTaskWakeup &&
+    (hadCourtesyPending ||
+      (Boolean(transcriptTail?.sawCompactInTail) &&
+        transcriptTail?.hasNonCompactUserInputAfterCompact === false)) &&
+    activeSlash.size === 0 &&
+    coldReviewSuppression.reason !== "explicit_request" &&
+    coldReviewSuppression.reason !== "replan_override" &&
+    (coldReviewSuppression.reason === "post_compact_resume" ||
+      /^(?:继续|接着|continue|resume|go\s+on|proceed)(?:[，,。.!\s]*)$/i.test(intentProse.trim()));
   const declinesDelegation = hasFreshInput
     ? DECLINES_DELEGATION_RE.test(intentProse)
     : Boolean(midTurnSignals?.declinesDelegation);
@@ -1384,7 +1462,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     ? (hardTaskHit || stuck) && nextState.lastPaidBoostTurn !== nextState.userTurnCount
     : stuck && effSettings.freeFallbackEnabled;
 
-  if (dispatchEligible && branchTriggered) {
+  if (dispatchEligible && branchTriggered && !isPostCompactCourtesyTurn) {
     const cooldownElapsed =
       !nextState.boostAlerted ||
       (!paidBoostActive && nextState.userTurnCount - (nextState.lastBoostAlertTurn || 0) >= 3);
@@ -1481,6 +1559,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   // 5. Priority 3: Unattended fix-until-green intent (or explicit per-turn retry override)
   if (
     isNewUserTurn &&
+    !isPostCompactCourtesyTurn &&
     activeSlash.size === 0 &&
     !approval.isRevisionRequested &&
     nextState.lastGoalAlertTurn !== nextState.userTurnCount &&
@@ -1537,6 +1616,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   // 6. Priority 4: Repo-wide multi-day migration/rewrite (turn entry only; tier-, surface-, and capability-aware)
   if (
     isNewUserTurn &&
+    !isPostCompactCourtesyTurn &&
     activeSlash.size === 0 &&
     !approval.isRevisionRequested &&
     nextState.lastTeamworkAlertTurn !== nextState.userTurnCount &&
@@ -1648,6 +1728,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     effSettings.lightExecutorMode === "auto" &&
     isNewUserTurn &&
     !isBgTaskWakeup &&
+    !isPostCompactCourtesyTurn &&
+    coldReviewSuppression.reason !== "post_compact_resume" &&
     !uiOnly &&
     activeSlash.size === 0 &&
     !declinesDelegation &&
@@ -1726,6 +1808,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     effSettings.prePlanReviewEnabled &&
     isNewUserTurn &&
     !isBgTaskWakeup &&
+    !isPostCompactCourtesyTurn &&
     !uiOnly &&
     !declinesDelegation &&
     !skipPrePlanReview &&
@@ -1853,7 +1936,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState,
     injectStep: null,
     shouldResetEvents,
-    reasonCode: lightExecAutoSkipReason || "steady_state",
+    reasonCode: isPostCompactCourtesyTurn
+      ? "post_compact_courtesy"
+      : lightExecAutoSkipReason || "steady_state",
     stateChanged,
     metrics
   };
@@ -2360,11 +2445,13 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     : Boolean(savedSignals?.skipReview);
   const userSkipTests = Boolean(inputSkipCheck || deliveryGate?.skipCheck);
   const userSkipReview = Boolean(inputSkipReview || plan?.skipReview);
+  const stopCompactCmd = hasFreshInput ? parseCompactSlashCommand(rawLastUserInput) : null;
   const skipDeliveryGate =
     !deliveryGate ||
     userSkipTests ||
     turnOverride?.mode === "off" ||
-    Boolean(transcriptTail?.latestPlanModeDenial);
+    Boolean(transcriptTail?.latestPlanModeDenial) ||
+    Boolean(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction);
   const gateStatus =
     deliveryGate && !skipDeliveryGate
       ? evaluateDeliveryGateStatus(deliveryGate, effSettings.deliveryTestCommand)

@@ -1281,6 +1281,13 @@ function evaluateLightExecutorGate({
   };
 }
 
+const POST_COMPACT_RESUME_RE = /(?:ctx_resume\s*\(\s*\{\s*\}\s*\)|\bctx_resume\b|\[agy-dart post-compact anchor\]|压缩后恢复|刚完成\s*\/compact)/i;
+
+function stripFencedCodeKeepInline(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "";
+  return rawText.replace(/```[\s\S]*?```/g, " ").trim();
+}
+
 function stripCodeForColdReviewSuppression(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return "";
   const stripped = rawText
@@ -1312,13 +1319,17 @@ function classifyPrePlanColdReviewSuppression({ rawText = "", intentProse = "", 
   if (!source) return { suppress: false, reason: "" };
 
   const text = stripCodeForColdReviewSuppression(source);
-  if (!text) return { suppress: false, reason: "" };
+  const textWithInline = stripFencedCodeKeepInline(source);
+  if (!text && !textWithInline) return { suppress: false, reason: "" };
 
   if (!skipsPrePlanReview(source) && hasExplicitPrePlanReviewRequest(text)) {
     return { suppress: false, reason: "explicit_request" };
   }
   if (REPLAN_OVERRIDE_RE.test(text)) {
     return { suppress: false, reason: "replan_override" };
+  }
+  if (POST_COMPACT_RESUME_RE.test(textWithInline)) {
+    return { suppress: true, reason: "post_compact_resume" };
   }
   if (PRE_APPROVED_PLAN_STATUS_RE.test(text)) {
     return { suppress: true, reason: "pre_approved_plan_handoff" };

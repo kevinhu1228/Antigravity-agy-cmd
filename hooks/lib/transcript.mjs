@@ -794,6 +794,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     orchestratorDetectedInTail: false,
     latestContextTokens: 0,
     sawCompactInTail: false,
+    hasNonCompactUserInputAfterCompact: false,
     truncated: false,
     adapter: buildAdapter("missing")
   };
@@ -872,6 +873,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let turnSawMidFlashModel = false;
   let latestContextTokens = 0;
   let sawCompactInTail = false;
+  let hasNonCompactUserInputAfterCompact = false;
   let unknownStepTypes = 0;
   let idleTailClean = !truncated;
   let sawTrailingIdleNotice = false;
@@ -954,7 +956,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           hasUserInputAfterGoalEnd = false;
           latestContextTokens = 0;
           sawCompactInTail = true;
+          hasNonCompactUserInputAfterCompact = false;
         } else {
+          if (sawCompactInTail) hasNonCompactUserInputAfterCompact = true;
           if (LEADING_SWARM_SLASH_RE.test(unwrapped)) {
             swarmLifecycle = "active";
             latestSwarmActivityKey = stepKey;
@@ -1333,6 +1337,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     orchestratorDetectedInTail,
     latestContextTokens,
     sawCompactInTail,
+    hasNonCompactUserInputAfterCompact,
     truncated: Boolean(truncated),
     adapter: buildAdapter(
       allUnknownTypes ? "malformed" : readStatus,

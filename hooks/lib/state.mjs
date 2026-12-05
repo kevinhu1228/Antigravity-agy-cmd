@@ -92,6 +92,7 @@ export function createDefaultState() {
     turnAuditFloorTs: 0,
     turnAuditFloorStep: -1,
     lastStopOutcome: null,
+    postCompactCourtesyPending: false,
     resolvedSteps: {}
   };
 }

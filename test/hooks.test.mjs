@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { createDefaultState } from "../hooks/lib/state.mjs";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -12,6 +13,7 @@ import {
   formatRouterCliCommand,
   getUpdateMarkerStatus,
   isCompactSlashCommand,
+  parseCompactSlashCommand,
   isSubagentPayload,
   resolveConfigDir,
   resolveConversationId,
@@ -10671,4 +10673,211 @@ test("PR #63 P1: resolveConfigDir and resolveStateDir honor strict-absolute ANTI
     resolveStateDir({ ANTIGRAVITY_GEMINI_DIR: "./relative-only" }),
     path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "agy-cmd")
   );
+});
+
+
+test("C1: parseCompactSlashCommand distinguishes bare, focus-only, and compact-and-continue", () => {
+  const bare = parseCompactSlashCommand("/compact");
+  assert.equal(bare.isCompact, true);
+  assert.equal(bare.isBare, true);
+  assert.equal(bare.hasContinuationAction, false);
+
+  const focusOnly = parseCompactSlashCommand(
+    "/compact 保留 硬约束: 不改公共接口；已改文件: src/a.js；压缩后调用 ctx_resume({}) 继续当前任务。"
+  );
+  assert.equal(focusOnly.isCompact, true);
+  assert.equal(focusOnly.isBare, false);
+  assert.equal(focusOnly.hasContinuationAction, false);
+
+  const contZh = parseCompactSlashCommand("/compact 保留核心上下文，接下来请修复登录逻辑");
+  assert.equal(contZh.isCompact, true);
+  assert.equal(contZh.hasContinuationAction, true);
+
+  const contEn = parseCompactSlashCommand("/compact keep auth notes. Then fix the failing login test");
+  assert.equal(contEn.isCompact, true);
+  assert.equal(contEn.hasContinuationAction, true);
+});
+
+test("C1: dirty deliveryGate survives /compact, bare /compact Stop allows, and next turn inherits & enforces", () => {
+  const s0 = createDefaultState();
+  const dirtyGate = {
+    key: "turn:1",
+    skipCheck: false,
+    requested: null,
+    wroteSource: true,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    consecutiveNoTestNudges: 0,
+    scopes: {
+      "pkg:app": {
+        label: "app",
+        editOrder: { stepIdx: 5, ts: 1000 },
+        autoChecks: {}
+      }
+    },
+    customReceipts: {}
+  };
+  const compactRes = evaluatePreInvocation(
+    {
+      lastUserInput: "/compact",
+      initialNumSteps: 10,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    { ...s0, userTurnCount: 1, deliveryGate: dirtyGate },
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+  );
+  assert.equal(compactRes.reasonCode, "compact_reset");
+  assert.equal(compactRes.nextState.postCompactCourtesyPending, true);
+  assert.equal(compactRes.nextState.deliveryGate?.carriedAcrossCompact, true);
+  assert.equal(compactRes.nextState.deliveryGate?.wroteSource, true);
+  assert.equal(compactRes.nextState.deliveryGate?.scopes?.["pkg:app"]?.editOrder?.stepIdx, null);
+
+  // Bare /compact Stop allows without clearing carried deliveryGate
+  const compactStop = evaluateStop(
+    { lastUserInput: "/compact", initialNumSteps: 10 },
+    [],
+    compactRes.nextState,
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+  );
+  assert.equal(compactStop.decision, "allow");
+  assert.equal(compactStop.nextState.deliveryGate?.wroteSource, true);
+
+  // Next turn inherits wroteSource & scopes instead of wiping them
+  const nextTurn = evaluatePreInvocation(
+    {
+      lastUserInput: "继续修复并收尾",
+      initialNumSteps: 12,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    compactStop.nextState,
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+  );
+  assert.equal(nextTurn.nextState.deliveryGate?.carriedAcrossCompact, false);
+  assert.equal(nextTurn.nextState.deliveryGate?.wroteSource, true);
+  assert.ok(nextTurn.nextState.deliveryGate?.scopes?.["pkg:app"]);
+
+  // Stop on next turn blocks because dirty edit is still untested
+  const nextStop = evaluateStop(
+    { lastUserInput: "继续修复并收尾", initialNumSteps: 12 },
+    [],
+    nextTurn.nextState,
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+  );
+  assert.equal(nextStop.decision, "continue");
+});
+
+test("C2: post_compact_resume preserves inline backticks, respects replan_override, and skips light_executor_auto", () => {
+  const s0 = createDefaultState();
+  const res = evaluatePreInvocation(
+    {
+      lastUserInput: "请先调用 `ctx_resume({})` 恢复上下文并继续实现剩余模块",
+      initialNumSteps: 4,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    s0,
+    {
+      settings: {
+        lightExecutorMode: "auto",
+        lightExecutorModel: "gemini-4-flash",
+        prePlanReviewEnabled: true
+      },
+      workspaceRoots: [process.cwd()]
+    }
+  );
+  assert.notEqual(res.reasonCode, "light_executor_auto");
+  assert.notEqual(res.reasonCode, "pre_plan_cold_review");
+
+  // replan_override still takes precedence over post_compact_resume
+  const replanRes = evaluatePreInvocation(
+    {
+      lastUserInput: "/plan 重新规划一下架构，重构 auth、db、api 三个模块，先调用 `ctx_resume({})`",
+      initialNumSteps: 5,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    s0,
+    {
+      transcriptTail: { tailRolledOverWithoutUserInput: true },
+      settings: { prePlanReviewEnabled: true },
+      workspaceRoots: [process.cwd()]
+    }
+  );
+  assert.notEqual(replanRes.reasonCode, "post_compact_courtesy");
+});
+
+test("C3: background wakeup does not consume postCompactCourtesyPending and first short continuation yields", () => {
+  const s0 = createDefaultState();
+  const afterCompact = {
+    ...s0,
+    userTurnCount: 2,
+    lastTurnInitialSteps: 10,
+    lastUserInputHash: "hash-compact",
+    postCompactCourtesyPending: true
+  };
+
+  // Background wakeup with same input/steps must not consume postCompactCourtesyPending
+  const wakeup = evaluatePreInvocation(
+    {
+      lastUserInput: "",
+      initialNumSteps: 10,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    afterCompact,
+    {
+      transcriptTail: { tailRolledOverWithoutUserInput: true },
+      settings: { prePlanReviewEnabled: true },
+      workspaceRoots: [process.cwd()]
+    }
+  );
+  assert.equal(wakeup.nextState.postCompactCourtesyPending, true);
+
+  // First short continuation yields advisory injections
+  const courtesy = evaluatePreInvocation(
+    {
+      lastUserInput: "继续",
+      initialNumSteps: 12,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    wakeup.nextState,
+    {
+      settings: { prePlanReviewEnabled: true, lightExecutorMode: "auto" },
+      workspaceRoots: [process.cwd()]
+    }
+  );
+  assert.equal(courtesy.reasonCode, "post_compact_courtesy");
+  assert.equal(courtesy.injectStep, null);
+  assert.equal(courtesy.nextState.postCompactCourtesyPending, false);
+
+  // Fallback without state file using transcriptTail
+  const fallback = evaluatePreInvocation(
+    {
+      lastUserInput: "continue",
+      initialNumSteps: 2,
+      invocationNum: 0,
+      model: "gemini-4-neon"
+    },
+    [],
+    createDefaultState(),
+    {
+      transcriptTail: {
+        sawCompactInTail: true,
+        hasNonCompactUserInputAfterCompact: false
+      },
+      settings: { prePlanReviewEnabled: true },
+      workspaceRoots: [process.cwd()]
+    }
+  );
+  assert.equal(fallback.reasonCode, "post_compact_courtesy");
+  assert.equal(fallback.injectStep, null);
 });
