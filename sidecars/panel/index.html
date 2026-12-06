@@ -1977,6 +1977,7 @@
       let autoUpdateInstallPreference = false;
       let autoUpdateInstallOverrideReason = "";
       let versionReloadTimer = null;
+      let versionCheckSeq = 0;
       const versionCheckState = {
         checking: false,
         updating: false,
@@ -2398,10 +2399,10 @@
         let state = "";
         if (versionCheckState.updating) state = "updating";
         else if (versionCheckState.updated) state = "updated";
-        else if (versionCheckState.lastUpdate?.status === "error") state = "error";
-        else if (hasUpdate && !isDismissed) state = "available";
         else if (versionCheckState.checking && versionCheckState.manual) state = "checking";
+        else if (versionCheckState.lastUpdate?.status === "error") state = "error";
         else if (versionCheckState.manual && versionCheckState.lastCheck?.status === "error") state = "check-error";
+        else if (hasUpdate && !isDismissed) state = "available";
         else if (versionCheckState.manual && versionCheckState.lastCheck?.status === "current") state = "current";
         else if (autoNotice) state = "auto-updated";
 
@@ -2516,12 +2517,14 @@
         }
       }
 
-      async function checkForUpdates(manual = false, { fresh = false } = {}) {
-        if (versionCheckState.checking || versionCheckState.updating) return null;
+      async function checkForUpdates(manual = false, { fresh = false, supersede = false } = {}) {
+        if (versionCheckState.updating || (versionCheckState.checking && !supersede)) return null;
+        const mySeq = ++versionCheckSeq;
         versionCheckState.checking = true;
         versionCheckState.manual = Boolean(manual);
         if (manual) {
           versionCheckState.updated = false;
+          versionCheckState.lastCheck = null;
           versionCheckState.lastUpdate = null;
           versionCheckState.refreshedNoticeVersion = "";
           versionCheckState.refreshedAssetOnly = false;
@@ -2541,9 +2544,11 @@
           const uiLang = resolveUiUpdateLang();
           if (uiLang && !uiLang.toLowerCase().startsWith("zh")) payload.lang = uiLang;
           const res = await callVersionApi("/api/version", payload);
+          if (mySeq !== versionCheckSeq) return null;
           const data = res?.data;
           if (!data || typeof data.status !== "string" || !["update", "current", "idle", "error"].includes(data.status)) {
             if (manual) {
+              versionCheckState.available = null;
               versionCheckState.lastCheck = {
                 status: "error",
                 reason: !res.ok && res.status > 0 ? "http" : "network",
@@ -2556,18 +2561,22 @@
           if (data.status === "update" && typeof data.latestVersion === "string" && data.latestVersion) {
             versionCheckState.available = data;
             versionCheckState.updated = false;
-          } else if (data.status === "current") {
+          } else if (data.status === "current" || (manual && data.status === "error")) {
             versionCheckState.available = null;
           }
           return data;
         } catch {
+          if (mySeq !== versionCheckSeq) return null;
           if (manual) {
+            versionCheckState.available = null;
             versionCheckState.lastCheck = { status: "error", reason: "network" };
           }
           return null;
         } finally {
-          versionCheckState.checking = false;
-          renderVersionUpdateUi();
+          if (mySeq === versionCheckSeq) {
+            versionCheckState.checking = false;
+            renderVersionUpdateUi();
+          }
         }
       }
 
@@ -2664,15 +2673,19 @@
               versionCheckState.lastUpdate = null;
               versionCheckState.dismissedVersion = "";
             } else if (data.alreadyCurrent === true) {
+              const resolvedCur =
+                (typeof data.currentVersion === "string" && data.currentVersion) ||
+                currentPluginVersion ||
+                "";
+              if (typeof data.currentVersion === "string" && data.currentVersion) {
+                setVersionPillText(data.currentVersion);
+              }
               versionCheckState.available = null;
               versionCheckState.lastUpdate = null;
               versionCheckState.lastCheck = {
                 ok: true,
                 status: "current",
-                currentVersion:
-                  (typeof data.currentVersion === "string" && data.currentVersion) ||
-                  currentPluginVersion ||
-                  ""
+                currentVersion: resolvedCur
               };
             } else {
               versionCheckState.available = null;
@@ -2694,7 +2707,7 @@
           (available && (!available.assetUrl || !available.assetSha256)) ||
           ["releaseChanged", "noVerifiedAsset"].includes(versionCheckState.lastUpdate?.reason) ||
           (versionCheckState.lastUpdate?.status === "error" && !available) ||
-          (versionCheckState.manual && versionCheckState.lastCheck?.status === "error" && !available)
+          (!versionCheckState.lastUpdate && versionCheckState.manual && versionCheckState.lastCheck?.status === "error")
         ) {
           versionCheckState.available = null;
           return checkForUpdates(true, { fresh: true });
@@ -2704,6 +2717,10 @@
 
       function dismissVersionBanner() {
         if (versionCheckState.updating) return;
+        if (versionCheckState.checking) {
+          versionCheckSeq += 1;
+          versionCheckState.checking = false;
+        }
         const activeNoticeVer = versionCheckState.autoUpdatedNotice?.version || "";
         if (versionCheckState.available?.latestVersion) {
           versionCheckState.dismissedVersion = versionCheckState.available.latestVersion;
@@ -3267,17 +3284,17 @@
               !(versionCheckState.dismissedVersion === avail.latestVersion && !versionCheckState.manual)
           );
           const bannerActive =
-            !versionCheckState.checking &&
             !versionCheckState.updating &&
             !versionCheckState.updated &&
             Boolean(
-              availVisible ||
+              (versionCheckState.checking && versionCheckState.manual) ||
+                availVisible ||
                 versionCheckState.lastUpdate?.status === "error" ||
                 (versionCheckState.manual &&
                   (versionCheckState.lastCheck?.status === "error" || versionCheckState.lastCheck?.status === "current"))
             );
           if (bannerActive) {
-            return checkForUpdates(true, { fresh: true });
+            return checkForUpdates(true, { fresh: true, supersede: true });
           }
         });
       });
@@ -3313,6 +3330,12 @@
           const curVal = inpDeliveryCmd.value.trim();
           deliveryCmdDirty = curVal !== lastSavedDeliveryCmd;
           setElementHidden(btnClearDeliveryCmd, !lastSavedDeliveryCmd && !curVal);
+        });
+        inpDeliveryCmd.addEventListener("blur", () => {
+          if (!deliveryCmdDirty && inpDeliveryCmd.value !== lastSavedDeliveryCmd) {
+            inpDeliveryCmd.value = lastSavedDeliveryCmd;
+            setElementHidden(btnClearDeliveryCmd, !lastSavedDeliveryCmd);
+          }
         });
         inpDeliveryCmd.addEventListener("keydown", (ev) => {
           if (ev.isComposing || ev.keyCode === 229) return;

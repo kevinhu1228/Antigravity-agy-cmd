@@ -51,6 +51,7 @@ const WATCHED_BACKEND_FILES = [
   path.join(__dirname, "bundle-manifest.json"),
   path.join(__dirname, "api-handler.mjs"),
   path.join(__dirname, "host-liveness.mjs"),
+  path.join(__dirname, "manifest-signature.mjs"),
   path.join(__dirname, "version-check.mjs"),
   path.join(__dirname, "update-archive.mjs"),
   path.join(__dirname, "version-update.mjs"),
@@ -443,7 +444,8 @@ export function createStandaloneServer({
         if (
           url.pathname === "/api/settings" &&
           out.status === 200 &&
-          parsed.data?.autoUpdateInstall === true &&
+          out.body?.autoUpdateInstallEffective === true &&
+          (parsed.data?.autoUpdateInstall === true || parsed.data?.autoUpdateCheck === true) &&
           typeof onAutoInstallEnabled === "function"
         ) {
           void Promise.resolve(onAutoInstallEnabled()).catch(() => {});
@@ -538,7 +540,8 @@ export function registerSidecarRoutes(
         if (
           route === "/api/settings" &&
           out.status === 200 &&
-          rawData?.autoUpdateInstall === true &&
+          out.body?.autoUpdateInstallEffective === true &&
+          (rawData?.autoUpdateInstall === true || rawData?.autoUpdateCheck === true) &&
           typeof onAutoInstallEnabled === "function"
         ) {
           void Promise.resolve(onAutoInstallEnabled()).catch(() => {});

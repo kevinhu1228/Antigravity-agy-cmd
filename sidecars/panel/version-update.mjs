@@ -1490,7 +1490,10 @@ export function createPluginUpdater({
           extra.latestRelease = latestRelease;
         } else if (
           release?.status === "current" ||
-          (releaseParsed && compareVersions(releaseParsed.version, currentVersion) <= 0)
+          (releaseParsed &&
+            releaseParsed.pre.length === 0 &&
+            releaseParsed.version === release?.latestVersion &&
+            compareVersions(releaseParsed.version, currentVersion) <= 0)
         ) {
           extra.alreadyCurrent = true;
           extra.currentVersion = currentVersion;

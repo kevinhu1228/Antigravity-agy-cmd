@@ -1421,7 +1421,11 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
     assert.equal(isAutoUpdateInstallEnabled(stateDir, {}), false);
 
     let updateCalls = [];
-    const checker = async () => baseRelease;
+    let checkerCalls = 0;
+    const checker = async () => {
+      checkerCalls += 1;
+      return baseRelease;
+    };
     let updaterMode = "locked";
     const updater = async (ver) => {
       updateCalls.push(ver);
@@ -1441,10 +1445,11 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
       };
     };
 
-    // Default OFF: checks but never installs
+    // Default OFF: skips background network check completely so it neither wastes requests nor poisons rate limits
     const offRes = await runAutoUpdateCycle({ stateDir, checker, updater, manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS, currentVersion: "2.5.0", env: {} });
-    assert.equal(offRes.action, "checked");
-    assert.equal(offRes.autoInstallSkipped, "installDisabled");
+    assert.equal(offRes.action, "skipped");
+    assert.equal(offRes.reason, "installDisabled");
+    assert.equal(checkerCalls, 0);
     assert.equal(updateCalls.length, 0);
 
     // Turning autoUpdateInstall ON while autoUpdateCheck was OFF automatically re-enables autoUpdateCheck
@@ -1572,6 +1577,33 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
       });
       assert.equal(toggleRes.status, 200);
       assert.equal(autoTriggerFired, true);
+
+      // Re-enabling autoUpdateCheck while autoUpdateInstall preference is true must also trigger scheduler
+      autoTriggerFired = false;
+      await httpRawRequest(port, "/api/settings", {
+        headers: { "Content-Type": "application/json", "X-Agy-Cmd-Csrf": csrf },
+        body: JSON.stringify({ autoUpdateCheck: false })
+      });
+      assert.equal(autoTriggerFired, false);
+      const reEnableCheck = await httpRawRequest(port, "/api/settings", {
+        headers: { "Content-Type": "application/json", "X-Agy-Cmd-Csrf": csrf },
+        body: JSON.stringify({ autoUpdateCheck: true })
+      });
+      assert.equal(reEnableCheck.status, 200);
+      assert.equal(reEnableCheck.json.autoUpdateInstallEffective, true);
+      assert.equal(autoTriggerFired, true);
+
+      // Enabling autoUpdateCheck when autoUpdateInstall is false must NOT trigger scheduler
+      autoTriggerFired = false;
+      await httpRawRequest(port, "/api/settings", {
+        headers: { "Content-Type": "application/json", "X-Agy-Cmd-Csrf": csrf },
+        body: JSON.stringify({ autoUpdateInstall: false, autoUpdateCheck: false })
+      });
+      await httpRawRequest(port, "/api/settings", {
+        headers: { "Content-Type": "application/json", "X-Agy-Cmd-Csrf": csrf },
+        body: JSON.stringify({ autoUpdateCheck: true })
+      });
+      assert.equal(autoTriggerFired, false);
     } finally {
       await new Promise((resolve) => srv.close(resolve));
     }
@@ -4122,4 +4154,362 @@ test("Sidecar UI index.html: releaseChanged in-place refresh (newer version, upd
   assert.equal(getEl("version-update-banner").dataset.state, "available");
   assert.equal(getEl("version-update-btn").textContent, "重新检查");
   assert.match(getEl("version-detail-text").textContent, /缺少带 SHA-256 摘要/);
+});
+
+test("Review v2.14.12 regressions: prerelease/mismatched releaseChanged, autoUpdateCycle installDisabled skip & mid-flight abort", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-v21412-reg-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installedRoot = path.join(tmp, "plugins", "agy-cmd");
+  const sidecarDir = path.join(installedRoot, "sidecars", "panel");
+  fs.mkdirSync(sidecarDir, { recursive: true });
+  fs.writeFileSync(path.join(installedRoot, "plugin.json"), JSON.stringify({ name: "agy-cmd", version: "2.14.12" }));
+  fs.writeFileSync(path.join(sidecarDir, "sidecar.json"), JSON.stringify({ command: "node", args: ["server.mjs"] }));
+
+  // 1. Prerelease or mismatched tag <= currentVersion must NOT claim alreadyCurrent: true
+  let malformedRelease = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.12",
+    latestVersion: "2.14.13",
+    releaseTag: "v2.14.12-rc.1",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.12-rc.1`
+  };
+  const updater = createPluginUpdater({
+    sidecarDirectory: sidecarDir,
+    pluginsDirectory: path.join(tmp, "plugins"),
+    checkVersion: async () => malformedRelease
+  });
+  const preRes = await updater("2.14.13");
+  assert.equal(preRes.ok, false);
+  assert.equal(preRes.reason, "releaseChanged");
+  assert.equal(preRes.alreadyCurrent, undefined);
+  assert.equal(preRes.latestRelease, undefined);
+
+  malformedRelease = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.12",
+    latestVersion: "2.14.13",
+    releaseTag: "v2.14.11",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.11`
+  };
+  const mismatchRes = await updater("2.14.13");
+  assert.equal(mismatchRes.ok, false);
+  assert.equal(mismatchRes.reason, "releaseChanged");
+  assert.equal(mismatchRes.alreadyCurrent, undefined);
+
+  // 2. runAutoUpdateCycle with autoUpdateInstall=false skips network fetch & never poisons rate-limit cache
+  const stateDir = path.join(tmp, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  updateSettings(stateDir, { autoUpdateCheck: true, autoUpdateInstall: false });
+  resetUpdateRuntimeFlags();
+  let fetchCount = 0;
+  const checker = createVersionChecker({
+    getCurrentVersion: () => "2.14.12",
+    useStaticManifest: false,
+    fetchImpl: async () => {
+      fetchCount += 1;
+      if (fetchCount === 1) {
+        return {
+          ok: true,
+          status: 200,
+          headers: {},
+          json: async () => ({ tag_name: "v2.14.12", assets: [] })
+        };
+      }
+      return { ok: false, status: 429, headers: { "retry-after": "120" }, json: async () => ({}) };
+    }
+  });
+  const bgSkipped = await runAutoUpdateCycle({ stateDir, checker, env: {} });
+  assert.equal(bgSkipped.action, "skipped");
+  assert.equal(bgSkipped.reason, "installDisabled");
+  assert.equal(fetchCount, 0, "disabled autoUpdateInstall must not trigger background HTTP check");
+  const manualAfter = await checker("manual", { fresh: true, source: "auto", lang: "zh" });
+  assert.equal(manualAfter.status, "current");
+  assert.equal(fetchCount, 1);
+
+  // 3. Disabling autoUpdateInstall mid-flight while checker is awaiting must still abort install
+  updateSettings(stateDir, { autoUpdateCheck: true, autoUpdateInstall: true });
+  let updaterCalled = false;
+  const midFlightRes = await runAutoUpdateCycle({
+    stateDir,
+    checker: async () => {
+      updateSettings(stateDir, { autoUpdateInstall: false });
+      return { ok: true, status: "update", currentVersion: "2.14.12", latestVersion: "2.14.13", releaseTag: "v2.14.13" };
+    },
+    updater: async () => {
+      updaterCalled = true;
+      return { ok: true, status: "updated", version: "2.14.13" };
+    },
+    env: {}
+  });
+  assert.equal(midFlightRes.action, "checked");
+  assert.equal(midFlightRes.autoInstallSkipped, "installDisabled");
+  assert.equal(updaterCalled, false);
+});
+
+test("Review v2.14.12 & v2.14.11 UI regressions: check-error precedence, in-flight source switch supersede, alreadyCurrent pill sync & deliveryCmd blur sync", async () => {
+  const htmlSource = renderPanelHtml("vm-reg-csrf");
+  const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+
+  const elements = new Map();
+  const makeEl = (id, attrs = {}) => {
+    const listeners = new Map();
+    const attrMap = new Map(Object.entries(attrs));
+    const classes = new Set();
+    return {
+      id,
+      hidden:
+        id === "version-update-banner" ||
+        id === "version-check-dot" ||
+        id === "version-detail-text" ||
+        id === "version-update-btn" ||
+        id === "version-release-link" ||
+        id === "onboard-card" ||
+        id === "star-milestone-banner" ||
+        id === "btn-clear-delivery-cmd",
+      disabled: false,
+      checked: id === "chk-auto-update-check",
+      open: false,
+      value: id === "inp-max" ? "3" : "",
+      textContent: id === "version-check-label" ? "检查更新" : "",
+      href: "",
+      title: "",
+      dataset: {},
+      style: { getPropertyValue: () => "" },
+      classList: {
+        add(c) { classes.add(c); },
+        remove(c) { classes.delete(c); },
+        toggle(c, force) {
+          if (force === undefined) {
+            if (classes.has(c)) classes.delete(c);
+            else classes.add(c);
+          } else if (force) classes.add(c);
+          else classes.delete(c);
+        },
+        contains(c) { return classes.has(c); }
+      },
+      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
+      setAttribute(k, v) { attrMap.set(k, String(v)); },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        let last;
+        for (const fn of listeners.get(type) || []) last = await fn(ev);
+        return last;
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const verPill = makeEl("ver-pill");
+  verPill.textContent = "v2.14.11";
+  const sourceBtns = ["auto", "official", "cn"].map((src) =>
+    makeEl(`btn-src-${src}`, { "data-update-source": src })
+  );
+
+  let savedUpdateSource = "cn";
+  let savedDeliveryCmd = "npm test";
+  const requests = [];
+  const intervals = [];
+  let versionHandler = async () => ({ ok: true, status: "current", currentVersion: "2.14.11" });
+  let updateHandler = async () => ({ ok: false, status: "error", reason: "download" });
+
+  const makeStatePayload = () => ({
+    ok: true,
+    version: "2.14.11",
+    settings: {
+      version: 3,
+      planTier: "free",
+      boostEnabled: false,
+      autoRetryMode: "count",
+      autoRetryMax: 3,
+      autoRetryScope: "smart",
+      freeFallbackEnabled: true,
+      planFallbackEnabled: true,
+      autoUpdateCheck: true,
+      autoUpdateInstall: false,
+      updateSource: savedUpdateSource,
+      deliveryTestGateEnabled: true,
+      deliveryTestCommand: savedDeliveryCmd,
+      configuredByUser: true,
+      onboardingShown: true,
+      stats: { totalAutoRetries: 0 },
+      starPrompt: { state: "pending", shouldShow: false }
+    }
+  });
+
+  const mockFetch = async (urlPath, opts = {}) => {
+    const body = JSON.parse(opts.body || "{}");
+    requests.push({ urlPath, body, sourceAtCall: savedUpdateSource });
+    const mk = (obj, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => structuredClone(obj)
+    });
+    if (urlPath === "/api/state") return mk(makeStatePayload());
+    if (urlPath === "/api/settings") {
+      if ("updateSource" in body) savedUpdateSource = body.updateSource;
+      return mk(makeStatePayload());
+    }
+    if (urlPath === VERSION_ROUTE) return mk(await versionHandler(body, savedUpdateSource));
+    if (urlPath === UPDATE_ROUTE) return mk(await updateHandler(body));
+    return mk({ ok: true });
+  };
+
+  const doc = {
+    hidden: false,
+    activeElement: null,
+    documentElement: { lang: "zh-CN", style: { getPropertyValue: () => "" }, setAttribute() {} },
+    getElementById: getEl,
+    querySelectorAll: (sel) => {
+      if (sel === ".ver-pill") return [verPill];
+      if (sel === "[data-update-source]") return sourceBtns;
+      return [];
+    },
+    addEventListener() {}
+  };
+  const sandbox = {
+    window: {
+      location: { reload() {} },
+      addEventListener() {},
+      fetch: mockFetch,
+      sidecar: { conversationId: "conv-reg", fetch: mockFetch }
+    },
+    document: doc,
+    navigator: { language: "zh-CN" },
+    Intl,
+    requestAnimationFrame: (fn) => fn(),
+    setInterval: (fn) => {
+      intervals.push(fn);
+      return intervals.length;
+    },
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {}
+  };
+  vm.createContext(sandbox);
+  vm.runInContext(mainScript, sandbox);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const sha13 = "e".repeat(64);
+  const avail13 = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.11",
+    latestVersion: "2.14.13",
+    releaseTag: "v2.14.13",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.13`,
+    assetName: "agy-cmd-v2.14.13.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.13/agy-cmd-v2.14.13.zip`,
+    assetSha256: sha13
+  };
+
+  // 1. Existing available + switching to failing source shows check-error (never swallows error), Retry hits /api/version
+  versionHandler = async () => avail13;
+  await getEl("version-check-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+
+  versionHandler = async () => ({ ok: false, status: "error", currentVersion: "2.14.11", reason: "timeout" });
+  await sourceBtns[1].trigger("click"); // official times out
+  assert.equal(getEl("version-update-banner").dataset.state, "check-error");
+  assert.equal(getEl("version-check-dot").hidden, true);
+  assert.equal(getEl("version-update-btn").textContent, "重试");
+
+  const updCountBeforeRetry = requests.filter((r) => r.urlPath === UPDATE_ROUTE).length;
+  versionHandler = async () => avail13;
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(requests.filter((r) => r.urlPath === UPDATE_ROUTE).length, updCountBeforeRetry);
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+
+  // 2. Dismissed update banner + offline manual check shows check-error (never resurrects dismissed release)
+  await getEl("version-dismiss-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").hidden, true);
+  versionHandler = async () => ({ ok: false, status: "error", currentVersion: "2.14.11", reason: "network" });
+  await getEl("version-check-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").hidden, false);
+  assert.equal(getEl("version-update-banner").dataset.state, "check-error");
+
+  // 3. Download failure (state="error") + switching to failing source shows check-error (not stale available)
+  versionHandler = async () => avail13;
+  await getEl("version-check-btn").trigger("click");
+  updateHandler = async () => ({ ok: false, status: "error", reason: "download" });
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "error");
+
+  versionHandler = async () => ({ ok: false, status: "error", currentVersion: "2.14.11", reason: "timeout" });
+  await sourceBtns[2].trigger("click"); // cn times out
+  assert.equal(getEl("version-update-banner").dataset.state, "check-error");
+
+  // 4. Slow in-flight check + switching source immediately supersedes with new source & ignores late old response
+  let resolveSlowOld;
+  versionHandler = async (_body, src) => {
+    if (src === "cn") {
+      return new Promise((resolve) => {
+        resolveSlowOld = resolve;
+      });
+    }
+    return avail13;
+  };
+  const slowClick = getEl("version-check-btn").trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(getEl("version-update-banner").dataset.state, "checking");
+  const verCountBeforeSwitch = requests.filter((r) => r.urlPath === VERSION_ROUTE).length;
+  await sourceBtns[1].trigger("click"); // switch to official while cn is hanging
+  const verCallsAfterSwitch = requests.filter((r) => r.urlPath === VERSION_ROUTE);
+  assert.equal(verCallsAfterSwitch.length, verCountBeforeSwitch + 1);
+  assert.equal(verCallsAfterSwitch.at(-1).sourceAtCall, "official");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+
+  // Late failure from superseded cn request must be ignored
+  resolveSlowOld({ ok: false, status: "error", currentVersion: "2.14.11", reason: "timeout" });
+  await slowClick;
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+
+  // 4b. Dismissing while checking prevents late response from re-opening banner
+  let resolveDismissedCheck;
+  versionHandler = async () =>
+    new Promise((resolve) => {
+      resolveDismissedCheck = resolve;
+    });
+  const dismissedClick = getEl("version-check-btn").trigger("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(getEl("version-update-banner").dataset.state, "checking");
+  await getEl("version-dismiss-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").hidden, true);
+  assert.equal(getEl("version-check-btn").disabled, false);
+  resolveDismissedCheck(avail13);
+  await dismissedClick;
+  assert.equal(getEl("version-update-banner").hidden, true);
+
+  // 5. alreadyCurrent from /api/update syncs header .ver-pill immediately
+  versionHandler = async () => avail13;
+  await getEl("version-check-btn").trigger("click");
+  updateHandler = async () => ({
+    ok: false,
+    status: "error",
+    reason: "releaseChanged",
+    alreadyCurrent: true,
+    currentVersion: "2.14.13"
+  });
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "current");
+  assert.equal(verPill.textContent, "v2.14.13");
+
+  // 6. inpDeliveryCmd focused during external backend change syncs on blur even when poll sig is unchanged
+  const inpDeliveryCmd = getEl("inp-delivery-cmd");
+  assert.equal(inpDeliveryCmd.value, "npm test");
+  doc.activeElement = inpDeliveryCmd;
+  savedDeliveryCmd = "pnpm test";
+  await intervals[0]();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(inpDeliveryCmd.value, "npm test", "focused input must not be overwritten mid-focus");
+  doc.activeElement = null;
+  await inpDeliveryCmd.trigger("blur");
+  assert.equal(inpDeliveryCmd.value, "pnpm test", "blurring non-dirty input must sync latest saved backend command");
 });

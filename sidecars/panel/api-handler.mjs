@@ -34,7 +34,10 @@ const MAX_STAT_CACHE_ENTRIES = 16;
 let _versionUpdateModulePromise = null;
 function loadVersionUpdateModule() {
   if (!_versionUpdateModulePromise) {
-    _versionUpdateModulePromise = import("./version-update.mjs");
+    _versionUpdateModulePromise = import("./version-update.mjs").catch((err) => {
+      _versionUpdateModulePromise = null;
+      throw err;
+    });
   }
   return _versionUpdateModulePromise;
 }
@@ -793,6 +796,9 @@ export async function runAutoUpdateCycle({
   const task = (async () => {
     if (!isAutoUpdateCheckEnabled(stateDir, env)) {
       return { ok: true, action: "skipped", reason: "checkDisabled" };
+    }
+    if (!isAutoUpdateInstallEnabled(stateDir, env)) {
+      return { ok: true, action: "skipped", reason: "installDisabled" };
     }
     const resolvedChecker = checker || getDefaultVersionChecker();
     const cycleSource = stateDir ? readSettings(stateDir)?.updateSource || "auto" : "auto";
