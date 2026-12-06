@@ -10,7 +10,7 @@ const DIAGNOSTICS_LOCK_FILENAME = ".diagnostics.lock";
 const WORKER_IDENTITIES_LOCK_FILENAME = ".worker-identities.lock";
 const DIAGNOSTICS_LOCK_STALE_MS = 2000;
 const DIAGNOSTICS_LOCK_DEAD_PID_GRACE_MS = 100;
-const DIAGNOSTICS_LOCK_DEFAULT_WAIT_MS = 2000;
+const DIAGNOSTICS_LOCK_DEFAULT_WAIT_MS = 400;
 const DIAGNOSTICS_LOCK_STEP_MS = 8;
 const WORKER_IDENTITY_REWRITE_SKIP_MS = 60_000;
 const MAX_HOST_BUCKETS = 32;
@@ -45,7 +45,7 @@ function withDiagnosticsFileLock(stateDir, lockName, fn) {
 function writeJsonAtomicBestEffort(filePath, obj) {
   try {
     writeFileAtomic(filePath, JSON.stringify(obj, null, 2) + "\n", {
-      maxAttempts: 4,
+      maxAttempts: 8,
       retryBaseMs: 8,
       busyCode: "DIAGNOSTICS_WRITE_BUSY",
       label: "diagnostics file"

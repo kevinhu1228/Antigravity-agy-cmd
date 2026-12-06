@@ -145,12 +145,16 @@ function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGraceMs, p
   const check = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn);
   if (!check.stale) return false;
   if (expectedToken !== null && check.token !== expectedToken) return false;
+  const reclaimPath = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.unlinkSync(lockPath);
-    return true;
+    fs.renameSync(lockPath, reclaimPath);
   } catch {
     return false;
   }
+  try {
+    fs.unlinkSync(reclaimPath);
+  } catch {}
+  return true;
 }
 
 /**
@@ -220,12 +224,17 @@ export function withFileLock(
       acquired = true;
       break;
     } catch (err) {
-      if (err?.code !== "EEXIST") {
+      const isTransientWinOpen =
+        process.platform === "win32" &&
+        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
+      if (err?.code !== "EEXIST" && !isTransientWinOpen) {
         throw err;
       }
-      const { stale, token: staleToken } = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn);
-      if (stale && tryReclaimStaleLock(lockPath, staleToken, staleMs, deadPidGraceMs, pidAliveFn)) {
-        continue;
+      if (err?.code === "EEXIST") {
+        const { stale, token: staleToken } = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn);
+        if (stale && tryReclaimStaleLock(lockPath, staleToken, staleMs, deadPidGraceMs, pidAliveFn)) {
+          continue;
+        }
       }
       if (process.hrtime.bigint() >= deadlineNs) {
         throw createTimeoutError();
@@ -284,7 +293,9 @@ export function writeFileAtomic(
         if (!retryable) {
           throw err;
         }
-        sleepSyncMs(retryBaseMs * (attempt + 1));
+        if (attempt + 1 < maxAttempts) {
+          sleepSyncMs(retryBaseMs * (attempt + 1));
+        }
       }
     }
     if (lastErr) {

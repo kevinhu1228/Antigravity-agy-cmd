@@ -246,7 +246,7 @@ export function resolveStateDir(env = process.env) {
     return path.join(path.resolve(antigravityGeminiDir), "antigravity", "plugin_data", "agy-cmd");
   }
   const geminiHome = nonEmptyString(e.GEMINI_HOME);
-  if (geminiHome) {
+  if (isStrictAbsolutePath(geminiHome)) {
     const resolved = path.resolve(geminiHome);
     const geminiRoot =
       path.basename(resolved).toLowerCase() === ".gemini" ? resolved : path.join(resolved, ".gemini");

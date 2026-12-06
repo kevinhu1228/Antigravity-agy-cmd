@@ -365,7 +365,8 @@ export function maybeGcStaleSessions(stateDir, nowMs = Date.now(), maxAgeMs = DE
         !entry.name.endsWith(".events.jsonl") &&
         !entry.name.endsWith(".state.json") &&
         !entry.name.endsWith(".idle-receipt") &&
-        !entry.name.endsWith(".lock")
+        !entry.name.endsWith(".lock") &&
+        !entry.name.endsWith(".tmp")
       ) {
         continue;
       }

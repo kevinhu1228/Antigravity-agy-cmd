@@ -345,6 +345,11 @@ function isPureIdleWakeup(payload, tail, previous, stopEvidence = null) {
   return prior ? input === prior : hashUserInput(input) === previous.lastUserInputHash;
 }
 
+function parseStepKeyIdx(stepKey) {
+  const match = /^step:(\d+)$/.exec(nonEmptyString(stepKey));
+  return match ? Number(match[1]) : null;
+}
+
 /** Pure PreInvocation decision engine. */
 export function evaluatePreInvocation(payload, events = [], prevStateInput = null, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
@@ -546,8 +551,22 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   //    that carry no new USER_INPUT — Antigravity often runs PreInvocation before flushing the
   //    wakeup SYSTEM_MESSAGE while repeating the previous turn's lastUserInput in the payload)
   const latestPlanPromptKey = nonEmptyString(transcriptTail?.latestPlanPromptKey);
+  const prevTurnUserInputKey = nextState.lastTurnUserInputKey || "";
+  const latestTxUnwrapped = unwrapUserRequestText(latestTranscriptInput);
+  const latestTxMatchesCurrentInput =
+    Boolean(latestTxUserKey) && (!latestTxUnwrapped || latestTxUnwrapped === rawLastUserInput);
+  const sameAsPrevInput = rawInputHash === (nextState.lastUserInputHash || "");
+  const flushedKeyStep = parseStepKeyIdx(latestTxUserKey);
+  const isFlushedKeyFromCurrentTurn =
+    !prevTurnUserInputKey &&
+    latestTxMatchesCurrentInput &&
+    sameAsPrevInput &&
+    flushedKeyStep !== null &&
+    Number.isSafeInteger(nextState.lastTurnInitialSteps) &&
+    flushedKeyStep <= nextState.lastTurnInitialSteps;
   const sameTxTurnKey =
-    Boolean(latestTxUserKey) && latestTxUserKey === (nextState.lastTurnUserInputKey || "");
+    (Boolean(latestTxUserKey) && latestTxUserKey === prevTurnUserInputKey) ||
+    isFlushedKeyFromCurrentTurn;
   const isDirectUnflushedNotice =
     Boolean(rawPayloadInput) &&
     isPlanApprovalNotice(rawPayloadInput) &&
@@ -561,7 +580,6 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       Boolean(transcriptTail?.awaitingUserApprovalOrQuestion) &&
       latestPlanPromptKey !== "" &&
       latestPlanPromptKey !== (nextState.lastPlanBoostPromptKey || ""));
-  const sameAsPrevInput = rawInputHash === (nextState.lastUserInputHash || "");
   const isWakeupWithNoNewInput =
     !rawPayloadInput ||
     (!isFreshPlanApprovalClick &&
@@ -582,6 +600,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         !sameAsPrevInput ||
         nextState.userTurnCount === 0)) ||
       (invocationNum === null && rawLastUserInput !== "" && !sameAsPrevInput));
+
+  // Backfill lastTurnUserInputKey once the active turn's USER_INPUT flushes to transcript.jsonl
+  if (!isNewUserTurn && !prevTurnUserInputKey && latestTxMatchesCurrentInput && (isMidTurn || isFlushedKeyFromCurrentTurn)) {
+    nextState.lastTurnUserInputKey = latestTxUserKey;
+    stateChanged = true;
+  }
 
   const approval = resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, metrics.latestPlanModeBlock,
     isNewUserTurn ? nowMs : nextState.lastTurnStartTs, effSettings.planFallbackEnabled);
@@ -606,7 +630,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.userTurnCount = (nextState.userTurnCount || 0) + 1;
     nextState.lastUserInputHash = rawInputHash;
     nextState.lastTurnSignals = deriveTurnSignals(rawLastUserInput, wsRoots);
-    nextState.lastTurnUserInputKey = latestTxUserKey;
+    const txKeyBelongsToNewTurn =
+      latestTxMatchesCurrentInput && latestTxUserKey !== prevTurnUserInputKey;
+    nextState.lastTurnUserInputKey = txKeyBelongsToNewTurn ? latestTxUserKey : "";
     if (!isPlanApprovalNotice(inputEnvelope)) {
       nextState.lastPlanBoostNoticeHash = "";
     }
@@ -640,71 +666,83 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         return { ...order, stepIdx: null, ts: safeTs };
       };
       let carriedDeliveryGate = null;
-      if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate?.wroteSource) {
+      if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate && !nextState.deliveryGate.skipCheck) {
         const advancedBeforeCompact = advanceDeliveryGate(
           nextState.deliveryGate,
           effectiveEvents,
           effSettings.deliveryTestCommand
         );
-        const statusBeforeCompact = evaluateDeliveryGateStatus(
-          advancedBeforeCompact,
-          effSettings.deliveryTestCommand
-        );
-        if (!statusBeforeCompact.allPassed) {
-          const carriedScopes = {};
-          for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
-            if (!scopeVal || typeof scopeVal !== "object") continue;
-            const nextScope = {
-              ...scopeVal,
-              autoChecks: {}
-            };
-            delete nextScope.editStep;
-            if (scopeVal.editOrder && typeof scopeVal.editOrder === "object") {
-              nextScope.editOrder = stripCarriedOrderStepIdx(scopeVal.editOrder);
-            } else if (Number.isSafeInteger(scopeVal.editStep) && scopeVal.editStep >= 0) {
-              nextScope.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
-            }
-            if (Array.isArray(scopeVal.editOrders) && scopeVal.editOrders.length > 0) {
-              nextScope.editOrders = scopeVal.editOrders.map(stripCarriedOrderStepIdx);
-            }
-            if (scopeVal.obligations && typeof scopeVal.obligations === "object") {
-              const nextObs = {};
-              for (const [obKey, obVal] of Object.entries(scopeVal.obligations)) {
-                if (!obVal || typeof obVal !== "object") continue;
-                const nextOb = { ...obVal };
-                delete nextOb.editStep;
-                if (obVal.editOrder && typeof obVal.editOrder === "object") {
-                  nextOb.editOrder = stripCarriedOrderStepIdx(obVal.editOrder);
-                } else if (Number.isSafeInteger(obVal.editStep) && obVal.editStep >= 0) {
-                  nextOb.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
-                }
-                if (Array.isArray(obVal.editOrders) && obVal.editOrders.length > 0) {
-                  nextOb.editOrders = obVal.editOrders.map(stripCarriedOrderStepIdx);
-                }
-                nextObs[obKey] = nextOb;
+        if (advancedBeforeCompact?.wroteSource) {
+          const statusBeforeCompact = evaluateDeliveryGateStatus(
+            advancedBeforeCompact,
+            effSettings.deliveryTestCommand
+          );
+          if (!statusBeforeCompact.allPassed) {
+            const dirtyDirs = new Set([
+              ...statusBeforeCompact.pendingChecks.map((item) => item?.dir).filter(Boolean),
+              ...statusBeforeCompact.failedChecks.map((item) => item?.dir).filter(Boolean),
+              ...statusBeforeCompact.untestedScopes.map((item) => item?.dir).filter(Boolean)
+            ]);
+            const hasCustomCommand = Boolean(nonEmptyString(effSettings.deliveryTestCommand));
+            const carriedScopes = {};
+            for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
+              if (!scopeVal || typeof scopeVal !== "object") continue;
+              const scopeDir = scopeVal.dir || scopeKey;
+              if (!hasCustomCommand && dirtyDirs.size > 0 && !dirtyDirs.has(scopeDir) && !dirtyDirs.has(scopeKey)) {
+                continue;
               }
-              nextScope.obligations = nextObs;
+              const nextScope = {
+                ...scopeVal,
+                autoChecks: {}
+              };
+              delete nextScope.editStep;
+              if (scopeVal.editOrder && typeof scopeVal.editOrder === "object") {
+                nextScope.editOrder = stripCarriedOrderStepIdx(scopeVal.editOrder);
+              } else if (Number.isSafeInteger(scopeVal.editStep) && scopeVal.editStep >= 0) {
+                nextScope.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
+              }
+              if (Array.isArray(scopeVal.editOrders) && scopeVal.editOrders.length > 0) {
+                nextScope.editOrders = scopeVal.editOrders.map(stripCarriedOrderStepIdx);
+              }
+              if (scopeVal.obligations && typeof scopeVal.obligations === "object") {
+                const nextObs = {};
+                for (const [obKey, obVal] of Object.entries(scopeVal.obligations)) {
+                  if (!obVal || typeof obVal !== "object") continue;
+                  const nextOb = { ...obVal };
+                  delete nextOb.editStep;
+                  if (obVal.editOrder && typeof obVal.editOrder === "object") {
+                    nextOb.editOrder = stripCarriedOrderStepIdx(obVal.editOrder);
+                  } else if (Number.isSafeInteger(obVal.editStep) && obVal.editStep >= 0) {
+                    nextOb.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
+                  }
+                  if (Array.isArray(obVal.editOrders) && obVal.editOrders.length > 0) {
+                    nextOb.editOrders = obVal.editOrders.map(stripCarriedOrderStepIdx);
+                  }
+                  nextObs[obKey] = nextOb;
+                }
+                nextScope.obligations = nextObs;
+              }
+              carriedScopes[scopeKey] = nextScope;
             }
-            carriedScopes[scopeKey] = nextScope;
+            const carriedUnattributed = Array.isArray(advancedBeforeCompact.unattributedWrites)
+              ? advancedBeforeCompact.unattributedWrites.map((item) =>
+                  item && typeof item === "object" && item.order && typeof item.order === "object"
+                    ? { ...item, order: stripCarriedOrderStepIdx(item.order) }
+                    : item
+                )
+              : undefined;
+            carriedDeliveryGate = {
+              ...advancedBeforeCompact,
+              carriedAcrossCompact: true,
+              noCmdNoticed: false,
+              lastProgressStep: -1,
+              progressOrders: [],
+              customReceipts: {},
+              consecutiveNoTestNudges: 0,
+              scopes: carriedScopes,
+              ...(carriedUnattributed ? { unattributedWrites: carriedUnattributed } : {})
+            };
           }
-          const carriedUnattributed = Array.isArray(advancedBeforeCompact.unattributedWrites)
-            ? advancedBeforeCompact.unattributedWrites.map((item) =>
-                item && typeof item === "object" && item.order && typeof item.order === "object"
-                  ? { ...item, order: stripCarriedOrderStepIdx(item.order) }
-                  : item
-              )
-            : undefined;
-          carriedDeliveryGate = {
-            ...advancedBeforeCompact,
-            carriedAcrossCompact: true,
-            noCmdNoticed: false,
-            lastProgressStep: -1,
-            progressOrders: [],
-            customReceipts: {},
-            consecutiveNoTestNudges: 0,
-            scopes: carriedScopes,
-            ...(carriedUnattributed ? { unattributedWrites: carriedUnattributed } : {})
-          };
         }
       }
       nextState.freePlan = null;
@@ -748,6 +786,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastLightExecTurn = 0;
       nextState.lastSettingsOverrideTailKey = "";
       nextState.lastContextTokens = 0;
+      nextState.lastInitialNumSteps = null;
       nextState.resolvedSteps = {};
       nextState.postCompactCourtesyPending = !compactCmd.hasContinuationAction;
       shouldResetEvents = true;
@@ -2237,6 +2276,17 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     nonEmptyString(payload.lastUserInput ?? payload.last_user_input) ||
       nonEmptyString(transcriptTail?.latestUserInput)
   );
+  const stopTxUserKey = nonEmptyString(transcriptTail?.latestUserInputKey);
+  const stopTxUnwrapped = unwrapUserRequestText(nonEmptyString(transcriptTail?.latestUserInput));
+  if (
+    !nextState.lastTurnUserInputKey &&
+    stopTxUserKey &&
+    rawLastUserInput &&
+    (!stopTxUnwrapped || stopTxUnwrapped === rawLastUserInput)
+  ) {
+    nextState.lastTurnUserInputKey = stopTxUserKey;
+    stateChanged = true;
+  }
   const hasFreshInput = Boolean(rawLastUserInput);
   const savedSignals =
     nextState.lastTurnSignals && typeof nextState.lastTurnSignals === "object"

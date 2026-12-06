@@ -313,19 +313,23 @@ function isSwarmTeardownToolOutput(body) {
       }
     } catch {}
   }
-  // Plain-text member status listing: require at least one killed member line and zero live states.
+  // Plain-text member status listing: require structured multi-line roster/status output
+  // with at least one killed member row and zero live/active/remaining workers (never match a
+  // single-line kill acknowledgement like "Killed worker w1." or "... w2 still active").
   const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length < 2) return false;
   let killedLines = 0;
   let liveLines = 0;
+  const hasRosterHeader = /\b(?:status|roster|members?|workers?|swarm)\b/i.test(trimmed);
   for (const line of lines) {
     if (/^\s*coordinator\b/i.test(line)) continue;
-    if (/\b(?:working|waiting|stopped|running)\b/i.test(line)) {
+    if (/\b(?:working|waiting|stopped|running|still\s+active|\d+\s+active|[1-9]\d*\s+remaining)\b/i.test(line)) {
       liveLines += 1;
-    } else if (/\bkilled\b/i.test(line)) {
+    } else if (/^(?:[-*•]\s*)?[a-z0-9][a-z0-9._-]{0,31}\s*(?:[:|—–-]|\()\s*.*\bkilled\b/i.test(line) || /\bstatus\s*[:=]\s*killed\b/i.test(line)) {
       killedLines += 1;
     }
   }
-  return killedLines > 0 && liveLines === 0 && /\b(?:status|members?|workers?|swarm)\b/i.test(trimmed);
+  return hasRosterHeader && killedLines > 0 && liveLines === 0;
 }
 
 function sanitizePlanArtifactLabel(rawPath, { allowAnyMarkdown = false } = {}) {
@@ -395,35 +399,60 @@ export function resolveTranscriptPath(payload = {}) {
 }
 
 function readTranscriptHeadRaw(transcriptPath, maxBytes = HEAD_READ_BYTES) {
-  if (!transcriptPath) return { steps: [], truncatedTail: "", truncated: false, fileSize: 0, readStatus: "missing" };
+  if (!transcriptPath) {
+    return { steps: [], entries: [], malformedLines: 0, truncatedTail: "", truncated: false, fileSize: 0, readStatus: "missing" };
+  }
   let fd = null;
   try {
     const st = fs.statSync(transcriptPath);
     if (!st.isFile() || st.size === 0) {
-      return { steps: [], truncatedTail: "", truncated: false, fileSize: 0, readStatus: "empty" };
+      return { steps: [], entries: [], malformedLines: 0, truncatedTail: "", truncated: false, fileSize: 0, readStatus: "empty" };
     }
     const readLen = Math.min(st.size, maxBytes);
     const truncated = st.size > readLen;
     const buf = Buffer.allocUnsafe(readLen);
     fd = fs.openSync(transcriptPath, "r");
     const bytesRead = fs.readSync(fd, buf, 0, readLen, 0);
-    let raw = buf.subarray(0, bytesRead).toString("utf8");
+    const sliceBuf = buf.subarray(0, bytesRead);
+    let parseEnd = bytesRead;
     let truncatedTail = "";
     if (truncated) {
-      const lastNl = raw.lastIndexOf("\n");
-      if (lastNl >= 0) {
-        truncatedTail = raw.slice(lastNl + 1, lastNl + 1 + 1024);
-        raw = raw.slice(0, lastNl);
+      const lastNlByte = sliceBuf.lastIndexOf(0x0a);
+      if (lastNlByte >= 0) {
+        truncatedTail = sliceBuf.subarray(lastNlByte + 1, Math.min(bytesRead, lastNlByte + 1 + 1024)).toString("utf8");
+        parseEnd = lastNlByte;
       } else {
-        truncatedTail = raw.slice(0, 1024);
-        raw = "";
+        truncatedTail = sliceBuf.subarray(0, Math.min(bytesRead, 1024)).toString("utf8");
+        parseEnd = 0;
       }
     }
-    const steps = parseJsonLines(raw);
+    const entries = [];
+    const steps = [];
+    let malformedLines = 0;
+    let pos = 0;
+    while (pos < parseEnd) {
+      const nextNl = sliceBuf.indexOf(0x0a, pos);
+      const end = nextNl >= 0 && nextNl < parseEnd ? nextNl : parseEnd;
+      const line = sliceBuf.subarray(pos, end).toString("utf8").replace(/\r$/, "").trim();
+      const byteOffset = pos;
+      pos = nextNl >= 0 && nextNl < parseEnd ? nextNl + 1 : parseEnd;
+      if (!line) continue;
+      try {
+        const obj = JSON.parse(line);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          entries.push({ step: obj, byteOffset });
+          steps.push(obj);
+        } else {
+          malformedLines += 1;
+        }
+      } catch {
+        malformedLines += 1;
+      }
+    }
     const readStatus = steps.length === 0 && !truncatedTail ? "malformed" : "ok";
-    return { steps, truncatedTail, truncated, fileSize: st.size, readStatus };
+    return { steps, entries, malformedLines, truncatedTail, truncated, fileSize: st.size, readStatus };
   } catch {
-    return { steps: [], truncatedTail: "", truncated: false, fileSize: 0, readStatus: "unreadable" };
+    return { steps: [], entries: [], malformedLines: 0, truncatedTail: "", truncated: false, fileSize: 0, readStatus: "unreadable" };
   } finally {
     if (fd !== null) {
       try {
@@ -536,10 +565,18 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
   if (!transcriptPath) {
     return { status: "not_applicable", isSubagent: false, source: "none", rolledPastWindow: false };
   }
-  const { steps: head, truncatedTail, truncated, fileSize, readStatus } = readTranscriptHeadRaw(
-    transcriptPath,
-    HEAD_READ_BYTES
-  );
+  const { steps: head, entries: headEntries, malformedLines, truncatedTail, truncated, fileSize, readStatus } =
+    readTranscriptHeadRaw(transcriptPath, HEAD_READ_BYTES);
+  const fullFileTailRaw =
+    includeTailRaw && !truncated
+      ? {
+          entries: headEntries,
+          truncated: false,
+          fileSize,
+          malformedLines,
+          readStatus: headEntries.length === 0 ? (malformedLines > 0 ? "malformed" : "empty") : "ok"
+        }
+      : null;
   if (readStatus === "unreadable" || readStatus === "malformed") {
     return { status: "unknown", isSubagent: false, source: readStatus, rolledPastWindow: false };
   }
@@ -596,7 +633,7 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
     // A Swarm worker spawned via `fork: "coordinator"` inherits the coordinator's
     // opening USER_INPUT, then receives a `<swarm_worker>` SYSTEM_MESSAGE later in the log.
     const rolledPastWindow = fileSize > HEAD_READ_BYTES + TAIL_READ_BYTES;
-    let tailRaw = null;
+    let tailRaw = fullFileTailRaw;
     if (truncated) {
       tailRaw = readTranscriptTailRaw(transcriptPath, TAIL_READ_BYTES);
       const tailSteps = tailRaw.entries.map((entry) => entry.step);
@@ -628,7 +665,13 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
   ) {
     return { status: "confirmed", isSubagent: true, source: "system_head", rolledPastWindow: false };
   }
-  return { status: "not_applicable", isSubagent: false, source: "unmatched", rolledPastWindow: false };
+  return {
+    status: "not_applicable",
+    isSubagent: false,
+    source: "unmatched",
+    rolledPastWindow: false,
+    ...(fullFileTailRaw ? { _tailRaw: fullFileTailRaw } : {})
+  };
 }
 
 export function isSubagentTranscript(transcriptPath) {
@@ -647,7 +690,9 @@ export function resolveWorkerTranscriptIdentity(
   if (!transcriptPath) return inspected;
 
   if (inspected.isSubagent) {
-    if (stateDir && convId) {
+    // Only persist explicit positive worker markers (`swarm_worker_*`, `subagent_message`);
+    // never persist heuristic `system_head`, which can match transiently before USER_INPUT flushes.
+    if (stateDir && convId && inspected.source !== "system_head") {
       const gen = computeTranscriptGeneration(transcriptPath);
       if (gen) {
         recordConfirmedWorkerIdentity(stateDir, convId, gen, inspected.source, nowMs);
@@ -656,7 +701,12 @@ export function resolveWorkerTranscriptIdentity(
     return inspected;
   }
 
-  if (stateDir && convId && hasPersistedWorkerIdentities(stateDir)) {
+  if (
+    stateDir &&
+    convId &&
+    (inspected.rolledPastWindow || inspected.status === "unknown") &&
+    hasPersistedWorkerIdentities(stateDir)
+  ) {
     const gen = computeTranscriptGeneration(transcriptPath);
     if (gen) {
       const persisted = lookupConfirmedWorkerIdentity(stateDir, convId, gen, nowMs);
@@ -992,6 +1042,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         }
       }
       // A new user turn supersedes any prior turn's Plan Mode denial or approval wait
+      pendingSwarmTeardownCheck = false;
       latestPlanModeDenial = null;
       lastPlannerStep = null;
       awaitingUserApprovalOrQuestion = false;
@@ -1213,8 +1264,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       const errText = nonEmptyString(step.error);
 
       if (pendingSwarmTeardownCheck && step.status !== "ERROR" && !errText) {
-        pendingSwarmTeardownCheck = false;
         if (isSwarmTeardownToolOutput(body)) {
+          pendingSwarmTeardownCheck = false;
           swarmLifecycle = "ended";
           latestSwarmEndKey = stepKey;
           latestSwarmEndStep = idx;

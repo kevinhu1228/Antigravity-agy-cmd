@@ -10722,11 +10722,11 @@ test("C1: dirty deliveryGate survives /compact, bare /compact Stop allows, and n
       lastUserInput: "/compact",
       initialNumSteps: 10,
       invocationNum: 0,
-      model: "gemini-4-neon"
+      workspacePaths: [process.cwd()]
     },
     [],
     { ...s0, userTurnCount: 1, deliveryGate: dirtyGate },
-    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" } }
   );
   assert.equal(compactRes.reasonCode, "compact_reset");
   assert.equal(compactRes.nextState.postCompactCourtesyPending, true);
@@ -10736,10 +10736,10 @@ test("C1: dirty deliveryGate survives /compact, bare /compact Stop allows, and n
 
   // Bare /compact Stop allows without clearing carried deliveryGate
   const compactStop = evaluateStop(
-    { lastUserInput: "/compact", initialNumSteps: 10 },
+    { lastUserInput: "/compact", initialNumSteps: 10, workspacePaths: [process.cwd()] },
     [],
     compactRes.nextState,
-    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" } }
   );
   assert.equal(compactStop.decision, "allow");
   assert.equal(compactStop.nextState.deliveryGate?.wroteSource, true);
@@ -10750,11 +10750,11 @@ test("C1: dirty deliveryGate survives /compact, bare /compact Stop allows, and n
       lastUserInput: "继续修复并收尾",
       initialNumSteps: 12,
       invocationNum: 0,
-      model: "gemini-4-neon"
+      workspacePaths: [process.cwd()]
     },
     [],
     compactStop.nextState,
-    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" } }
   );
   assert.equal(nextTurn.nextState.deliveryGate?.carriedAcrossCompact, false);
   assert.equal(nextTurn.nextState.deliveryGate?.wroteSource, true);
@@ -10762,54 +10762,96 @@ test("C1: dirty deliveryGate survives /compact, bare /compact Stop allows, and n
 
   // Stop on next turn blocks because dirty edit is still untested
   const nextStop = evaluateStop(
-    { lastUserInput: "继续修复并收尾", initialNumSteps: 12 },
+    { lastUserInput: "继续修复并收尾", initialNumSteps: 12, workspacePaths: [process.cwd()] },
     [],
     nextTurn.nextState,
-    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" }, workspaceRoots: [process.cwd()] }
+    { settings: { deliveryTestGateEnabled: true, deliveryTestCommand: "npm test" } }
   );
   assert.equal(nextStop.decision, "continue");
 });
 
 test("C2: post_compact_resume preserves inline backticks, respects replan_override, and skips light_executor_auto", () => {
   const s0 = createDefaultState();
-  const res = evaluatePreInvocation(
+  const heavyBasePrompt =
+    "重构 src/auth.mjs、src/db.mjs 和 src/api.mjs 三个核心模块的鉴权与重试状态机并补齐完整单测";
+  const heavyTail = {
+    latestModel: "gemini-4-neon-xhigh",
+    latestContextTokens: 120000,
+    latestUserInputKey: "step:4"
+  };
+
+  // Control baseline: WITHOUT ctx_resume, this heavy 3-file task genuinely triggers pre_plan_cold_review & light_executor_auto
+  const baselinePrePlan = evaluatePreInvocation(
     {
-      lastUserInput: "请先调用 `ctx_resume({})` 恢复上下文并继续实现剩余模块",
+      lastUserInput: heavyBasePrompt,
       initialNumSteps: 4,
       invocationNum: 0,
-      model: "gemini-4-neon"
+      workspacePaths: [process.cwd()]
     },
     [],
     s0,
     {
+      transcriptTail: heavyTail,
+      settings: { prePlanReviewEnabled: true }
+    }
+  );
+  assert.equal(baselinePrePlan.reasonCode, "pre_plan_cold_review");
+
+  const baselineLight = evaluatePreInvocation(
+    {
+      lastUserInput: heavyBasePrompt,
+      initialNumSteps: 4,
+      invocationNum: 0,
+      workspacePaths: [process.cwd()]
+    },
+    [],
+    s0,
+    {
+      transcriptTail: heavyTail,
+      settings: { lightExecutorMode: "auto", lightExecutorModel: "flash" }
+    }
+  );
+  assert.equal(baselineLight.reasonCode, "light_executor_auto");
+
+  // With inline-backtick ctx_resume({}), BOTH pre_plan_cold_review and light_executor_auto are suppressed
+  const res = evaluatePreInvocation(
+    {
+      lastUserInput: `请先调用 \`ctx_resume({})\` 恢复上下文并${heavyBasePrompt}`,
+      initialNumSteps: 4,
+      invocationNum: 0,
+      workspacePaths: [process.cwd()]
+    },
+    [],
+    s0,
+    {
+      transcriptTail: heavyTail,
       settings: {
         lightExecutorMode: "auto",
-        lightExecutorModel: "gemini-4-flash",
+        lightExecutorModel: "flash",
         prePlanReviewEnabled: true
-      },
-      workspaceRoots: [process.cwd()]
+      }
     }
   );
   assert.notEqual(res.reasonCode, "light_executor_auto");
   assert.notEqual(res.reasonCode, "pre_plan_cold_review");
+  assert.equal(res.injectStep, null);
 
-  // replan_override still takes precedence over post_compact_resume
+  // replan_override ("重新制定新方案") genuinely overrides post_compact_resume and triggers pre_plan_cold_review
   const replanRes = evaluatePreInvocation(
     {
-      lastUserInput: "/plan 重新规划一下架构，重构 auth、db、api 三个模块，先调用 `ctx_resume({})`",
+      lastUserInput: `先调用 \`ctx_resume({})\` 恢复上下文，然后重新制定新方案并${heavyBasePrompt}`,
       initialNumSteps: 5,
       invocationNum: 0,
-      model: "gemini-4-neon"
+      workspacePaths: [process.cwd()]
     },
     [],
     s0,
     {
-      transcriptTail: { tailRolledOverWithoutUserInput: true },
-      settings: { prePlanReviewEnabled: true },
-      workspaceRoots: [process.cwd()]
+      transcriptTail: { ...heavyTail, latestUserInputKey: "step:5" },
+      settings: { prePlanReviewEnabled: true }
     }
   );
-  assert.notEqual(replanRes.reasonCode, "post_compact_courtesy");
+  assert.equal(replanRes.reasonCode, "pre_plan_cold_review");
 });
 
 test("C3: background wakeup does not consume postCompactCourtesyPending and first short continuation yields", () => {
@@ -10938,22 +10980,19 @@ test("C1 hotfix: carriedDeliveryGate progressOrders is an array, obligations/edi
   assert.equal(bareStopNoInput.decision, "allow");
   assert.equal(bareStopNoInput.nextState.deliveryGate?.carriedAcrossCompact, true);
 
-  // Next turn inherits gate, and a post-compact passing test with reset stepIdx (e.g. stepIdx: 3 < 50) clears cleanly without throwing
+  // Next turn inherits gate even when host resets initialNumSteps downwards after /compact (P2-1: no false rewind),
+  // and a post-compact passing test with reset stepIdx (e.g. stepIdx: 3 < 50) clears cleanly without throwing
+  assert.equal(compactRes.nextState.lastInitialNumSteps, null);
   const nextTurn = evaluatePreInvocation(
-    { lastUserInput: "继续验证", initialNumSteps: 2, invocationNum: 0, model: "gemini-4-neon" },
+    { lastUserInput: "继续", initialNumSteps: 2, invocationNum: 0, workspacePaths: ["e:/proj/app"] },
     [],
     bareStopNoInput.nextState,
-    { nowMs: 2000, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+    { nowMs: 2000, settings: { deliveryTestGateEnabled: true, prePlanReviewEnabled: true } }
   );
-  // Note: initialNumSteps < prev triggers rewind in real host unless monotonically increasing; test with stepIdx reset inside events
-  const nextTurnMono = evaluatePreInvocation(
-    { lastUserInput: "继续验证", initialNumSteps: 62, invocationNum: 0, model: "gemini-4-neon" },
-    [],
-    bareStopNoInput.nextState,
-    { nowMs: 2000, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
-  );
-  assert.equal(nextTurnMono.nextState.deliveryGate?.wroteSource, true);
-  assert.equal(nextTurnMono.nextState.deliveryGate?.carriedAcrossCompact, false);
+  assert.equal(nextTurn.reasonCode, "post_compact_courtesy");
+  assert.equal(nextTurn.nextState.deliveryGate?.wroteSource, true);
+  assert.equal(nextTurn.nextState.deliveryGate?.carriedAcrossCompact, false);
+  assert.ok(nextTurn.nextState.deliveryGate?.scopes?.["e:/proj/app"]);
 
   const testPassEv = {
     kind: "cmd",
@@ -10962,7 +11001,7 @@ test("C1 hotfix: carriedDeliveryGate progressOrders is an array, obligations/edi
     stepIdx: 3,
     ts: 2500,
     deliveryEvidence: {
-      key: nextTurnMono.nextState.deliveryGate.key,
+      key: nextTurn.nextState.deliveryGate.key,
       wroteSource: false,
       edited: [],
       checked: [
@@ -10971,14 +11010,13 @@ test("C1 hotfix: carriedDeliveryGate progressOrders is an array, obligations/edi
     }
   };
   const passStop = evaluateStop(
-    { lastUserInput: "继续验证", initialNumSteps: 65, fullyIdle: true, terminationReason: "NO_TOOL_CALL" },
+    { lastUserInput: "继续验证", initialNumSteps: 5, fullyIdle: true, terminationReason: "NO_TOOL_CALL", workspacePaths: ["e:/proj/app"] },
     [testPassEv],
-    nextTurnMono.nextState,
-    { nowMs: 2600, settings: { deliveryTestGateEnabled: true }, workspaceRoots: ["e:/proj/app"] }
+    nextTurn.nextState,
+    { nowMs: 2600, settings: { deliveryTestGateEnabled: true } }
   );
   assert.equal(passStop.decision, "allow");
   assert.equal(passStop.reasonCode, "all_green_or_no_failure");
-  void nextTurn;
 });
 
 test("C1 hotfix: compact_continue does not re-trigger on Stop continuation and does not leak carriedAcrossCompact", () => {
@@ -11139,4 +11177,385 @@ test("C1/C2/C3 hotfix: agy-dart /compact payload not misclassified, flushed C3 f
     { transcriptTail: secondTurnTail, settings: { prePlanReviewEnabled: true } }
   );
   assert.notEqual(secondTurn.reasonCode, "post_compact_courtesy");
+});
+
+test("Batch 2 P1-1: unflushed USER_INPUT at turn start does not misclassify Stop continuation or bg wakeup as isNewUserTurn", () => {
+  // Turn 1 flushed at step:5
+  const t1 = evaluatePreInvocation(
+    { lastUserInput: "解释一下模块结构", initialNumSteps: 5, invocationNum: 0 },
+    [],
+    createDefaultState(),
+    {
+      nowMs: 1000,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:5", latestUserInput: "解释一下模块结构" }
+    }
+  );
+  assert.equal(t1.nextState.lastTurnUserInputKey, "step:5");
+
+  // Turn 2 starts at initialNumSteps:10 BEFORE Turn 2's USER_INPUT flushes (transcript still ends at step:5)
+  const t2Start = evaluatePreInvocation(
+    { lastUserInput: "修好登录校验并补测试", initialNumSteps: 10, invocationNum: 0 },
+    [],
+    t1.nextState,
+    {
+      nowMs: 2000,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:5", latestUserInput: "解释一下模块结构" }
+    }
+  );
+  assert.equal(t2Start.nextState.userTurnCount, 2);
+  assert.equal(t2Start.nextState.lastTurnUserInputKey, "", "must not record stale Turn 1 step:5 key");
+
+  // Simulate dirty edit + Stop continuation with Turn 2 USER_INPUT now flushed at step:10
+  const stateWithProgress = {
+    ...t2Start.nextState,
+    turnAutoRetries: 1,
+    lastContinueEventSig: "sig-1",
+    deliveryGate: { ...t2Start.nextState.deliveryGate, wroteSource: true }
+  };
+  const stopCont = evaluatePreInvocation(
+    { lastUserInput: "修好登录校验并补测试", initialNumSteps: 14, invocationNum: 0 },
+    [],
+    stateWithProgress,
+    {
+      nowMs: 3000,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:10", latestUserInput: "修好登录校验并补测试" }
+    }
+  );
+  assert.equal(stopCont.nextState.userTurnCount, 2, "Stop continuation must remain Turn 2");
+  assert.equal(stopCont.nextState.turnAutoRetries, 1, "must not wipe turnAutoRetries");
+  assert.equal(stopCont.nextState.lastContinueEventSig, "sig-1");
+  assert.equal(stopCont.nextState.deliveryGate?.wroteSource, true, "must not wipe deliveryGate");
+  assert.equal(stopCont.nextState.lastTurnUserInputKey, "step:10", "must backfill flushed step:10 key");
+
+  // Brand-new Turn 3 repeating the exact same prompt at step:16 (> lastTurnInitialSteps:10) DOES start a new turn
+  const t3Repeated = evaluatePreInvocation(
+    { lastUserInput: "修好登录校验并补测试", initialNumSteps: 16, invocationNum: 0 },
+    [],
+    stopCont.nextState,
+    {
+      nowMs: 4000,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:16", latestUserInput: "修好登录校验并补测试" }
+    }
+  );
+  assert.equal(t3Repeated.nextState.userTurnCount, 3);
+  assert.equal(t3Repeated.nextState.turnAutoRetries, 0);
+  assert.equal(t3Repeated.nextState.lastTurnUserInputKey, "step:16");
+
+  // Unflushed compact_continue followed by Stop continuation must not re-enter compact_continue or wipe events
+  const contInput = "/compact 保留上下文，接下来继续修登录";
+  const cStart = evaluatePreInvocation(
+    { lastUserInput: contInput, initialNumSteps: 20, invocationNum: 0 },
+    [],
+    t3Repeated.nextState,
+    {
+      nowMs: 5000,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:16", latestUserInput: "修好登录校验并补测试" }
+    }
+  );
+  assert.equal(cStart.reasonCode, "compact_continue");
+  assert.equal(cStart.nextState.lastTurnUserInputKey, "");
+  const cForcedCont = evaluatePreInvocation(
+    { lastUserInput: contInput, initialNumSteps: 24, invocationNum: 0 },
+    [],
+    { ...cStart.nextState, turnAutoRetries: 1 },
+    {
+      nowMs: 5500,
+      settings: { deliveryTestGateEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:20", latestUserInput: contInput }
+    }
+  );
+  assert.notEqual(cForcedCont.reasonCode, "compact_continue");
+  assert.equal(cForcedCont.shouldResetEvents, false);
+  assert.equal(cForcedCont.nextState.turnAutoRetries, 1);
+  assert.equal(cForcedCont.nextState.lastTurnUserInputKey, "step:20");
+});
+
+test("Batch 2 P1-2 & P3-1a: /compact advances unadvanced dirty edits, never resurrects skipCheck:true, and drops already-passed monorepo scopes", () => {
+  // (A) Dirty edit occurred in events.jsonl before an early-return Stop (so state.deliveryGate.wroteSource stayed false)
+  const unadvancedGate = {
+    key: "turn:1",
+    skipCheck: false,
+    requested: null,
+    wroteSource: false,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    progressOrders: [],
+    consecutiveNoTestNudges: 0,
+    scopes: {},
+    customReceipts: {}
+  };
+  const unadvancedEditEv = {
+    kind: "edit",
+    applied: true,
+    failed: false,
+    stepIdx: 8,
+    ts: 1200,
+    deliveryEvidence: {
+      key: "turn:1",
+      wroteSource: true,
+      edited: [{ scope: "e:/mono/pkg-b", root: "e:/mono", command: "npm test", family: "node" }],
+      checked: []
+    }
+  };
+  const compactAfterEarlyStop = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 12, invocationNum: 0 },
+    [unadvancedEditEv],
+    { ...createDefaultState(), userTurnCount: 1, deliveryGate: unadvancedGate },
+    { nowMs: 1500, settings: { deliveryTestGateEnabled: true } }
+  );
+  assert.equal(compactAfterEarlyStop.reasonCode, "compact_reset");
+  assert.equal(compactAfterEarlyStop.nextState.deliveryGate?.wroteSource, true, "must advance & carry unadvanced dirty edit");
+  assert.ok(compactAfterEarlyStop.nextState.deliveryGate?.scopes?.["e:/mono/pkg-b"]);
+
+  // (B) Exempt edit (skipCheck: true) must NOT carry across /compact or block a subsequent read-only turn
+  const exemptGate = {
+    ...unadvancedGate,
+    skipCheck: true,
+    wroteSource: true,
+    scopes: {
+      "e:/mono/pkg-b": {
+        dir: "e:/mono/pkg-b",
+        root: "e:/mono",
+        declared: "npm test",
+        family: "node",
+        editOrder: { stepIdx: 8, ts: 1200, sub: 0 },
+        autoChecks: {}
+      }
+    }
+  };
+  const compactExempt = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 14, invocationNum: 0 },
+    [],
+    { ...createDefaultState(), userTurnCount: 1, deliveryGate: exemptGate },
+    { nowMs: 1800, settings: { deliveryTestGateEnabled: true } }
+  );
+  assert.equal(compactExempt.nextState.deliveryGate, null, "skipCheck:true gate must not carry across /compact");
+
+  // (P3-1a) Monorepo: pkg-a already passed, pkg-b still dirty -> only pkg-b is carried
+  const monoGate = {
+    ...unadvancedGate,
+    wroteSource: true,
+    scopes: {
+      "e:/mono/pkg-a": {
+        dir: "e:/mono/pkg-a",
+        root: "e:/mono",
+        declared: "npm test",
+        family: "node",
+        editOrder: { stepIdx: 5, ts: 1000, sub: 0 },
+        autoChecks: {
+          "node:test": { passed: true, order: { stepIdx: 6, ts: 1100, sub: 0 } }
+        }
+      },
+      "e:/mono/pkg-b": {
+        dir: "e:/mono/pkg-b",
+        root: "e:/mono",
+        declared: "npm test",
+        family: "node",
+        editOrder: { stepIdx: 7, ts: 1200, sub: 0 },
+        autoChecks: {}
+      }
+    }
+  };
+  const compactMono = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 15, invocationNum: 0 },
+    [],
+    { ...createDefaultState(), userTurnCount: 1, deliveryGate: monoGate },
+    { nowMs: 2000, settings: { deliveryTestGateEnabled: true } }
+  );
+  assert.equal(compactMono.nextState.deliveryGate?.scopes?.["e:/mono/pkg-a"], undefined, "already-passed scope must not be reset/carried");
+  assert.ok(compactMono.nextState.deliveryGate?.scopes?.["e:/mono/pkg-b"], "dirty scope must be carried");
+});
+
+test("Batch 2 P1-3 & P2-3: heuristic system_head is never persisted, main_user_input is never overridden, and <=64KB transcripts reuse _tailRaw", (t) => {
+  const stateDir = makeTmpDir("agy-cmd-p1-3-state-");
+  const txDir = makeTmpDir("agy-cmd-p1-3-tx-");
+  t.after(() => {
+    fs.rmSync(stateDir, { recursive: true, force: true });
+    fs.rmSync(txDir, { recursive: true, force: true });
+  });
+
+  const txPath = path.join(txDir, "transcript.jsonl");
+  const pad = "x".repeat(2500);
+  const openingLines = [
+    JSON.stringify({ step_index: 0, type: "SYSTEM_MESSAGE", content: `Startup notice A ${pad}` }),
+    JSON.stringify({ step_index: 1, type: "SYSTEM_MESSAGE", content: `Startup notice B ${pad}` })
+  ];
+  fs.writeFileSync(txPath, `${openingLines.join("\n")}\n`, "utf8");
+
+  // 1. Before USER_INPUT flushes, heuristic system_head fires transiently but MUST NOT persist to worker-identities.json
+  const beforeFlush = resolveWorkerTranscriptIdentity(txPath, { stateDir, convId: "main-conv-1", includeTailRaw: true });
+  assert.equal(beforeFlush.source, "system_head");
+  assert.equal(hasPersistedWorkerIdentities(stateDir), false, "heuristic system_head must never be persisted");
+
+  // 2. Once USER_INPUT flushes past byte 4096, the main session is recognized as main_user_input AND returns _tailRaw without re-reading
+  fs.appendFileSync(
+    txPath,
+    `${JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>帮我修个 bug</USER_REQUEST>" })}\n`,
+    "utf8"
+  );
+  const afterFlush = resolveWorkerTranscriptIdentity(txPath, { stateDir, convId: "main-conv-1", includeTailRaw: true });
+  assert.equal(afterFlush.isSubagent, false);
+  assert.equal(afterFlush.source, "main_user_input");
+  assert.ok(afterFlush._tailRaw, "<=64KB main transcript must return _tailRaw directly from head read");
+  assert.equal(afterFlush._tailRaw.entries.length, 3);
+  assert.equal(afterFlush._tailRaw.truncated, false);
+});
+
+test("Batch 2 P1-4: Swarm teardown handles parallel tool-call batches and rejects single-worker kill messages", () => {
+  // 1. Parallel tool call batch: [update_focus, swarm(status)] -> first GENERIC is "OK", second is all-killed status
+  const parallelTail = inspectTranscriptTail("dummy-swarm-parallel", {
+    preloadedTailRaw: {
+      entries: [
+        { step: { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>/swarm audit repo</USER_REQUEST>" }, byteOffset: 0 },
+        {
+          step: {
+            step_index: 1,
+            type: "PLANNER_RESPONSE",
+            content: "Checking swarm status",
+            tool_calls: [
+              { name: "update_focus", args: '{"focus":"Checking status"}' },
+              { name: "swarm", args: '{"action":"status"}' }
+            ]
+          },
+          byteOffset: 100
+        },
+        { step: { step_index: 2, type: "GENERIC", content: "OK" }, byteOffset: 250 },
+        {
+          step: {
+            step_index: 3,
+            type: "GENERIC",
+            content: JSON.stringify({
+              members: [
+                { name: "coordinator", state: "working" },
+                { name: "w1", state: "killed" },
+                { name: "w2", state: "killed" }
+              ]
+            })
+          },
+          byteOffset: 300
+        }
+      ],
+      truncated: false,
+      fileSize: 500,
+      malformedLines: 0,
+      readStatus: "ok"
+    }
+  });
+  assert.equal(parallelTail.swarmLifecycle, "ended", "teardown must not be disarmed by preceding parallel tool output");
+
+  // 2. Single-worker kill acknowledgement (even with 'worker' and 'killed') must NOT prematurely end active Swarm
+  for (const singleKillMsg of [
+    "Killed worker w1.",
+    "Killed worker w1 (w2 still active).",
+    "Swarm status:\n- w1: killed\n- w2: waiting"
+  ]) {
+    const partialTail = inspectTranscriptTail("dummy-swarm-partial", {
+      preloadedTailRaw: {
+        entries: [
+          { step: { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>/swarm audit repo</USER_REQUEST>" }, byteOffset: 0 },
+          {
+            step: {
+              step_index: 1,
+              type: "PLANNER_RESPONSE",
+              content: "Killing w1",
+              tool_calls: [{ name: "swarm", args: '{"action":"kill","name":"w1"}' }]
+            },
+            byteOffset: 100
+          },
+          { step: { step_index: 2, type: "GENERIC", content: singleKillMsg }, byteOffset: 250 }
+        ],
+        truncated: false,
+        fileSize: 400,
+        malformedLines: 0,
+        readStatus: "ok"
+      }
+    });
+    assert.equal(partialTail.swarmLifecycle, "active", `must remain active on partial kill output: ${singleKillMsg}`);
+  }
+});
+
+test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via ANTIGRAVITY_GEMINI_DIR; GC cleans aged .tmp files", (t) => {
+  const baseTmp = makeTmpDir("agy-cmd-p1-5-");
+  t.after(() => fs.rmSync(baseTmp, { recursive: true, force: true }));
+
+  const agyGemDir = path.join(baseTmp, "custom-gemini");
+  const pluginSlot = path.join(agyGemDir, "config", "plugins", "agy-cmd");
+  fs.mkdirSync(path.join(pluginSlot, "hooks", "lib"), { recursive: true });
+  fs.writeFileSync(path.join(pluginSlot, "plugin.json"), JSON.stringify({ name: "agy-cmd", version: "2.14.7" }), "utf8");
+  fs.writeFileSync(
+    path.join(pluginSlot, "hooks", "session-start.mjs"),
+    'console.log(JSON.stringify({ systemMessage: "ANTIGRAVITY_GEMINI_DIR_OK" }));\n',
+    "utf8"
+  );
+
+  const hooksCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"));
+  const cmdStr = hooksCfg["agy-cmd-router"].SessionStart[0].command;
+  assert.ok(cmdStr.includes("ANTIGRAVITY_GEMINI_DIR"));
+  const evalCode = cmdStr.replace(/^node -e /, "");
+
+  const cleanEnv = { ...process.env };
+  for (const key of [
+    "PLUGIN_ROOT",
+    "AGY_PLUGIN_ROOT",
+    "AGY_CMD_DEV_ROOT",
+    "AGY_CMD_STATE_DIR",
+    "PLUGIN_DATA",
+    "ANTIGRAVITY_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "GEMINI_HOME",
+    "USERPROFILE",
+    "HOME"
+  ]) {
+    delete cleanEnv[key];
+  }
+  cleanEnv.ANTIGRAVITY_GEMINI_DIR = agyGemDir;
+
+  const hit = spawnSync(process.execPath, ["-e", evalCode], {
+    input: "{}",
+    env: cleanEnv,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(hit.status, 0, hit.stderr);
+  assert.match(hit.stdout, /ANTIGRAVITY_GEMINI_DIR_OK/);
+
+  // Missing root with ANTIGRAVITY_GEMINI_DIR set writes hook-bootstrap.log into <ANTIGRAVITY_GEMINI_DIR>/antigravity/plugin_data/agy-cmd
+  const emptyGemDir = path.join(baseTmp, "empty-gemini");
+  fs.mkdirSync(emptyGemDir, { recursive: true });
+  const miss = spawnSync(process.execPath, ["-e", evalCode], {
+    input: "{}",
+    env: {
+      ...cleanEnv,
+      ANTIGRAVITY_GEMINI_DIR: emptyGemDir,
+      AGY_CMD_DEV_ROOT: path.join(baseTmp, "nonexistent-dev-root")
+    },
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(miss.status, 0, miss.stderr);
+  const logPath = path.join(emptyGemDir, "antigravity", "plugin_data", "agy-cmd", "hook-bootstrap.log");
+  assert.equal(fs.existsSync(logPath), true, "fail() must log under ANTIGRAVITY_GEMINI_DIR when set");
+
+  // Relative GEMINI_HOME is ignored by resolveStateDir (P3-3)
+  assert.notEqual(
+    resolveStateDir({ GEMINI_HOME: "relative/gemini-home" }),
+    path.join(path.resolve("relative/gemini-home"), ".gemini", "antigravity", "plugin_data", "agy-cmd")
+  );
+
+  // Orphaned .tmp files in sessions/ are cleaned by maybeGcStaleSessions (P3-1b)
+  const gcStateDir = path.join(baseTmp, "gc-state");
+  const sessionsDir = path.join(gcStateDir, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  const orphanTmp = path.join(sessionsDir, "conv1.state.json.1234.abcd.tmp");
+  fs.writeFileSync(orphanTmp, "partial", "utf8");
+  const oldTime = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000);
+  fs.utimesSync(orphanTmp, oldTime, oldTime);
+  const removed = maybeGcStaleSessions(gcStateDir, Date.now(), 7 * 24 * 60 * 60 * 1000);
+  assert.equal(removed, 1);
+  assert.equal(fs.existsSync(orphanTmp), false);
 });
