@@ -35,6 +35,7 @@ import {
 import {
   classifyModelTier,
   classifyPrePlanColdReviewSuppression,
+  detectCompactConversationRequest,
   evaluateLightExecutorGate,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
@@ -11558,4 +11559,418 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
   const removed = maybeGcStaleSessions(gcStateDir, Date.now(), 7 * 24 * 60 * 60 * 1000);
   assert.equal(removed, 1);
   assert.equal(fs.existsSync(orphanTmp), false);
+});
+
+test("Issue #1: detectCompactConversationRequest matches natural-language compact intents and rejects false positives", () => {
+  const positives = [
+    "帮我压缩本次对话",
+    "帮我压缩一下当前对话",
+    "把本次会话上下文压缩一下吧",
+    "给当前上下文瘦个身",
+    "总结并释放上下文",
+    "把前面的对话总结一下并释放上下文空间",
+    "对话太长了，帮我压缩一下",
+    "窗口快满了，释放一下上下文",
+    "能帮我压缩一下本次对话吗？",
+    "compact this conversation",
+    "please compress the session history",
+    "summarize and free up context",
+    "Our conversation is getting too long, let's compact it",
+    "Can you compact this conversation?"
+  ];
+  for (const text of positives) {
+    const res = detectCompactConversationRequest(text);
+    assert.equal(res.requested, true, `expected compact match for: ${text}`);
+  }
+
+  // Focus / continuation hint extraction & secret redaction
+  const withTailFocus = detectCompactConversationRequest(
+    "帮我压缩一下本次对话，保留 OAuth token=sk-abcdefghijk12345 的排查结论，然后给中间件补单测"
+  );
+  assert.equal(withTailFocus.requested, true);
+  assert.match(withTailFocus.focusHint, /保留 OAuth/);
+  assert.match(withTailFocus.focusHint, /\[REDACTED\]/);
+  assert.doesNotMatch(withTailFocus.focusHint, /sk-abcdefghijk12345/);
+
+  const withPrefixFocus = detectCompactConversationRequest("保留刚才的数据库索引结论，帮我压缩本次对话");
+  assert.equal(withPrefixFocus.requested, true);
+  assert.match(withPrefixFocus.focusHint, /保留刚才的数据库索引结论/);
+
+  const enWithFocus = detectCompactConversationRequest(
+    "Compact this conversation, keep the schema decisions and now add integration tests."
+  );
+  assert.equal(enWithFocus.requested, true);
+  assert.match(enWithFocus.focusHint, /keep the schema decisions/i);
+
+  const negatives = [
+    // Non-conversation compression
+    "帮我压缩一下图片",
+    "把 dist 目录打包并压缩成 zip",
+    "开启 HTTP gzip 压缩日志",
+    "把这篇 README 总结并压缩到 200 字以内",
+    "清理并释放磁盘空间",
+    "把函数上下文压缩成 JSON 字段",
+    "compress the context object in src/app.ts",
+    "trim the thread pool size",
+    "prune session cookies on logout",
+    "浏览器窗口太大了，帮我压缩一下图片",
+    // Software development / issue / meta-requests about compaction
+    "支持识别对话压缩需求",
+    "帮我实现压缩本次对话的识别功能",
+    "修复对话压缩的 bug",
+    "测试一下压缩本次对话的正则",
+    "implement conversation compaction support",
+    "add tests for compacting context",
+    "[功能建议：支持识别对话压缩需求并接入 /compact 指令 · Issue #1 · zou172866/Antigravity-agy-cmd](https://github.com/zou172866/Antigravity-agy-cmd/issues/1)",
+    // Conceptual / usage questions
+    "什么是对话压缩？",
+    "上下文压缩的原理是什么",
+    "压缩本次对话会丢什么内容？",
+    "Antigravity 支持自动压缩对话吗？",
+    "what is context compaction?",
+    "how does conversation compaction work?",
+    "does Antigravity support auto-compacting conversations?",
+    // Negations, deferred, post-compact resume, handoff brief, code blocks
+    "不要压缩本次对话",
+    "先别压缩上下文，继续排查",
+    "don't compact this conversation yet",
+    "no need to compact the session",
+    "压缩本次对话之前先运行测试",
+    "刚压缩完本次对话，继续修 bug",
+    "压缩后恢复上下文，调用 ctx_resume()",
+    "after compacting, resume the refactor",
+    "帮我出一份给新窗口用的上下文交接简报",
+    "```text\n帮我压缩本次对话\n```",
+    "检查一下 `帮我压缩本次对话` 的提示文案"
+  ];
+  for (const text of negatives) {
+    const res = detectCompactConversationRequest(text);
+    assert.equal(res.requested, false, `unexpected compact match for: ${text}`);
+  }
+});
+
+test("Issue #1: PreInvocation /compact guidance respects surface, capability, tiers, focus hints, and priority guards", () => {
+  const appTx = "C:/Users/demo/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl";
+  const cliTx = "C:/Users/demo/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl";
+  const ideTx = "C:/Users/demo/.gemini/antigravity-ide/brain/conv-1/.system_generated/logs/transcript.jsonl";
+  const free = { planTier: "free", boostEnabled: false };
+  const paid = { planTier: "paid", boostEnabled: true, lightExecutorMode: "auto", prePlanReviewEnabled: true };
+
+  // 1. Free & paid tiers on App/CLI with compact explicitly available -> direct suggest_compact
+  for (const [tx, settings] of [
+    [appTx, free],
+    [cliTx, free],
+    [appTx, paid]
+  ]) {
+    const res = evaluatePreInvocation(
+      {
+        invocationNum: 0,
+        initialNumSteps: 10,
+        lastUserInput: "帮我压缩本次对话",
+        transcriptPath: tx,
+        capabilities: { compact: true }
+      },
+      [],
+      null,
+      { settings }
+    );
+    assert.equal(res.reasonCode, "suggest_compact");
+    assert.match(res.injectStep.systemMessage.systemMessage, /\[agy-cmd → 建议 \/compact\]/);
+    assert.match(res.injectStep.systemMessage.systemMessage, /可复制：`\/compact`/);
+    assert.match(res.injectStep.systemMessage.systemMessage, /Do NOT write a lengthy manual conversation summary/);
+  }
+
+  // 2. App/CLI/unknown with unknown capabilities -> suggest_compact with explicit host capability guard
+  for (const extra of [{ transcriptPath: appTx }, { transcriptPath: cliTx }, {}]) {
+    const res = evaluatePreInvocation(
+      {
+        invocationNum: 0,
+        initialNumSteps: 10,
+        lastUserInput: "对话太长了，总结并释放上下文",
+        ...extra
+      },
+      [],
+      null,
+      { settings: free }
+    );
+    assert.equal(res.reasonCode, "suggest_compact");
+    assert.match(res.injectStep.systemMessage.systemMessage, /First verify that "\/compact" is listed/);
+  }
+
+  // 3. IDE with unknown capabilities -> compact_surface_fallback (no /compact badge)
+  const ideFallback = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: ideTx
+    },
+    [],
+    null,
+    { settings: free }
+  );
+  assert.equal(ideFallback.reasonCode, "compact_surface_fallback");
+  assert.match(ideFallback.injectStep.systemMessage.systemMessage, /\[agy-cmd → 对话减负替代方案\]/);
+  assert.doesNotMatch(ideFallback.injectStep.systemMessage.systemMessage, /\[agy-cmd → 建议 \/compact\]/);
+
+  // 4. Future-proof: IDE with compact explicitly available -> suggest_compact
+  const ideAvail = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: ideTx,
+      availableSlashCommands: ["/plan", "/compact"]
+    },
+    [],
+    null,
+    { settings: free }
+  );
+  assert.equal(ideAvail.reasonCode, "suggest_compact");
+
+  // 5. Explicitly unavailable on App -> compact_capability_fallback
+  const unavail = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: appTx,
+      disabledSlashCommands: ["compact"]
+    },
+    [],
+    null,
+    { settings: paid }
+  );
+  assert.equal(unavail.reasonCode, "compact_capability_fallback");
+  assert.match(unavail.injectStep.systemMessage.systemMessage, /\[agy-cmd → 对话减负替代方案\]/);
+  assert.doesNotMatch(unavail.injectStep.systemMessage.systemMessage, /\[agy-cmd → 建议 \/compact\]/);
+
+  // 6. Focus hint carried into copyable /compact command & not hijacked by Boost / goal / teamwork / light-exec / cold-review
+  const richPrompt =
+    "帮我压缩本次对话，保留刚才死锁排查和全仓库重构结论，然后继续修到全绿";
+  const richRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 12,
+      lastUserInput: richPrompt,
+      transcriptPath: appTx,
+      capabilities: { compact: true }
+    },
+    [],
+    null,
+    { settings: paid }
+  );
+  assert.equal(richRes.reasonCode, "suggest_compact");
+  assert.match(richRes.injectStep.systemMessage.systemMessage, /\/compact 保留刚才死锁排查和全仓库重构结论/);
+
+  // 7. Deduplication on mid-turn & re-arming on a later turn
+  const midTurn = evaluatePreInvocation(
+    {
+      invocationNum: 1,
+      initialNumSteps: 13,
+      lastUserInput: richPrompt,
+      transcriptPath: appTx,
+      capabilities: { compact: true }
+    },
+    [],
+    richRes.nextState,
+    { settings: paid }
+  );
+  assert.equal(midTurn.injectStep, null);
+
+  const laterTurn = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 20,
+      lastUserInput: "窗口快满了，帮我释放一下上下文",
+      transcriptPath: appTx,
+      capabilities: { compact: true }
+    },
+    [],
+    midTurn.nextState,
+    { settings: paid }
+  );
+  assert.equal(laterTurn.reasonCode, "suggest_compact");
+
+  // 8. Guards: uiOnly, active /compact slash, other slash, active Swarm, active /goal
+  const uiOnlyRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: appTx,
+      capabilities: { compact: true }
+    },
+    [],
+    null,
+    { settings: free, uiOnly: true }
+  );
+  assert.equal(uiOnlyRes.reasonCode, "suggest_compact");
+  assert.equal(uiOnlyRes.injectStep, null);
+
+  const slashRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "/compact",
+      transcriptPath: appTx
+    },
+    [],
+    null,
+    { settings: free }
+  );
+  assert.equal(slashRes.reasonCode, "compact_reset");
+  assert.equal(slashRes.injectStep, null);
+
+  const otherSlashRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "/plan 帮我压缩本次对话",
+      transcriptPath: appTx
+    },
+    [],
+    null,
+    { settings: free }
+  );
+  assert.notEqual(otherSlashRes.reasonCode, "suggest_compact");
+
+  const swarmRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: appTx
+    },
+    [],
+    { ...createDefaultState(), swarmActive: true },
+    { settings: paid }
+  );
+  assert.equal(swarmRes.reasonCode, "swarm_active_skip");
+
+  const goalRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 10,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: appTx
+    },
+    [],
+    { ...createDefaultState(), goalActive: true, goalLastStartKey: "step:5", goalLastStartStep: 5 },
+    {
+      settings: paid,
+      transcriptTail: {
+        goalLifecycle: "active",
+        latestGoalStartKey: "step:5",
+        latestGoalStartStep: 5,
+        adapter: { readStatus: "ok" }
+      }
+    }
+  );
+  assert.equal(goalRes.reasonCode, "goal_active_skip");
+});
+
+test("Issue #1: Stop hook allows compact-guidance turn and preserves carriedAcrossCompact delivery gate for the next coding turn", (t) => {
+  const repoDir = makeTmpDir("agy-cmd-compact-guide-stop-");
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  fs.writeFileSync(
+    path.join(repoDir, "package.json"),
+    JSON.stringify({ name: "demo", scripts: { test: "node --test" } })
+  );
+  const srcFile = path.join(repoDir, "index.js");
+  fs.writeFileSync(srcFile, "export const x = 1;\n");
+
+  const appTx = "C:/Users/demo/.gemini/antigravity/brain/conv-cg/.system_generated/logs/transcript.jsonl";
+  const settings = { planTier: "free", deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+
+  const carriedState = {
+    ...createDefaultState(),
+    userTurnCount: 2,
+    lastTurnInitialSteps: 10,
+    deliveryGate: {
+      key: "turn:1",
+      carriedAcrossCompact: true,
+      skipCheck: false,
+      requested: null,
+      wroteSource: true,
+      noCmdNoticed: false,
+      lastProgressStep: -1,
+      progressOrders: [],
+      consecutiveNoTestNudges: 0,
+      scopes: {
+        [repoDir]: {
+          dir: repoDir,
+          root: repoDir,
+          editOrder: { stepIdx: null, ts: 1000, sub: 0 },
+          editOrders: [{ stepIdx: null, ts: 1000, sub: 0 }],
+          autoChecks: {},
+          obligations: {
+            "node:test": {
+              family: "node",
+              declared: { family: "node", kind: "npm_script", script: "test", display: "npm test" },
+              editOrder: { stepIdx: null, ts: 1000, sub: 0 },
+              editOrders: [{ stepIdx: null, ts: 1000, sub: 0 }]
+            }
+          }
+        }
+      },
+      customReceipts: {}
+    }
+  };
+
+  // Turn 3: User asks to compact conversation in natural language -> suggest_compact & keep carriedAcrossCompact
+  const preCompactGuide = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 12,
+      lastUserInput: "帮我压缩本次对话",
+      transcriptPath: appTx,
+      capabilities: { compact: true }
+    },
+    [],
+    carriedState,
+    { settings, nowMs: 2000 }
+  );
+  assert.equal(preCompactGuide.reasonCode, "suggest_compact");
+  assert.equal(preCompactGuide.nextState.deliveryGate.carriedAcrossCompact, true);
+
+  // Stop on Turn 3 (no edits made) must allow the agent to finish giving the /compact command
+  const stopCompactGuide = evaluateStop(
+    {
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      lastUserInput: "帮我压缩本次对话"
+    },
+    [],
+    preCompactGuide.nextState,
+    { settings, nowMs: 2100 }
+  );
+  assert.equal(stopCompactGuide.decision, "allow");
+
+  // Turn 4: Real follow-up coding turn clears carriedAcrossCompact and enforces the carried pending test
+  const preCoding = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 14,
+      lastUserInput: "继续完成 index.js 剩下的修改",
+      transcriptPath: appTx
+    },
+    [],
+    stopCompactGuide.nextState,
+    { settings, nowMs: 3000 }
+  );
+  assert.equal(preCoding.nextState.deliveryGate.carriedAcrossCompact, false);
+
+  const stopCoding = evaluateStop(
+    {
+      terminationReason: "NO_TOOL_CALL",
+      fullyIdle: true,
+      lastUserInput: "继续完成 index.js 剩下的修改"
+    },
+    [],
+    preCoding.nextState,
+    { settings, nowMs: 3100 }
+  );
+  assert.equal(stopCoding.decision, "continue");
+  assert.equal(stopCoding.reasonCode, "delivery_gate_missing_verification");
 });

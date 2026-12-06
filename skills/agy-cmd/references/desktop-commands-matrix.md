@@ -41,7 +41,10 @@
 | 维度 | `/btw` | `/compact` |
 | --- | --- | --- |
 | **痛点** | 主线推进时临时插问旁支，不愿打断主线或弄脏历史 | 窗口聊了数十轮上下文逼近上限，仍要接着前文干活 |
-| **效果** | 侧栏开独立多轮只读页（`v2.32.2+` 可读文件/查库/跑只读命令，`v2.33.0+` 支持一键 `Insert into main conversation`） | 把长对话压缩成高密度摘要，释放上下文空间 |
+| **支持端与套餐** | App / CLI / IDE 扩展；全套餐 | **仅 Antigravity App（`v2.21.0+`）与 CLI（`v1.2.15+`）**，IDE / IDE 扩展不支持；全套餐 |
+| **触发与用法** | 随时侧栏插问 | 须由用户在**句首**发送（宿主暂未开放插件/Agent 自动执行接口）：纯 `/compact` 压缩并停顿；`/compact <保留重点与后续任务>` 引导摘要重点并立即在压缩后继续执行 |
+| **效果与保留** | 侧栏开独立多轮只读页（`v2.32.2+` 可读文件/查库/跑只读命令，`v2.33.0+` 支持一键 `Insert into main conversation`） | 将旧轮次压缩为结构化检查点释放上下文空间；不修改磁盘文件，保留 session Artifacts、后台任务与活跃 Subagent |
+| **IDE / 未开放替代** | — | 新开对话窗口并在输入框敲 `@` 引用当前历史会话，或让模型整理一份精简交接摘要 |
 
 ---
 
@@ -49,7 +52,7 @@
 
 输出完整指令表时，按 5 组呈现（第 1 组规划 `/grill-me`·`/plan` 与第 2 组自治 `/goal`·`/boost`·`/swarm`·`/run-workflow`·`/teamwork` 见上方差异表）：
 
-- **旁支工具与可视化**：`/btw`（侧栏只读边问并可插回主对话）、`/compact`（压缩历史释空间）、`/browser`（内置浏览器点击、查询与截图核验）、`/generative_ui`（交互式 HTML 图表与小工具，仅 App）。
+- **旁支工具与可视化**：`/btw`（侧栏只读边问并可插回主对话）、`/compact`（压缩历史释空间，全套餐开放，仅 App `v2.21.0+` / CLI `v1.2.15+`，支持句首 `/compact` 或 `/compact <重点与后续任务>`）、`/browser`（内置浏览器点击、查询与截图核验）、`/generative_ui`（交互式 HTML 图表与小工具，仅 App）。
 - **定时自动化**：`/schedule`（会话内倒计时/Cron）、`/automation`（后台常驻定时流，仅 App）。
 - **规则沉淀、插件与帮助**：`/learn`（把人工纠正沉淀为 Rules / Skills）、`/plugin`（打开插件商店或管理插件）、`/agy-customizations`（官方 Rules/Skills/Plugins/Hooks/MCP 编写指南）、`/migrate-agent-settings`（迁移 Claude Code/Cursor/Codex 配置）、`/migrate-workflows`（旧版 Workflow 升级为 `SKILL.md`）、`/antigravity-guide`（查询官方指南）。
 

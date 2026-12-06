@@ -52,6 +52,7 @@ export function createDefaultState() {
     lastBoostPassTs: 0,
     lastGoalAlertTurn: 0,
     lastTeamworkAlertTurn: 0,
+    lastCompactAlertTurn: 0,
     lastPlanBlockAlertKey: "",
     lastPlanBoostKey: "",
     lastPlanBoostNoticeHash: "",

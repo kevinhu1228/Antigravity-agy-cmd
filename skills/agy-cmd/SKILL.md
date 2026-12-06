@@ -1,6 +1,6 @@
 ---
 name: agy-cmd
-description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow 等内置指令（禁混 CLI 专属命令）。
+description: Antigravity 桌面端/IDE 高阶能力自动路由与内置斜杠指令参谋。用于开关路由、调自动重试/交付门禁/会员 Boost，或查询对比 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow、/compact 等内置指令（禁混 CLI 专属命令）。
 ---
 
 # agy-cmd：高阶能力自动路由与指令参谋（v2.14.8）
@@ -75,12 +75,13 @@ python3 scripts/setup_auto_router.py --remove
 | 独立 Lane（多模块写码、多视角只读评审/排障、Best-of-N） | 默认单写手；准入后 `[agy-cmd → /swarm]` | **负向否决门**：先过假边测试与隐式资源边检查，前后强依赖或紧耦合改动禁止强行并行（留主会话/Orchestrator 或 `/boost`）。准入后完成 Pre-flight（接口、`OWNS`/`MUST NOT TOUCH`/`DONE MEANS` 与验证命令）。**显式工具调用授权（Explicit Skill Authorization for `swarm`）**：当且仅当同时满足 ① 已核实 `planTier=paid`、② 当前为 Antigravity App 且 `swarm` 工具可用、③ 已通过负向否决门与 Pre-flight、④ 属于纯只读多视角任务或写入任务已获 `/plan` 批准时，**本技能明确指示你直接调用 `swarm` 工具（`title` + `add`，多写手并发改码用 `workspace:"share"`）启动 Swarm 协作**（若技能列表存在 `swarm_pane` 则先读；默认省略 `model` 沿用当前模型，若技能列表存在官方伴生角色 `swarm_monitor` 则同轮以 `monitor` 启动——`swarm_narrator` 已被 `swarm_pane` Overview 取代，仅在用户点名时添加；若 `add`/`status` 返回 `open_board` 则在首轮末行原样输出，无需再让用户复制 `/swarm` 提示词；若处于免费档、IDE、未通过负向否决门或未读本技能，严禁私调 `swarm`）。6 套模板、三层选模与自检见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md) |
 | 长程 `/goal` 治理或重构（用户点名并授权连续执行） | 跟随原生 `/goal` | `/grill-me`、`/plan` 及产品决策、破坏性迁移、改外部合同均禁止擅自落地，统一记入待确认清单并跳过以继续其他独立任务；仅主路径受阻、已无剩余独立任务或处于只读 Plan Mode 时立即停下确认。锁定单仓库范围、独立 worktree 每批 commit、写硬停止条件，模板见 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md) 的「Goal · 长程治理闭环」 |
 | 动态网页 / 交互图表 | `[agy-cmd → /browser]` / `[agy-cmd → /generative_ui]` | 委派 `browser`；App 支持时读 `generative_ui` |
+| 长对话需压缩或释放上下文 | `[agy-cmd → 建议 /compact]` | 全套餐开放，仅 Antigravity App（`v2.21.0+`）与 CLI（`v1.2.15+`）支持且须由用户在句首发送（宿主暂未开放插件/Agent 自动触发接口）。引导直接复制 `/compact`（压缩停顿）或 `/compact <保留重点与后续任务>`（压缩并续跑），勿手写冗长总结白占上下文；IDE 或宿主未开放时改给精简交接摘要与新开会话 `@` 引用指引 |
 | 疑难或反复卡壳（免费 ≥2 次 / 付费 ≥3 次震荡，连败 ≥3 次或跨 ≥2 轮） | 套餐感知自动派工 | 按钩子提示：会员 `[agy-cmd → 自动 Boost]` 派 `DeepInvestigator`（只读/待审）或 `DeepCoder`（已授权），主会话验收、失败接手；免费 `[agy-cmd → 自动换视角排查]` 派内置只读 `research`（1× 原价）。活跃 Swarm 及 Worker 由钩子豁免 |
 | 改码/修错后测试未绿 | Stop 自动续跑监工 | 验证未绿自动续跑；问原因、只读探测或等确认自动放行。免费获批计划漏测最多提醒补验 1 次；开交付门禁全套餐改后必测 |
 
 ### 模式 C：指令选型参谋（按需读单卡）
 
-- **分流口诀**：日常留主会话（Orchestrator 由 Neon 规划、Hydrogen 执行，遇阻回交）；单项旁支用 Subagent；单点疑难用 `/boost`；独立 Lane 并行或跨模型审 Diff 用 `/swarm`；同质批处理或固化 Swarm 流程用 `/run-workflow`；跨天里程碑审计用 `/teamwork`；需求未清先 `/grill-me`，多文件先 `/plan`（多模块计划可标出并行组与串行依赖）。
+- **分流口诀**：日常留主会话（Orchestrator 由 Neon 规划、Hydrogen 执行，遇阻回交）；单项旁支用 Subagent；单点疑难用 `/boost`；独立 Lane 并行或跨模型审 Diff 用 `/swarm`；同质批处理或固化 Swarm 流程用 `/run-workflow`；跨天里程碑审计用 `/teamwork`；需求未清先 `/grill-me`，多文件先 `/plan`（多模块计划可标出并行组与串行依赖）；对话过长需释放上下文用 `/compact`（仅 App/CLI，支持 `/compact <重点与后续任务>`）。
 - **按需查卡（免整本读取）**：
   - 查指令对比、全量指令速查、远程 SSH / Remote 模式或 CLI 专属边界 → 读 [指令速查矩阵](references/desktop-commands-matrix.md)。
   - 做假边/隐式资源边检查、Gemini 4 三层选模与思考深度、Swarm 6 套模板、Team Harness 短模板（护缓存/视觉验收/中段纠偏）、菱形/收敛 `/run-workflow` 工业模板或长程 `/goal` 治理闭环模板 → 读 [多智能体与 Swarm 模板](references/multi-agent-playbooks.md)（免费/未知给普通语言模板）。

@@ -46,6 +46,7 @@ import {
   DECLINES_DELEGATION_RE,
   DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
+  detectCompactConversationRequest,
   evaluateLightExecutorGate,
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,
@@ -877,6 +878,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
   }
 
+  const compactIntentOnTurnEntry =
+    isNewUserTurn &&
+    !isBgTaskWakeup &&
+    activeSlash.size === 0 &&
+    !approval.isApproved &&
+    !approval.isRevisionRequested
+      ? detectCompactConversationRequest(rawLastUserInput)
+      : { requested: false, focusHint: "" };
+
   // Delivery Test Gate per-turn ledger (all tiers, opt-in via deliveryTestGateEnabled)
   if (effSettings.deliveryTestGateEnabled) {
     if (isNewUserTurn || !nextState.deliveryGate) {
@@ -895,10 +905,16 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         : null;
       const gateRequested = requestedProjectCheck(rawLastUserInput, wsRoots) || inheritedRequested;
       if (isNewUserTurn && nextState.deliveryGate?.carriedAcrossCompact === true) {
+        const preserveCarriedForCompactGuidance = Boolean(
+          compactIntentOnTurnEntry.requested &&
+            !nextState.swarmActive &&
+            !nextState.goalActive &&
+            !approval.requiresConfirmation
+        );
         nextState.deliveryGate = {
           ...nextState.deliveryGate,
           key: gateKey,
-          carriedAcrossCompact: !hasFreshInput,
+          carriedAcrossCompact: !hasFreshInput || preserveCarriedForCompactGuidance,
           skipCheck: Boolean(gatePrefs.skipCheck || inheritedPlanSignals?.skipCheck),
           ...(gateAllowTestWeakening ? { allowTestWeakening: true } : {}),
           requested: gateRequested || nextState.deliveryGate.requested || null
@@ -1512,6 +1528,82 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         ` (built-in 1x read-only sandbox; do NOT invoke custom/plugin agents). Instruct the reviewer to perform a strictly read-only review without making edits or expanding scope, and to read the explicitly listed rule files. Context isolation is mandatory: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) this task's repo-relative paths and diff excerpts (to separate from unrelated tree edits), (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, and (4) actual check commands with raw terminal results (or the concrete reason they could not run).` +
         auditExtra +
         ` Instruct the reviewer to audit three mandatory dimensions: ${dimension1}, (2) API/dependency authenticity against real workspace manifests and test assertion integrity (no deleted, skipped, or weakened existing test assertions just to pass), and (3) traceable terminal evidence (treat any claim without raw command output as 证据不足; note missing live /browser checks for UI changes when relevant). Do NOT rely solely on the file paths or diff excerpts supplied by the main thread—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs of every modified, renamed, or signature/behavior-changed symbol to catch omitted files or hidden coupling. ${replyFormat} Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging or vague "small questions". Address blockers and verify the final changes yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable, over quota or unsuccessful, report that the independent review was not completed and finish on the main thread. Do not retry the role or start a second reviewer. Respect later user requests to stop or skip review.` })
+    };
+  }
+
+  // 4. Priority 2.5: Natural-language conversation compaction / context-release requests
+  // (All plan tiers; surface- and capability-aware. Runs before Boost/goal/migration/light-exec/cold-review
+  // so compact requests mentioning bugs or refactors in their focus note are never hijacked.)
+  if (
+    compactIntentOnTurnEntry.requested &&
+    !isPostCompactCourtesyTurn &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion &&
+    nextState.lastCompactAlertTurn !== nextState.userTurnCount
+  ) {
+    nextState.lastCompactAlertTurn = nextState.userTurnCount;
+    stateChanged = true;
+    const surface = detectHostSurface(payload);
+    const compactCap = resolveHostSlashCapability(payload, "compact");
+    const copyCmd = compactIntentOnTurnEntry.focusHint
+      ? `/compact ${compactIntentOnTurnEntry.focusHint}`
+      : "/compact";
+
+    if (compactCap === "unavailable") {
+      return {
+        nextState,
+        injectStep: buildInjectStep({
+          uiOnly,
+          userMarkdown:
+            "> **[agy-cmd → 对话减负替代方案]** 检测到压缩当前对话/释放上下文的诉求，但当前宿主会话未开放 `/compact` 指令，已切换为精简交接摘要 / 新开会话 `@` 引用引导。",
+          systemMessage:
+            '[agy-cmd] User asked to compact this conversation or free up context, but /compact is unavailable in this host session. Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", note briefly that /compact is unavailable in this session (and plugins/agents cannot auto-trigger compaction), then provide a concise structured handoff summary (task goal, key files/decisions, current status, next step) and mention they can start a new conversation and @-mention this thread.'
+        }),
+        shouldResetEvents,
+        reasonCode: "compact_capability_fallback",
+        stateChanged,
+        metrics
+      };
+    }
+
+    if (surface === "ide" && compactCap !== "available") {
+      return {
+        nextState,
+        injectStep: buildInjectStep({
+          uiOnly,
+          userMarkdown:
+            "> **[agy-cmd → 对话减负替代方案]** 检测到压缩当前对话/释放上下文的诉求；当前为 Antigravity IDE 表面（官方 `/compact` 仅支持 Antigravity App `v2.21.0+` 与 CLI `v1.2.15+`），已切换为精简交接摘要 / 新开会话 `@` 引用引导。",
+          systemMessage:
+            '[agy-cmd] User asked to compact this conversation on the Antigravity IDE surface, where /compact is not supported (official /compact is available on Antigravity App v2.21.0+ and CLI v1.2.15+ only). Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", explain briefly that Antigravity IDE does not expose /compact, and provide a tight high-density handoff summary (goal, key files/decisions, remaining next step) plus a tip to start a new conversation and @-mention this thread.'
+        }),
+        shouldResetEvents,
+        reasonCode: "compact_surface_fallback",
+        stateChanged,
+        metrics
+      };
+    }
+
+    const focusNote = compactIntentOnTurnEntry.focusHint
+      ? ` Include the user's focus/continuation requirement inside the copyable command \`${copyCmd}\` (and also note bare \`/compact\` compacts and pauses).`
+      : " Provide bare `/compact` to compact and pause, and mention `/compact <保留重点与后续任务>` if they want to steer the summary or continue immediately in the same turn.";
+    const capabilityGuard =
+      compactCap === "available"
+        ? ` Start line 1 of your reply with "[agy-cmd → 建议 /compact]", display the copyable command \`${copyCmd}\` prominently, note that Antigravity currently requires a user-submitted leading "/compact" (agents/plugins cannot auto-execute compaction yet),${focusNote} Do NOT write a lengthy manual conversation summary (that wastes context before compaction) and do NOT perform workspace edits in this turn.`
+        : ` First verify that "/compact" is listed in this host's available slash commands (<slash_commands>); ONLY if exposed by the current host (Antigravity App v2.21.0+ or CLI v1.2.15+), start line 1 with "[agy-cmd → 建议 /compact]", display the copyable command \`${copyCmd}\` prominently, note that Antigravity currently requires a user-submitted leading "/compact" (agents/plugins cannot auto-execute compaction yet),${focusNote} Do NOT write a lengthy manual conversation summary (that wastes context before compaction) and do NOT perform workspace edits in this turn. If "/compact" is NOT exposed by the current host (e.g., IDE), do NOT emit a "/compact" badge—fall back to "[agy-cmd → 对话减负替代方案]" with a tight handoff summary and new-conversation @-mention tip.`;
+    return {
+      nextState,
+      injectStep: buildInjectStep({
+        uiOnly,
+        userMarkdown:
+          compactCap === "available"
+            ? `> **[agy-cmd → 建议 /compact]** 检测到对话压缩与上下文释放诉求（宿主暂未开放插件/Agent 自动执行接口，需在输入框句首发送）。可复制：\`${copyCmd}\``
+            : `> 检测到对话压缩与上下文释放诉求（若当前宿主为支持 \`/compact\` 的 Antigravity App \`v2.21.0+\` / CLI \`v1.2.15+\`，可建议句首发送：\`${copyCmd}\`；若未开放则改给精简交接摘要 / 新开会话 \`@\` 引用，不亮 \`/compact\` 徽标）。`,
+        systemMessage: `[agy-cmd] User asked to compact this conversation or free up context.${capabilityGuard}`
+      }),
+      shouldResetEvents,
+      reasonCode: "suggest_compact",
+      stateChanged,
+      metrics
     };
   }
 
@@ -2561,13 +2653,20 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const isCarriedCompactStop = Boolean(
     deliveryGate?.carriedAcrossCompact === true && nextState.postCompactCourtesyPending === true
   );
+  const isCompactGuidanceCarriedStop = Boolean(
+    deliveryGate?.carriedAcrossCompact === true &&
+      (nextState.lastCompactAlertTurn || 0) > 0 &&
+      nextState.lastCompactAlertTurn === nextState.userTurnCount &&
+      !metrics.hasTurnEdit
+  );
   const skipDeliveryGate =
     !deliveryGate ||
     userSkipTests ||
     turnOverride?.mode === "off" ||
     Boolean(transcriptTail?.latestPlanModeDenial) ||
     Boolean(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction) ||
-    isCarriedCompactStop;
+    isCarriedCompactStop ||
+    isCompactGuidanceCarriedStop;
   const gateStatus =
     deliveryGate && !skipDeliveryGate
       ? evaluateDeliveryGateStatus(deliveryGate, effSettings.deliveryTestCommand)

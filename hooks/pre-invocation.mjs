@@ -9,6 +9,7 @@
  *      Free fallback can delegate read-only investigation on repeated failures.
  *   3. Explicit unattended fix-until-green request -> suggest `/goal`
  *   4. Repo-wide multi-day migration/rewrite -> suggest `/teamwork`
+ *   5. Natural-language conversation compaction request -> suggest `/compact` (or IDE/capability fallback)
  */
 import path from "node:path";
 import {

@@ -383,6 +383,127 @@ function requestsMigration(text) {
   return !explanation.test(text) && !declined.test(preceding);
 }
 
+const COMPACT_META_QUERY_RE =
+  /^(?:请问\s*)?(?:什么是|啥是|为什么(?:要|需要)?|为何(?:要|需要)?|怎么(?:实现|做到|触发|工作|运作|用|使用)|如何(?:实现|做到|触发|工作|运作|用|使用)|(?:请|帮我)?(?:解释|介绍|说明|讲讲|对比|比较|科普)(?:一下)?)|(?:是什么(?:意思|原理|机制|功能|作用)|什么意思|什么原理|有什么(?:用|作用|区别|效果|影响|风险)|怎么(?:工作|运作|实现)|如何(?:工作|运作|实现)|原理是什么|区别是什么|会(?:不会)?(?:丢失|丢|影响|清除|清空)|支不支持|支持自动压缩(?:对话|会话|上下文)?吗|能不能自动压缩(?:对话|会话|上下文)?)|^(?:please\s+)?(?:what\s+(?:is|are|does)|why\s+(?:does|do|is|should|would)|how\s+(?:does|do|to\s+(?:implement|build|add|trigger))|explain|describe|compare)\b|\bdoes\s+(?:it|this|antigravity|the\s+plugin|agy-cmd)\s+support\b/i;
+
+const COMPACT_DEV_META_CLAUSE_RE =
+  /(?:支持|实现|开发|编写|新增|添加|修复|重构|排查|调试|测试|识别|接入|优化|设计)[^\n。！？!?;；]{0,16}(?:对话压缩|上下文压缩|会话压缩|压缩(?:对话|会话|上下文)(?:的)?(?:功能|需求|识别|逻辑|模块|钩子|正则|测试|bug|支持))|\b(?:implement|build|add|support|fix|debug|test|refactor|design|detect)\s+(?:(?:natural[- ]language\s+)?(?:conversation|session|context)\s+compact(?:ion|ing)?|compact(?:ion|ing)?\s+(?:detection|support|feature|hook|regex|bug|tests?))\b/i;
+
+const COMPACT_DEV_VERB_PREFIX_RE =
+  /(?:实现|开发|编写|写一个|新增|添加|增加|支持|识别|检测|接入|集成|改造|重构|修复|排查|调试|测试|验证|补充|补齐|设计|评审|审查|优化|关闭|禁用|取消|移除|删除|针对|关于)(?:一下|一个|一套)?\s*(?:对\s*)?(?:自动|自然语言)?(?:对话|会话|上下文)?\s*$/i;
+
+const COMPACT_NON_CHAT_PREFIX_RE =
+  /(?:函数|方法|请求|响应|渲染|绘制|执行|线程|协程|进程|业务|事务|安全|认证|图片|图像|照片|视频|音频|文件|日志|代码|文本|文章|段落|字符串|数据|表格|目录|压缩包|打包|构建|产物|镜像|数据库|内存|缓存|对象|变量|字段|参数|JSON|XML|CSS|JS|HTML|PNG|JPG|SVG|PDF|ZIP|GZIP|HTTP|React|Vue|Canvas|WebGL|Audio|Security|Request|Execution|Thread|Transaction)\s*$/i;
+
+const COMPACT_ENGINEERING_SUFFIX_RE =
+  /^\s*(?:(?:的\s*)?(?:功能|需求|特性|能力|模块|组件|逻辑|策略|算法|机制|方案|设计|架构|接口|API|钩子|正则|规则|代码|脚本|函数|方法|单测|测试|测试用例|用例|提示|文案|徽标|引导|支持|识别|接入|bug|报错|故障|问题|文档|说明|提案|图片|图像|视频|音频|文件|日志|包|对象|变量|字段|参数|缓存|表|池|菜单|之?前|以前)|(?:feature|requirement|capability|module|component|logic|strategy|algorithm|mechanism|design|api|hook|regex|rule|code|script|function|test|tests|spec|prompt|badge|support|detection|bug|error|issue|doc|docs|pr|pool|stack|cookie|cookies|token|tokens|id|ids|store|cache|table|timeout|object|var|variable|struct|menu|manager|provider|file|files|image|images|video|audio|log|logs|zip|gzip|archive|bundle|payload|response|request|data|json|xml|css|html)\b)/i;
+
+const COMPACT_NEGATION_PREFIX_RE =
+  /(?:不要|别|不用|不必|无需|勿|请勿|暂不|先不|先别|不(?:想|要|必|用)|拒绝|禁止|避免)(?:\s*(?:现在|立刻|马上|帮我|给我|先|去))?\s*$|\b(?:do\s+not|don['’]t|never|avoid|skip|no\s+need\s+to|without|before\s+(?:we\s+|you\s+|i\s+)?|not\s+(?:going\s+to|ready\s+to|want\s+to))\s*(?:need\s+to\s+)?$/i;
+
+const COMPACT_ALREADY_DONE_PREFIX_RE =
+  /(?:刚|刚刚|已经|已|刚才)(?:完成|做完)?\s*$|\b(?:just|already|after|post)[- ]?$/i;
+
+const COMPACT_ZH_TARGET =
+  "(?:本次|当前|这个|这次|本轮|现在(?:的)?|前面(?:的)?|之前(?:的)?|整[个段]?|这段|这轮|历史)?(?:(?:对话|会话)(?:的)?(?:上下文(?:窗口|空间|历史)?|历史|记录|内容)?|上下文(?:窗口|空间|历史)?|聊天(?:记录|历史)(?:上下文)?)";
+
+const COMPACT_REQUEST_PATTERNS = [
+  // Chinese V+O: 压缩本次对话 / 精简当前上下文 / 折叠聊天历史
+  new RegExp(`(?:压缩|精简|折叠|浓缩|瘦身)(?:一下|下|掉)?\\s*${COMPACT_ZH_TARGET}`, "i"),
+  // Chinese O+V: 把本次对话压缩一下 / 给上下文瘦个身 / 把当前会话总结并释放上下文
+  new RegExp(
+    `(?:把|将|给)\\s*${COMPACT_ZH_TARGET}\\s*(?:再|先|直接|赶紧|立刻|马上)?(?:压缩|精简|折叠|浓缩|瘦(?:个)?身|总结并(?:压缩|精简|释放(?:上下文|空间)?))(?:一下|下|掉)?`,
+    "i"
+  ),
+  // Chinese summarize-and-free / release context window (always requires an explicit chat/context target)
+  /(?:(?:总结|概括|归档|归纳|清理|整理)(?:一下)?(?:前面|之前|本次|当前|这个|历史)?(?:的)?(?:对话(?:历史|记录|内容)?|会话(?:历史|记录|内容)?|上下文(?:窗口|空间|历史)?|聊天(?:记录|历史))\s*(?:并|然后|并且|再|以|来)\s*(?:压缩|精简|释放(?:一下)?(?:上下文(?:窗口|空间)?|空间)?|腾(?:出|一下)?(?:上下文(?:窗口|空间)?|空间)?)|(?:总结|概括|归档|归纳|清理|整理)(?:一下)?\s*(?:并|然后|并且|再|以|来)\s*(?:压缩(?:一下)?(?:本次|当前|这个)?(?:对话|会话|上下文)|释放(?:一下)?(?:本次|当前|这个)?上下文(?:窗口|空间)?|腾(?:出|一下)?(?:本次|当前|这个)?上下文(?:窗口|空间)?)|(?:释放|腾出|腾一下|精简释放)(?:一下)?\s*(?:(?:本次|当前|这个|这轮)?上下文(?:窗口|空间)?|对话(?:上下文|窗口|空间)))/i,
+  // Chinese long/bloated context + compact action
+  /(?:(?:本次|当前|这个|这段)?(?:对话|会话|上下文|聊天(?:记录|历史)?|窗口))\s*(?:已经)?(?:太长|很长|过长|太占(?:空间|token)|快满|满了|快爆|爆了|逼近上限|快到上限|超限)(?:了)?[^。！？!?\n;；]{0,20}?(?:(?:压缩|精简|折叠|瘦(?:个)?身|释放(?:上下文|空间)?)(?:一下|下)?|总结(?:一下)?并(?:压缩|释放))/i,
+  // English verb + conversation/session/context target
+  /\b(?:compact|compress|condense|shrink|trim|prune)\s+(?:this\s+|the\s+|our\s+|my\s+|current\s+)?(?:conversation|session|chat(?:\s+history)?|thread|context(?:\s+(?:window|history|length))?)\b/i,
+  // English summarize-and-compact / free up context
+  /\b(?:summarize\s+(?:(?:this|the|our)\s+(?:conversation|session|chat|context)\s+)?and\s+(?:compact|compress|free\s+up\s+(?:the\s+)?context(?:\s+(?:window|space))?)|free\s+up\s+(?:the\s+|some\s+|my\s+|our\s+)?context(?:\s+(?:window|space))?)\b/i,
+  // English long/full context + compact action
+  /\b(?:conversation|session|chat|context(?:\s+window)?)\s+(?:is\s+)?(?:getting\s+)?(?:too\s+)?(?:long|full|huge|bloated|large|near(?:ing)?\s+(?:the\s+)?limit)[^.!?\n;]{0,40}\b(?:compact|compress|condense|shrink|free\s+up)\b/i
+];
+
+const COMPACT_FILLER_ONLY_RE =
+  /^(?:吧|一下|下|了|哦|呀|啊|呢|好吗|行吗|可以吗|吗|谢谢|多谢|麻烦了|thanks|thank\s+you|please|pls|now|ok|okay)[。.!！?？\s]*$/i;
+
+const COMPACT_PREFIX_FOCUS_RE =
+  /(?:保留|记住|重点(?:保留|记住)?|强调|\b(?:keep|preserve|retain|focus\s+on)\b)/i;
+
+function stripForCompactIntent(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "";
+  return rawText
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`[^`\r\n]+`/g, " ")
+    .replace(/\[[^\]]{1,240}\]\(https?:\/\/[^)\s]+\)/gi, " ")
+    .replace(/https?:\/\/\S+/gi, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function cleanCompactFocusHint(rawTail) {
+  if (typeof rawTail !== "string" || !rawTail.trim()) return "";
+  let cleaned = rawTail
+    .replace(/^(?:[，,、:：;；。.!！?？\s]+|(?:吧|一下|下|了|好吗|行吗|可以吗|吗|谢谢|多谢|please|pls|thanks|thank\s+you|now)(?=[，,、:：;；。.!！?？\s]|$))+/gi, "")
+    .replace(/[。.!！?？\s]+$/g, "")
+    .trim();
+  if (!cleaned || cleaned.length < 4 || COMPACT_FILLER_ONLY_RE.test(cleaned)) {
+    return "";
+  }
+  return sanitizeSnippet(cleaned, 120);
+}
+
+function detectCompactConversationRequest(rawText) {
+  const cleaned = stripForCompactIntent(rawText);
+  if (!cleaned) return { requested: false, focusHint: "" };
+  if (POST_COMPACT_RESUME_RE.test(cleaned)) return { requested: false, focusHint: "" };
+  if (COMPACT_META_QUERY_RE.test(cleaned)) return { requested: false, focusHint: "" };
+
+  const sentences = cleaned.split(/(?:[。！？!?\n;；]+|\.(?=\s|$))/);
+  for (let sIdx = 0; sIdx < sentences.length; sIdx++) {
+    const sentence = sentences[sIdx].trim();
+    if (!sentence) continue;
+    if (COMPACT_META_QUERY_RE.test(sentence) || COMPACT_DEV_META_CLAUSE_RE.test(sentence)) {
+      continue;
+    }
+    for (const re of COMPACT_REQUEST_PATTERNS) {
+      const m = re.exec(sentence);
+      if (!m) continue;
+      const prefix = sentence.slice(0, m.index);
+      const suffix = sentence.slice(m.index + m[0].length);
+      if (
+        COMPACT_NEGATION_PREFIX_RE.test(prefix) ||
+        COMPACT_ALREADY_DONE_PREFIX_RE.test(prefix) ||
+        COMPACT_DEV_VERB_PREFIX_RE.test(prefix) ||
+        COMPACT_NON_CHAT_PREFIX_RE.test(prefix) ||
+        COMPACT_ENGINEERING_SUFFIX_RE.test(suffix)
+      ) {
+        continue;
+      }
+      // Also guard against non-chat prefixes immediately preceding the target noun inside V+O matches
+      if (/(?:函数|请求|渲染|执行|线程|图片|视频|音频|文件|日志|代码|JSON|React|Vue|Canvas)上下文/i.test(m[0])) {
+        continue;
+      }
+      const restSentences = sentences
+        .slice(sIdx + 1)
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .join("；");
+      const rawTail = [suffix.trim(), restSentences].filter(Boolean).join("；");
+      let focusHint = cleanCompactFocusHint(rawTail);
+      if (!focusHint && COMPACT_PREFIX_FOCUS_RE.test(prefix)) {
+        const preClause = prefix.replace(/[，,、:：;；\s]+$/, "").trim();
+        focusHint = cleanCompactFocusHint(preClause);
+      }
+      return { requested: true, focusHint };
+    }
+  }
+  return { requested: false, focusHint: "" };
+}
+
 const REAL_CMD_ERROR_RE =
   /(?:command not found|not recognized|No such file|SyntaxError|TypeError|fatal:|error:\s|Traceback \(most recent call last\))/i;
 
@@ -1436,6 +1557,7 @@ export {
   DECLINES_DELEGATION_RE,
   DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
+  detectCompactConversationRequest,
   evaluateLightExecutorGate,
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,

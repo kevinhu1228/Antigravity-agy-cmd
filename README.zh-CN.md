@@ -89,6 +89,7 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 - **单点旁支与批量作业**：查一条复杂调用链或验一个页面，可派单名子智能体分担。5 个以上同类对象按默认顺序分批；遇到候选重型任务时插件会通过 `--tier --json` 自动核验套餐，付费档且 App 开放能力时，纯只读批量审计直接启动 `/run-workflow` 汇总结构化结果，写入类在 `/plan` 获批后直接启动。
 - **独立车道与长程工程**：互不撞文件的多模块写码、多视角只读评审或 Best-of-N 择优，在付费 App 通过负向否决门与 Pre-flight 后，由 `agy-cmd` 技能显式授权直接调 `swarm` 启动（若运行时技能列表含 `swarm_pane` 则先读；纯只读直启，写入类获批直启；内置 6 套模板、Gemini 4 三层选模与启动前自检）。免费档、IDE 或紧耦合改动留在主会话 / Orchestrator，单点死磕走 `/boost`，跨天里程碑工程走 `/teamwork`。活跃 `/swarm` 会话及 Worker（含 `fork`）由钩子自动放行，不打断留言板与前缀缓存。[指令速查矩阵](skills/agy-cmd/references/desktop-commands-matrix.md) · [多智能体与 Swarm 模板](skills/agy-cmd/references/multi-agent-playbooks.md)
 - **动态网页与交互图表**：自动唤起内置浏览器或生成可交互画面。
+- **自然语言对话压缩引导**：提出“帮我压缩本次对话 / 总结并释放上下文”等诉求时，零稳态开销钩子自动识别并在 App / CLI 给出可复制的 `/compact` 或 `/compact <保留重点与后续任务>`（避免模型手写长摘要白占窗口，同时清晰说明宿主暂不支持插件自动执行）；IDE 或宿主未开放时自动切换为精简交接摘要 / 新开会话 `@` 引用指引。
 
 ### 2. 测试没过，不准收工
 
