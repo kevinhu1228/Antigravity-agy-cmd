@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { createDefaultState } from "../hooks/lib/state.mjs";
 import { fileURLToPath } from "node:url";
+import { extractStaticRelativeImports, renderPinnedHooksManifest } from "../sidecars/panel/version-update.mjs";
 
 import {
   detectHostSurface,
@@ -1319,6 +1320,7 @@ test("PLUGIN_DATA env var is used by hooks when AGY_CMD_STATE_DIR is unset", (t)
   };
   const shellCmd = process.platform === "win32" ? "cmd" : "sh";
   const shellArgs = (cmd) => (process.platform === "win32" ? ["/c", cmd] : ["-c", cmd]);
+  const shellOpts = process.platform === "win32" ? { windowsVerbatimArguments: true } : {};
 
   const hooksCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"));
   const postCmd = hooksCfg["agy-cmd-router"].PostToolUse[0].hooks[0].command;
@@ -1334,7 +1336,8 @@ test("PLUGIN_DATA env var is used by hooks when AGY_CMD_STATE_DIR is unset", (t)
       }),
       encoding: "utf8",
       timeout: 5000,
-      env
+      env,
+      ...shellOpts
     });
     assert.equal(r.status, 0, r.stderr);
     assert.deepEqual(JSON.parse(r.stdout.trim()), {});
@@ -1350,7 +1353,8 @@ test("PLUGIN_DATA env var is used by hooks when AGY_CMD_STATE_DIR is unset", (t)
     }),
     encoding: "utf8",
     timeout: 5000,
-    env
+    env,
+    ...shellOpts
   });
   assert.equal(pre.status, 0, pre.stderr);
   const parsed = JSON.parse(pre.stdout.trim());
@@ -2166,9 +2170,17 @@ test("hook bootstrap checks configured roots, ignores the workspace and logs onl
   }
   const spec = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"))["agy-cmd-router"];
   const filenames = ["session-start.mjs", "pre-tool-use.mjs", "post-tool-use.mjs", "pre-invocation.mjs", "stop.mjs"];
-  function inertPlugin(root) {
+  function inertPlugin(root, { copyRealBootstrap = false } = {}) {
     fs.mkdirSync(path.join(root, "hooks"), { recursive: true });
     fs.writeFileSync(path.join(root, "plugin.json"), JSON.stringify({ name: "agy-cmd" }));
+    if (copyRealBootstrap) {
+      fs.copyFileSync(path.join(PLUGIN_ROOT, "hooks", "bootstrap.mjs"), path.join(root, "hooks", "bootstrap.mjs"));
+    } else {
+      fs.writeFileSync(
+        path.join(root, "hooks", "bootstrap.mjs"),
+        'throw new Error("must not execute untrusted workspace bootstrap");\n'
+      );
+    }
     for (const name of filenames) fs.writeFileSync(path.join(root, "hooks", name), "");
   }
   inertPlugin(cwd);
@@ -2178,7 +2190,7 @@ test("hook bootstrap checks configured roots, ignores the workspace and logs onl
   fs.copyFileSync(path.join(slot, "plugin.json"), path.join(escaped, "plugin.json"));
   fs.symlinkSync(path.join(cwd, "hooks"), path.join(escaped, "hooks"), "junction");
   const broken = path.join(dir, "incomplete");
-  inertPlugin(broken);
+  inertPlugin(broken, { copyRealBootstrap: true });
   for (const name of filenames) fs.writeFileSync(path.join(broken, "hooks", name), 'import "./missing-library.mjs";\n');
 
   function checkAll(overrides, expectedReason) {
@@ -5410,7 +5422,9 @@ test("all five launchers run for a dead staging or committed owner and keep acti
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => false }), "interrupted");
   for (const [name, slots] of Object.entries(spec)) {
     const launcher = slots[0].hooks?.[0] ?? slots[0];
-    const file = launcher.command.match(/s1=\/([\w-]+\.mjs)\/\.source/)[1];
+    const file = launcher.command.match(
+      /\s+(?:SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([\w-]+\.mjs)\s*$/
+    )[1];
     const hook = path.join(root, "hooks", file);
     fs.writeFileSync(hook, `import fs from "node:fs";\nconsole.log(JSON.stringify({ owner: JSON.parse(fs.readFileSync(${JSON.stringify(lock)}, "utf8")).pid === process.pid }));\n`);
     function invoke() {
@@ -11488,6 +11502,7 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
   const pluginSlot = path.join(agyGemDir, "config", "plugins", "agy-cmd");
   fs.mkdirSync(path.join(pluginSlot, "hooks", "lib"), { recursive: true });
   fs.writeFileSync(path.join(pluginSlot, "plugin.json"), JSON.stringify({ name: "agy-cmd", version: "2.14.7" }), "utf8");
+  fs.copyFileSync(path.join(PLUGIN_ROOT, "hooks", "bootstrap.mjs"), path.join(pluginSlot, "hooks", "bootstrap.mjs"));
   fs.writeFileSync(
     path.join(pluginSlot, "hooks", "session-start.mjs"),
     'console.log(JSON.stringify({ systemMessage: "ANTIGRAVITY_GEMINI_DIR_OK" }));\n',
@@ -11497,7 +11512,6 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
   const hooksCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"));
   const cmdStr = hooksCfg["agy-cmd-router"].SessionStart[0].command;
   assert.ok(cmdStr.includes("ANTIGRAVITY_GEMINI_DIR"));
-  const evalCode = cmdStr.replace(/^node -e /, "");
 
   const cleanEnv = { ...process.env };
   for (const key of [
@@ -11516,7 +11530,9 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
   }
   cleanEnv.ANTIGRAVITY_GEMINI_DIR = agyGemDir;
 
-  const hit = spawnSync(process.execPath, ["-e", evalCode], {
+  const hit = spawnSync(cmdStr, {
+    shell: true,
+    cwd: baseTmp,
     input: "{}",
     env: cleanEnv,
     encoding: "utf8",
@@ -11528,7 +11544,9 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
   // Missing root with ANTIGRAVITY_GEMINI_DIR set writes hook-bootstrap.log into <ANTIGRAVITY_GEMINI_DIR>/antigravity/plugin_data/agy-cmd
   const emptyGemDir = path.join(baseTmp, "empty-gemini");
   fs.mkdirSync(emptyGemDir, { recursive: true });
-  const miss = spawnSync(process.execPath, ["-e", evalCode], {
+  const miss = spawnSync(cmdStr, {
+    shell: true,
+    cwd: baseTmp,
     input: "{}",
     env: {
       ...cleanEnv,
@@ -11973,4 +11991,244 @@ test("Issue #1: Stop hook allows compact-guidance turn and preserves carriedAcro
   );
   assert.equal(stopCoding.decision, "continue");
   assert.equal(stopCoding.reasonCode, "delivery_gate_missing_verification");
+});
+
+test("Issue #2: static Mode B hooks.json eliminates regex polyglot bloat and hooks/bootstrap.mjs has zero static plugin imports", () => {
+  const rawHooks = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8");
+  const spec = JSON.parse(rawHooks)["agy-cmd-router"];
+  assert.ok(Buffer.byteLength(rawHooks, "utf8") < 12_800, `static Mode B hooks.json should stay compact, got ${Buffer.byteLength(rawHooks, "utf8")} bytes`);
+
+  for (const [hookName, entries] of Object.entries(spec)) {
+    const handler = entries[0].hooks?.[0] ?? entries[0];
+    const cmd = handler.command;
+    assert.equal(cmd.includes("/.source"), false, `${hookName} must not contain /.source regex literals`);
+    assert.equal(cmd.includes('node -e /"x/'), false, `${hookName} must not use legacy polyglot /"x/ quoting`);
+    assert.equal(cmd.includes("Promise.all"), false, `${hookName} must not inline Promise.all boilerplate`);
+    const match = cmd.match(/^node -e "([^"]+)" (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
+    assert.ok(match, `${hookName} must follow compact double-quoted Mode B format with trailing event & script`);
+    assert.equal(match[2], hookName);
+    const evalBody = match[1];
+    assert.equal(/[\\$`%!]/.test(evalBody), false, `${hookName} Mode B eval body must avoid shell-special chars`);
+    assert.equal(evalBody.includes("/"), false, `${hookName} Mode B eval body must contain zero regex slashes`);
+  }
+
+  const bootstrapSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks", "bootstrap.mjs"), "utf8");
+  assert.deepEqual(
+    extractStaticRelativeImports(bootstrapSrc),
+    [],
+    "hooks/bootstrap.mjs must have zero static relative imports so .update-in-progress never links half-updated graphs"
+  );
+});
+
+test("Issue #2: installed Mode A pinned hooks.json runs zero-eval short paths safely across special-char dirs, foreign CWD, dev overrides, and update locks", (t) => {
+  const tmpBase = makeTmpDir("agy-cmd-mode-a-");
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const trickyInstallRoot = path.join(tmpBase, "A&B (测试)'s dir", "plugins", "agy-cmd");
+  const untrustedCwd = path.join(tmpBase, "untrusted workspace");
+  const stateDir = path.join(tmpBase, "state");
+  const emptyHome = path.join(tmpBase, "empty-home");
+  fs.mkdirSync(trickyInstallRoot, { recursive: true });
+  fs.mkdirSync(path.join(untrustedCwd, "hooks"), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(emptyHome, { recursive: true });
+
+  fs.cpSync(path.join(PLUGIN_ROOT, "hooks"), path.join(trickyInstallRoot, "hooks"), { recursive: true });
+  fs.copyFileSync(path.join(PLUGIN_ROOT, "plugin.json"), path.join(trickyInstallRoot, "plugin.json"));
+
+  // Plant poisoned workspace hooks that must NEVER execute
+  fs.writeFileSync(path.join(untrustedCwd, "plugin.json"), JSON.stringify({ name: "agy-cmd" }));
+  fs.writeFileSync(path.join(untrustedCwd, "hooks", "bootstrap.mjs"), 'throw new Error("poisoned cwd bootstrap");\n');
+  fs.writeFileSync(path.join(untrustedCwd, "hooks", "stop.mjs"), 'throw new Error("poisoned cwd stop");\n');
+
+  const rawStaticHooks = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"));
+  const renderedBuf = renderPinnedHooksManifest(rawStaticHooks, trickyInstallRoot);
+  assert.ok(renderedBuf.length < 2048, `Mode A hooks.json should be compact (< 2 KB), got ${renderedBuf.length} bytes`);
+  const renderedText = renderedBuf.toString("utf8");
+  assert.equal(renderedText.includes("node -e"), false, "Mode A hooks.json must not use node -e");
+  assert.equal(renderedText.includes("/.source"), false, "Mode A hooks.json must not contain regex literals");
+
+  const spec = JSON.parse(renderedText)["agy-cmd-router"];
+  const cleanEnv = {
+    ...process.env,
+    HOME: emptyHome,
+    USERPROFILE: emptyHome,
+    AGY_CMD_STATE_DIR: stateDir,
+    ANTIGRAVITY_PARENT_CONVERSATION_ID: "",
+    ANTIGRAVITY_SUBAGENT: ""
+  };
+  for (const key of [
+    "PLUGIN_ROOT",
+    "AGY_PLUGIN_ROOT",
+    "AGY_CMD_DEV_ROOT",
+    "PLUGIN_DATA",
+    "ANTIGRAVITY_CONFIG_DIR",
+    "GEMINI_CONFIG_DIR",
+    "ANTIGRAVITY_GEMINI_DIR",
+    "GEMINI_HOME"
+  ]) {
+    delete cleanEnv[key];
+  }
+
+  const expectedPayloads = [
+    ["SessionStart", spec.SessionStart[0].command, { conversationId: "mode-a-1" }, (o) => typeof o === "object"],
+    [
+      "PreToolUse",
+      spec.PreToolUse[0].hooks[0].command,
+      { conversationId: "mode-a-1", toolCall: { name: "exit_plan_mode", args: {} } },
+      (o) => o.decision === "allow"
+    ],
+    [
+      "PostToolUse",
+      spec.PostToolUse[0].hooks[0].command,
+      { conversationId: "mode-a-1", toolCall: { name: "run_command", args: { CommandLine: "pytest" } }, error: "exit 1" },
+      (o) => Object.keys(o).length === 0
+    ],
+    [
+      "PreInvocation",
+      spec.PreInvocation[0].command,
+      { conversationId: "mode-a-1", invocationNum: 0, initialNumSteps: 1, lastUserInput: "你好" },
+      (o) => typeof o === "object"
+    ],
+    [
+      "Stop",
+      spec.Stop[0].command,
+      { conversationId: "mode-a-1", terminationReason: "IDLE_READY", fullyIdle: true },
+      (o) => o.decision === "allow"
+    ]
+  ];
+
+  // 1. All 5 pinned Mode A commands work from foreign untrusted CWD with zero root env vars
+  // Verify under both `{ shell: true }` and verbatim `cmd /c` (`sh -c` on POSIX)
+  const rawShell = process.platform === "win32" ? "cmd" : "sh";
+  const rawShellArgs = (c) => (process.platform === "win32" ? ["/c", c] : ["-c", c]);
+  const rawShellOpts = process.platform === "win32" ? { windowsVerbatimArguments: true } : {};
+  for (const [evName, cmdStr, payload, checkFn] of expectedPayloads) {
+    assert.ok(cmdStr.length < 300, `${evName} Mode A command should stay short, got ${cmdStr.length}`);
+    const res = spawnSync(cmdStr, {
+      shell: true,
+      cwd: untrustedCwd,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+      env: cleanEnv
+    });
+    assert.equal(res.status, 0, `${evName} Mode A failed: ${res.stderr}`);
+    assert.equal(res.stderr, "", `${evName} Mode A unexpected stderr: ${res.stderr}`);
+    const parsed = JSON.parse(res.stdout.trim());
+    assert.ok(checkFn(parsed), `${evName} Mode A unexpected output: ${res.stdout}`);
+
+    const resVerbatim = spawnSync(rawShell, rawShellArgs(cmdStr), {
+      cwd: untrustedCwd,
+      input: JSON.stringify(payload),
+      encoding: "utf8",
+      timeout: 5000,
+      windowsHide: true,
+      env: cleanEnv,
+      ...rawShellOpts
+    });
+    assert.equal(resVerbatim.status, 0, `${evName} Mode A verbatim cmd/sh failed: ${resVerbatim.stderr}`);
+    assert.equal(resVerbatim.stderr, "", `${evName} Mode A verbatim stderr: ${resVerbatim.stderr}`);
+    assert.ok(checkFn(JSON.parse(resVerbatim.stdout.trim())), `${evName} Mode A verbatim output: ${resVerbatim.stdout}`);
+  }
+  assert.ok(fs.existsSync(path.join(stateDir, "sessions", "mode-a-1.events.jsonl")));
+  assert.equal(fs.existsSync(path.join(stateDir, "hook-bootstrap.log")), false);
+
+  // 2. Explicit AGY_CMD_DEV_ROOT remains strictly exclusive even under Mode A
+  const devRes = spawnSync(spec.Stop[0].command, {
+    shell: true,
+    cwd: untrustedCwd,
+    input: "{}",
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+    env: { ...cleanEnv, AGY_CMD_DEV_ROOT: path.join(tmpBase, "missing-dev-root") }
+  });
+  assert.equal(devRes.status, 0, devRes.stderr);
+  assert.deepEqual(JSON.parse(devRes.stdout.trim()), { decision: "allow" });
+  const devLog = fs
+    .readFileSync(path.join(stateDir, "hook-bootstrap.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(devLog.at(-1).reason, "invalid_dev_root");
+
+  // 3. Active `.update-in-progress` replacing marker blocks loading and logs `update_in_progress`
+  fs.unlinkSync(path.join(stateDir, "hook-bootstrap.log"));
+  fs.writeFileSync(
+    path.join(trickyInstallRoot, "hooks", "stop.mjs"),
+    'throw new Error("must not load during active update");\n'
+  );
+  fs.writeFileSync(
+    path.join(trickyInstallRoot, ".update-in-progress"),
+    JSON.stringify({ schemaVersion: 2, pid: 99999999, phase: "replacing" }) + "\n"
+  );
+  const updRes = spawnSync(spec.Stop[0].command, {
+    shell: true,
+    cwd: untrustedCwd,
+    input: "{}",
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+    env: cleanEnv
+  });
+  assert.equal(updRes.status, 0, updRes.stderr);
+  assert.deepEqual(JSON.parse(updRes.stdout.trim()), { decision: "allow" });
+  const updLog = fs
+    .readFileSync(path.join(stateDir, "hook-bootstrap.log"), "utf8")
+    .trim()
+    .split("\n")
+    .map((line) => JSON.parse(line));
+  assert.equal(updLog.at(-1).reason, "update_in_progress");
+
+  // 4. Dead staging owner loads via loadHookAfterUpdate under Mode A
+  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
+  assert.equal(exited.status, 0);
+  fs.writeFileSync(
+    path.join(trickyInstallRoot, ".update-in-progress"),
+    JSON.stringify({ schemaVersion: 2, pid: exited.pid, phase: "staging" }) + "\n"
+  );
+  fs.writeFileSync(
+    path.join(trickyInstallRoot, "hooks", "stop.mjs"),
+    'console.log(JSON.stringify({ decision: "allow", recovered: true }));\n'
+  );
+  const stagingRes = spawnSync(spec.Stop[0].command, {
+    shell: true,
+    cwd: untrustedCwd,
+    input: "{}",
+    encoding: "utf8",
+    timeout: 5000,
+    windowsHide: true,
+    env: cleanEnv
+  });
+  assert.equal(stagingRes.status, 0, stagingRes.stderr);
+  assert.deepEqual(JSON.parse(stagingRes.stdout.trim()), { decision: "allow", recovered: true });
+
+  // 5. Invalid/traversal and case-variant self-invocation args (`Bootstrap.mjs`) fail open cleanly with `invalid_hook_args`
+  for (const badScript of ["../../evil.mjs", "bootstrap.mjs", "Bootstrap.mjs"]) {
+    if (fs.existsSync(path.join(stateDir, "hook-bootstrap.log"))) {
+      fs.unlinkSync(path.join(stateDir, "hook-bootstrap.log"));
+    }
+    const badArgRes = spawnSync(
+      process.execPath,
+      [path.join(trickyInstallRoot, "hooks", "bootstrap.mjs"), "Stop", badScript],
+      {
+        cwd: untrustedCwd,
+        input: "{}",
+        encoding: "utf8",
+        timeout: 5000,
+        windowsHide: true,
+        env: cleanEnv
+      }
+    );
+    assert.equal(badArgRes.status, 0, `${badScript}: ${badArgRes.stderr}`);
+    assert.deepEqual(JSON.parse(badArgRes.stdout.trim()), { decision: "allow" }, badScript);
+    const badLog = fs
+      .readFileSync(path.join(stateDir, "hook-bootstrap.log"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    assert.equal(badLog.at(-1).reason, "invalid_hook_args", badScript);
+  }
 });

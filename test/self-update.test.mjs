@@ -60,8 +60,10 @@ import {
   getUpdateMarkerStatus,
   hasActiveUpdateMarker,
   isValidVerifierRole,
+  prepareReleaseFiles,
   preservePinnedNodeCommand,
   recoverInterruptedUpdate,
+  renderPinnedHooksManifest,
   resolveInstalledRoot,
   shouldPreserveExecutableMode,
   UPDATE_JOURNAL_NAME,
@@ -3012,5 +3014,127 @@ test("Batch 3 (P2-6 / P2-13 / P3-2): live-PID committed marker cleans immediatel
     () => readReleaseArchive(rawZip),
     (err) => err instanceof UpdateError && err.reason === "archive",
     "macOS hostOs=19 symlink entry must be rejected"
+  );
+});
+
+test("Issue #2: renderPinnedHooksManifest and self-update emit Mode A pinned hooks.json while preserving Mode B in portable archives", async (t) => {
+  const staticHooksBuf = fs.readFileSync(path.join(REPO_ROOT, "hooks.json"));
+
+  // 1. Windows rendering: local absolute paths (ASCII and special chars) are double-quoted, zero node -e
+  const safeWinRoot = "C:\\Users\\Admin\\.gemini\\config\\plugins\\agy-cmd";
+  const safeWinRendered = renderPinnedHooksManifest(staticHooksBuf, safeWinRoot, { platform: "win32" });
+  assert.equal(
+    JSON.parse(safeWinRendered.toString("utf8"))["agy-cmd-router"].Stop[0].command,
+    `node "${safeWinRoot}\\hooks\\bootstrap.mjs" Stop stop.mjs`
+  );
+  const winRoot = "C:\\Users\\A&B (测试)'s\\.gemini\\config\\plugins\\agy-cmd";
+  const winRendered = renderPinnedHooksManifest(staticHooksBuf, winRoot, { platform: "win32" });
+  assert.ok(winRendered.length < 2048);
+  const winSpec = JSON.parse(winRendered.toString("utf8"))["agy-cmd-router"];
+  assert.equal(
+    winSpec.SessionStart[0].command,
+    `node "${winRoot}\\hooks\\bootstrap.mjs" SessionStart session-start.mjs`
+  );
+  assert.equal(
+    winSpec.PreToolUse[0].hooks[0].command,
+    `node "${winRoot}\\hooks\\bootstrap.mjs" PreToolUse pre-tool-use.mjs`
+  );
+  assert.equal(
+    winSpec.PostToolUse[0].hooks[0].command,
+    `node "${winRoot}\\hooks\\bootstrap.mjs" PostToolUse post-tool-use.mjs`
+  );
+  assert.equal(
+    winSpec.PreInvocation[0].command,
+    `node "${winRoot}\\hooks\\bootstrap.mjs" PreInvocation pre-invocation.mjs`
+  );
+  assert.equal(
+    winSpec.Stop[0].command,
+    `node "${winRoot}\\hooks\\bootstrap.mjs" Stop stop.mjs`
+  );
+
+  // 2. Windows unsafe paths (%, !, UNC) fall back untouched to portable Mode B
+  for (const unsafeWin of [
+    "C:\\Users\\100%dev\\.gemini\\config\\plugins\\agy-cmd",
+    "C:\\Users\\wow!dir\\.gemini\\config\\plugins\\agy-cmd",
+    "\\\\server\\share\\plugins\\agy-cmd"
+  ]) {
+    assert.deepEqual(
+      renderPinnedHooksManifest(staticHooksBuf, unsafeWin, { platform: "win32" }),
+      staticHooksBuf,
+      `Unsafe Windows path must fall back to Mode B: ${unsafeWin}`
+    );
+  }
+
+  // 3. POSIX rendering escapes single quotes cleanly, protects spaces/$, and rejects // or /// paths before join
+  const posixRoot = "/Users/Alice O'Neil/$HOME/plugins/agy-cmd";
+  const posixRendered = renderPinnedHooksManifest(staticHooksBuf, posixRoot, { platform: "linux" });
+  const posixSpec = JSON.parse(posixRendered.toString("utf8"))["agy-cmd-router"];
+  assert.equal(
+    posixSpec.Stop[0].command,
+    "node '/Users/Alice O'\\''Neil/$HOME/plugins/agy-cmd/hooks/bootstrap.mjs' Stop stop.mjs"
+  );
+  for (const unsafePosix of ["//server/share/plugins/agy-cmd", "///triple/slash/plugins/agy-cmd", "relative/plugins/agy-cmd"]) {
+    assert.deepEqual(
+      renderPinnedHooksManifest(staticHooksBuf, unsafePosix, { platform: "linux" }),
+      staticHooksBuf,
+      `Unsafe POSIX path must fall back to Mode B: ${unsafePosix}`
+    );
+  }
+
+  // 4. prepareReleaseFiles without installedRoot keeps portable Mode B (used by pack-release.mjs)
+  const archiveFiles = collectRepoBundleFiles("2.14.9");
+  const portableFiles = prepareReleaseFiles(archiveFiles, "2.14.9");
+  assert.deepEqual(portableFiles.get("hooks.json"), staticHooksBuf);
+
+  // 5. Full self-update from legacy v2.14.8 layout (no bootstrap.mjs, old hooks.json) installs bootstrap.mjs + Mode A hooks.json
+  const tmpBase = makeTmpDir("agy-cmd-issue2-upd-");
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmpBase, "cfg", "plugins");
+  const root = path.join(pluginsDir, "agy-cmd");
+  const legacyFiles = collectRepoBundleFiles("2.14.8", {
+    "hooks/bootstrap.mjs": null,
+    "hooks.json": JSON.stringify({
+      "agy-cmd-router": {
+        SessionStart: [{ type: "command", command: "node -e /\"x/;s0=/hooks/.source;s1=/session-start.mjs/.source//\"", timeout: 5 }],
+        PostToolUse: [{ matcher: "run_command", hooks: [{ type: "command", command: "node -e /\"x/;s0=/hooks/.source;s1=/post-tool-use.mjs/.source//\"", timeout: 5 }] }],
+        PreInvocation: [{ type: "command", command: "node -e /\"x/;s0=/hooks/.source;s1=/pre-invocation.mjs/.source//\"", timeout: 5 }],
+        Stop: [{ type: "command", command: "node -e /\"x/;s0=/hooks/.source;s1=/stop.mjs/.source//\"", timeout: 5 }]
+      }
+    })
+  });
+  writeBundleToDir(root, legacyFiles);
+
+  const nextZip = packBundleAsZip(collectRepoBundleFiles("2.14.9"), "agy-cmd-v2.14.9");
+  const nextSha = sha256Hex(nextZip);
+  const updater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    checkVersion: async () => ({
+      ok: true,
+      status: "update",
+      currentVersion: "2.14.8",
+      latestVersion: "2.14.9",
+      releaseTag: "v2.14.9",
+      releaseUrl: `https://github.com/${REPO}/releases/tag/v2.14.9`,
+      assetName: "agy-cmd-v2.14.9.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.9/agy-cmd-v2.14.9.zip`,
+      assetSha256: nextSha,
+      assetFormat: "zip"
+    }),
+    downloadOptions: {
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Map(), arrayBuffer: async () => nextZip })
+    }
+  });
+  const res = await updater("2.14.9");
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(fs.existsSync(path.join(root, "hooks", "bootstrap.mjs")), true);
+  const updatedHooksRaw = fs.readFileSync(path.join(root, "hooks.json"), "utf8");
+  assert.equal(updatedHooksRaw.includes("node -e"), false, "self-updated hooks.json must use pinned Mode A");
+  assert.ok(Buffer.byteLength(updatedHooksRaw, "utf8") < 2048);
+  const canonicalBoot = path.join(fs.realpathSync(root), "hooks", "bootstrap.mjs");
+  const updatedSpec = JSON.parse(updatedHooksRaw)["agy-cmd-router"];
+  assert.ok(
+    updatedSpec.Stop[0].command.includes(canonicalBoot),
+    `Expected pinned bootstrap path ${canonicalBoot}, got ${updatedSpec.Stop[0].command}`
   );
 });

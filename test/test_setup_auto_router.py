@@ -339,7 +339,14 @@ class TestSetupAutoRouterCLI(unittest.TestCase):
         (p_dir / "skills" / "agy-cmd").mkdir(parents=True, exist_ok=True)
         (p_dir / "plugin.json").write_text('{"name":"agy-cmd"}\n', encoding="utf-8")
         (p_dir / "skills" / "agy-cmd" / "SKILL.md").write_text("# agy-cmd\n", encoding="utf-8")
-        for script_name in ("session-start.mjs", "pre-tool-use.mjs", "post-tool-use.mjs", "pre-invocation.mjs", "stop.mjs"):
+        for script_name in (
+            "bootstrap.mjs",
+            "session-start.mjs",
+            "pre-tool-use.mjs",
+            "post-tool-use.mjs",
+            "pre-invocation.mjs",
+            "stop.mjs",
+        ):
             (p_dir / "hooks" / script_name).write_text("// stub\n", encoding="utf-8")
         for sc_name in ("sidecar.json", "server.mjs", "index.html"):
             (p_dir / "sidecars" / "panel" / sc_name).write_text("{}\n", encoding="utf-8")
@@ -1522,7 +1529,12 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             self.assertEqual(router._read_plugin_version(root), "old")
             self.assertTrue(marker.exists())
             # Consume two backups as older clients did; one retry also moved the restored file into next/.
-            cli, server, _manifest = router.REPLACE_TAIL_FILES
+            self.assertIn("hooks/bootstrap.mjs", router.REPLACE_TAIL_FILES)
+            self.assertEqual(router.REPLACE_TAIL_FILES[-1], "plugin.json")
+            cli = "skills/agy-cmd/scripts/setup_auto_router.py"
+            server = "sidecars/panel/server.mjs"
+            self.assertIn(cli, router.REPLACE_TAIL_FILES)
+            self.assertIn(server, router.REPLACE_TAIL_FILES)
             (prev / cli).unlink()
             (prev / server).unlink()
             move(root / server, work / "next" / server)
@@ -1933,6 +1945,112 @@ class TestStarFollowupCliAndState(unittest.TestCase):
                 self.assertTrue(lock_path.is_file())
             self.assertFalse(lock_path.exists())
             self.assertEqual(list(st_dir.glob("*.reclaim.*.tmp")), [])
+
+    def test_issue2_install_pins_mode_a_hooks_with_zero_sync_drift_and_strict_validation(self) -> None:
+        raw_static = HOOKS_JSON_PATH.read_bytes()
+
+        # 1. Cross-platform Mode A rendering parity (Win double-quoted, Win unsafe fallback, POSIX single-quote escaping & // rejection)
+        safe_win_root = r"C:\Users\Admin\.gemini\config\plugins\agy-cmd"
+        safe_win_rendered = router._render_pinned_hooks_manifest(raw_static, safe_win_root, platform_name="win32")
+        self.assertEqual(
+            json.loads(safe_win_rendered.decode("utf-8"))["agy-cmd-router"]["Stop"][0]["command"],
+            f'node "{safe_win_root}\\hooks\\bootstrap.mjs" Stop stop.mjs',
+        )
+        win_root = r"C:\Users\A&B (测试)'s\.gemini\config\plugins\agy-cmd"
+        win_rendered = router._render_pinned_hooks_manifest(raw_static, win_root, platform_name="win32")
+        self.assertLess(len(win_rendered), 2048)
+        win_spec = json.loads(win_rendered.decode("utf-8"))["agy-cmd-router"]
+        self.assertEqual(
+            win_spec["Stop"][0]["command"],
+            f'node "{win_root}\\hooks\\bootstrap.mjs" Stop stop.mjs',
+        )
+        for unsafe_win in (
+            r"C:\Users\100%dev\.gemini\config\plugins\agy-cmd",
+            r"C:\Users\bang!dir\.gemini\config\plugins\agy-cmd",
+            r"\\server\share\plugins\agy-cmd",
+        ):
+            self.assertEqual(
+                router._render_pinned_hooks_manifest(raw_static, unsafe_win, platform_name="win32"),
+                raw_static,
+            )
+        posix_root = "/Users/Alice O'Neil/$HOME/plugins/agy-cmd"
+        posix_rendered = router._render_pinned_hooks_manifest(raw_static, posix_root, platform_name="posix")
+        posix_spec = json.loads(posix_rendered.decode("utf-8"))["agy-cmd-router"]
+        self.assertEqual(
+            posix_spec["Stop"][0]["command"],
+            "node '/Users/Alice O'\\''Neil/$HOME/plugins/agy-cmd/hooks/bootstrap.mjs' Stop stop.mjs",
+        )
+        for unsafe_posix in ("//server/share/plugins/agy-cmd", "///triple/slash/plugins/agy-cmd", "relative/plugins/agy-cmd"):
+            self.assertEqual(
+                router._render_pinned_hooks_manifest(raw_static, unsafe_posix, platform_name="posix"),
+                raw_static,
+            )
+
+        # 2. --install renders Mode A hooks.json, passes validate_hooks_json + --sync-check with zero drift
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "A&B (测试) cfg"
+            st_dir = Path(tmp) / "state"
+            p_dir = cfg_dir / "plugins" / "agy-cmd"
+            r_inst = run_cli("--install", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json")
+            self.assertEqual(r_inst.returncode, 0, r_inst.stdout + r_inst.stderr)
+            installed_hooks = (p_dir / "hooks.json").read_text(encoding="utf-8")
+            self.assertNotIn("node -e", installed_hooks)
+            self.assertLess(len(installed_hooks.encode("utf-8")), 2048)
+            self.assertEqual(router.validate_hooks_json(p_dir, p_dir / "hooks.json"), [])
+            self.assertEqual(router.validate_bundle_sync(p_dir), [])
+            r_sync = run_cli("--sync-check", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json")
+            self.assertEqual(r_sync.returncode, 0, r_sync.stdout + r_sync.stderr)
+            self.assertTrue(json.loads(r_sync.stdout)["ok"])
+
+            # 3. Real drift in installed Mode A hooks.json (timeout/matcher/path) is caught by validate_bundle_sync
+            tampered = json.loads(installed_hooks)
+            tampered["agy-cmd-router"]["Stop"][0]["timeout"] = 99
+            (p_dir / "hooks.json").write_text(json.dumps(tampered, indent=2) + "\n", encoding="utf-8")
+            drift_issues = router.validate_bundle_sync(p_dir)
+            self.assertTrue(any("hooks.json" in item for item in drift_issues), drift_issues)
+
+            # 4. Missing hooks/bootstrap.mjs is caught by validate_hooks_json in both Mode A and Mode B
+            (p_dir / "hooks.json").write_text(installed_hooks, encoding="utf-8")
+            boot_fp = p_dir / "hooks" / "bootstrap.mjs"
+            boot_backup = boot_fp.read_bytes()
+            boot_fp.unlink()
+            mode_a_issues = router.validate_hooks_json(p_dir, p_dir / "hooks.json")
+            self.assertTrue(any("bootstrap.mjs" in item for item in mode_a_issues), mode_a_issues)
+            (p_dir / "hooks.json").write_bytes(raw_static)
+            mode_b_issues = router.validate_hooks_json(p_dir, p_dir / "hooks.json")
+            self.assertTrue(any("bootstrap.mjs" in item for item in mode_b_issues), mode_b_issues)
+            boot_fp.write_bytes(boot_backup)
+            self.assertEqual(router.validate_hooks_json(p_dir, p_dir / "hooks.json"), [])
+
+            # 5. In-place --install (same_dir=True, e.g. after <= v2.14.8 self-update left Mode B) migrates hooks.json to Mode A
+            (p_dir / "hooks.json").write_bytes(raw_static)
+            installed_cli = p_dir / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
+            r_inplace = subprocess.run(
+                [sys.executable, "-B", str(installed_cli), "--install", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_inplace.returncode, 0, r_inplace.stdout + r_inplace.stderr)
+            migrated_hooks = (p_dir / "hooks.json").read_text(encoding="utf-8")
+            self.assertNotIn("node -e", migrated_hooks)
+            self.assertLess(len(migrated_hooks.encode("utf-8")), 2048)
+            self.assertEqual(router.validate_hooks_json(p_dir, p_dir / "hooks.json"), [])
+            self.assertEqual(router.validate_bundle_sync(p_dir), [])
+
+            # 6. In-place --install inside a Git checkout never mutates hooks.json
+            (p_dir / "hooks.json").write_bytes(raw_static)
+            (p_dir / ".git").mkdir()
+            r_git_inplace = subprocess.run(
+                [sys.executable, "-B", str(installed_cli), "--install", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(r_git_inplace.returncode, 0, r_git_inplace.stdout + r_git_inplace.stderr)
+            self.assertEqual((p_dir / "hooks.json").read_bytes(), raw_static)
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import math
+import ntpath
 import os
 import posixpath
 import re
@@ -60,6 +61,7 @@ BUNDLE_ROOT_FILES = (
 BUNDLE_DIRS = ("assets", "rules", "hooks", "sidecars", "skills", "test")
 PRESERVED_HIDDEN_FILES = {UPDATE_MARKER_NAME, ".gitignore"}
 REPLACE_TAIL_FILES = (
+    "hooks/bootstrap.mjs",
     "skills/agy-cmd/scripts/setup_auto_router.py",
     "sidecars/panel/server.mjs",
     "plugin.json",
@@ -87,6 +89,7 @@ DEFAULT_REQUIRED_FILES = (
     "sidecars/panel/version-check.mjs",
     "sidecars/panel/update-archive.mjs",
     "sidecars/panel/version-update.mjs",
+    "hooks/bootstrap.mjs",
     "hooks/session-start.mjs",
     "hooks/pre-tool-use.mjs",
     "hooks/post-tool-use.mjs",
@@ -1354,10 +1357,13 @@ def validate_bundle_sync(plugin_dir: Path) -> list[str]:
             continue
         if not dst_fp.is_file():
             issues.append(f"缺少插件运行文件：{dst_fp}")
-        elif normalize_lf(src_fp.read_text(encoding="utf-8")) != normalize_lf(
-            dst_fp.read_text(encoding="utf-8")
-        ):
-            issues.append(f"插件运行文件与源码仓库存在漂移：{dst_fp}")
+        else:
+            src_txt = normalize_lf(src_fp.read_text(encoding="utf-8"))
+            dst_txt = normalize_lf(dst_fp.read_text(encoding="utf-8"))
+            if src_txt != dst_txt:
+                if rel_file == "hooks.json" and _hooks_json_matches_rendered_install(src_txt, dst_txt, plugin_dir):
+                    continue
+                issues.append(f"插件运行文件与源码仓库存在漂移：{dst_fp}")
 
     for dir_name in ("assets", "hooks", "sidecars", "skills"):
         src_dir = source_root / dir_name
@@ -1452,8 +1458,164 @@ def validate_verifier(plugin_dir: Path) -> list[str]:
     return []
 
 
+HOOK_TRAILING_TARGET_RE = re.compile(
+    r"\s+(SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([A-Za-z0-9_.-]+\.mjs)\s*$"
+)
+PINNED_HOOK_WIN_RE = re.compile(
+    r'^node\s+"([^"]+)"\s+(SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([A-Za-z0-9_.-]+\.mjs)\s*$'
+)
+PINNED_HOOK_POSIX_RE = re.compile(
+    r"^node\s+'((?:[^']|'\\'')+)'\s+(SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([A-Za-z0-9_.-]+\.mjs)\s*$"
+)
+
+
+def _quote_bootstrap_script_arg(installed_root: Path | str, *, platform_name: str | None = None) -> str | None:
+    root_str = str(installed_root or "")
+    if not root_str:
+        return None
+    plat = platform_name or ("win32" if os.name == "nt" else "posix")
+    if plat == "win32":
+        if (
+            not re.match(r"^[A-Za-z]:[\\/]", root_str)
+            or root_str.startswith("\\\\")
+            or root_str.startswith("//")
+            or re.search(r'[\x00-\x1f\r\n"%!]', root_str)
+        ):
+            return None
+        bootstrap_path = ntpath.normpath(ntpath.join(root_str, "hooks", "bootstrap.mjs"))
+        is_safe_win = bool(
+            re.match(r"^[A-Za-z]:\\", bootstrap_path)
+            and not bootstrap_path.startswith("\\\\")
+            and not re.search(r'[\x00-\x1f\r\n"%!]', bootstrap_path)
+        )
+        return f'"{bootstrap_path}"' if is_safe_win else None
+    if not root_str.startswith("/") or root_str.startswith("//") or re.search(r"[\x00-\x1f\r\n]", root_str):
+        return None
+    bootstrap_path = posixpath.normpath(posixpath.join(root_str, "hooks", "bootstrap.mjs"))
+    is_safe_posix = bool(
+        bootstrap_path.startswith("/")
+        and not bootstrap_path.startswith("//")
+        and not re.search(r"[\x00-\x1f\r\n]", bootstrap_path)
+    )
+    if not is_safe_posix:
+        return None
+    escaped = bootstrap_path.replace("'", "'\\''")
+    return f"'{escaped}'"
+
+
+def _render_pinned_hooks_manifest(
+    hooks_bytes: bytes,
+    installed_root: Path | str,
+    *,
+    platform_name: str | None = None,
+) -> bytes:
+    quoted_bootstrap = _quote_bootstrap_script_arg(installed_root, platform_name=platform_name)
+    if not quoted_bootstrap or not hooks_bytes:
+        return hooks_bytes
+    try:
+        hooks = json.loads(hooks_bytes.decode("utf-8").lstrip("\ufeff"))
+    except Exception:
+        return hooks_bytes
+    if not isinstance(hooks, dict):
+        return hooks_bytes
+    spec = hooks.get("agy-cmd-router")
+    if not isinstance(spec, dict):
+        return hooks_bytes
+
+    def rewrite_handler(handler: object, expected_event: str) -> bool:
+        if not isinstance(handler, dict) or not isinstance(handler.get("command"), str):
+            return False
+        m = HOOK_TRAILING_TARGET_RE.search(handler["command"])
+        if not m:
+            return False
+        event_name, script_file = m.group(1), m.group(2)
+        if event_name != expected_event or script_file.lower() == "bootstrap.mjs" or ".." in script_file:
+            return False
+        handler["command"] = f"node {quoted_bootstrap} {event_name} {script_file}"
+        return True
+
+    rewritten = 0
+    for flat_event in ("SessionStart", "PreInvocation", "Stop"):
+        handlers = spec.get(flat_event)
+        if not isinstance(handlers, list) or not handlers:
+            return hooks_bytes
+        for handler in handlers:
+            if not rewrite_handler(handler, flat_event):
+                return hooks_bytes
+            rewritten += 1
+    for grouped_event in ("PreToolUse", "PostToolUse"):
+        groups = spec.get(grouped_event)
+        if groups is None and grouped_event == "PreToolUse":
+            continue
+        if not isinstance(groups, list) or not groups:
+            return hooks_bytes
+        for grp in groups:
+            if not isinstance(grp, dict) or not isinstance(grp.get("hooks"), list) or not grp["hooks"]:
+                return hooks_bytes
+            for handler in grp["hooks"]:
+                if not rewrite_handler(handler, grouped_event):
+                    return hooks_bytes
+                rewritten += 1
+    if rewritten == 0:
+        return hooks_bytes
+    return (json.dumps(hooks, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _hooks_json_matches_rendered_install(src_txt: str, dst_txt: str, plugin_dir: Path) -> bool:
+    try:
+        dst_obj = json.loads(dst_txt.lstrip("\ufeff"))
+    except Exception:
+        return False
+    if not isinstance(dst_obj, dict):
+        return False
+    src_bytes = src_txt.encode("utf-8")
+    roots_to_try = [plugin_dir.resolve()]
+    if plugin_dir not in roots_to_try:
+        roots_to_try.append(plugin_dir)
+    for root in roots_to_try:
+        rendered = _render_pinned_hooks_manifest(src_bytes, root)
+        try:
+            rendered_obj = json.loads(rendered.decode("utf-8").lstrip("\ufeff"))
+        except Exception:
+            continue
+        if rendered_obj == dst_obj:
+            return True
+    return False
+
+
+def _append_unique_issue(issues: list[str], msg: str) -> None:
+    if msg not in issues:
+        issues.append(msg)
+
+
 def _check_hook_script_exists(plugin_dir: Path, command: str, hook_name: str, issues: list[str]) -> None:
     checked_any = False
+    resolved_root = plugin_dir.resolve()
+    resolved_hooks_dir = (resolved_root / "hooks").resolve()
+
+    pinned_win = PINNED_HOOK_WIN_RE.match(command)
+    pinned_posix = PINNED_HOOK_POSIX_RE.match(command) if not pinned_win else None
+    if pinned_win or pinned_posix:
+        checked_any = True
+        raw_boot = pinned_win.group(1) if pinned_win else pinned_posix.group(1).replace("'\\''", "'")
+        target_script = pinned_win.group(3) if pinned_win else pinned_posix.group(3)
+        boot_path = Path(raw_boot).resolve()
+        expected_boot = (resolved_hooks_dir / "bootstrap.mjs").resolve()
+        if (
+            resolved_hooks_dir not in boot_path.parents
+            or os.path.normcase(str(boot_path)) != os.path.normcase(str(expected_boot))
+            or not boot_path.is_file()
+        ):
+            _append_unique_issue(issues, f"钩子 {hook_name} 引用的引导脚本不存在或越界：{boot_path}")
+        target_path = (plugin_dir / "hooks" / target_script).resolve()
+        if (
+            target_script.lower() == "bootstrap.mjs"
+            or resolved_hooks_dir not in target_path.parents
+            or not target_path.is_file()
+        ):
+            _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{target_path}")
+        return
+
     for dir_seg, file_seg in re.findall(
         r"s0=/([A-Za-z0-9_.-]+)/\.source;s1=/([A-Za-z0-9_.-]+\.(?:m?js|cjs))/\.source",
         command,
@@ -1461,13 +1623,29 @@ def _check_hook_script_exists(plugin_dir: Path, command: str, hook_name: str, is
         checked_any = True
         script_path = (plugin_dir / dir_seg / file_seg).resolve()
         if not script_path.is_file():
-            issues.append(f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
+            _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
 
     for quoted_rel in re.findall(r"\br\s*=\s*['\"](\.?/?hooks/[A-Za-z0-9_./-]+\.(?:m?js|cjs))['\"]", command):
         checked_any = True
         script_path = (plugin_dir / quoted_rel).resolve()
         if not script_path.is_file():
-            issues.append(f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
+            _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
+
+    if not checked_any and command.startswith("node -e "):
+        m = HOOK_TRAILING_TARGET_RE.search(command)
+        if m:
+            checked_any = True
+            target_script = m.group(2)
+            boot_path = (plugin_dir / "hooks" / "bootstrap.mjs").resolve()
+            if resolved_hooks_dir not in boot_path.parents or not boot_path.is_file():
+                _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{boot_path}")
+            target_path = (plugin_dir / "hooks" / target_script).resolve()
+            if (
+                target_script.lower() == "bootstrap.mjs"
+                or resolved_hooks_dir not in target_path.parents
+                or not target_path.is_file()
+            ):
+                _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{target_path}")
 
     if not checked_any:
         tokens = command.split()
@@ -1476,7 +1654,7 @@ def _check_hook_script_exists(plugin_dir: Path, command: str, hook_name: str, is
             if cleaned.startswith("./") or cleaned.startswith(".\\"):
                 script_path = (plugin_dir / cleaned).resolve()
                 if not script_path.is_file():
-                    issues.append(f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
+                    _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
 
 
 def remove_legacy_duplicate_skill(config_dir: Path, plugin_dir: Path) -> Path | None:
@@ -2102,7 +2280,37 @@ def sync_plugin_bundle_if_needed(
                 recovery_info.update(rec)
             if marker_path.exists() or marker_path.is_symlink():
                 raise UpdateTransactionError("recovery", f"恢复后更新标记仍未清除：{marker_path}")
-        return (source_root / "plugin.json").is_file()
+        if not (source_root / "plugin.json").is_file():
+            return False
+        # In-place migration (e.g. re-running --install after a <= v2.14.8 self-update that wrote Mode B hooks.json):
+        # render pinned Mode A hooks.json atomically for installed non-Git plugin directories.
+        is_git = False
+        try:
+            _assert_not_git_checkout(target_plugin_dir)
+        except UpdateTransactionError:
+            is_git = True
+        hooks_fp = target_plugin_dir / "hooks.json"
+        boot_fp = target_plugin_dir / "hooks" / "bootstrap.mjs"
+        if (
+            not is_git
+            and hooks_fp.is_file()
+            and not hooks_fp.is_symlink()
+            and boot_fp.is_file()
+            and not boot_fp.is_symlink()
+        ):
+            with _with_update_lock(target_plugin_dir, op="update"):
+                if not marker_path.exists() and not marker_path.is_symlink():
+                    current_bytes = hooks_fp.read_bytes()
+                    rendered_bytes = _render_pinned_hooks_manifest(current_bytes, target_plugin_dir.resolve())
+                    if rendered_bytes != current_bytes:
+                        tmp_fp = target_plugin_dir / f".hooks.json.{os.getpid()}.{secrets.token_hex(4)}.tmp"
+                        try:
+                            tmp_fp.write_bytes(rendered_bytes)
+                            os.replace(tmp_fp, hooks_fp)
+                        finally:
+                            if tmp_fp.exists():
+                                tmp_fp.unlink(missing_ok=True)
+        return True
 
     if not (source_root / "plugin.json").is_file():
         if has_marker:
@@ -2143,6 +2351,7 @@ def sync_plugin_bundle_if_needed(
     backup_dir.mkdir(parents=True, exist_ok=True)
     keep_work_dir = False
 
+    resolved_target_root = target_plugin_dir.resolve()
     selected_rel_paths: list[str] = []
     try:
         for item_name in BUNDLE_ROOT_FILES:
@@ -2150,7 +2359,11 @@ def sync_plugin_bundle_if_needed(
             if src_file.is_file():
                 dst_file = stage_dir / item_name
                 dst_file.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src_file, dst_file)
+                if item_name == "hooks.json":
+                    data = _render_pinned_hooks_manifest(src_file.read_bytes(), resolved_target_root)
+                    dst_file.write_bytes(data)
+                else:
+                    shutil.copy2(src_file, dst_file)
                 selected_rel_paths.append(item_name)
 
         for dir_name in BUNDLE_DIRS:

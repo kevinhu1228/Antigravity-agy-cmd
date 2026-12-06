@@ -24,6 +24,7 @@
     ".gitignore"
   ],
   "replaceTailFiles": [
+    "hooks/bootstrap.mjs",
     "skills/agy-cmd/scripts/setup_auto_router.py",
     "sidecars/panel/server.mjs",
     "plugin.json"
@@ -51,6 +52,7 @@
     "sidecars/panel/version-check.mjs",
     "sidecars/panel/update-archive.mjs",
     "sidecars/panel/version-update.mjs",
+    "hooks/bootstrap.mjs",
     "hooks/session-start.mjs",
     "hooks/pre-tool-use.mjs",
     "hooks/post-tool-use.mjs",

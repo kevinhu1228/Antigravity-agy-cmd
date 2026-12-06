@@ -663,6 +663,106 @@ export function shouldPreserveExecutableMode(relPath, bytes) {
   return false;
 }
 
+const HOOK_TRAILING_TARGET_RE =
+  /\s+(SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([A-Za-z0-9_.-]+\.mjs)\s*$/;
+
+function quoteBootstrapScriptArg(installedRoot, platform = process.platform) {
+  if (typeof installedRoot !== "string" || !installedRoot) return null;
+  if (platform === "win32") {
+    if (
+      !/^[A-Za-z]:[\\/]/.test(installedRoot) ||
+      installedRoot.startsWith("\\\\") ||
+      installedRoot.startsWith("//") ||
+      /[\x00-\x1f\r\n"%!]/.test(installedRoot)
+    ) {
+      return null;
+    }
+    const bootstrapPath = win32.join(installedRoot, "hooks", "bootstrap.mjs");
+    const isSafeWinPath =
+      win32.isAbsolute(bootstrapPath) &&
+      win32.parse(bootstrapPath).root.length > 1 &&
+      !bootstrapPath.startsWith("\\\\") &&
+      !/[\x00-\x1f\r\n"%!]/.test(bootstrapPath);
+    return isSafeWinPath ? `"${bootstrapPath}"` : null;
+  }
+  if (
+    !installedRoot.startsWith("/") ||
+    installedRoot.startsWith("//") ||
+    /[\x00-\x1f\r\n]/.test(installedRoot)
+  ) {
+    return null;
+  }
+  const bootstrapPath = posix.join(installedRoot, "hooks", "bootstrap.mjs");
+  const isSafePosixPath =
+    posix.isAbsolute(bootstrapPath) &&
+    !bootstrapPath.startsWith("//") &&
+    !/[\x00-\x1f\r\n]/.test(bootstrapPath);
+  if (!isSafePosixPath) return null;
+  return `'${bootstrapPath.replace(/'/g, "'\\''")}'`;
+}
+
+/**
+ * Render install-time pinned Mode A commands in `hooks.json` so Windows/POSIX
+ * hook launches invoke `<installedRoot>/hooks/bootstrap.mjs` directly without an
+ * inline `node -e` script. Falls back to the archive `hooks.json` (Mode B) if
+ * the install path contains shell-unsafe characters (e.g. `%` or `!` on Windows).
+ */
+export function renderPinnedHooksManifest(hooksBuf, installedRoot, { platform = process.platform } = {}) {
+  const quotedBootstrap = quoteBootstrapScriptArg(installedRoot, platform);
+  if (!quotedBootstrap || !hooksBuf?.length) {
+    return hooksBuf;
+  }
+  try {
+    const hooks = JSON.parse(hooksBuf.toString("utf8").replace(/^\uFEFF/, ""));
+    const spec = hooks?.["agy-cmd-router"];
+    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+      return hooksBuf;
+    }
+
+    const rewriteHandler = (handler, expectedEvent) => {
+      if (!handler || typeof handler !== "object" || typeof handler.command !== "string") {
+        return false;
+      }
+      const match = handler.command.match(HOOK_TRAILING_TARGET_RE);
+      if (!match) return false;
+      const [, eventName, scriptFile] = match;
+      if (eventName !== expectedEvent || scriptFile.toLowerCase() === "bootstrap.mjs" || scriptFile.includes("..")) {
+        return false;
+      }
+      handler.command = `node ${quotedBootstrap} ${eventName} ${scriptFile}`;
+      return true;
+    };
+
+    let rewritten = 0;
+    for (const flatEvent of ["SessionStart", "PreInvocation", "Stop"]) {
+      const handlers = spec[flatEvent];
+      if (!Array.isArray(handlers) || handlers.length === 0) return hooksBuf;
+      for (const handler of handlers) {
+        if (!rewriteHandler(handler, flatEvent)) return hooksBuf;
+        rewritten += 1;
+      }
+    }
+    for (const groupedEvent of ["PreToolUse", "PostToolUse"]) {
+      const groups = spec[groupedEvent];
+      if (groups === undefined && groupedEvent === "PreToolUse") continue;
+      if (!Array.isArray(groups) || groups.length === 0) return hooksBuf;
+      for (const grp of groups) {
+        if (!grp || typeof grp !== "object" || !Array.isArray(grp.hooks) || grp.hooks.length === 0) {
+          return hooksBuf;
+        }
+        for (const handler of grp.hooks) {
+          if (!rewriteHandler(handler, groupedEvent)) return hooksBuf;
+          rewritten += 1;
+        }
+      }
+    }
+    if (rewritten === 0) return hooksBuf;
+    return Buffer.from(JSON.stringify(hooks, null, 2) + "\n", "utf8");
+  } catch {
+    return hooksBuf;
+  }
+}
+
 export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
   const { command } = installedSidecar || {};
   if (typeof command !== "string" || !command || /[\x00-\x1f\r\n]/.test(command)) {
@@ -899,6 +999,14 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     SIDECAR_MANIFEST,
     preservePinnedNodeCommand(selectedFiles.get(SIDECAR_MANIFEST), context.installedSidecar)
   );
+  if (context.installedRoot && selectedFiles.has("hooks.json")) {
+    selectedFiles.set(
+      "hooks.json",
+      renderPinnedHooksManifest(selectedFiles.get("hooks.json"), context.installedRoot, {
+        platform: context.platform || process.platform
+      })
+    );
+  }
   return selectedFiles;
 }
 
@@ -1271,7 +1379,8 @@ export function createPluginUpdater({
       step = "validate-archive";
       const archiveFiles = await readReleaseArchive(archiveBuffer);
       const selectedFiles = prepareReleaseFiles(archiveFiles, releaseParsed.version, {
-        installedSidecar
+        installedSidecar,
+        installedRoot: root
       });
 
       step = "stage";

@@ -27,7 +27,7 @@
 
 ## 2. 其他发版兼容性红线
 
-- **保留 `hooks.json` 跨工作区引导器**：不得删除 `hooks.json` 中的跨工作区路径解析引导器，避免旧版 IDE 在外部业务仓库 `cwd` 下找不到插件钩子脚本。
+- **保留 `hooks/bootstrap.mjs` 双轨跨工作区引导器（防 ESET 崩溃回归）**：`hooks.json` 的核心解析、安全隔离与 `.update-in-progress` 协同逻辑统一收敛在零插件依赖的 `hooks/bootstrap.mjs` 中；安装（`setup_auto_router.py --install`）与在线自更新（`version-update.mjs`）必须落盘短路径文件启动命令（模式 A，零 `node -e`、零正则），仓库/发布 ZIP 保留无正则精简跨工作区加载器（模式 B，避免旧版 IDE 在外部业务仓库 `cwd` 下找不到插件脚本）。不得回退为 4 KB 级内联正则 polyglot `node -e` 命令，避免 Windows 下触发 ESET `ekrn.exe` / `em048_64.dll` 栈溢出崩溃（Issue #2）。
 - **不将 Sidecar 面板迁移为 MCP Apps**：保持独立 `sidecars/panel` 架构，确保设置页与钩子低延迟互通。
 - **版本号多处同步与静态清单签名**：正式切版时运行 `npm run version:sync` 同步 `package.json`、`plugin.json`（含 `description`）、`sidecars/panel/index.html`（`.ver-pill`）、`skills/agy-cmd/SKILL.md` 标题版本，以及远程首装固定标签引用（`install.ps1`、`install.sh`、`README.md`、`README.zh-CN.md`），并通过 `npm run version:check` 校验一致；发布 `.zip` 后使用 `scripts/sign-manifest.mjs` 更新并签署 `latest.json`（Ed25519 签名 + `assetSha256` 校验）。
 - **单机同步与零漂移**：源码改动后若需在本机立即生效并消除同步漂移，先运行：
