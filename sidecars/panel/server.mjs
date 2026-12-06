@@ -153,12 +153,12 @@ function evaluateMarkerState(raw, mtimeMs, { now = Date.now, staleMs = STALE_MAR
   const parsed = parseJsonObject(raw);
   if (parsed) {
     if (parsed.phase === "recovery") return "recovery";
+    if (parsed.phase === "committed") return "committed_stale";
     if (Number.isInteger(parsed.pid)) {
       const alive = parsed.pid === process.pid || pidAlive(parsed.pid);
       const expired = Number.isFinite(parsed.startedAt) && now() - parsed.startedAt > staleMs;
       if (alive && !expired) return "active";
       if (parsed.phase === "staging") return "stale";
-      if (parsed.phase === "committed") return "committed_stale";
       if (parsed.phase === "replacing") return "interrupted";
       return "stale";
     }
@@ -223,13 +223,22 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
       acquired = true;
       break;
     } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      const check = await checkStale();
-      if (check.stale) {
-        const recheck = await checkStale();
-        if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-          await unlink(lockPath).catch(() => {});
-          continue;
+      const isTransientWinOpen =
+        process.platform === "win32" &&
+        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
+      if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
+      if (err?.code === "EEXIST") {
+        const check = await checkStale();
+        if (check.stale) {
+          const recheck = await checkStale();
+          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
+            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+            try {
+              await rename(lockPath, reclaimPath);
+              await unlink(reclaimPath).catch(() => {});
+              continue;
+            } catch {}
+          }
         }
       }
       if (process.hrtime.bigint() >= deadlineNs) {

@@ -73,16 +73,17 @@ class TestPluginManifestsAndSync(unittest.TestCase):
         self.assertIn("#seq", playbooks)
         self.assertIn("GOAL_COMPLETE", playbooks)
         self.assertIn("选模合规", playbooks)
+        self.assertIn("flash_lite", playbooks)
+        self.assertIn("swarm_pane", playbooks)
+        self.assertIn("swarm_monitor", playbooks)
+        self.assertIn("改记待确认清单并跳过以继续其他独立任务", disk)
+        self.assertIn("若技能列表含 `swarm_pane` 则先读", disk)
+        self.assertIn("若技能列表存在 `swarm_pane` 则先读", skill)
+        self.assertIn("swarm_monitor", skill)
         matrix = (PLUGIN_ROOT / "skills/agy-cmd/references/desktop-commands-matrix.md").read_text(encoding="utf-8")
         self.assertIn("[skip-interview]", matrix)
         self.assertIn("TypeName='teamwork'", matrix)
-        verifier_doc = (PLUGIN_ROOT / "agents/cmd-verifier.md").read_text(encoding="utf-8")
-        desc_line = next(line for line in verifier_doc.splitlines() if line.startswith("description: "))
-        desc_val = desc_line.split(": ", 1)[1].strip()
-        self.assertTrue(desc_val.startswith("DEPRECATED"))
-        self.assertNotIn(": ", desc_val)
-        self.assertNotIn(" #", desc_val)
-        self.assertIn("research", verifier_doc)
+        self.assertFalse((PLUGIN_ROOT / "agents").exists(), "deprecated agents/ dir should be removed from repo")
         detector_src = (PLUGIN_ROOT / "hooks/lib/detector.mjs").read_text(encoding="utf-8")
         self.assertIn("1-based line number", detector_src)
         self.assertIn("existing test assertions", detector_src)
@@ -124,24 +125,41 @@ class TestPluginManifestsAndSync(unittest.TestCase):
 
 class TestSetupAutoRouterCLI(unittest.TestCase):
     def test_installed_verifier_permissions_drift_and_upgrade(self) -> None:
+        sample_verifier = (
+            "---\n"
+            "name: cmd-verifier\n"
+            "description: DEPRECATED - do not invoke.\n"
+            'tools: ["read_file"]\n'
+            "model: inherit\n"
+            "inheritCustomizations: true\n"
+            "inheritMcp: false\n"
+            "mainAgent: false\n"
+            "subagent: true\n"
+            "---\n\nDeprecated.\n"
+        )
         with tempfile.TemporaryDirectory() as tmp:
             cfg_dir = Path(tmp) / "cfg"
             plugin_dir = cfg_dir / "plugins" / "agy-cmd"
             installed = plugin_dir / "agents" / "cmd-verifier.md"
             install_args = ("--install", "--config-dir", str(cfg_dir), "--state-dir", tmp, "--json")
             self.assertEqual(run_cli(*install_args).returncode, 0)
-            original = installed.read_text(encoding="utf-8")
-            self.assertEqual(original, (PLUGIN_ROOT / "agents/cmd-verifier.md").read_text(encoding="utf-8"))
+            self.assertFalse((plugin_dir / "agents").exists())
+            self.assertEqual(router.validate_verifier(plugin_dir), [])
 
             dart_role = cfg_dir / "plugins/agy-dart/agents/dart-reviewer.md"
             dart_role.parent.mkdir(parents=True)
             dart_role.write_text("# existing reviewer\n", encoding="utf-8")
+
+            # If a legacy install still contains agents/cmd-verifier.md, validate_verifier still rejects unsafe edits
+            installed.parent.mkdir(parents=True, exist_ok=True)
+            installed.write_text(sample_verifier, encoding="utf-8")
+            self.assertEqual(router.validate_verifier(plugin_dir), [])
             for bad in (
-                original.replace('["read_file"]', '["read_file", "run_command"]'),
-                original.replace("read_file", "raed_file"),
-                original.replace("inheritMcp: false", "inheritMcp: true"),
-                original.replace("tools:", "mainAgent: true\ntools:"),
-                original.replace("tools:", "plugins: [agy-dart]\ntools:"),
+                sample_verifier.replace('["read_file"]', '["read_file", "run_command"]'),
+                sample_verifier.replace("read_file", "raed_file"),
+                sample_verifier.replace("inheritMcp: false", "inheritMcp: true"),
+                sample_verifier.replace("mainAgent: false", "mainAgent: true"),
+                sample_verifier.replace("tools:", "plugins: [agy-dart]\ntools:"),
             ):
                 with self.subTest(header=bad.split("---")[1]):
                     installed.write_text(bad, encoding="utf-8")
@@ -149,13 +167,11 @@ class TestSetupAutoRouterCLI(unittest.TestCase):
             check = run_cli("--sync-check", "--config-dir", str(cfg_dir), "--json")
             self.assertEqual(check.returncode, 2)
             self.assertIn("cmd-verifier.md", json.loads(check.stdout)["issues"][0])
-            # validate_verifier treats missing cmd-verifier.md as optional (for future N+2 removal)
-            installed.unlink()
-            self.assertEqual(router.validate_verifier(plugin_dir), [])
-            # While source bundle still ships the placeholder, --sync-check detects missing file and --install restores it
-            self.assertEqual(run_cli("--sync-check", "--config-dir", str(cfg_dir), "--json").returncode, 2)
+            # Re-running --install prunes the obsolete legacy agents/cmd-verifier.md while preserving sibling plugins
             self.assertEqual(run_cli(*install_args).returncode, 0)
-            self.assertEqual(installed.read_text(encoding="utf-8"), original)
+            self.assertFalse(installed.exists())
+            self.assertFalse((plugin_dir / "agents").exists())
+            self.assertEqual(run_cli("--sync-check", "--config-dir", str(cfg_dir), "--json").returncode, 0)
             self.assertEqual(dart_role.read_text(encoding="utf-8"), "# existing reviewer\n")
 
     def test_free_plan_review_is_independent_of_tier_and_boost(self) -> None:
@@ -704,7 +720,19 @@ class TestStarFollowupCliAndState(unittest.TestCase):
 
             # 3. validate_verifier allows safe read-only extensions and blocks unsafe policies
             verifier_path = p_dir / "agents" / "cmd-verifier.md"
-            original = (PLUGIN_ROOT / "agents" / "cmd-verifier.md").read_text(encoding="utf-8")
+            verifier_path.parent.mkdir(parents=True, exist_ok=True)
+            original = (
+                "---\n"
+                "name: cmd-verifier\n"
+                "description: DEPRECATED - legacy test sample.\n"
+                'tools: ["read_file"]\n'
+                "model: inherit\n"
+                "inheritCustomizations: true\n"
+                "inheritMcp: false\n"
+                "mainAgent: false\n"
+                "subagent: true\n"
+                "---\n"
+            )
             safe_ext = (
                 original.replace('tools: ["read_file"]', 'tools: ["read_file", "view_file", "grep_search"]')
                 .replace("model: inherit", "model: inherit\ncommandExecutionPolicy: off")
@@ -1849,6 +1877,56 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             self.assertEqual(py_norm, js_out["norm"])
             self.assertNotIn("strayKey", py_norm)
             self.assertEqual(py_norm["updateSource"], "auto")
+
+    def test_batch3_committed_stale_live_pid_standalone_flags_and_atomic_lock_reclaim(self) -> None:
+        import os
+        import time
+
+        now_ms = time.time() * 1000.0
+        raw_committed = json.dumps(
+            {
+                "schemaVersion": 2,
+                "pid": os.getpid(),
+                "startedAt": now_ms,
+                "phase": "committed",
+            }
+        )
+        self.assertEqual(
+            router._evaluate_update_marker_state(
+                raw_committed, now_ms, now_ms=now_ms, pid_alive_fn=lambda _pid: True
+            ),
+            "committed_stale",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "cfg"
+            st_dir = Path(tmp) / "state"
+            self.assertEqual(
+                run_cli("--install", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json").returncode,
+                0,
+            )
+            standalone_rule = cfg_dir / "rules" / router.RULE_FILENAME
+            standalone_rule.parent.mkdir(parents=True, exist_ok=True)
+            standalone_rule.write_text(router.RULE_CONTENT, encoding="utf-8")
+
+            tier_std = run_cli("--tier", "--standalone", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json")
+            self.assertEqual(tier_std.returncode, 0, tier_std.stderr)
+            self.assertEqual(json.loads(tier_std.stdout)["mode"], "standalone")
+
+            status_std = run_cli("--status", "--standalone", "--config-dir", str(cfg_dir), "--state-dir", str(st_dir), "--json")
+            self.assertEqual(status_std.returncode, 0, status_std.stderr)
+            self.assertEqual(json.loads(status_std.stdout)["mode"], "standalone")
+
+            # Dead-PID stale settings lock is reclaimed atomically without leaving .reclaim.*.tmp files
+            st_dir.mkdir(parents=True, exist_ok=True)
+            lock_path = st_dir / ".settings.lock"
+            lock_path.write_text(json.dumps({"pid": 99999999, "token": "deadbeef", "ts": 1}) + "\n", encoding="utf-8")
+            old_t = time.time() - 5.0
+            os.utime(lock_path, (old_t, old_t))
+            with router._with_settings_lock(st_dir, pid_alive_fn=lambda _pid: False):
+                self.assertTrue(lock_path.is_file())
+            self.assertFalse(lock_path.exists())
+            self.assertEqual(list(st_dir.glob("*.reclaim.*.tmp")), [])
 
 
 if __name__ == "__main__":

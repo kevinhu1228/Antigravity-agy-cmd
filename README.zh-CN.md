@@ -87,7 +87,7 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 - **需求没说清**：先出精简选择题对齐关键边界（独立问题可合并追问），少做无用功。
 - **3 个及以上文件或高风险改动**：先写方案等你批。只读模式建不了方案文件，正文照样写出方案等你拍板，绝不偷偷绕过。多模块或 ≥5 项批量写入会在提交计划时一并完成重型准入与车道/分片拆分，标明 `获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`，获批即自动直启（App 仍支持手动 `/swarm execute our plan`）；普通计划若开启获批自动 Boost，会自动单次派工并保住后台唤醒后的 `Stop` 续跑状态。
 - **单点旁支与批量作业**：查一条复杂调用链或验一个页面，可派单名子智能体分担。5 个以上同类对象按默认顺序分批；遇到候选重型任务时插件会通过 `--tier --json` 自动核验套餐，付费档且 App 开放能力时，纯只读批量审计直接启动 `/run-workflow` 汇总结构化结果，写入类在 `/plan` 获批后直接启动。
-- **独立车道与长程工程**：互不撞文件的多模块写码、多视角只读评审或 Best-of-N 择优，在付费 App 通过负向否决门与 Pre-flight 后，由 `agy-cmd` 技能显式授权并配合 `swarm_pane` 直接调 `swarm` 启动（纯只读直启，写入类获批直启；内置 6 套模板、Gemini 4 三层选模与启动前自检）。免费档、IDE 或紧耦合改动留在主会话 / Orchestrator，单点死磕走 `/boost`，跨天里程碑工程走 `/teamwork`。活跃 `/swarm` 会话及 Worker（含 `fork`）由钩子自动放行，不打断留言板与前缀缓存。[指令速查矩阵](skills/agy-cmd/references/desktop-commands-matrix.md) · [多智能体与 Swarm 模板](skills/agy-cmd/references/multi-agent-playbooks.md)
+- **独立车道与长程工程**：互不撞文件的多模块写码、多视角只读评审或 Best-of-N 择优，在付费 App 通过负向否决门与 Pre-flight 后，由 `agy-cmd` 技能显式授权直接调 `swarm` 启动（若运行时技能列表含 `swarm_pane` 则先读；纯只读直启，写入类获批直启；内置 6 套模板、Gemini 4 三层选模与启动前自检）。免费档、IDE 或紧耦合改动留在主会话 / Orchestrator，单点死磕走 `/boost`，跨天里程碑工程走 `/teamwork`。活跃 `/swarm` 会话及 Worker（含 `fork`）由钩子自动放行，不打断留言板与前缀缓存。[指令速查矩阵](skills/agy-cmd/references/desktop-commands-matrix.md) · [多智能体与 Swarm 模板](skills/agy-cmd/references/multi-agent-playbooks.md)
 - **动态网页与交互图表**：自动唤起内置浏览器或生成可交互画面。
 
 ### 2. 测试没过，不准收工
@@ -96,7 +96,7 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 
 想把关更严，打开面板里的**「交付前强制测试门禁」**（默认关闭，全套餐可用）。开启后，只要当轮实质改过源码：
 
-- **有自定义命令或项目现成测试**：最后一次改码之后必须跑通全部验证（支持单条或 `&&` 组合，如 `npm run typecheck && npm test`）才准交卷。漏跑会拦回补测，跑挂按重试额度修到全绿。
+- **有自定义命令或项目现成测试**：最后一次改码之后必须跑通全部验证（支持单条或 `&&` 组合，如 `npm run typecheck && npm test`）才准交卷。漏跑会拦回补测，跑挂按重试额度修到全绿；未测源码改动在 `/compact` 压缩后也会自动接力保留（Monorepo 已跑绿的子包不重跑，显式豁免轮次不复活）。
 - **项目无测试且未填自定义命令**：保守放行，不私改仓库测试结构，交付末尾明确写出缺测项和原因。
 - **单轮临时豁免**：提问时顺口带一句 `这次跳过测试`，当轮直接放行。
 
@@ -114,15 +114,15 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 ### 3. 免费护航与卡壳换脑
 
 - **套餐与配额**：`/boost` 和 `/teamwork` 属于付费功能，`/swarm` 与 `/run-workflow` 在 App 全套餐开放。免费模式下插件默认顺序执行，帮免费号省下周配额；在支持的 App 会话里你仍可手动点名使用后两项。IDE 或宿主能力未知时，路由稳妥留在主会话。[官方套餐对照](https://antigravity.google/docs/boost/) · [工作流说明](https://antigravity.google/docs/dynamic-workflows/)
-- **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计与原始终端证据核验；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
+- **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
-Hook 与安装流程已通过本地测试，真实免费账号在 App 和 IDE 中调度复核角色仍待真机验证。[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/research/multi-agent-routing-best-practices.md) · [免费档设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/proposals/free-tier-v2.3.md)
+历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/proposals/free-tier-v2.3.md)
 
 ### 4. 右侧面板与一键自更新
 
-- **即点即生效**：重试次数、触发范围、测试门禁和账号档位，全在右侧「agy-cmd 自动路由」面板可视化开关。
-- **带校验的在线自更新**：点面板右上角「检查更新」即可拉取 GitHub Releases 并一键升级。优先核验 `.zip` 的 SHA-256 摘要，出错自动回滚。打开面板默认自动检查，可通过面板开关、`--auto-update-check off` 或环境变量 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭。面板另设「自动静默更新」开关（默认关闭），开启后仅自动升级同主版本且通过 SHA-256 校验的 Release，单版本失败自动熔断。
+- **即点即生效**：重试次数、触发范围、测试门禁、更新下载源和账号档位，全在右侧「agy-cmd 自动路由」面板可视化开关。
+- **Ed25519 验签 + SHA-256 在线自更新**：点面板右上角「检查更新」即可拉取经离线私钥签名的 `latest.json` 清单（支持 `auto` / `official` / `cn` 多源镜像与严格重定向白名单）并一键升级。先验证清单 Ed25519 签名、再核验 `.zip` 的 SHA-256 摘要，出错自动回滚。打开面板默认自动检查，可通过面板开关、`--auto-update-check off` 或环境变量 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭。面板另设「自动静默更新」开关（默认关闭），开启后仅自动升级同主版本且通过 Ed25519 验签与 SHA-256 校验的 Release，单版本失败自动熔断。
 - **克制的 Star 提醒**：面板右上角可随时点 `★ Star` 关注更新。累计替你自动续跑救场满 3 次后轻提示一次，点过或关闭就永久收起。
 - **聊天直调**：直接在对话里说“把自动重试改成 5 次”“开启 Boost 接入”或“列出 Antigravity 内置斜杠指令的区别”，AI 会直接改好或给出对照。
 
@@ -137,9 +137,9 @@ python skills/agy-cmd/scripts/setup_auto_router.py --tier --json
 # 查看插件状态与当前设置
 python skills/agy-cmd/scripts/setup_auto_router.py --status
 
-# 修改自动重试次数（off / 1..50 / infinite）
+# 修改自动重试次数（off / 1..50 / infinite）与触发范围（smart / all_failures / goal_only）
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5
+python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5 --retry-scope smart
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry infinite
 
 # 切换免费版或会员版，并可选控制计划获批后自动 Boost / 卡壳换视角 / Plan Mode 兜底
@@ -171,9 +171,10 @@ python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
 
-# 开关同主版本 + SHA-256 静默自动更新（默认关闭）
+# 开关同主版本 + Ed25519/SHA-256 静默自动更新（默认关闭），并指定下载源（auto / official / cn）
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install on
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install off
+python skills/agy-cmd/scripts/setup_auto_router.py --update-source auto
 
 # 检查插件文件完整性与本机同步
 python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
@@ -182,10 +183,11 @@ python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
 python skills/agy-cmd/scripts/setup_auto_router.py --remove
 ```
 
-运行全量测试与官方插件严格校验：
+运行全量测试（Node + Python `-B`）、版本一致性检查与官方插件严格校验：
 
 ```bash
 npm test
-python3 -m unittest discover -s test -p "test_*.py" -v
+npm run version:check
+python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
 ```

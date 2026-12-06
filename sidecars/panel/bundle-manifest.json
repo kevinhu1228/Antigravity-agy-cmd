@@ -14,7 +14,6 @@
   "bundleDirs": [
     "assets",
     "rules",
-    "agents",
     "hooks",
     "sidecars",
     "skills",

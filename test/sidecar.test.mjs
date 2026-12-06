@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -24,7 +25,12 @@ import { runSessionStart } from "../hooks/session-start.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import crypto from "node:crypto";
 import { dispatchPanelApi, RESET_DIAGNOSTICS_ROUTE } from "../sidecars/panel/api-handler.mjs";
-import { createHostLivenessGuard, HOST_LIVENESS_VERSION, parseLoopbackPort } from "../sidecars/panel/host-liveness.mjs";
+import {
+  createHostLivenessGuard,
+  defaultProbePortFree,
+  HOST_LIVENESS_VERSION,
+  parseLoopbackPort
+} from "../sidecars/panel/host-liveness.mjs";
 import {
   createCleanShutdown,
   createStandaloneServer,
@@ -1291,7 +1297,7 @@ test("Phase 2 optimization · Sidecar recovery banner, host diagnostics UI + /ap
   assert.equal(getEl("toast").textContent, "已保持会员模式（Boost 自动接入保持关闭）");
 });
 
-const EXPECTED_HOST_LIVENESS_SHA256 = "9ef4eecfd3b20e50f13752ef1cb8bb81270aa7314ab9884bff9b6e5ebf2165f4";
+const EXPECTED_HOST_LIVENESS_SHA256 = "4ef037f35ee4d69c364a0cea05e6f01de3ffcd3cc8232f9ffbf23225e1328d6b";
 
 function createFakeClock(startMs = 1_000_000) {
   let nowMs = startMs;
@@ -1350,7 +1356,7 @@ test("v2.8.4 (#1663): host-liveness guard state machine, parseLoopbackPort, env 
   const __dir = path.dirname(fileURLToPath(import.meta.url));
   const livenessFile = path.resolve(__dir, "../sidecars/panel/host-liveness.mjs");
   const actualSha = crypto.createHash("sha256").update(fs.readFileSync(livenessFile)).digest("hex");
-  assert.equal(HOST_LIVENESS_VERSION, 1);
+  assert.equal(HOST_LIVENESS_VERSION, 2);
   assert.equal(actualSha, EXPECTED_HOST_LIVENESS_SHA256);
 
   // 2. parseLoopbackPort allowlist & non-loopback rejection
@@ -3003,4 +3009,107 @@ test("Sidecar UI P2-5 & P1-6: navigator.language takes precedence over static <h
   const updateCall = apiCalls.find((c) => c.urlPath === "/api/update");
   assert.ok(updateCall, "clicking update must trigger /api/update");
   assert.equal(updateCall.body.lang, "en-US", "/api/update must forward resolved UI language");
+});
+
+test("Batch 3 (P1-7 / P3-2): host-liveness v2 isolates PPID vs port signals, dual-stack probes real loopback sockets, /api/version forwards env, and index.html uses real Source Han Sans CN weights", async (t) => {
+  // 1. Signal isolation: seenPpidAlive=true must NOT arm ls_port_free when port was never observed busy
+  {
+    const clock = createFakeClock(0);
+    const reasons = [];
+    const g = createHostLivenessGuard({
+      ppid: 8888,
+      lsAddress: "localhost:13412",
+      graceMs: 60_000,
+      ppidIntervalMs: 60_000,
+      probeIntervalMs: 300_000,
+      confirmCount: 2,
+      isPidAlive: () => true,
+      probePortFree: async () => true,
+      onHostGone: (r) => reasons.push(r),
+      now: clock.now,
+      setIntervalFn: clock.setIntervalFn,
+      clearIntervalFn: clock.clearIntervalFn
+    });
+    g.start();
+    await clock.advance(900_000);
+    assert.deepEqual(reasons, [], "port-free probes must never fire without prior seenPortBusy");
+    assert.equal(g.state().seenPpidAlive, true);
+    assert.equal(g.state().seenPortBusy, false);
+    assert.equal(g.state().dualStack, true);
+    assert.equal(g.state().portFreeStreak, 0);
+    g.stop();
+  }
+
+  // 2. Real loopback TCP sockets: localhost dual-stack probe detects busy on 127.0.0.1 and ::1
+  {
+    const srv4 = net.createServer();
+    await new Promise((resolve, reject) => {
+      srv4.once("error", reject);
+      srv4.listen({ port: 0, host: "127.0.0.1", exclusive: true }, resolve);
+    });
+    const port4 = srv4.address().port;
+    try {
+      assert.equal(await defaultProbePortFree(`localhost:${port4}`), false, "busy IPv4 socket must report not-free");
+    } finally {
+      await new Promise((resolve) => srv4.close(resolve));
+    }
+    assert.equal(await defaultProbePortFree(`localhost:${port4}`), true, "released IPv4 socket must report free");
+
+    // Best-effort IPv6 loopback dual-stack check (skips only if host OS disables IPv6)
+    const srv6 = net.createServer();
+    let v6Bound = false;
+    try {
+      await new Promise((resolve, reject) => {
+        srv6.once("error", reject);
+        srv6.listen({ port: 0, host: "::1", exclusive: true }, resolve);
+      });
+      v6Bound = true;
+    } catch {}
+    if (v6Bound) {
+      const port6 = srv6.address().port;
+      try {
+        assert.equal(await defaultProbePortFree(`localhost:${port6}`), false, "busy IPv6 ::1 socket must keep localhost busy");
+      } finally {
+        await new Promise((resolve) => srv6.close(resolve));
+      }
+      assert.equal(await defaultProbePortFree(`localhost:${port6}`), true, "released IPv6 ::1 socket must report free");
+    }
+  }
+
+  // 3. Standalone /api/version forwards injected env (AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1)
+  {
+    const dir = makeTmpDir("agy-cmd-ver-env-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const csrf = "batch3-csrf-token";
+    const srv = createStandaloneServer({
+      stateDir: dir,
+      csrfToken: csrf,
+      env: { ...process.env, AGY_CMD_DISABLE_AUTO_UPDATE_CHECK: "1" },
+      versionChecker: async () => {
+        throw new Error("checker must not be invoked when disabled via env");
+      }
+    });
+    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
+    t.after(() => new Promise((resolve) => srv.close(resolve)));
+    const { port } = srv.address();
+    const res = await fetch(`http://127.0.0.1:${port}/api/version`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Agy-Cmd-Csrf": csrf
+      },
+      body: JSON.stringify({ mode: "auto" })
+    });
+    const body = await res.json();
+    assert.equal(res.status, 200);
+    assert.equal(body.status, "idle");
+    assert.equal(body.disabled, true);
+  }
+
+  // 4. Panel HTML uses only real Source Han Sans CN weights (no 600/650/800)
+  {
+    const html = renderPanelHtml("font-check-csrf");
+    assert.equal(/font-weight\s*:\s*(600|650|800)\b/.test(html), false, "index.html must not use synthetic 600/650/800 weights");
+    assert.match(html, /'Source Han Sans CN', sans-serif/);
+  }
 });

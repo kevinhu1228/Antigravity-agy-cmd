@@ -1,14 +1,9 @@
-// HOST_LIVENESS_VERSION = 1  — keep byte-identical across agy-cmd and agy-dart.
+// HOST_LIVENESS_VERSION = 2  — keep byte-identical across agy-cmd and agy-dart.
 import net from "node:net";
 
-export const HOST_LIVENESS_VERSION = 1;
+export const HOST_LIVENESS_VERSION = 2;
 
-/**
- * Parse a loopback-only Language Server address into `{ host, port }`.
- * Accepts `127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT` (with optional `http(s)://` scheme).
- * Rejects non-loopback hosts, userinfo, and out-of-range ports by returning `null`.
- */
-export function parseLoopbackPort(lsAddress) {
+function parseLoopbackTargetInternal(lsAddress) {
   if (typeof lsAddress !== "string") return null;
   const trimmed = lsAddress.trim();
   if (!trimmed || /[\s\x00-\x1f@]/.test(trimmed)) return null;
@@ -42,13 +37,26 @@ export function parseLoopbackPort(lsAddress) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
 
   const lowerHost = rawHost.toLowerCase();
-  if (lowerHost === "127.0.0.1" || lowerHost === "localhost") {
-    return { host: "127.0.0.1", port };
+  if (lowerHost === "127.0.0.1") {
+    return { host: "127.0.0.1", port, dualStack: false };
+  }
+  if (lowerHost === "localhost") {
+    return { host: "127.0.0.1", port, dualStack: true };
   }
   if (lowerHost === "[::1]" || lowerHost === "::1") {
-    return { host: "::1", port };
+    return { host: "::1", port, dualStack: false };
   }
   return null;
+}
+
+/**
+ * Parse a loopback-only Language Server address into `{ host, port }`.
+ * Accepts `127.0.0.1:PORT`, `localhost:PORT`, `[::1]:PORT` (with optional `http(s)://` scheme).
+ * Rejects non-loopback hosts, userinfo, and out-of-range ports by returning `null`.
+ */
+export function parseLoopbackPort(lsAddress) {
+  const parsed = parseLoopbackTargetInternal(lsAddress);
+  return parsed ? { host: parsed.host, port: parsed.port } : null;
 }
 
 /**
@@ -67,70 +75,162 @@ export function defaultIsPidAlive(pid) {
   }
 }
 
-/**
- * Probe whether a loopback port is free using an exclusive bind (zero TCP connect).
- * Returns `false` on `EADDRINUSE` (host LS still listening), `true` on bind success
- * (immediately closed -> host LS gone), or `null` on indeterminate errors.
- */
-export function defaultProbePortFree(targetOrPort, hostArg = "127.0.0.1") {
-  const port =
-    targetOrPort && typeof targetOrPort === "object"
-      ? Number(targetOrPort.port)
-      : Number(targetOrPort);
-  const host =
-    targetOrPort && typeof targetOrPort === "object" && typeof targetOrPort.host === "string"
-      ? targetOrPort.host
-      : hostArg;
+const PROBE_TIMEOUT_MS = 3000;
+const PROBE_CLOSE_TIMEOUT_MS = 1000;
 
-  if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    return Promise.resolve(null);
-  }
-  if (host !== "127.0.0.1" && host !== "::1") {
-    return Promise.resolve(null);
-  }
-
+export function probeSingleLoopbackBind(
+  port,
+  host,
+  { createServerFn = net.createServer, probeTimeoutMs = PROBE_TIMEOUT_MS, closeTimeoutMs = PROBE_CLOSE_TIMEOUT_MS } = {}
+) {
   return new Promise((resolve) => {
-    const srv = net.createServer();
-    let settled = false;
+    const srv = createServerFn();
+    const sockets = new Set();
+    let finishing = false;
+    let resolved = false;
     let timeoutId = null;
-    const finish = (result) => {
-      if (settled) return;
-      settled = true;
+    let closeTimeoutId = null;
+
+    const resolveOnce = (result) => {
+      if (resolved) return;
+      resolved = true;
       if (timeoutId !== null) {
         clearTimeout(timeoutId);
         timeoutId = null;
       }
+      if (closeTimeoutId !== null) {
+        clearTimeout(closeTimeoutId);
+        closeTimeoutId = null;
+      }
+      resolve(result);
+    };
+
+    const destroyAcceptedSockets = () => {
+      for (const sock of sockets) {
+        try {
+          sock.destroy();
+        } catch {}
+      }
+      sockets.clear();
+    };
+
+    srv.on("connection", (sock) => {
+      sockets.add(sock);
+      sock.once("close", () => {
+        sockets.delete(sock);
+      });
       try {
-        srv.close(() => resolve(result));
+        sock.destroy();
+      } catch {}
+    });
+
+    const finish = (result) => {
+      if (finishing) return;
+      finishing = true;
+      if (timeoutId !== null) {
+        clearTimeout(timeoutId);
+        timeoutId = null;
+      }
+      destroyAcceptedSockets();
+      closeTimeoutId = setTimeout(() => {
+        destroyAcceptedSockets();
+        resolveOnce(result);
+      }, closeTimeoutMs);
+      closeTimeoutId.unref?.();
+      try {
+        srv.close(() => {
+          destroyAcceptedSockets();
+          resolveOnce(result);
+        });
       } catch {
-        resolve(result);
+        resolveOnce(result);
       }
     };
 
-    timeoutId = setTimeout(() => finish(null), 3000);
+    timeoutId = setTimeout(() => finish("indeterminate"), probeTimeoutMs);
     timeoutId.unref?.();
 
-    srv.once("error", (err) => {
-      if (err?.code === "EADDRINUSE") {
-        finish(false);
-      } else {
-        finish(null);
-      }
-    });
-    srv.once("listening", () => {
-      finish(true);
-    });
+    const classifyErr = (err) => {
+      if (err?.code === "EADDRINUSE") return "busy";
+      if (err?.code === "EAFNOSUPPORT" || err?.code === "EADDRNOTAVAIL") return "unsupported";
+      return "indeterminate";
+    };
+
+    srv.once("error", (err) => finish(classifyErr(err)));
+    srv.once("listening", () => finish("free"));
     try {
+      srv.unref?.();
       srv.listen({ port, host, exclusive: true });
+      srv.unref?.();
     } catch (err) {
-      if (err?.code === "EADDRINUSE") {
-        finish(false);
-      } else {
-        finish(null);
-      }
+      finish(classifyErr(err));
     }
   });
 }
+
+/**
+ * Probe whether a loopback port is free using an exclusive bind (zero TCP connect).
+ * When `dualStack` is set (or `host === "localhost"`), probes both `127.0.0.1` and `::1`
+ * and treats the port as released only when neither stack reports `EADDRINUSE`.
+ * Returns `false` on `EADDRINUSE` (host LS still listening), `true` on bind success
+ * (immediately closed -> host LS gone), or `null` on indeterminate errors.
+ */
+export function defaultProbePortFree(targetOrPort, hostArg = "127.0.0.1") {
+  let port;
+  let host;
+  let dualStack = false;
+  if (typeof targetOrPort === "string") {
+    const parsed = parseLoopbackTargetInternal(targetOrPort);
+    if (!parsed) return Promise.resolve(null);
+    port = parsed.port;
+    host = parsed.host;
+    dualStack = parsed.dualStack;
+  } else if (targetOrPort && typeof targetOrPort === "object") {
+    port = Number(targetOrPort.port);
+    host = typeof targetOrPort.host === "string" ? targetOrPort.host : hostArg;
+    dualStack = Boolean(targetOrPort.dualStack);
+  } else {
+    port = Number(targetOrPort);
+    host = hostArg;
+  }
+
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return Promise.resolve(null);
+  }
+  const lowerHost = typeof host === "string" ? host.trim().toLowerCase() : "";
+  if (lowerHost === "localhost") {
+    dualStack = true;
+    host = "127.0.0.1";
+  } else if (lowerHost === "[::1]" || lowerHost === "::1") {
+    host = "::1";
+  } else if (lowerHost === "127.0.0.1") {
+    host = "127.0.0.1";
+  } else {
+    return Promise.resolve(null);
+  }
+
+  if (dualStack) {
+    return Promise.all([
+      probeSingleLoopbackBind(port, "127.0.0.1"),
+      probeSingleLoopbackBind(port, "::1")
+    ]).then(([v4, v6]) => {
+      if (v4 === "busy" || v6 === "busy") return false;
+      if (v4 === "free" && v6 === "free") return true;
+      if ((v4 === "free" && v6 === "unsupported") || (v6 === "free" && v4 === "unsupported")) {
+        return true;
+      }
+      return null;
+    });
+  }
+
+  return probeSingleLoopbackBind(port, host).then((state) => {
+    if (state === "busy") return false;
+    if (state === "free") return true;
+    return null;
+  });
+}
+
+export const probeLoopbackPortFree = defaultProbePortFree;
 
 /**
  * Dual-signal (PPID + exclusive loopback bind) host liveness guard for Sidecars (#1663).
@@ -153,14 +253,17 @@ export function createHostLivenessGuard({
 } = {}) {
   const requiredConfirms =
     Number.isInteger(confirmCount) && confirmCount >= 1 ? confirmCount : 2;
-  const parsedTarget = parseLoopbackPort(lsAddress);
+  const parsedInternal = parseLoopbackTargetInternal(lsAddress);
+  const parsedTarget = parsedInternal ? { host: parsedInternal.host, port: parsedInternal.port } : null;
+  const isDualStack = Boolean(parsedInternal?.dualStack);
 
   let started = false;
   let stopped = false;
   let triggered = false;
   let triggerReason = null;
   let bootMs = null;
-  let seenAlive = false;
+  let seenPpidAlive = false;
+  let seenPortBusy = false;
   let ppidMissStreak = 0;
   let portFreeStreak = 0;
   let ppidTimer = null;
@@ -199,12 +302,12 @@ export function createHostLivenessGuard({
       return;
     }
     if (portFree === false) {
-      seenAlive = true;
+      seenPortBusy = true;
       portFreeStreak = 0;
       return;
     }
     if (portFree === true) {
-      if (isInGrace() || !seenAlive) return;
+      if (isInGrace() || !seenPortBusy) return;
       portFreeStreak += 1;
       if (portFreeStreak >= requiredConfirms) {
         trigger(`ls_port_free:${parsedTarget ? parsedTarget.port : "unknown"}`);
@@ -216,7 +319,10 @@ export function createHostLivenessGuard({
     if (stopped || triggered || !parsedTarget || probeInFlight) return;
     let raw;
     try {
-      raw = probePortFree(parsedTarget);
+      const probeArg = isDualStack
+        ? { host: parsedTarget.host, port: parsedTarget.port, dualStack: true }
+        : parsedTarget;
+      raw = probePortFree(probeArg);
     } catch {
       return;
     }
@@ -247,12 +353,12 @@ export function createHostLivenessGuard({
       return;
     }
     if (alive === true) {
-      seenAlive = true;
+      seenPpidAlive = true;
       ppidMissStreak = 0;
       return;
     }
     if (alive === false) {
-      if (isInGrace() || !seenAlive) return;
+      if (isInGrace() || !seenPpidAlive) return;
       ppidMissStreak += 1;
       if (ppidMissStreak >= requiredConfirms) {
         trigger(`ppid_gone:${ppid}`);
@@ -291,7 +397,10 @@ export function createHostLivenessGuard({
         triggered,
         triggerReason,
         bootMs,
-        seenAlive,
+        seenAlive: seenPpidAlive || seenPortBusy,
+        seenPpidAlive,
+        seenPortBusy,
+        dualStack: isDualStack,
         ppid,
         lsTarget: parsedTarget ? { ...parsedTarget } : null,
         ppidMissStreak,

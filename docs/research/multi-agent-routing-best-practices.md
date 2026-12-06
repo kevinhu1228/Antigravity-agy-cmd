@@ -1,5 +1,8 @@
 # Antigravity 多智能体调用时机、社区最佳实践与 `agy-cmd` 优化指南
 
+> [!NOTE]
+> **历史调研归档（2026-11-24 / v2.6.0）**：本文为早期多智能体调研与落地纪要（文中旧版 `agents/cmd-verifier.md` 已迁移至官方内置只读 `research` 并于 `v2.14.8` 移除）。现行路由与多智能体模板请以 [skills/agy-cmd/SKILL.md](../../skills/agy-cmd/SKILL.md) 与 [multi-agent-playbooks.md](../../skills/agy-cmd/references/multi-agent-playbooks.md) 为准。
+
 > **调研日期**：2026-11-24
 > **原始问题**：反重力（Google Antigravity）的 4 种多智能体分别应该在什么时候调用？社区最佳实践是什么？如何据此优化 `agy-cmd` 插件？
 > **关联文档**：[free-tier-v2.3.md](../proposals/free-tier-v2.3.md) · [AGENTS.md](../../rules/AGENTS.md) · [desktop-commands-matrix.md](../../skills/agy-cmd/references/desktop-commands-matrix.md)
@@ -211,4 +214,4 @@ flowchart TD
 1. **反并行实证与配额成本**：Google + MIT 实测显示，独立可拆分任务并行最高提升 **+80.8%**，但前后强依赖任务强行并行反而下降 **39%～70%**，两人编辑重叠代码成功率降低约 **30%**；实际只读 Swarm 消耗约为单会话的 **4～5 倍配额**。规则与技能层已新增负向否决门，严禁把强依赖改动拆进 Swarm。
 2. **Swarm 全员继承 `AGENTS.md` 与 `hooks` 的隔离与前缀缓存保护**：Swarm Worker（含 `fork: "coordinator"` 分叉成员）共享全局规则、技能与钩子，且 Hydrogen 稳定前缀（≥4,096 token）可享 **95% 隐式缓存读折扣（\$0.075/M）**。`v2.6.0` 已在 `rules/AGENTS.md` 增加子智能体/Swarm 豁免条款，并在 `common.mjs` / `transcript.mjs` / `detector.mjs` 中补齐分叉 Worker 与活跃 Swarm Coordinator 识别，避免卡审批、误续跑或破坏共享前缀缓存。
 3. **Orchestrator 双向回退与 Boost 阈值协同**：Orchestrator（默认 Neon 规划 + Hydrogen 执行，基准省约 24% 配额、提速 19%）在**验证失败 2 次**时原生交回 Neon 修补计划。`v2.6.0` 将付费自动 Boost 的 `edit↔fail` 震荡触发阈值上调至 **≥3 次**（免费档只读换视角仍维持 ≥2 次），避免抢跑打断 Orchestrator 低成本自愈。
-4. **5 大研究编排模式与官方连招落地**：在 [desktop-commands-matrix.md](../../skills/agy-cmd/references/desktop-commands-matrix.md) 补齐 `/grill-me → /plan → /swarm execute our plan`、多视角只读评审团（比单清单多发现约 35% 缺陷）、只读首跑排障、Best-of-N 基准择优、Council of Models 匿名评议、Gemini 4 三层选模、自定义 Subagent `model` 仅支持档位（`inherit`/`flash`/`pro`）说明及启动前自检清单；同时在 [agents/cmd-verifier.md](../../agents/cmd-verifier.md) 正文强化相对路径 + 1-based 行号、禁删断言与真实命令输出硬要求。
+4. **5 大研究编排模式与官方连招落地**：在 [multi-agent-playbooks.md](../../skills/agy-cmd/references/multi-agent-playbooks.md) 与 [desktop-commands-matrix.md](../../skills/agy-cmd/references/desktop-commands-matrix.md) 补齐 `/grill-me → /plan → /swarm execute our plan`、多视角只读评审团（比单清单多发现约 35% 缺陷）、只读首跑排障、Best-of-N 基准择优、Council of Models 匿名评议、Gemini 4 三层选模、自定义 Subagent `model` 仅支持档位（`inherit`/`flash_lite`/`flash`/`pro`）说明及启动前自检清单；并在独立复核提示中强化相对路径 + 1-based 行号、禁删断言与真实命令输出硬要求（旧版 `agents/cmd-verifier.md` 已迁至内置 `research` 并移除）。

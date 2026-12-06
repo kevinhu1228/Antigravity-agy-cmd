@@ -225,13 +225,22 @@ async function withUpdateLock(
       acquired = true;
       break;
     } catch (err) {
-      if (err?.code !== "EEXIST") throw err;
-      const check = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-      if (check.stale) {
-        const recheck = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-        if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-          await unlink(lockPath).catch(() => {});
-          continue;
+      const isTransientWinOpen =
+        process.platform === "win32" &&
+        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
+      if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
+      if (err?.code === "EEXIST") {
+        const check = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
+        if (check.stale) {
+          const recheck = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
+          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
+            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+            try {
+              await rename(lockPath, reclaimPath);
+              await unlink(reclaimPath).catch(() => {});
+              continue;
+            } catch {}
+          }
         }
       }
       if (process.hrtime.bigint() >= deadlineNs) {
@@ -284,12 +293,12 @@ function evaluateMarkerState(
   const parsed = parseMarkerJson(raw);
   if (parsed) {
     if (parsed.phase === "recovery") return "recovery";
+    if (parsed.phase === "committed") return "committed_stale";
     if (Number.isInteger(parsed.pid)) {
       const alive = parsed.pid === process.pid || isPidAlive(parsed.pid);
       const expired = Number.isFinite(parsed.startedAt) && now() - parsed.startedAt > staleMs;
       if (alive && !expired) return "active";
       if (parsed.phase === "staging") return "stale";
-      if (parsed.phase === "committed") return "committed_stale";
       if (parsed.phase === "replacing") return "interrupted";
       return "stale";
     }
@@ -380,7 +389,7 @@ async function rollbackFromJournal(root, workDir, journal, move) {
       if ((await safeLstat(saved)) && !(await safeLstat(live))) {
         await assertNoIntermediateSymlink(root, rel);
         await mkdir(dirname(live), { recursive: true });
-        await move(saved, live);
+        await renameWithWinRetry(saved, live, move);
       }
     }
 
@@ -1095,6 +1104,11 @@ async function replaceInstalledFiles(
         ...baseMarker,
         startedAt: markerNow()
       }).catch(() => {});
+      if (rollbackErr instanceof InstallError) {
+        throw new InstallError(rollbackErr.cause || rollbackErr, rollbackErr.failedPath || activePath, {
+          recovery: true
+        });
+      }
       throw new InstallError(rollbackErr, activePath, { recovery: true });
     }
     throw new InstallError(err, failedPath, { restored });

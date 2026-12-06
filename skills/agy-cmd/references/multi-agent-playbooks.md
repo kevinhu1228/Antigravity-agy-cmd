@@ -34,13 +34,13 @@
 | **Workers / Executors** | `Gemini 4 Hydrogen` | **`Medium` / `High`**（机械批改可降 `Low`） | 并行读写、构建与跑测；单价约 Neon 一半，共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
 | **Verifier / Auditor** | `Gemini 4 Carbon`（或与 Worker 不同的模型） | **`High`**（高危安全 / 架构终审可切 **`XHigh`**） | 跨模型审 Diff、重跑测试、打回缺证据的 `[done]` 声明，消除自审盲区 |
 
-- **自定义 Subagent 4× 配额与 `model` 限制（#1890）**：自 Antigravity `1.5.17+` 起，自定义/插件 Agent（`.agents/agents/*.md`、`plugins/*/agents/*.md`）及其子智能体按约 **4× 配额**扣费，且其 `model` frontmatter 仅支持档位（`inherit`、`flash`、`pro`）。需要子代理与主模型同级精度时，用 `inherit`（或省略 `Model`），不要显式传 `pro`：上游 #1652 曾把 `pro` 路由到 Flash 级模型。上游修复后可删除本句。日常单点调查、计划独立复核统一改派官方内置只读 **`research`**（编码用内置 **`self`**）以维持 **1× 原价**；按角色锁模型优先在 `/swarm` 中指定并在侧栏 `Members` 标签核对。
+- **自定义 Subagent 4× 配额与 `model` 限制（#1890）**：自 Antigravity `1.5.17+` 起，自定义/插件 Agent（`.agents/agents/*.md`、`plugins/*/agents/*.md`）及其子智能体按约 **4× 配额**扣费，且其 `model` frontmatter 仅支持档位（`inherit`、`flash_lite`、`flash`、`pro`）。需要子代理与主模型同级精度时，用 `inherit`（或省略 `Model`），不要显式传 `pro`：上游 #1652 曾把 `pro` 路由到 Flash 级模型。上游修复后可删除本句。日常单点调查、计划独立复核统一改派官方内置只读 **`research`**（编码用内置 **`self`**）以维持 **1× 原价**；按角色锁模型优先在 `/swarm` 中指定并在侧栏 `Members` 标签核对。
 - **计划独立复核边界**：全套餐（免费与付费）计划获批实施或轻执行 `self` 完工后的可选独立盲审现已统一改派内置只读 **`research`** 执行（严格上下文脱敏、严禁传主会话与 Worker 推理过程、显式传入适用规则路径、限制只读不扩范围，维持 1× 原价），尚未跨模型；需要严格跨模型对抗验收优先用 `/swarm` 锁定异构模型。
 
 ### 新版 Swarm 运行时协议要点
 
-- **伴生角色**：若当前技能列表含 `swarm_narrator` / `swarm_monitor`，建群同轮必须用原名 `narrator` / `monitor` 一并 `add`（不传 `model`，不派业务任务）；服务重启后发 `@monitor resume`；整体完工向用户汇报前先在板面发一条**无 `@` 的 `[done] <summary>`** 使 `monitor` 休眠。
-- **建群首轮与展示板面**：`post_message` / `read_board` / `swarm_wait` 在首次 `swarm add` 后**下一轮**才出现——首轮一次性 `add` 完所有成员，回复末尾单独一行原样输出最新 `add`/`status` 返回的 `open_board` 值后直接结束本轮等待。
+- **伴生角色与面板**：若当前技能列表含 `swarm_pane`，启动前先读取它以维护 Swarm Overview（`swarm_pane` Overview 已取代旧版 `swarm_narrator`，仅在用户点名时再添 `narrator`）。若技能列表含 `swarm_monitor`，建群同轮用原名 `monitor` 一并 `add`（不传 `model`，不派业务任务）；服务重启后发 `@monitor resume`；整体完工向用户汇报前先在板面发一条**无 `@` 的 `[done] <summary>`** 使 `monitor` 休眠。
+- **建群首轮与展示板面**：`post_message` / `read_board` / `swarm_wait` 在首次 `swarm add` 后**下一轮**才出现——首轮一次性 `add` 完所有成员，若最新 `add`/`status` 返回了 `open_board` 值则在回复末尾单独一行原样输出后直接结束本轮等待。
 - **`#seq` 序号引用禁复制**：跨成员流转一律引用帖子序号（如 `@verifier check #4 and #6`），**严禁把某 Worker 的汇报复制粘贴或复述给其他成员**。
 - **热上下文分叉与大群频道**：排障分叉或替换被 `kill` 的成员时优先 `fork:"<member>"` / `fork:"coordinator"`。成员 > 8 或含 ≥ 2 个独立业务域时，先查当前会话的 `swarm` 工具声明。若支持 `action:"channel"` 和 `op:"create" / "archive"`，可建频道、用 `@#channel` 跨区呼叫并在完工后归档。未提供这些操作时，在 `main` 用 `@成员名` 协调。
 
@@ -154,7 +154,7 @@
 /goal 在 <仓库路径> 的独立 worktree（分支 <name>）中降低架构熵。
 范围：只改 <目录>；禁区：<公共 API / 数据格式 / 外部合同>。
 每轮闭环：扫描 → 选复杂度最低的方案 → 补行为基线测试 → 迁移全部调用方 → 删除旧实现 → 跑 <验证命令> → 加防回归检查（lint / AST / 契约测试）→ 独立 commit → 更新 PROGRESS.md、ADR/、TASKS.md。
-遇产品决策、破坏性迁移或改外部合同：记入 TASKS.md「待确认」，跳过并继续其他独立任务，无需逐轮询问。
+遇产品决策、破坏性迁移或改外部合同：禁擅自落地，记入 TASKS.md「待确认」，跳过并继续其他独立任务（仅主路径受阻、无剩余独立任务或处于只读 Plan Mode 时停下确认）。
 停止：<N> 轮 / <时长> / 连续 2 轮无可安全落地项 / 验证连败 3 次。
 验收：<可机器检查的指标，如无循环依赖、新增 lint 规则通过、测试全绿>。
 ```

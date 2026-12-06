@@ -57,6 +57,7 @@ import {
   createPluginUpdater,
   evaluateAutoInstallEligibility,
   extractStaticRelativeImports,
+  getUpdateMarkerStatus,
   hasActiveUpdateMarker,
   isValidVerifierRole,
   preservePinnedNodeCommand,
@@ -147,9 +148,25 @@ function buildZip(entries) {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
+const SAMPLE_LEGACY_VERIFIER_ROLE = [
+  "---",
+  "name: cmd-verifier",
+  "description: DEPRECATED - do not invoke (4x custom-agent quota since agy 1.5.17, issue 1890). Use built-in research instead.",
+  'tools: ["read_file"]',
+  "model: inherit",
+  "inheritCustomizations: true",
+  "inheritMcp: false",
+  "mainAgent: false",
+  "subagent: true",
+  "---",
+  "",
+  "Deprecated placeholder.",
+  ""
+].join("\n");
+
 function collectRepoBundleFiles(versionOverride = null, extraOverrides = {}) {
   const rootFiles = ["plugin.json", "hooks.json", "package.json", "README.md", "README.zh-CN.md", "install.ps1", "install.sh"];
-  const dirs = ["assets", "rules", "agents", "hooks", "sidecars", "skills", "test"];
+  const dirs = ["assets", "rules", "hooks", "sidecars", "skills", "test"];
   const files = new Map();
 
   for (const rel of rootFiles) {
@@ -486,16 +503,10 @@ test("version-update: atomic ZIP-only self-update, case-insensitive FS, rollback
     );
     assert.deepEqual(extracted.sort(), ["../lib/helper.mjs", "./api-handler.mjs", "./side-effect.mjs"]);
 
-    // 2. Verifier role check mirrors setup_auto_router.py
-    const realVerifier = fs.readFileSync(path.join(REPO_ROOT, "agents/cmd-verifier.md"), "utf8");
+    // 2. Deprecated agents/cmd-verifier.md is removed from repo; optional verifier security guard remains active
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, "agents")), false, "deprecated agents/ directory must be removed from repo");
+    const realVerifier = SAMPLE_LEGACY_VERIFIER_ROLE;
     assert.equal(isValidVerifierRole(realVerifier), true);
-    // YAML-safe DEPRECATED placeholder guard (compatible with v2.8.1 updater + strict YAML parsers)
-    const descMatch = realVerifier.replace(/\r\n/g, "\n").match(/^description: (.+)$/m);
-    assert.ok(descMatch, "placeholder cmd-verifier.md must declare description");
-    const descVal = descMatch[1].trim();
-    assert.ok(descVal.startsWith("DEPRECATED"), `description must start with DEPRECATED, got: ${descVal}`);
-    assert.equal(descVal.includes(": "), false, `description must not contain ': ': ${descVal}`);
-    assert.equal(descVal.includes(" #"), false, `description must not contain ' #': ${descVal}`);
     assert.equal(isValidVerifierRole(realVerifier.replace('["read_file"]', '["read_file", "run_command"]')), false);
     assert.equal(isValidVerifierRole(realVerifier.replace("inheritMcp: false", "inheritMcp: true")), false);
 
@@ -1637,8 +1648,8 @@ test("v2.7.0 hardening: plugin.json schema contract, managedByHost guard, POSIX 
   );
   assert.equal(rejectedShell.command, "node");
 
-  // 3. Forward-compatible security-invariant verifier validation
-  const realVerifier = fs.readFileSync(path.join(REPO_ROOT, "agents/cmd-verifier.md"), "utf8");
+  // 3. Forward-compatible security-invariant verifier validation (optional legacy file)
+  const realVerifier = SAMPLE_LEGACY_VERIFIER_ROLE;
   assert.equal(isValidVerifierRole(realVerifier), true);
   assert.equal(
     isValidVerifierRole(
@@ -1910,7 +1921,7 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
   assert.equal(savedAuto.lastAutoUpdatedSha256, curSha);
 
   // 2. N (2.8.0) -> N+1 (2.9.0) with optional read-only verifier present still validates and updates cleanly
-  const realVerifier = fs.readFileSync(path.join(REPO_ROOT, "agents/cmd-verifier.md"), "utf8");
+  const realVerifier = SAMPLE_LEGACY_VERIFIER_ROLE;
   assert.equal(isValidVerifierRole(realVerifier), true);
   const nextVerifier = realVerifier
     .replace('tools: ["read_file"]', 'tools: ["read_file", "view_file", "grep_search"]')
@@ -1937,7 +1948,8 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
   assert.equal(rCurToNext.body.verifiedAssetName, "agy-cmd-v2.9.0.zip");
   assert.equal(rCurToNext.body.verifiedSha256, nextSha);
   assert.equal(readLocalVersion(root), "2.9.0");
-  assert.equal(fs.existsSync(path.join(root, "agents/cmd-verifier.md")), true);
+  // Once "agents" is retired from bundleDirs (v2.14.8+), valid legacy verifier entries pass validation without being reinstalled
+  assert.equal(fs.existsSync(path.join(root, "agents/cmd-verifier.md")), false);
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, "sidecars/panel/sidecar.json"), "utf8")).command, pinnedNode);
 
   // 2b. N+1 (2.9.0) -> N+2 (2.10.0) with agents/cmd-verifier.md removed passes validation and prunes the stale file
@@ -2919,4 +2931,86 @@ test("security P1-6 & P1-9: default updateSource:'auto' uses mirror fallback and
   const r1 = await p1;
   assert.equal(r1.body.status, "updated");
   assert.equal(isPluginUpdateInFlight(), false);
+});
+
+test("Batch 3 (P2-6 / P2-13 / P3-2): live-PID committed marker cleans immediately, macOS ZIP hostOs=19 symlink is rejected, and legacy agents/cmd-verifier.md is pruned on update", async (t) => {
+  const tmpBase = makeTmpDir("agy-cmd-batch3-upd-");
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+
+  const pluginsDir = path.join(tmpBase, "cfg", "plugins");
+  const root = path.join(pluginsDir, "agy-cmd");
+  writeBundleToDir(
+    root,
+    collectRepoBundleFiles("2.14.7", {
+      "agents/cmd-verifier.md": SAMPLE_LEGACY_VERIFIER_ROLE
+    })
+  );
+  assert.equal(fs.existsSync(path.join(root, "agents/cmd-verifier.md")), true);
+
+  // 1. Live-PID committed marker is immediately classified as committed_stale and cleaned
+  const workDirName = ".agy-cmd-update-livecommit";
+  const workDir = path.join(pluginsDir, workDirName);
+  fs.mkdirSync(workDir, { recursive: true });
+  const markerPath = path.join(root, UPDATE_MARKER_NAME);
+  fs.writeFileSync(
+    markerPath,
+    JSON.stringify({
+      schemaVersion: 2,
+      pid: process.pid,
+      startedAt: Date.now(),
+      phase: "committed",
+      workDirName
+    }) + "\n"
+  );
+  assert.equal(
+    getUpdateMarkerStatus(markerPath, { isPidAlive: () => true }),
+    "committed_stale",
+    "committed marker must not block as active even when pid is alive and unexpired"
+  );
+  const rec = await recoverInterruptedUpdate(root, { markerOptions: { isPidAlive: () => true } });
+  assert.equal(rec.status, "cleaned_committed");
+  assert.equal(fs.existsSync(markerPath), false);
+  assert.equal(fs.existsSync(workDir), false);
+
+  // 2. Updating from legacy 2.14.7 (with agents/cmd-verifier.md) to 2.14.8 prunes agents/ cleanly
+  const nextZip = packBundleAsZip(collectRepoBundleFiles("2.14.8"), "agy-cmd-v2.14.8");
+  const nextSha = sha256Hex(nextZip);
+  const updater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    checkVersion: async () => ({
+      ok: true,
+      status: "update",
+      currentVersion: "2.14.7",
+      latestVersion: "2.14.8",
+      releaseTag: "v2.14.8",
+      releaseUrl: `https://github.com/${REPO}/releases/tag/v2.14.8`,
+      assetName: "agy-cmd-v2.14.8.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.8/agy-cmd-v2.14.8.zip`,
+      assetSha256: nextSha,
+      assetFormat: "zip"
+    }),
+    downloadOptions: {
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Map(), arrayBuffer: async () => nextZip })
+    }
+  });
+  const res = await updater("2.14.8");
+  assert.equal(res.ok, true);
+  assert.equal(res.status, "updated");
+  assert.equal(fs.existsSync(path.join(root, "agents/cmd-verifier.md")), false);
+  assert.equal(fs.existsSync(path.join(root, "agents")), false);
+
+  // 3. macOS (hostOs=19) ZIP symlink entry is rejected as archive error
+  const rawZip = Buffer.from(packBundleAsZip(new Map([["link.txt", Buffer.from("target")]])), "binary");
+  // Locate Central Directory signature PK\x01\x02 and patch versionMadeBy hostOs=19 + symlink extAttr (0o120777 << 16)
+  const cdSig = Buffer.from([0x50, 0x4b, 0x01, 0x02]);
+  const cdIdx = rawZip.indexOf(cdSig);
+  assert.ok(cdIdx >= 0, "central directory header must exist");
+  rawZip.writeUInt16LE((19 << 8) | 20, cdIdx + 4);
+  rawZip.writeUInt32LE((0o120777 << 16) >>> 0, cdIdx + 38);
+  await assert.rejects(
+    () => readReleaseArchive(rawZip),
+    (err) => err instanceof UpdateError && err.reason === "archive",
+    "macOS hostOs=19 symlink entry must be rejected"
+  );
 });

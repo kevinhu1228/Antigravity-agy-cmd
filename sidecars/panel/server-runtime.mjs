@@ -302,7 +302,8 @@ export function createStandaloneServer({
           const out = await handleVersionCheck(parsed.data, {
             stateDir,
             checker: versionChecker,
-            autoCheckEnabled: autoUpdateCheckEnabled
+            autoCheckEnabled: autoUpdateCheckEnabled,
+            env
           });
           sendJson(res, out.status, out.body);
           return;
@@ -444,7 +445,8 @@ export function registerSidecarRoutes(
         await handleVersionCheck(rawData, {
           stateDir,
           checker: versionChecker,
-          autoCheckEnabled: autoUpdateCheckEnabled
+          autoCheckEnabled: autoUpdateCheckEnabled,
+          env
         })
       ),
     "POST"
@@ -782,7 +784,7 @@ export async function start({ bootRecovery = null } = {}) {
   }
 
   const rawPort = Number.parseInt(process.env.AGY_CMD_PANEL_PORT || "0", 10);
-  const port = Number.isFinite(rawPort) && rawPort >= 0 ? rawPort : 0;
+  const port = Number.isInteger(rawPort) && rawPort >= 0 && rawPort <= 65535 ? rawPort : 0;
   const { server, scheduler, shutdownCleanly } = createStandaloneRuntime({
     stateDir,
     csrfToken,
@@ -794,10 +796,22 @@ export async function start({ bootRecovery = null } = {}) {
   process.once("SIGINT", () => {
     void shutdownCleanly(0);
   });
-  server.listen(port, "127.0.0.1", () => {
-    scheduler.start();
-    const addr = server.address();
-    const boundPort = typeof addr === "object" && addr ? addr.port : port;
-    console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
+  await new Promise((resolve, reject) => {
+    const onListenError = (err) => {
+      console.error(`[agy-cmd panel] failed to listen on 127.0.0.1:${port}: ${err?.message || err}`);
+      reject(err);
+    };
+    server.once("error", onListenError);
+    server.listen(port, "127.0.0.1", () => {
+      server.off("error", onListenError);
+      server.on("error", (err) => {
+        console.error(`[agy-cmd panel] server error: ${err?.message || err}`);
+      });
+      scheduler.start();
+      const addr = server.address();
+      const boundPort = typeof addr === "object" && addr ? addr.port : port;
+      console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
+      resolve();
+    });
   });
 }

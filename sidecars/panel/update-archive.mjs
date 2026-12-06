@@ -323,7 +323,7 @@ export async function readZipArchive(buffer, maxBytes = 48 * 1024 * 1024) {
     // Reject Unix symlinks / FIFOs / device nodes when Unix external attributes are present
     const hostOs = versionMadeBy >>> 8;
     const unixType = (extAttr >>> 16) & 0o170000;
-    if (hostOs === 3 && unixType !== 0 && unixType !== 0o100000 && unixType !== 0o040000) {
+    if ((hostOs === 3 || hostOs === 19) && unixType !== 0 && unixType !== 0o100000 && unixType !== 0o040000) {
       throw new UpdateError("archive");
     }
 

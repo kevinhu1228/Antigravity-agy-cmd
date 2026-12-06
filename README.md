@@ -87,7 +87,7 @@ Out of the box, `agy-cmd` enables **Free-Tier Protection** and sets **Auto-Retry
 - **Ambiguous requests**: asks focused multiple-choice questions on blocking gaps (batching independent questions) before writing code.
 - **3+ files or higher-risk edits**: drafts a plan and waits for your approval. In read-only Plan Mode, it writes the plan inline and blocks silent bypasses. For non-colliding multi-module or 5+ batch writes on paid App tiers, the plan embeds admission, lane/shard ownership, and the approved track (`[agy-cmd → /swarm]` or `[agy-cmd → /run-workflow]`) so approval launches directly (manual `/swarm execute our plan` remains supported); ordinary plans with post-approval Boost enabled get a single Boost dispatch while keeping `Stop` auto-retry state intact across background wakeups.
 - **Focused side tasks & batch checks**: a self-contained investigation (such as tracing a call chain or checking a page) can go to one subagent. Checks across 5+ similar items run in batches by default; when a heavy candidate appears, the router checks tier on demand via `--tier --json`, and on paid App tiers read-only batch audits launch `/run-workflow` directly while write batches launch right after `/plan` approval.
-- **Independent lanes & multi-day work**: non-colliding multi-module edits, multi-lens read-only reviews, or Best-of-N comparisons on paid App tiers clear the negative veto gate and Pre-flight, then launch `swarm` directly via explicit `agy-cmd` skill authorization (with `swarm_pane`; read-only launches immediately, write launches right after `/plan` approval, backed by 6 playbooks, Gemini 4 model pairing, and a pre-launch checklist). Free tiers, IDE sessions, and tightly coupled edits stay in the main session / Orchestrator; single hard failures fit `/boost`, and multi-day milestone migrations fit `/teamwork`. Active `/swarm` sessions and workers (including forked workers) are isolated by hooks so board collaboration and prompt prefix caching stay intact. [Command matrix](skills/agy-cmd/references/desktop-commands-matrix.md) · [Multi-agent & Swarm playbooks](skills/agy-cmd/references/multi-agent-playbooks.md)
+- **Independent lanes & multi-day work**: non-colliding multi-module edits, multi-lens read-only reviews, or Best-of-N comparisons on paid App tiers clear the negative veto gate and Pre-flight, then launch `swarm` directly via explicit `agy-cmd` skill authorization (reading `swarm_pane` first when available in the runtime skill list; read-only launches immediately, write launches right after `/plan` approval, backed by 6 playbooks, Gemini 4 model pairing, and a pre-launch checklist). Free tiers, IDE sessions, and tightly coupled edits stay in the main session / Orchestrator; single hard failures fit `/boost`, and multi-day milestone migrations fit `/teamwork`. Active `/swarm` sessions and workers (including forked workers) are isolated by hooks so board collaboration and prompt prefix caching stay intact. [Command matrix](skills/agy-cmd/references/desktop-commands-matrix.md) · [Multi-agent & Swarm playbooks](skills/agy-cmd/references/multi-agent-playbooks.md)
 - **Live web pages & interactive visuals**: launches the built-in browser or interactive UI renderer automatically.
 
 ### 2. Never stop while tests are failing
@@ -96,7 +96,7 @@ When you ask the agent to change code or fix a bug and verification fails, the `
 
 For stricter enforcement, enable **Delivery Test Gate (run full tests before delivery)** in the panel (off by default, available on all tiers). Whenever a turn makes substantive source edits:
 
-- **Custom verification command or detected project tests**: the full check suite (single commands or `&&` chains like `npm run typecheck && npm test`) must pass *after* the final edit before delivery. Missing checks trigger a reminder; failing checks loop within your retry budget.
+- **Custom verification command or detected project tests**: the full check suite (single commands or `&&` chains like `npm run typecheck && npm test`) must pass *after* the final edit before delivery. Missing checks trigger a reminder; failing checks loop within your retry budget. Unverified edits also carry over cleanly across `/compact` (skipping monorepo scopes that already passed and never reviving explicitly exempted turns).
 - **No project tests and no custom command**: delivery is allowed conservatively without touching repo test setup, and the agent explicitly discloses missing test coverage at the end.
 - **One-turn bypass**: add `skip tests` or `这次跳过测试` in your prompt to skip the gate for that turn.
 
@@ -114,15 +114,15 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 ### 3. Free-tier safety & stuck-loop recovery
 
 - **Plan and quota**: Google restricts `/boost` and `/teamwork` to paid tiers, while `/swarm` and `/run-workflow` are open on all App tiers. In free mode, `agy-cmd` runs sequentially by default to conserve weekly quota; you can still invoke the latter two explicitly in supported App sessions. In the IDE or unknown hosts, routing stays safely in the main session. [Boost and plan comparison](https://antigravity.google/docs/boost/) · [Dynamic Workflows](https://antigravity.google/docs/dynamic-workflows/)
-- **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits and raw terminal evidence checks; (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
+- **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 
-Hooks and installers are verified locally; live free-tier reviewer dispatch in the App and IDE remains to be verified on real accounts. [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/research/multi-agent-routing-best-practices.md) · [Free-tier proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/proposals/free-tier-v2.3.md)
+Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.14.7/docs/proposals/free-tier-v2.3.md)
 
 ### 4. Sidecar panel & verified self-updates
 
-- **Instant controls**: change retry caps, trigger scope, test gates, and plan tier in the right-hand **agy-cmd** panel with immediate effect.
-- **SHA-256 self-updates**: click **Check Update** in the panel header to pull GitHub Releases and update in place with SHA-256 verification and automatic rollback on failure. Startup auto-check is on by default and can be disabled in the panel, via `--auto-update-check off`, or via `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1`. Silent auto-install is **off by default**; when turned on, it only installs same-major releases with verified SHA-256 digests and trips a per-version circuit breaker on failure.
+- **Instant controls**: change retry caps, trigger scope, test gates, update source, and plan tier in the right-hand **agy-cmd** panel with immediate effect.
+- **Ed25519 + SHA-256 self-updates**: click **Check Update** in the panel header to fetch Ed25519-signed `latest.json` metadata (supporting `auto` / `official` / `cn` mirror sources with strict redirect allowlisting) and update in place with SHA-256 verification and automatic rollback on failure. Startup auto-check is on by default and can be disabled in the panel, via `--auto-update-check off`, or via `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1`. Silent auto-install is **off by default**; when turned on, it only installs same-major releases with verified Ed25519 signatures and SHA-256 digests and trips a per-version circuit breaker on failure.
 - **Restrained Star prompt**: click `★ Star` in the header anytime. After 3 successful auto-retry saves, a single dismissible reminder appears once and never returns once resolved.
 - **Chat commands**: ask directly in chat to set auto-retry to 5, enable Boost, or compare built-in Antigravity desktop slash commands.
 
@@ -137,9 +137,9 @@ python skills/agy-cmd/scripts/setup_auto_router.py --tier --json
 # Inspect plugin, panel, hook, and retry status
 python skills/agy-cmd/scripts/setup_auto_router.py --status
 
-# Configure auto-retry limit (off / 1..50 / infinite)
+# Configure auto-retry limit (off / 1..50 / infinite) and trigger scope (smart / all_failures / goal_only)
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5
+python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5 --retry-scope smart
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry infinite
 
 # Switch account tier and toggle post-plan Boost / fallbacks
@@ -171,9 +171,10 @@ python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
 
-# Opt in to silent same-major + SHA-256 auto-updates (off by default)
+# Opt in to silent same-major + Ed25519/SHA-256 auto-updates (off by default) and choose update source (auto / official / cn)
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install on
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install off
+python skills/agy-cmd/scripts/setup_auto_router.py --update-source auto
 
 # Verify plugin bundle integrity and local sync
 python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
@@ -182,10 +183,11 @@ python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
 python skills/agy-cmd/scripts/setup_auto_router.py --remove
 ```
 
-Run the test suite and strict plugin validation:
+Run the full test suite (Node + Python `-B`), version check, and strict plugin validation:
 
 ```bash
 npm test
-python3 -m unittest discover -s test -p "test_*.py" -v
+npm run version:check
+python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
 ```

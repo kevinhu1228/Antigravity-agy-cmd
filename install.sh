@@ -93,7 +93,7 @@ done
 
 SCRIPT_DIR=""
 case "${0:-}" in
-  */*)
+  */*|*.sh)
     if [ -f "$0" ]; then
       SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
     fi
