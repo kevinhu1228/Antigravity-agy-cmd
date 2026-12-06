@@ -124,6 +124,49 @@ export function parseMaybeJson(val) {
   return null;
 }
 
+export const EDIT_TOOL_NAMES = new Set([
+  "edit_file",
+  "write_file",
+  "replace_file_content",
+  "multi_replace_file_content",
+  "write_to_file",
+  "apply_edits"
+]);
+
+// Note: ctx_execute is intentionally excluded (it is a read/analysis sandbox, not a build/test runner)
+export const CMD_TOOL_NAMES = new Set(["run_command", "run_checks"]);
+
+export function normalizeBareTool(rawName, args = {}) {
+  const name = nonEmptyString(rawName);
+  if (name === "call_mcp_tool") {
+    const mcpTool = nonEmptyString(args.ToolName ?? args.toolName);
+    const mcpArgs = parseMaybeJson(args.Arguments ?? args.arguments) || {};
+    return { bareTool: mcpTool || "call_mcp_tool", effectiveArgs: mcpArgs };
+  }
+  const suffixMatch = name.match(/(?:^|[_:])(apply_edits|run_checks)$/);
+  if (suffixMatch) {
+    const parsedDirect = typeof args === "string" ? parseMaybeJson(args) : args;
+    return { bareTool: suffixMatch[1], effectiveArgs: parsedDirect && typeof parsedDirect === "object" ? parsedDirect : {} };
+  }
+  return { bareTool: name, effectiveArgs: args && typeof args === "object" ? args : {} };
+}
+
+/**
+ * Fast zero-I/O prefilter used by PostToolUse to short-circuit irrelevant tools
+ * (e.g. read-only MCP calls routed through `call_mcp_tool` or `apply_edits` dryRun)
+ * before dynamically importing heavy modules or reading transcript/settings/state.
+ */
+export function isTrackableToolPayload(payload) {
+  if (!payload || typeof payload !== "object") return false;
+  const toolCall = payload.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : {};
+  const { bareTool, effectiveArgs } = normalizeBareTool(toolCall.name, toolCall.args || {});
+  if (!bareTool) return false;
+  if (EDIT_TOOL_NAMES.has(bareTool)) {
+    return !(bareTool === "apply_edits" && effectiveArgs.dryRun === true);
+  }
+  return CMD_TOOL_NAMES.has(bareTool);
+}
+
 export function resolveConversationId(payload = {}, env = process.env) {
   const p = payload && typeof payload === "object" ? payload : {};
   const e = env && typeof env === "object" ? env : {};

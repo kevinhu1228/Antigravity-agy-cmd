@@ -18,6 +18,7 @@
     "test:py": "node test/run-py-tests.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "version:sync": "node scripts/sync-version.mjs",
+    "prefix:budget": "node scripts/check-prefix-budget.mjs",
     "pack:release": "node scripts/pack-release.mjs"
   },
   "engines": {

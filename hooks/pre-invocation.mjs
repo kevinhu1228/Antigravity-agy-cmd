@@ -136,7 +136,7 @@ export async function runPreInvocation(rawInput, env = process.env, nowMs = Date
       return res;
     });
 
-    maybeGcStaleSessions(stateDir, nowMs);
+    maybeGcStaleSessions(stateDir, nowMs, undefined, { activeConvId: convId });
 
     if (!decision.injectStep) {
       return {};

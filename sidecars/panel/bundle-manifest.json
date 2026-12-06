@@ -59,6 +59,7 @@
     "hooks/pre-invocation.mjs",
     "hooks/stop.mjs",
     "hooks/lib/common.mjs",
+    "hooks/lib/command-intent.mjs",
     "hooks/lib/fs-atomic.mjs",
     "hooks/lib/detector.mjs",
     "hooks/lib/detector-facts.mjs",

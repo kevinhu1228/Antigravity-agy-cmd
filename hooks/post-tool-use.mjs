@@ -12,6 +12,7 @@ import {
   hasActiveUpdateMarker,
   isDirectRun,
   isSubagentPayload,
+  isTrackableToolPayload,
   parseHookPayload,
   readStdin,
   resolveConversationId,
@@ -19,14 +20,19 @@ import {
   resolveStateDir,
   UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
-import { classifyToolEvents, isTrackableToolPayload, parseNonNegInt } from "./lib/detector-facts.mjs";
-import { readSettings } from "./lib/settings.mjs";
-import { appendEvents, readState } from "./lib/state.mjs";
-import {
-  findTranscriptStep,
-  resolveTranscriptPath,
-  resolveWorkerTranscriptIdentity
-} from "./lib/transcript.mjs";
+
+let _depsPromise = null;
+function loadPostToolUseDeps() {
+  if (!_depsPromise) {
+    _depsPromise = Promise.all([
+      import("./lib/detector-facts.mjs"),
+      import("./lib/settings.mjs"),
+      import("./lib/state.mjs"),
+      import("./lib/transcript.mjs")
+    ]).then(([facts, settings, state, transcript]) => ({ facts, settings, state, transcript }));
+  }
+  return _depsPromise;
+}
 
 export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.now()) {
   if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
@@ -37,16 +43,23 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
     return {};
   }
 
+  const { facts, settings: settingsMod, state: stateMod, transcript } = await loadPostToolUseDeps();
   const stateDir = resolveStateDir(env);
   const convId = resolveConversationId(payload, env);
-  const transcriptPath = resolveTranscriptPath(payload);
+  const transcriptPath = transcript.resolveTranscriptPath(payload);
+  const stepIdx = facts.parseNonNegInt(payload.stepIdx ?? payload.step_idx);
+  const hasInlineResponse = Boolean(
+    payload.toolResponse || payload.tool_response || payload.response || payload.result || payload.output
+  );
+  const needsTailStep = Boolean(transcriptPath && stepIdx !== null && !hasInlineResponse);
+
   let preloadedTailRaw = null;
   if (transcriptPath) {
-    const workerId = resolveWorkerTranscriptIdentity(transcriptPath, {
+    const workerId = transcript.resolveWorkerTranscriptIdentity(transcriptPath, {
       stateDir,
       convId,
       nowMs,
-      includeTailRaw: true
+      includeTailRaw: needsTailStep
     });
     if (workerId.isSubagent) {
       return {};
@@ -54,24 +67,19 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
     preloadedTailRaw = workerId._tailRaw || null;
   }
 
-  const stepIdx = parseNonNegInt(payload.stepIdx ?? payload.step_idx);
-  const hasInlineResponse = Boolean(
-    payload.toolResponse || payload.tool_response || payload.response || payload.result || payload.output
-  );
-  const transcriptStep =
-    transcriptPath && stepIdx !== null && !hasInlineResponse
-      ? findTranscriptStep(transcriptPath, stepIdx, { preloadedTailRaw })
-      : null;
+  const transcriptStep = needsTailStep
+    ? transcript.findTranscriptStep(transcriptPath, stepIdx, { preloadedTailRaw })
+    : null;
 
   if (!convId) {
     return {};
   }
-  const settings = readSettings(stateDir);
-  const state = readState(stateDir, convId);
+  const settings = settingsMod.readSettings(stateDir);
+  const state = stateMod.readState(stateDir, convId);
   const deliveryGate = settings.deliveryTestGateEnabled
     ? state.deliveryGate || { key: `turn:${state.userTurnCount || 0}`, requested: null }
     : null;
-  const events = classifyToolEvents(payload, nowMs, {
+  const events = facts.classifyToolEvents(payload, nowMs, {
     transcriptStep,
     hasTranscriptPath: Boolean(transcriptPath),
     plan: state.freePlan,
@@ -83,7 +91,7 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
   }
 
   try {
-    appendEvents(stateDir, convId, events);
+    stateMod.appendEvents(stateDir, convId, events);
   } catch {
     // Fail-open: never disrupt Antigravity tool execution
   }

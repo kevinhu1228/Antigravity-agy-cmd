@@ -9,7 +9,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { resolveConfigDir, resolveStateDir } from "../../hooks/lib/common.mjs";
+import { getUpdateMarkerStatus, resolveConfigDir, resolveStateDir, UPDATE_MARKER_NAME } from "../../hooks/lib/common.mjs";
 import {
   AUTO_UPDATE_ACK_ROUTE,
   dispatchPanelApi,
@@ -27,12 +27,16 @@ import {
 } from "./api-handler.mjs";
 import { createHostLivenessGuard } from "./host-liveness.mjs";
 import { readLocalVersion, VERSION_ROUTE } from "./version-check.mjs";
-import {
-  hasActiveUpdateMarker,
-  recoverInterruptedUpdate,
-  UPDATE_MARKER_NAME,
-  UPDATE_ROUTE
-} from "./version-update.mjs";
+
+const UPDATE_ROUTE = "/api/update";
+const BACKEND_WATCH_DEBOUNCE_MS = 300;
+const BACKEND_WATCH_FALLBACK_MS = 60_000;
+const BACKEND_WATCH_DEGRADED_FALLBACK_MS = 10_000;
+
+function hasActiveSidecarUpdateMarker(markerPath) {
+  const state = getUpdateMarkerStatus(markerPath);
+  return state === "active" || state === "recovery" || state === "interrupted";
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, "../..");
@@ -51,6 +55,7 @@ const WATCHED_BACKEND_FILES = [
   path.join(__dirname, "update-archive.mjs"),
   path.join(__dirname, "version-update.mjs"),
   path.resolve(__dirname, "../../hooks/lib/diagnostics.mjs"),
+  path.resolve(__dirname, "../../hooks/lib/command-intent.mjs"),
   path.resolve(__dirname, "../../hooks/lib/plan-verification.mjs"),
   path.resolve(__dirname, "../../hooks/lib/test-audit.mjs"),
   path.resolve(__dirname, "../../hooks/lib/fs-atomic.mjs"),
@@ -59,14 +64,120 @@ const WATCHED_BACKEND_FILES = [
   path.resolve(__dirname, "../../hooks/lib/common.mjs")
 ];
 
-function snapshotBackendMtimes() {
-  return WATCHED_BACKEND_FILES.map((fp) => {
-    try {
-      return fs.statSync(fp).mtimeMs;
-    } catch {
-      return 0;
+function snapshotBackendMtimes(files = WATCHED_BACKEND_FILES, statFn = fs.statSync) {
+  return files
+    .map((fp) => {
+      try {
+        return statFn(fp).mtimeMs;
+      } catch {
+        return 0;
+      }
+    })
+    .join("|");
+}
+
+export function createBackendReloadWatcher({
+  files = WATCHED_BACKEND_FILES,
+  isUpdateBusy = () => false,
+  onChange = () => {},
+  watchFn = fs.watch,
+  statFn = fs.statSync,
+  debounceMs = BACKEND_WATCH_DEBOUNCE_MS,
+  fallbackIntervalMs = BACKEND_WATCH_FALLBACK_MS,
+  degradedFallbackIntervalMs = BACKEND_WATCH_DEGRADED_FALLBACK_MS,
+  setTimeoutFn = setTimeout,
+  clearTimeoutFn = clearTimeout,
+  setIntervalFn = setInterval,
+  clearIntervalFn = clearInterval
+} = {}) {
+  const bootSig = snapshotBackendMtimes(files, statFn);
+  const watchDirs = [...new Set(files.map((fp) => path.dirname(fp)))];
+  const watchers = [];
+  let debounceTimer = null;
+  let fallbackTimer = null;
+  let stopped = false;
+  let triggered = false;
+  let watcherCount = 0;
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (debounceTimer !== null) {
+      clearTimeoutFn(debounceTimer);
+      debounceTimer = null;
     }
-  }).join("|");
+    if (fallbackTimer !== null) {
+      clearIntervalFn(fallbackTimer);
+      fallbackTimer = null;
+    }
+    while (watchers.length > 0) {
+      const w = watchers.pop();
+      try {
+        w.close?.();
+      } catch {}
+    }
+  };
+
+  const checkNow = () => {
+    if (stopped || triggered) return false;
+    if (isUpdateBusy()) return false;
+    const nextSig = snapshotBackendMtimes(files, statFn);
+    if (nextSig !== bootSig && !nextSig.split("|").includes("0")) {
+      triggered = true;
+      stop();
+      onChange();
+      return true;
+    }
+    return false;
+  };
+
+  const scheduleCheck = () => {
+    if (stopped || triggered) return;
+    if (debounceTimer !== null) {
+      clearTimeoutFn(debounceTimer);
+    }
+    debounceTimer = setTimeoutFn(() => {
+      debounceTimer = null;
+      checkNow();
+    }, debounceMs);
+    debounceTimer?.unref?.();
+  };
+
+  const start = () => {
+    if (stopped || triggered || watchers.length > 0 || fallbackTimer !== null) return;
+    if (typeof watchFn === "function") {
+      for (const dir of watchDirs) {
+        try {
+          const w = watchFn(dir, { persistent: false }, () => {
+            scheduleCheck();
+          });
+          w?.on?.("error", () => {});
+          if (w) {
+            watchers.push(w);
+            watcherCount += 1;
+          }
+        } catch {
+          // Directory unavailable or platform lacks fs.watch; fallback timer still covers it
+        }
+      }
+    }
+    const effectiveFallbackMs =
+      watcherCount === watchDirs.length ? fallbackIntervalMs : Math.min(fallbackIntervalMs, degradedFallbackIntervalMs);
+    if (Number.isFinite(effectiveFallbackMs) && effectiveFallbackMs > 0) {
+      fallbackTimer = setIntervalFn(() => {
+        checkNow();
+      }, effectiveFallbackMs);
+      fallbackTimer?.unref?.();
+    }
+  };
+
+  return {
+    start,
+    stop,
+    checkNow,
+    getWatcherCount: () => watcherCount,
+    getWatchedDirCount: () => watchDirs.length
+  };
 }
 
 let _cachedHtmlMtime = -1;
@@ -621,7 +732,7 @@ export function createStandaloneRuntime({
   let server = null;
 
   const shutdownCleanly = createCleanShutdown({
-    isBusy: () => isPluginUpdateInFlight() || hasActiveUpdateMarker(updateMarkerPath),
+    isBusy: () => isPluginUpdateInFlight() || hasActiveSidecarUpdateMarker(updateMarkerPath),
     exit,
     onClose: async () => {
       scheduler?.stop?.();
@@ -679,6 +790,7 @@ export async function start({ bootRecovery = null } = {}) {
   let recoveredOnBoot = bootRecovery?.status === "recovered";
   if (!bootRecovery && fs.existsSync(path.join(pluginRoot, UPDATE_MARKER_NAME))) {
     try {
+      const { recoverInterruptedUpdate } = await import("./version-update.mjs");
       const rec = await recoverInterruptedUpdate(pluginRoot, { reclaimStale: true });
       recoveredOnBoot = rec?.status === "recovered";
     } catch {
@@ -720,19 +832,16 @@ export async function start({ bootRecovery = null } = {}) {
       // Respawn cleanly with the freshly restored bootstrap entry via restart_policy: always.
       process.exit(0);
     }
-    const bootSig = snapshotBackendMtimes();
     const updateMarkerPath = path.join(pluginRoot, UPDATE_MARKER_NAME);
     const app = new SidecarApp();
     let livenessGuard = null;
-    let reloadTimer = null;
+    let reloadWatcher = null;
     let autoUpdateScheduler = null;
     const shutdownCleanly = createCleanShutdown({
-      isBusy: () => isPluginUpdateInFlight() || hasActiveUpdateMarker(updateMarkerPath),
+      isBusy: () => isPluginUpdateInFlight() || hasActiveSidecarUpdateMarker(updateMarkerPath),
       onClose: async () => {
-        if (reloadTimer !== null) {
-          clearInterval(reloadTimer);
-          reloadTimer = null;
-        }
+        reloadWatcher?.stop?.();
+        reloadWatcher = null;
         autoUpdateScheduler?.stop?.();
         livenessGuard?.stop?.();
         await app.close?.();
@@ -751,20 +860,15 @@ export async function start({ bootRecovery = null } = {}) {
       }
     });
 
-    reloadTimer = setInterval(() => {
-      if (isPluginUpdateBusy() || hasActiveUpdateMarker(updateMarkerPath)) {
-        return;
-      }
-      const nextSig = snapshotBackendMtimes();
-      if (nextSig !== bootSig && !nextSig.split("|").includes("0")) {
-        clearInterval(reloadTimer);
-        reloadTimer = null;
+    reloadWatcher = createBackendReloadWatcher({
+      isUpdateBusy: () => isPluginUpdateBusy() || hasActiveSidecarUpdateMarker(updateMarkerPath),
+      onChange: () => {
         // sidecar.json configures `"restart_policy": "always"`, so exiting 0 lets
         // Antigravity respawn server.mjs with newly synced ESM modules automatically.
         void shutdownCleanly(0);
       }
-    }, 2500);
-    reloadTimer.unref?.();
+    });
+    reloadWatcher.start();
 
     const scheduleSidecarRestart = () => {
       const restartTimer = setTimeout(() => {

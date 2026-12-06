@@ -2,7 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { formatRouterCliCommand, sanitizeConversationId } from "../../hooks/lib/common.mjs";
+import {
+  formatRouterCliCommand,
+  getUpdateMarkerStatus,
+  sanitizeConversationId,
+  UPDATE_MARKER_NAME
+} from "../../hooks/lib/common.mjs";
 import { readHostDiagnostics, resetHostDiagnostics } from "../../hooks/lib/diagnostics.mjs";
 import {
   evaluateStarPrompt,
@@ -20,14 +25,59 @@ import {
 } from "../../hooks/lib/settings.mjs";
 import { readState, withSessionLock, writeState } from "../../hooks/lib/state.mjs";
 import { createVersionChecker, parseVersion, readLocalVersion } from "./version-check.mjs";
-import {
-  createPluginUpdater,
-  evaluateAutoInstallEligibility,
-  getUpdateMarkerStatus,
-  readRecoveryJournal,
-  UPDATE_MARKER_NAME,
-  verifiedAssetIdentity
-} from "./version-update.mjs";
+
+const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
+const UPDATE_JOURNAL_NAME = "journal.json";
+const RACY_MTIME_GUARD_MS = 50;
+const MAX_STAT_CACHE_ENTRIES = 16;
+
+let _versionUpdateModulePromise = null;
+function loadVersionUpdateModule() {
+  if (!_versionUpdateModulePromise) {
+    _versionUpdateModulePromise = import("./version-update.mjs");
+  }
+  return _versionUpdateModulePromise;
+}
+
+function isSafeWorkDirName(name) {
+  return (
+    typeof name === "string" &&
+    name.startsWith(UPDATE_WORK_PREFIX) &&
+    name.length > UPDATE_WORK_PREFIX.length &&
+    name.length <= 96 &&
+    !name.includes("/") &&
+    !name.includes("\\") &&
+    !name.includes("..") &&
+    /^[A-Za-z0-9._-]+$/.test(name)
+  );
+}
+
+function isSafeRelPosixPath(rel) {
+  if (typeof rel !== "string" || !rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
+    return false;
+  }
+  return rel.split("/").every((part) => part && part !== "." && part !== "..");
+}
+
+function hasValidRecoveryJournal(root, marker) {
+  if (!root || !isSafeWorkDirName(marker?.workDirName)) return false;
+  const workDir = path.join(path.dirname(root), marker.workDirName);
+  try {
+    if (!fs.lstatSync(workDir).isDirectory()) return false;
+    const journalPath = path.join(workDir, UPDATE_JOURNAL_NAME);
+    if (!fs.lstatSync(journalPath).isFile()) return false;
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8").replace(/^\uFEFF/, ""));
+    return (
+      Array.isArray(journal?.orderedInstall) &&
+      journal.orderedInstall.every(isSafeRelPosixPath) &&
+      Array.isArray(journal.obsoleteFiles) &&
+      journal.obsoleteFiles.every(isSafeRelPosixPath) &&
+      (!marker.token || journal.token === marker.token)
+    );
+  } catch {
+    return false;
+  }
+}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -158,10 +208,17 @@ export function getDefaultVersionChecker() {
 
 export function getDefaultPluginUpdater() {
   if (!_defaultPluginUpdater) {
-    _defaultPluginUpdater = createPluginUpdater({
-      sidecarDirectory: __dirname,
-      checkVersion: getDefaultVersionChecker()
-    });
+    let resolvedUpdater = null;
+    _defaultPluginUpdater = async (version, options) => {
+      if (!resolvedUpdater) {
+        const { createPluginUpdater } = await loadVersionUpdateModule();
+        resolvedUpdater = createPluginUpdater({
+          sidecarDirectory: __dirname,
+          checkVersion: getDefaultVersionChecker()
+        });
+      }
+      return resolvedUpdater(version, options);
+    };
   }
   return _defaultPluginUpdater;
 }
@@ -229,11 +286,81 @@ export function timingSafeEqualStr(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-function countTrackedSessions(stateDir) {
+const _sessionCountCache = new Map();
+const _localVersionCache = new Map();
+
+function setBoundedCache(map, key, value) {
+  if (map.size >= MAX_STAT_CACHE_ENTRIES && !map.has(key)) {
+    const oldest = map.keys().next().value;
+    map.delete(oldest);
+  }
+  map.set(key, value);
+}
+
+export function clearPanelStatCaches() {
+  _sessionCountCache.clear();
+  _localVersionCache.clear();
+}
+
+function readLocalVersionCached(pluginRoot) {
+  const rootKey = pluginRoot || path.resolve(__dirname, "../..");
+  const manifestPath = path.join(rootKey, "plugin.json");
+  try {
+    const st = fs.statSync(manifestPath);
+    const now = Date.now();
+    const cached = _localVersionCache.get(rootKey);
+    if (
+      cached &&
+      cached.mtimeMs === st.mtimeMs &&
+      cached.size === st.size &&
+      now - st.mtimeMs >= RACY_MTIME_GUARD_MS
+    ) {
+      return cached.version;
+    }
+    const version = readLocalVersion(rootKey);
+    if (now - st.mtimeMs >= RACY_MTIME_GUARD_MS) {
+      setBoundedCache(_localVersionCache, rootKey, { mtimeMs: st.mtimeMs, size: st.size, version });
+    } else {
+      _localVersionCache.delete(rootKey);
+    }
+    return version;
+  } catch {
+    _localVersionCache.delete(rootKey);
+    return readLocalVersion(pluginRoot || undefined);
+  }
+}
+
+export function countTrackedSessions(stateDir, { statFn = fs.statSync, readdirFn = fs.readdirSync, nowFn = Date.now } = {}) {
   try {
     const dir = path.join(stateDir, "sessions");
-    if (!fs.existsSync(dir)) return 0;
-    return fs.readdirSync(dir).filter((f) => f.endsWith(".state.json")).length;
+    const st = statFn(dir);
+    if (!st || !st.isDirectory()) return 0;
+    const now = nowFn();
+    const useCache = statFn === fs.statSync && readdirFn === fs.readdirSync;
+    if (useCache) {
+      const cached = _sessionCountCache.get(dir);
+      if (
+        cached &&
+        cached.mtimeMs === st.mtimeMs &&
+        cached.ctimeMs === st.ctimeMs &&
+        now - st.mtimeMs >= RACY_MTIME_GUARD_MS
+      ) {
+        return cached.count;
+      }
+    }
+    const entries = readdirFn(dir);
+    let count = 0;
+    for (let i = 0; i < entries.length; i++) {
+      if (entries[i].endsWith(".state.json")) count += 1;
+    }
+    if (useCache) {
+      if (now - st.mtimeMs >= RACY_MTIME_GUARD_MS) {
+        setBoundedCache(_sessionCountCache, dir, { mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, count });
+      } else {
+        _sessionCountCache.delete(dir);
+      }
+    }
+    return count;
   } catch {
     return 0;
   }
@@ -310,7 +437,7 @@ export function buildPanelStatePayload(
     }
   }
 
-  const localVersion = readLocalVersion(pluginRoot || undefined);
+  const localVersion = readLocalVersionCached(pluginRoot || undefined);
   const resolvedRunningVersion =
     typeof runningVersion === "string" && runningVersion.trim() ? runningVersion.trim() : localVersion;
   const autoState = settings.autoUpdateState || {};
@@ -334,7 +461,7 @@ export function buildPanelStatePayload(
     try {
       if (fs.lstatSync(markerPath).isFile()) {
         const parsed = JSON.parse(fs.readFileSync(markerPath, "utf8").replace(/^\uFEFF/, ""));
-        updateRecoveryHasJournal = Boolean(readRecoveryJournal(pluginRoot, parsed));
+        updateRecoveryHasJournal = hasValidRecoveryJournal(pluginRoot, parsed);
       }
     } catch {}
   }
@@ -528,7 +655,11 @@ export async function handlePluginUpdate(
     };
   }
   const hasAsset = Object.keys(rawData).some((key) => key !== "version" && key !== "lang");
-  const expectedAsset = hasAsset ? verifiedAssetIdentity(rawData, { strictNameMatch: true }) : undefined;
+  let expectedAsset;
+  if (hasAsset) {
+    const { verifiedAssetIdentity } = await loadVersionUpdateModule();
+    expectedAsset = verifiedAssetIdentity(rawData, { strictNameMatch: true });
+  }
   if (hasAsset && !expectedAsset) {
     return {
       status: 400,
@@ -677,6 +808,7 @@ export async function runAutoUpdateCycle({
       typeof currentVersion === "string" && currentVersion.trim()
         ? currentVersion.trim()
         : release?.currentVersion || readLocalVersion();
+    const { evaluateAutoInstallEligibility } = await loadVersionUpdateModule();
     const eligibility = evaluateAutoInstallEligibility({
       release,
       currentVersion: curVer,

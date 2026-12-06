@@ -386,3 +386,44 @@ export function lookupConfirmedWorkerIdentity(stateDir, convId, generation, nowM
   }
   return null;
 }
+
+/**
+ * Opportunistically prune expired worker identity records during periodic session GC.
+ * Returns the number of pruned entries (0 when file is absent or nothing expired).
+ */
+export function pruneExpiredWorkerIdentities(stateDir, nowMs = Date.now()) {
+  if (!stateDir) return 0;
+  const filePath = path.join(stateDir, WORKER_IDENTITIES_FILENAME);
+  if (!fs.existsSync(filePath)) return 0;
+  try {
+    const quick = readJsonWithStatus(filePath, { version: 1, entries: {} });
+    if (!quick.ok || quick.missing) return 0;
+    const rawEntries = quick.data?.entries;
+    if (!rawEntries || typeof rawEntries !== "object" || Array.isArray(rawEntries)) return 0;
+    const hasExpired = Object.values(rawEntries).some(
+      (v) => !v || typeof v !== "object" || nowMs - Number(v.updatedAtMs || 0) > WORKER_TTL_MS
+    );
+    if (!hasExpired) return 0;
+    return withDiagnosticsFileLock(stateDir, WORKER_IDENTITIES_LOCK_FILENAME, () => {
+      const fresh = readJsonWithStatus(filePath, { version: 1, entries: {} });
+      if (!fresh.ok || fresh.missing) return 0;
+      const entries =
+        fresh.data?.entries && typeof fresh.data.entries === "object" && !Array.isArray(fresh.data.entries)
+          ? { ...fresh.data.entries }
+          : {};
+      let pruned = 0;
+      for (const [k, v] of Object.entries(entries)) {
+        if (!v || typeof v !== "object" || nowMs - Number(v.updatedAtMs || 0) > WORKER_TTL_MS) {
+          delete entries[k];
+          pruned += 1;
+        }
+      }
+      if (pruned > 0) {
+        writeJsonAtomicBestEffort(filePath, { version: 1, entries });
+      }
+      return pruned;
+    });
+  } catch {
+    return 0;
+  }
+}

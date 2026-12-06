@@ -12663,3 +12663,157 @@ test("Review v2.14.8 #7: /compact retains valid post-edit passing receipts per c
     "pkg-a passing receipt must be preserved across /compact when sharing seg.key with pkg-b"
   );
 });
+
+test("Footprint optimization: command-intent split, hook fast-paths, transcript precheck, and bounded GC", async (t) => {
+  // 1. Exact reference identity between command-intent.mjs and plan-verification.mjs + zero heavy static imports
+  const cmdIntent = await import("../hooks/lib/command-intent.mjs");
+  const planVer = await import("../hooks/lib/plan-verification.mjs");
+  for (const name of [
+    "collapseUnquotedWhitespace",
+    "inspectCustomCheckCommand",
+    "parseCustomCheckSpec",
+    "normalizeCustomSegment",
+    "splitChainedCommands",
+    "isPlanRevisionFeedback",
+    "confirmsPlanReply",
+    "classifyPlanReply"
+  ]) {
+    assert.equal(planVer[name], cmdIntent[name], `plan-verification.${name} must preserve reference identity`);
+  }
+  const commonMod = await import("../hooks/lib/common.mjs");
+  const factsMod = await import("../hooks/lib/detector-facts.mjs");
+  assert.equal(factsMod.isTrackableToolPayload, commonMod.isTrackableToolPayload);
+
+  const settingsSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks/lib/settings.mjs"), "utf8");
+  const transcriptSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks/lib/transcript.mjs"), "utf8");
+  const sessionStartSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks/session-start.mjs"), "utf8");
+  const postToolSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks/post-tool-use.mjs"), "utf8");
+  assert.equal(/from\s+["']\.\/plan-verification\.mjs["']/.test(settingsSrc), false, "settings.mjs must not statically import plan-verification.mjs");
+  assert.equal(/from\s+["']\.\/plan-verification\.mjs["']/.test(transcriptSrc), false, "transcript.mjs must not statically import plan-verification.mjs");
+  assert.equal(/^import\s+[\s\S]*?from\s+["']\.\/lib\/transcript\.mjs["']/m.test(sessionStartSrc), false, "session-start.mjs must lazy-load transcript.mjs");
+  assert.equal(/^import\s+[\s\S]*?from\s+["']\.\/lib\/(?:detector-facts|transcript|settings|state)\.mjs["']/m.test(postToolSrc), false, "post-tool-use.mjs must lazy-load heavy hook deps");
+
+  // 2. SessionStart steady-state short-circuits cleanly and PostToolUse filters non-trackable MCP calls
+  const dir = makeTmpDir("agy-cmd-opt-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  updateSettings(stateDir, { configuredByUser: true, onboardingShown: true });
+  const env = makeEnv(stateDir);
+  assert.deepEqual(
+    await runSessionStart({ conversationId: "opt-s1", workspacePaths: [dir], transcriptPath: path.join(dir, "missing.jsonl") }, env),
+    {}
+  );
+  assert.deepEqual(
+    await runPostToolUse(
+      {
+        conversationId: "opt-s1",
+        toolCall: { name: "call_mcp_tool", args: { ServerName: "agy-dart_context", ToolName: "ctx_search", Arguments: {} } },
+        toolResponse: { output: "ok" }
+      },
+      env,
+      1000
+    ),
+    {}
+  );
+  assert.equal(readEvents(stateDir, "opt-s1").length, 0);
+
+  // 3. Large (>320KB) transcript raw-buffer precheck handles both clean main logs and Unicode-escaped worker markers
+  const cleanBigTx = path.join(dir, "clean-big.jsonl");
+  const escapedBigTx = path.join(dir, "escaped-big.jsonl");
+  const filler = "y".repeat(4000);
+  const baseBigLines = [JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>hello</USER_REQUEST>" })];
+  for (let i = 1; i <= 90; i++) {
+    baseBigLines.push(JSON.stringify({ step_index: i, type: "GENERIC", content: filler }));
+  }
+  fs.writeFileSync(cleanBigTx, baseBigLines.join("\n") + "\n", "utf8");
+  assert.equal(inspectSubagentTranscript(cleanBigTx, { includeTailRaw: false }).isSubagent, false);
+
+  const escapedWorkerLine = '{"step_index":91,"type":"SYSTEM_MESSAGE","content":"\\u003cswarm_worker\\u003eassigned\\u003c/swarm_worker\\u003e"}';
+  fs.writeFileSync(escapedBigTx, [...baseBigLines, escapedWorkerLine].join("\n") + "\n", "utf8");
+  assert.equal(inspectSubagentTranscript(escapedBigTx, { includeTailRaw: false }).isSubagent, true, "Unicode-escaped <swarm_worker> in tail must still be detected");
+
+  // 4. Bounded GC: cleans >1h orphaned .tmp in root & sessions, zombie dead-PID locks, enforces maxSessions keeping activeConvId, and prunes expired worker-identities
+  const gcDir = path.join(dir, "gc-state");
+  const sessDir = path.join(gcDir, "sessions");
+  fs.mkdirSync(sessDir, { recursive: true });
+  const nowMs = Date.now();
+  const twoHoursAgo = new Date(nowMs - 2 * 60 * 60 * 1000);
+  const freshTime = new Date(nowMs - 5 * 60 * 1000);
+
+  const rootOldTmp = path.join(gcDir, "settings.json.1.aaaa.tmp");
+  const rootFreshTmp = path.join(gcDir, "settings.json.2.bbbb.tmp");
+  const sessOldTmp = path.join(sessDir, "s1.state.json.1.cccc.tmp");
+  const deadLock = path.join(sessDir, "dead.lock");
+  const liveLock = path.join(sessDir, "live.lock");
+  fs.writeFileSync(rootOldTmp, "orphan");
+  fs.writeFileSync(rootFreshTmp, "fresh");
+  fs.writeFileSync(sessOldTmp, "orphan");
+  fs.writeFileSync(deadLock, JSON.stringify({ pid: 999999, token: "dead" }));
+  fs.writeFileSync(liveLock, JSON.stringify({ pid: process.pid, token: "live" }));
+  fs.utimesSync(rootOldTmp, twoHoursAgo, twoHoursAgo);
+  fs.utimesSync(rootFreshTmp, freshTime, freshTime);
+  fs.utimesSync(sessOldTmp, twoHoursAgo, twoHoursAgo);
+  fs.utimesSync(deadLock, twoHoursAgo, twoHoursAgo);
+  fs.utimesSync(liveLock, twoHoursAgo, twoHoursAgo);
+
+  // Create 5 fresh sessions; active-old is oldest so high-water cap (maxSessions=3) must preserve it & evict s-old-1, s-old-2
+  const sessionSpecs = [
+    ["active-old", 50_000],
+    ["s-old-1", 40_000],
+    ["s-old-2", 30_000],
+    ["s-new-1", 20_000],
+    ["s-new-2", 10_000]
+  ];
+  for (const [id, ageMs] of sessionSpecs) {
+    const fp = path.join(sessDir, `${id}.state.json`);
+    fs.writeFileSync(fp, JSON.stringify({ version: 1 }));
+    const mt = new Date(nowMs - ageMs);
+    fs.utimesSync(fp, mt, mt);
+  }
+
+  // Expired (>7d) vs fresh worker identity entries
+  const wiPath = path.join(gcDir, "worker-identities.json");
+  fs.writeFileSync(
+    wiPath,
+    JSON.stringify({
+      version: 1,
+      entries: {
+        staleWorker: { pathHash: "a", headDigest: "b", minSize: 10, lastSize: 10, source: "swarm_worker_head", updatedAtMs: nowMs - 8 * 24 * 60 * 60 * 1000 },
+        freshWorker: { pathHash: "c", headDigest: "d", minSize: 10, lastSize: 10, source: "swarm_worker_head", updatedAtMs: nowMs - 1000 }
+      }
+    })
+  );
+
+  const removed = maybeGcStaleSessions(gcDir, nowMs, 7 * 24 * 60 * 60 * 1000, {
+    activeConvId: "active-old",
+    maxSessions: 3
+  });
+  assert.ok(removed >= 4, `expected >=4 cleaned artifacts, got ${removed}`);
+  assert.equal(fs.existsSync(rootOldTmp), false, "root >1h orphan .tmp must be removed");
+  assert.equal(fs.existsSync(rootFreshTmp), true, "fresh <1h .tmp must be preserved");
+  assert.equal(fs.existsSync(sessOldTmp), false, "session >1h orphan .tmp must be removed");
+  assert.equal(fs.existsSync(deadLock), false, "dead-PID >1h zombie lock must be removed");
+  assert.equal(fs.existsSync(liveLock), true, "live-PID lock must never be removed");
+  assert.equal(fs.existsSync(path.join(sessDir, "active-old.state.json")), true, "activeConvId must never be evicted");
+  assert.equal(fs.existsSync(path.join(sessDir, "s-old-1.state.json")), false, "oldest non-active session must be evicted");
+  assert.equal(fs.existsSync(path.join(sessDir, "s-old-2.state.json")), false, "second oldest non-active session must be evicted");
+  assert.equal(fs.existsSync(path.join(sessDir, "s-new-1.state.json")), true, "newer sessions stay within cap");
+  assert.equal(fs.existsSync(path.join(sessDir, "s-new-2.state.json")), true, "newest session stays within cap");
+
+  const wiAfter = JSON.parse(fs.readFileSync(wiPath, "utf8"));
+  assert.equal("staleWorker" in wiAfter.entries, false, "expired worker identity must be pruned during GC");
+  assert.equal("freshWorker" in wiAfter.entries, true, "fresh worker identity must be preserved during GC");
+
+  // 5. Short custom maxAgeMs (< 1h) must also reap dead-PID zombie locks without hardcoding 1h
+  const shortGcDir = path.join(dir, "short-gc-state");
+  const shortSessDir = path.join(shortGcDir, "sessions");
+  fs.mkdirSync(shortSessDir, { recursive: true });
+  const shortDeadLock = path.join(shortSessDir, "short-dead.lock");
+  fs.writeFileSync(shortDeadLock, JSON.stringify({ pid: 999999, token: "dead-short" }));
+  const tenSecAgo = new Date(nowMs - 10_000);
+  fs.utimesSync(shortDeadLock, tenSecAgo, tenSecAgo);
+  const shortRemoved = maybeGcStaleSessions(shortGcDir, nowMs, 1000);
+  assert.equal(shortRemoved, 1, "short maxAgeMs must clamp staleTmpMs and reap dead-PID zombie lock");
+  assert.equal(fs.existsSync(shortDeadLock), false, "short dead-PID zombie lock must be removed");
+});

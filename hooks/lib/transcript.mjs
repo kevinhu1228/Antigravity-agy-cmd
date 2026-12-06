@@ -14,7 +14,7 @@ import {
   lookupConfirmedWorkerIdentity,
   recordConfirmedWorkerIdentity
 } from "./diagnostics.mjs";
-import { isPlanRevisionFeedback } from "./plan-verification.mjs";
+import { isPlanRevisionFeedback } from "./command-intent.mjs";
 
 const HEAD_READ_BYTES = 64 * 1024;
 const TAIL_READ_BYTES = 256 * 1024;
@@ -127,6 +127,9 @@ function inspectPendingIdleMessages(transcriptPath, conversationId, plannerTimes
 
 const SWARM_WORKER_SYS_RE =
   /<swarm_worker\b|<\/swarm_worker>|You are the swarm's stall monitor|\[Swarm Worker\]/i;
+// Fast raw-buffer precheck covering all SWARM_WORKER_SYS_RE literals plus \uXXXX escapes
+// so large transcript scans can safely skip per-line JSON.parse when no marker can exist.
+const SWARM_WORKER_RAW_PRECHECK_RE = /swarm_worker|stall monitor|\[Swarm Worker\]|\\u00/i;
 const SWARM_END_SYS_RE =
   /<swarm_ended\b|<\/swarm_ended>|^\s*(?:\[Swarm\]\s*)?(?:Swarm(?:\s+session)?\s+(?:ended|completed|stopped|closed)|All\s+swarm\s+workers\s+(?:have\s+been\s+)?killed)\b/im;
 const SWARM_TOOL_NAME_RE = /^(?:swarm|post_board|post_message|read_board|swarm_wait)$/i;
@@ -398,7 +401,7 @@ export function resolveTranscriptPath(payload = {}) {
   }
 }
 
-function readTranscriptHeadRaw(transcriptPath, maxBytes = HEAD_READ_BYTES) {
+function readTranscriptHeadRaw(transcriptPath, maxBytes = HEAD_READ_BYTES, { maxSteps = Infinity } = {}) {
   if (!transcriptPath) {
     return { steps: [], entries: [], malformedLines: 0, truncatedTail: "", truncated: false, fileSize: 0, readStatus: "missing" };
   }
@@ -426,11 +429,16 @@ function readTranscriptHeadRaw(transcriptPath, maxBytes = HEAD_READ_BYTES) {
         parseEnd = 0;
       }
     }
+    // Only limit parsing when truncated (file > 64KB) AND the raw head has no worker marker cue.
+    const effectiveMaxSteps =
+      truncated && Number.isFinite(maxSteps) && !SWARM_WORKER_RAW_PRECHECK_RE.test(sliceBuf.toString("utf8", 0, parseEnd))
+        ? maxSteps
+        : Infinity;
     const entries = [];
     const steps = [];
     let malformedLines = 0;
     let pos = 0;
-    while (pos < parseEnd) {
+    while (pos < parseEnd && steps.length < effectiveMaxSteps) {
       const nextNl = sliceBuf.indexOf(0x0a, pos);
       const end = nextNl >= 0 && nextNl < parseEnd ? nextNl : parseEnd;
       const line = sliceBuf.subarray(pos, end).toString("utf8").replace(/\r$/, "").trim();
@@ -561,12 +569,44 @@ function hasSwarmWorkerSystemStep(steps) {
   );
 }
 
+function tailBufferHasSwarmWorker(transcriptPath, maxBytes = TAIL_READ_BYTES) {
+  let fd = null;
+  try {
+    const st = fs.statSync(transcriptPath);
+    if (!st.isFile() || st.size === 0) return false;
+    const offset = Math.max(0, st.size - maxBytes);
+    const readLen = st.size - offset;
+    const buf = Buffer.allocUnsafe(readLen);
+    fd = fs.openSync(transcriptPath, "r");
+    const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+    let pos = 0;
+    if (offset > 0) {
+      const firstNl = buf.indexOf(0x0a, 0);
+      if (firstNl < 0 || firstNl >= bytesRead) return false;
+      pos = firstNl + 1;
+    }
+    const rawText = buf.subarray(pos, bytesRead).toString("utf8");
+    if (!SWARM_WORKER_RAW_PRECHECK_RE.test(rawText)) {
+      return false;
+    }
+    return hasSwarmWorkerSystemStep(parseJsonLines(rawText));
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
 export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = false } = {}) {
   if (!transcriptPath) {
     return { status: "not_applicable", isSubagent: false, source: "none", rolledPastWindow: false };
   }
   const { steps: head, entries: headEntries, malformedLines, truncatedTail, truncated, fileSize, readStatus } =
-    readTranscriptHeadRaw(transcriptPath, HEAD_READ_BYTES);
+    readTranscriptHeadRaw(transcriptPath, HEAD_READ_BYTES, { maxSteps: 12 });
   const fullFileTailRaw =
     includeTailRaw && !truncated
       ? {
@@ -635,16 +675,27 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
     const rolledPastWindow = fileSize > HEAD_READ_BYTES + TAIL_READ_BYTES;
     let tailRaw = fullFileTailRaw;
     if (truncated) {
-      tailRaw = readTranscriptTailRaw(transcriptPath, TAIL_READ_BYTES);
-      const tailSteps = tailRaw.entries.map((entry) => entry.step);
-      if (hasSwarmWorkerSystemStep(tailSteps)) {
-        return {
-          status: "confirmed",
-          isSubagent: true,
-          source: "swarm_worker_tail",
-          rolledPastWindow,
-          ...(includeTailRaw ? { _tailRaw: tailRaw } : {})
-        };
+      if (!includeTailRaw) {
+        if (tailBufferHasSwarmWorker(transcriptPath, TAIL_READ_BYTES)) {
+          return {
+            status: "confirmed",
+            isSubagent: true,
+            source: "swarm_worker_tail",
+            rolledPastWindow
+          };
+        }
+      } else {
+        tailRaw = readTranscriptTailRaw(transcriptPath, TAIL_READ_BYTES);
+        const tailSteps = tailRaw.entries.map((entry) => entry.step);
+        if (hasSwarmWorkerSystemStep(tailSteps)) {
+          return {
+            status: "confirmed",
+            isSubagent: true,
+            source: "swarm_worker_tail",
+            rolledPastWindow,
+            _tailRaw: tailRaw
+          };
+        }
       }
     }
     return {

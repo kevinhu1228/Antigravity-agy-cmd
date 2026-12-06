@@ -2257,7 +2257,21 @@
         toastTimer = setTimeout(() => { toastEl.hidden = true; }, 1800);
       }
 
+      let lastRenderedStateSig = "";
+      let unchangedPollStreak = 0;
+      let pollSkipRemaining = 0;
+      const POLL_BACKOFF_SKIPS = [0, 1, 3, 4];
+
+      function resetPollBackoff({ invalidateSnapshot = false } = {}) {
+        unchangedPollStreak = 0;
+        pollSkipRemaining = 0;
+        if (invalidateSnapshot) lastRenderedStateSig = "";
+      }
+
       async function callApi(pathname, payload = {}, options = {}) {
+        if (pathname !== "/api/state") {
+          resetPollBackoff({ invalidateSnapshot: true });
+        }
         const includeConvId = options.includeConvId !== false;
         const convId = includeConvId ? (window.sidecar?.conversationId || "") : "";
         const bodyObj = convId ? { conversationId: convId, ...payload } : payload;
@@ -3261,6 +3275,7 @@
 
       if (inpDeliveryCmd) {
         inpDeliveryCmd.addEventListener("input", () => {
+          resetPollBackoff();
           deliveryCmdEditSeq += 1;
           const curVal = inpDeliveryCmd.value.trim();
           deliveryCmdDirty = curVal !== lastSavedDeliveryCmd;
@@ -3371,6 +3386,15 @@
         try {
           const data = await callApi("/api/state", {});
           if (mutAtStart !== apiMutationSeq || pendingMutations > 0) return;
+          const sig = JSON.stringify(data);
+          const needsStarFlush = Boolean(pendingStarResolution && !starPromptPersisted);
+          if (sig && sig === lastRenderedStateSig && !needsStarFlush) {
+            unchangedPollStreak = Math.min(unchangedPollStreak + 1, POLL_BACKOFF_SKIPS.length - 1);
+            pollSkipRemaining = POLL_BACKOFF_SKIPS[unchangedPollStreak];
+            return;
+          }
+          lastRenderedStateSig = sig;
+          resetPollBackoff();
           render(data);
         } catch {}
       }
@@ -3380,14 +3404,26 @@
       if (typeof document.addEventListener === "function") {
         document.addEventListener("visibilitychange", () => {
           if (!document.hidden && document.activeElement !== inpMax) {
+            resetPollBackoff();
             refresh();
           }
         });
       }
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("focus", () => {
+          if (!document.hidden && document.activeElement !== inpMax) {
+            resetPollBackoff();
+          }
+        });
+      }
       setInterval(() => {
-        if (!document.hidden && document.activeElement !== inpMax) {
-          refresh();
+        if (document.hidden || document.activeElement === inpMax) return;
+        const needsStarFlush = Boolean(pendingStarResolution && !starPromptPersisted);
+        if (!needsStarFlush && pollSkipRemaining > 0) {
+          pollSkipRemaining -= 1;
+          return;
         }
+        refresh();
       }, 3000);
     })();
   </script>

@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
-import { collapseUnquotedWhitespace, inspectCustomCheckCommand } from "./plan-verification.mjs";
+import { collapseUnquotedWhitespace, inspectCustomCheckCommand } from "./command-intent.mjs";
 
 export const MIN_RETRY_MAX = 1;
 export const MAX_RETRY_MAX = 50;

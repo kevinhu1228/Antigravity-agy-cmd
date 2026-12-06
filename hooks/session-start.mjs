@@ -22,7 +22,14 @@ import {
   UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { readSettings, updateSettings } from "./lib/settings.mjs";
-import { resolveTranscriptPath, resolveWorkerTranscriptIdentity } from "./lib/transcript.mjs";
+
+let _transcriptModPromise = null;
+function loadTranscriptModule() {
+  if (!_transcriptModPromise) {
+    _transcriptModPromise = import("./lib/transcript.mjs");
+  }
+  return _transcriptModPromise;
+}
 
 export async function runSessionStart(rawInput, env = process.env, nowIso = new Date().toISOString()) {
   if (hasActiveUpdateMarker(path.join(resolvePluginRootDir(), UPDATE_MARKER_NAME))) {
@@ -40,15 +47,21 @@ export async function runSessionStart(rawInput, env = process.env, nowIso = new 
   }
 
   const stateDir = resolveStateDir(env);
-  const convId = resolveConversationId(payload, env);
-  const transcriptPath = resolveTranscriptPath(payload);
-  if (transcriptPath && resolveWorkerTranscriptIdentity(transcriptPath, { stateDir, convId }).isSubagent) {
-    return {};
-  }
   try {
+    // Fast steady-state exit: once configured or already shown, skip importing transcript.mjs
+    // and skip reading 320 KB of transcript.jsonl on every new session.
     const settings = readSettings(stateDir);
     if (settings.onboardingShown || settings.configuredByUser) {
       return {};
+    }
+
+    const convId = resolveConversationId(payload, env);
+    if (payload.transcriptPath || payload.transcript_path) {
+      const { resolveTranscriptPath, resolveWorkerTranscriptIdentity } = await loadTranscriptModule();
+      const transcriptPath = resolveTranscriptPath(payload);
+      if (transcriptPath && resolveWorkerTranscriptIdentity(transcriptPath, { stateDir, convId }).isSubagent) {
+        return {};
+      }
     }
 
     updateSettings(

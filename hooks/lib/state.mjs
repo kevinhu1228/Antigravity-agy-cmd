@@ -2,13 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { sanitizeConversationId } from "./common.mjs";
-import { resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
+import { pruneExpiredWorkerIdentities } from "./diagnostics.mjs";
+import { isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
 
 const MAX_EVENT_LINES = 120;
 const COMPACT_TRIGGER_LINES = 180;
 const COMPACT_TRIGGER_BYTES = 64 * 1024;
 const GC_INTERVAL_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const DEFAULT_STALE_TMP_MS = 60 * 60 * 1000;
+const DEFAULT_MAX_SESSIONS = 200;
 const BOOTSTRAP_LOG_MAX_BYTES = 64 * 1024;
 const BOOTSTRAP_LOG_KEEP_BYTES = 32 * 1024;
 
@@ -162,8 +165,15 @@ function writeFileAtomic(filePath, content) {
 export function setIdleWakeupReceipt(stateDir, convId, receipt) {
   const file = path.join(getSessionsDir(stateDir), sanitizeConversationId(convId) + ".idle-receipt");
   try {
-    if (receipt) writeFileAtomic(file, JSON.stringify(receipt));
-    else fs.rmSync(file, { force: true });
+    if (receipt) {
+      writeFileAtomic(file, JSON.stringify(receipt));
+    } else {
+      try {
+        fs.unlinkSync(file);
+      } catch (err) {
+        if (err?.code !== "ENOENT") throw err;
+      }
+    }
     return true;
   } catch {
     return false;
@@ -345,13 +355,74 @@ function trimBootstrapLogIfNeeded(stateDir) {
   }
 }
 
-export function maybeGcStaleSessions(stateDir, nowMs = Date.now(), maxAgeMs = DEFAULT_TTL_MS) {
+function extractSessionKeyFromFilename(name) {
+  for (const suffix of [".events.jsonl", ".state.json", ".idle-receipt"]) {
+    if (name.endsWith(suffix)) {
+      return name.slice(0, -suffix.length);
+    }
+  }
+  return "";
+}
+
+function isZombieLockFile(lockPath, mtimeMs, nowMs, staleTmpMs, maxAgeMs) {
+  const info = readLockInfo(lockPath);
+  if (info && Number.isInteger(info.pid)) {
+    if (info.pid === process.pid || isPidAlive(info.pid)) return false;
+    return nowMs - mtimeMs >= staleTmpMs;
+  }
+  return nowMs - mtimeMs > maxAgeMs;
+}
+
+function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
+  let removed = 0;
+  let entries;
+  try {
+    entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const isTmp = entry.name.endsWith(".tmp");
+    const isLock = entry.name.endsWith(".lock");
+    if (!isTmp && !isLock) continue;
+    const fullPath = path.join(dirPath, entry.name);
+    try {
+      const st = fs.statSync(fullPath);
+      const shouldRemove = isTmp
+        ? nowMs - st.mtimeMs > staleTmpMs
+        : isZombieLockFile(fullPath, st.mtimeMs, nowMs, staleTmpMs, maxAgeMs);
+      if (shouldRemove) {
+        fs.unlinkSync(fullPath);
+        removed += 1;
+      }
+    } catch {}
+  }
+  return removed;
+}
+
+export function maybeGcStaleSessions(
+  stateDir,
+  nowMs = Date.now(),
+  maxAgeMs = DEFAULT_TTL_MS,
+  { activeConvId = "", maxSessions = DEFAULT_MAX_SESSIONS, staleTmpMs = DEFAULT_STALE_TMP_MS } = {}
+) {
+  const effectiveMaxAgeMs = Number.isFinite(Number(maxAgeMs)) && Number(maxAgeMs) >= 0 ? Number(maxAgeMs) : DEFAULT_TTL_MS;
+  const effectiveStaleTmpMs = Math.min(
+    effectiveMaxAgeMs,
+    Number.isFinite(Number(staleTmpMs)) && Number(staleTmpMs) >= 0 ? Number(staleTmpMs) : DEFAULT_STALE_TMP_MS
+  );
+  const effectiveMaxSessions =
+    Number.isFinite(Number(maxSessions)) && Number(maxSessions) > 0 ? Math.floor(Number(maxSessions)) : DEFAULT_MAX_SESSIONS;
+  const activeKey = activeConvId ? sanitizeConversationId(activeConvId) : "";
   const sessionsDir = getSessionsDir(stateDir);
   const stampPath = path.join(sessionsDir, ".last-gc");
   try {
     if (!fs.existsSync(sessionsDir)) {
+      const rootRemoved = cleanStaleTempAndLocksInDir(stateDir, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs);
       trimBootstrapLogIfNeeded(stateDir);
-      return 0;
+      pruneExpiredWorkerIdentities(stateDir, nowMs);
+      return rootRemoved;
     }
     try {
       const st = fs.statSync(stampPath);
@@ -359,29 +430,68 @@ export function maybeGcStaleSessions(stateDir, nowMs = Date.now(), maxAgeMs = DE
     } catch {}
 
     let removed = 0;
+    const survivingSessions = new Map();
     const entries = fs.readdirSync(sessionsDir, { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isFile()) continue;
-      if (
-        !entry.name.endsWith(".events.jsonl") &&
-        !entry.name.endsWith(".state.json") &&
-        !entry.name.endsWith(".idle-receipt") &&
-        !entry.name.endsWith(".lock") &&
-        !entry.name.endsWith(".tmp")
-      ) {
+      const isTmp = entry.name.endsWith(".tmp");
+      const isLock = entry.name.endsWith(".lock");
+      const sessionKey = extractSessionKeyFromFilename(entry.name);
+      if (!sessionKey && !isLock && !isTmp) {
         continue;
       }
       const fullPath = path.join(sessionsDir, entry.name);
       try {
         const st = fs.statSync(fullPath);
-        if (nowMs - st.mtimeMs > maxAgeMs) {
+        if (isTmp) {
+          if (nowMs - st.mtimeMs > effectiveStaleTmpMs) {
+            fs.unlinkSync(fullPath);
+            removed += 1;
+          }
+          continue;
+        }
+        if (isLock) {
+          if (isZombieLockFile(fullPath, st.mtimeMs, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs)) {
+            fs.unlinkSync(fullPath);
+            removed += 1;
+          }
+          continue;
+        }
+        if (nowMs - st.mtimeMs > effectiveMaxAgeMs && (!activeKey || sessionKey !== activeKey)) {
           fs.unlinkSync(fullPath);
           removed += 1;
+          continue;
         }
+        let bucket = survivingSessions.get(sessionKey);
+        if (!bucket) {
+          bucket = { latestMtimeMs: st.mtimeMs, files: [] };
+          survivingSessions.set(sessionKey, bucket);
+        }
+        if (st.mtimeMs > bucket.latestMtimeMs) bucket.latestMtimeMs = st.mtimeMs;
+        bucket.files.push(fullPath);
       } catch {}
     }
 
+    if (survivingSessions.size > effectiveMaxSessions) {
+      const evictable = [...survivingSessions.entries()]
+        .filter(([key]) => !activeKey || key !== activeKey)
+        .sort((a, b) => a[1].latestMtimeMs - b[1].latestMtimeMs);
+      let excess = survivingSessions.size - effectiveMaxSessions;
+      for (const [, bucket] of evictable) {
+        if (excess <= 0) break;
+        for (const fp of bucket.files) {
+          try {
+            fs.unlinkSync(fp);
+            removed += 1;
+          } catch {}
+        }
+        excess -= 1;
+      }
+    }
+
+    removed += cleanStaleTempAndLocksInDir(stateDir, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs);
     trimBootstrapLogIfNeeded(stateDir);
+    pruneExpiredWorkerIdentities(stateDir, nowMs);
 
     try {
       fs.writeFileSync(stampPath, String(nowMs), "utf8");

@@ -24,7 +24,8 @@ import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { runSessionStart } from "../hooks/session-start.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import crypto from "node:crypto";
-import { dispatchPanelApi, RESET_DIAGNOSTICS_ROUTE } from "../sidecars/panel/api-handler.mjs";
+import { clearPanelStatCaches, countTrackedSessions, dispatchPanelApi, RESET_DIAGNOSTICS_ROUTE } from "../sidecars/panel/api-handler.mjs";
+import { createBackendReloadWatcher } from "../sidecars/panel/server-runtime.mjs";
 import {
   createHostLivenessGuard,
   defaultProbePortFree,
@@ -3111,5 +3112,256 @@ test("Batch 3 (P1-7 / P3-2): host-liveness v2 isolates PPID vs port signals, dua
     const html = renderPanelHtml("font-check-csrf");
     assert.equal(/font-weight\s*:\s*(600|650|800)\b/.test(html), false, "index.html must not use synthetic 600/650/800 weights");
     assert.match(html, /'Source Han Sans CN', sans-serif/);
+  }
+});
+
+test("Footprint optimization: Sidecar fs.watch reload, lazy updater imports, mtime session cache, and panel poll backoff", async (t) => {
+  const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+  // 1. Sidecar runtime & api-handler do not statically import version-update.mjs or update-archive.mjs
+  for (const rel of ["sidecars/panel/server-runtime.mjs", "sidecars/panel/api-handler.mjs"]) {
+    const src = fs.readFileSync(path.join(PLUGIN_ROOT, rel), "utf8");
+    assert.equal(/^import\s+[\s\S]*?from\s+["']\.\/(?:version-update|update-archive)\.mjs["']/m.test(src), false, `${rel} must lazy-load updater modules`);
+  }
+
+  // 2. createBackendReloadWatcher uses fs.watch + debounce, respects isUpdateBusy, closes cleanly, and degrades gracefully
+  {
+    const watchedDirs = [];
+    const closedDirs = [];
+    const dirCallbacks = new Map();
+    const mtimes = new Map([
+      ["/p/plugin.json", 100],
+      ["/p/sidecars/panel/server.mjs", 100],
+      ["/p/hooks/lib/common.mjs", 100]
+    ]);
+    let busy = true;
+    let changes = 0;
+    const timeouts = [];
+    const intervals = [];
+
+    const watcher = createBackendReloadWatcher({
+      files: [...mtimes.keys()],
+      isUpdateBusy: () => busy,
+      onChange: () => {
+        changes += 1;
+      },
+      watchFn: (dir, _opts, cb) => {
+        watchedDirs.push(dir);
+        dirCallbacks.set(dir, cb);
+        return {
+          on() {},
+          close() {
+            closedDirs.push(dir);
+          }
+        };
+      },
+      statFn: (fp) => ({ mtimeMs: mtimes.get(fp) }),
+      debounceMs: 300,
+      fallbackIntervalMs: 60_000,
+      setTimeoutFn: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        timeouts.push(entry);
+        return entry;
+      },
+      clearTimeoutFn: (entry) => {
+        if (entry) entry.cleared = true;
+      },
+      setIntervalFn: (fn, ms) => {
+        const entry = { fn, ms, cleared: false };
+        intervals.push(entry);
+        return entry;
+      },
+      clearIntervalFn: (entry) => {
+        if (entry) entry.cleared = true;
+      }
+    });
+
+    watcher.start();
+    assert.equal(watcher.getWatcherCount(), 3);
+    assert.equal(watchedDirs.length, 3);
+    assert.equal(intervals.length, 1);
+    assert.equal(intervals[0].ms, 60_000, "healthy fs.watch must use 60s low-frequency fallback");
+
+    // Busy update suppresses change trigger
+    mtimes.set("/p/hooks/lib/common.mjs", 200);
+    dirCallbacks.get("/p/hooks/lib")();
+    dirCallbacks.get("/p/hooks/lib")(); // second event debounces first
+    assert.equal(timeouts.length, 2);
+    assert.equal(timeouts[0].cleared, true, "debounce must cancel superseded timer");
+    timeouts[1].fn();
+    assert.equal(changes, 0, "busy update must suppress reload trigger");
+
+    // Once update finishes, next watch event triggers reload & closes all watchers
+    busy = false;
+    dirCallbacks.get("/p/hooks/lib")();
+    timeouts[2].fn();
+    assert.equal(changes, 1);
+    assert.equal(closedDirs.length, 3, "all fs.watch handles must close after triggering");
+    assert.equal(intervals[0].cleared, true);
+
+    // Degraded fallback when fs.watch throws
+    const degradedIntervals = [];
+    const degraded = createBackendReloadWatcher({
+      files: ["/p/plugin.json"],
+      watchFn: () => {
+        throw new Error("ENOSPC");
+      },
+      statFn: () => ({ mtimeMs: 100 }),
+      fallbackIntervalMs: 60_000,
+      degradedFallbackIntervalMs: 10_000,
+      setIntervalFn: (fn, ms) => {
+        degradedIntervals.push({ fn, ms, cleared: false });
+        return degradedIntervals[degradedIntervals.length - 1];
+      },
+      clearIntervalFn: (e) => {
+        if (e) e.cleared = true;
+      }
+    });
+    degraded.start();
+    assert.equal(degraded.getWatcherCount(), 0);
+    assert.equal(degradedIntervals[0].ms, 10_000, "failed fs.watch must fall back to degraded interval");
+    degraded.stop();
+    assert.equal(degradedIntervals[0].cleared, true);
+  }
+
+  // 3. countTrackedSessions caches quiescent directory mtime and invalidates on directory changes
+  {
+    const dir = makeTmpDir("agy-cmd-scache-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const sessDir = path.join(dir, "sessions");
+    fs.mkdirSync(sessDir, { recursive: true });
+    fs.writeFileSync(path.join(sessDir, "a.state.json"), "{}");
+    const past = new Date(Date.now() - 5000);
+    fs.utimesSync(sessDir, past, past);
+    clearPanelStatCaches();
+    assert.equal(countTrackedSessions(dir), 1);
+    assert.equal(countTrackedSessions(dir), 1);
+    // Add second session and advance directory mtime past racy window
+    fs.writeFileSync(path.join(sessDir, "b.state.json"), "{}");
+    const newer = new Date(Date.now() - 2000);
+    fs.utimesSync(sessDir, newer, newer);
+    assert.equal(countTrackedSessions(dir), 2, "session count cache must invalidate when dir mtime advances");
+  }
+
+  // 4. Panel index.html backs off idle unchanged /api/state polls and resets immediately on interaction, visibilitychange, and pending star retry
+  {
+    const dir = makeTmpDir("agy-cmd-poll-backoff-");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    for (let i = 0; i < 3; i++) recordAutoRetryStat(dir, `bo-${i}`);
+    const htmlSource = renderPanelHtml("vm-backoff-csrf");
+    const scriptBlocks = [...htmlSource.matchAll(/<script[^>]*>([\s\S]*?)<\/script>/gi)];
+    const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        const listeners = new Map();
+        elements.set(id, {
+          id,
+          value: "",
+          checked: false,
+          hidden: false,
+          disabled: false,
+          textContent: "",
+          title: "",
+          dataset: {},
+          style: {},
+          classList: { add() {}, remove() {}, toggle() {} },
+          setAttribute() {},
+          addEventListener(ev, fn) {
+            listeners.set(ev, fn);
+          },
+          trigger(ev) {
+            return listeners.get(ev)?.();
+          }
+        });
+      }
+      return elements.get(id);
+    };
+
+    let stateCalls = 0;
+    let starPostCalls = 0;
+    let failNextStarPost = false;
+    let pollCb = null;
+    const docListeners = new Map();
+    const ctx = {
+      document: {
+        hidden: false,
+        activeElement: null,
+        documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+        addEventListener(ev, fn) {
+          docListeners.set(ev, fn);
+        },
+        getElementById: getEl,
+        querySelectorAll: () => []
+      },
+      window: {
+        addEventListener() {},
+        fetch: async (urlPath, opts = {}) => {
+          if (urlPath === "/api/state") stateCalls += 1;
+          if (urlPath === "/api/star-prompt") {
+            starPostCalls += 1;
+            if (failNextStarPost) {
+              failNextStarPost = false;
+              return { ok: false, status: 503, json: async () => ({ ok: false, error: "busy" }) };
+            }
+          }
+          const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+          return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+        }
+      },
+      navigator: {},
+      requestAnimationFrame: (fn) => fn(),
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: (fn) => {
+        pollCb = fn;
+        return 1;
+      }
+    };
+    ctx.window.window = ctx.window;
+    vm.runInNewContext(mainScript, ctx);
+    await new Promise((r) => setTimeout(r, 15));
+    assert.equal(stateCalls, 1, "initial mount fetches /api/state once");
+
+    // Fire 10 idle ticks: tick 1 observes evaluateStarPrompt's one-time triggeredAt write,
+    // then adaptive skip [0, 1, 3, 4] fires on ticks 2/4/8 and skips ticks 3/5/6/7/9/10 (5 calls total, pollSkipRemaining > 0).
+    for (let i = 0; i < 10; i++) {
+      pollCb();
+      await new Promise((r) => setTimeout(r, 8));
+    }
+    assert.equal(stateCalls, 5, `adaptive backoff should skip 6 of 10 idle ticks (got ${stateCalls} total calls)`);
+
+    // 4a. While backed off (pollSkipRemaining === 2 > 0), user input resets backoff so the very next tick fetches immediately
+    const beforeInput = stateCalls;
+    getEl("inp-delivery-cmd").value = "npm test";
+    getEl("inp-delivery-cmd").trigger("input");
+    pollCb();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(stateCalls, beforeInput + 1, "user input must reset backoff so next poll tick fires immediately");
+
+    // 4b. Re-enter backoff (unchanged poll sets pollSkipRemaining = 1), then returning via visibilitychange refreshes immediately
+    pollCb();
+    await new Promise((r) => setTimeout(r, 10));
+    const beforeVis = stateCalls;
+    docListeners.get("visibilitychange")?.();
+    await new Promise((r) => setTimeout(r, 10));
+    assert.equal(stateCalls, beforeVis + 1, "visibilitychange must reset backoff and refresh immediately");
+
+    // 4c. Re-enter backoff (unchanged poll sets pollSkipRemaining = 1 > 0), then fail a star-prompt dismiss (503) so pendingStarResolution is queued;
+    // the very next pollCb() must bypass backoff immediately and flush /api/star-prompt!
+    pollCb();
+    await new Promise((r) => setTimeout(r, 10));
+    failNextStarPost = true;
+    getEl("star-banner-dismiss-btn").trigger("click");
+    await new Promise((r) => setTimeout(r, 12));
+    assert.equal(starPostCalls, 1, "initial star dismiss attempt should hit transient 503");
+    assert.equal(readSettings(dir).starPrompt.state, "pending");
+
+    const beforeRetryTick = stateCalls;
+    pollCb();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(stateCalls, beforeRetryTick + 1, "pending star retry must bypass backoff on the very next poll tick");
+    assert.equal(starPostCalls, 2, "bypassed poll tick must flush pending /api/star-prompt retry");
+    assert.equal(readSettings(dir).starPrompt.state, "dismissed", "retried star state must persist");
   }
 });

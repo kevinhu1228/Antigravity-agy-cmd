@@ -6,8 +6,12 @@ import crypto from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import {
   classifyModelTier,
+  CMD_TOOL_NAMES,
+  EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
+  isTrackableToolPayload,
   nonEmptyString,
+  normalizeBareTool,
   parseMaybeJson,
   sanitizeSnippet,
   shortFileLabel,
@@ -29,15 +33,6 @@ import {
   requestedProjectCheck,
   skipsPrePlanReview
 } from "./plan-verification.mjs";
-
-const EDIT_TOOL_NAMES = new Set([
-  "edit_file",
-  "write_file",
-  "replace_file_content",
-  "multi_replace_file_content",
-  "write_to_file",
-  "apply_edits"
-]);
 
 const WRITE_ONLY_TOOLS = new Set(["write_file", "write_to_file"]);
 
@@ -102,9 +97,6 @@ function resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, eventBlo
     requiresConfirmation: Boolean(block && !isApproved)
   };
 }
-
-// Note: ctx_execute is intentionally excluded (it is a read/analysis sandbox, not a build/test runner)
-const CMD_TOOL_NAMES = new Set(["run_command", "run_checks"]);
 
 const VERIFY_CMD_RE =
   /(?:\b(?:test|vitest|jest|pytest|mocha|ava|playwright|cypress|rspec|phpunit|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|tsc|typecheck|lint|eslint|biome|ruff|flake8|mypy|gradle|mvn|dotnet\s+(?:test|build)|make|cmake|bazel\s+(?:test|build)|deno\s+test|swift\s+test|mix\s+test|npm\s+(?:test|t|run\s+(?:build|check|verify|lint|test|typecheck))|pnpm\s+(?:build|check|verify|lint|test|typecheck)|yarn\s+(?:build|check|verify|lint|test|typecheck)|bun\s+(?:test|build)|(?:node|tsx)\s+--test|(?:python3?|py)\s+-m\s+(?:unittest|pytest)|uv\s+run\s+(?:pytest|ruff|mypy|python\s+-m\s+(?:pytest|unittest)))\b|(?:^|[\s/\\"'`])(?:run_?tests?|test_[A-Za-z0-9_]+)\.(?:py|sh|ps1|mjs|cjs|js|ts)\b)/i;
@@ -564,21 +556,6 @@ function isReadOnlyInspectCommand(cmdStr) {
   return READ_ONLY_INSPECT_CMD_RE.test(inner);
 }
 
-function normalizeBareTool(rawName, args = {}) {
-  const name = nonEmptyString(rawName);
-  if (name === "call_mcp_tool") {
-    const mcpTool = nonEmptyString(args.ToolName ?? args.toolName);
-    const mcpArgs = parseMaybeJson(args.Arguments ?? args.arguments) || {};
-    return { bareTool: mcpTool || "call_mcp_tool", effectiveArgs: mcpArgs };
-  }
-  const suffixMatch = name.match(/(?:^|[_:])(apply_edits|run_checks)$/);
-  if (suffixMatch) {
-    const parsedDirect = typeof args === "string" ? parseMaybeJson(args) : args;
-    return { bareTool: suffixMatch[1], effectiveArgs: parsedDirect && typeof parsedDirect === "object" ? parsedDirect : {} };
-  }
-  return { bareTool: name, effectiveArgs: args && typeof args === "object" ? args : {} };
-}
-
 function extractErrorText(payload = {}) {
   const direct = nonEmptyString(payload.error);
   if (direct) return direct;
@@ -900,21 +877,7 @@ function classifyEditOutcome(bareTool, hasArtifactMeta, looksLikePlanPath, error
   return { editFailed, abortedNoWrite, planModeWriteBlocked, verifyResult, applied, partialReceipt };
 }
 
-/**
- * Fast zero-I/O prefilter used by PostToolUse to short-circuit irrelevant tools
- * (e.g. read-only MCP calls routed through `call_mcp_tool` or `apply_edits` dryRun)
- * before reading transcript.jsonl, settings.json, or session state from disk.
- */
-export function isTrackableToolPayload(payload) {
-  if (!payload || typeof payload !== "object") return false;
-  const toolCall = payload.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : {};
-  const { bareTool, effectiveArgs } = normalizeBareTool(toolCall.name, toolCall.args || {});
-  if (!bareTool) return false;
-  if (EDIT_TOOL_NAMES.has(bareTool)) {
-    return !(bareTool === "apply_edits" && effectiveArgs.dryRun === true);
-  }
-  return CMD_TOOL_NAMES.has(bareTool);
-}
+export { isTrackableToolPayload };
 
 /**
  * Classify a PostToolUse hook payload into 0..2 lightweight tracking events.

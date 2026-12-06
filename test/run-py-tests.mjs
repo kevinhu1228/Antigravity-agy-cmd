@@ -31,6 +31,7 @@ if (!pyBin) {
 const args = ["-B", "-m", "unittest", "discover", "-s", "test", "-p", "test_*.py", ...process.argv.slice(2)];
 const res = spawnSync(pyBin, args, {
   cwd: REPO_ROOT,
+  env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
   stdio: "inherit",
   windowsHide: true
 });
