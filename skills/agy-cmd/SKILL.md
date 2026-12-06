@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 自动路由与斜杠指令参谋：调自动重试/门禁/Boost，查 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow、/compact（禁混 CLI 命令）。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v2.14.11）
+# agy-cmd：高阶能力自动路由与指令参谋（v2.14.12）
 
 组成：常驻精简规则（`rules/AGENTS.md`）、零稳态开销钩子（`hooks.json`）、右侧 Sidecar 面板（`sidecar://agy-cmd/panel/`）与按需指令参谋。
 
