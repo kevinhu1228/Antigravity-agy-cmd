@@ -49,6 +49,7 @@ import {
   parseStaticReleaseManifest,
   parseVersion,
   readLocalVersion,
+  RELEASES_URL,
   REPO,
   selectReleasePackageAsset,
   VERSION_ROUTE
@@ -1079,11 +1080,12 @@ test("server & api-handler: POST+CSRF security on /api/version and /api/update, 
   }
 });
 
-test("Sidecar UI index.html: startup auto-check, retry fresh:true, update flow, reload polling & autoUpdateCheck switch", async () => {
+test("Sidecar UI index.html: direct fresh check-update, retry fresh:true, update flow, reload polling & autoUpdateCheck switch", async () => {
   const htmlSource = renderPanelHtml("vm-upd-csrf");
   assert.ok(htmlSource.includes('id="version-check-btn"'));
   assert.ok(htmlSource.includes('id="version-update-banner"'));
   assert.ok(htmlSource.includes('id="chk-auto-update-check"'));
+  assert.ok(htmlSource.includes("后台自动检查更新"));
 
   const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
   const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
@@ -1289,14 +1291,14 @@ test("Sidecar UI index.html: startup auto-check, retry fresh:true, update flow, 
   vm.runInContext(mainScript, sandbox);
   await new Promise((r) => setTimeout(r, 15));
 
-  // 1. Fire startup auto-check timer -> error is silent in auto mode
-  assert.equal(timers.length, 1);
-  await timers.shift()();
-  assert.deepEqual(requests.at(-1), { urlPath: VERSION_ROUTE, body: { mode: "auto" } });
+  // 1. Opening panel does NOT schedule an unsolicited 600ms auto-check timer
+  assert.equal(timers.length, 0, "panel open must not schedule unsolicited 600ms auto version check");
+  assert.equal(requests.some((r) => r.urlPath === VERSION_ROUTE), false);
   assert.equal(getEl("version-update-banner").hidden, true);
 
-  // 2. Manual click triggers check -> error banner appears -> clicking Retry sends fresh:true
+  // 2. Manual click directly triggers fresh check -> error banner appears -> clicking Retry sends fresh:true
   await getEl("version-check-btn").trigger("click");
+  assert.deepEqual(requests.at(-1), { urlPath: VERSION_ROUTE, body: { mode: "manual", fresh: true } });
   assert.equal(getEl("version-update-banner").dataset.state, "check-error");
   assert.equal(getEl("version-update-btn").textContent, "重试");
 
@@ -1308,13 +1310,16 @@ test("Sidecar UI index.html: startup auto-check, retry fresh:true, update flow, 
   await getEl("version-update-btn").trigger("click");
   assert.deepEqual(requests.at(-1), { urlPath: VERSION_ROUTE, body: { mode: "manual", fresh: true } });
   assert.equal(getEl("version-update-banner").dataset.state, "available");
-  assert.equal(getEl("version-check-label").textContent, "更新 v2.5.0");
+  assert.equal(getEl("version-check-btn").classList.contains("has-update"), true);
+  assert.equal(getEl("version-check-dot").hidden, false);
+  assert.equal(getEl("version-check-label").textContent, "检查更新");
 
-  // 3. Clicking header button while update is available focuses banner instead of re-fetching
-  const reqCountBeforeFocus = requests.length;
+  // 3. Clicking header button while update is available always performs another fresh live check
+  const reqCountBeforeRecheck = requests.length;
   await getEl("version-check-btn").trigger("click");
-  assert.equal(requests.length, reqCountBeforeFocus);
-  assert.equal(getEl("version-update-btn").focused, true);
+  assert.equal(requests.length, reqCountBeforeRecheck + 1);
+  assert.deepEqual(requests.at(-1), { urlPath: VERSION_ROUTE, body: { mode: "manual", fresh: true } });
+  assert.equal(getEl("version-check-label").textContent, "检查更新");
 
   // 4. Clicking Update runs POST /api/update -> updates version pill -> poll detects v2.5.0 -> reloads
   await getEl("version-update-btn").trigger("click");
@@ -3633,4 +3638,488 @@ test("Review v2.14.8 #8: unpacked release ZIP runs npm test (JS + Python) cleanl
   assert.match(combined, /fail 0/, "JS test runner must report 0 failures inside unpacked ZIP");
   assert.match(combined, /Ran \d+ tests in/i, "Python unittest runner must execute inside unpacked ZIP");
   assert.match(combined, /\bOK\b/, "Python unittest suite must report OK inside unpacked ZIP");
+});
+
+test("createPluginUpdater releaseChanged attaches verified latestRelease (newer version / changed asset) or alreadyCurrent", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-rc-payload-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const installedRoot = path.join(tmp, "plugins", "agy-cmd");
+  writeBundleToDir(installedRoot, collectRepoBundleFiles("2.14.10"));
+  const sidecarDir = path.join(installedRoot, "sidecars", "panel");
+
+  const sha11 = "1".repeat(64);
+  const sha12 = "2".repeat(64);
+  const sha11Alt = "3".repeat(64);
+
+  // 1. Newer version live -> attaches latestRelease with verified asset metadata
+  let freshRelease = attachTestManifestSignature({
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.12",
+    releaseTag: "v2.14.12",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+    publishedAt: "2026-12-06T08:00:00Z",
+    assetName: "agy-cmd-v2.14.12.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.12/agy-cmd-v2.14.12.zip`,
+    assetSha256: sha12,
+    assetFormat: "zip"
+  });
+  const updater = createPluginUpdater({
+    sidecarDirectory: sidecarDir,
+    pluginsDirectory: path.join(tmp, "plugins"),
+    manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
+    checkVersion: async () => freshRelease
+  });
+
+  const resNewer = await updater("2.14.11", {
+    expectedAsset: {
+      assetName: "agy-cmd-v2.14.11.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+      assetSha256: sha11
+    }
+  });
+  assert.equal(resNewer.ok, false);
+  assert.equal(resNewer.reason, "releaseChanged");
+  assert.equal(resNewer.diagnostics?.step, "verify-release");
+  assert.deepEqual(resNewer.latestRelease, {
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.12",
+    releaseTag: "v2.14.12",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+    publishedAt: "2026-12-06T08:00:00Z",
+    assetName: "agy-cmd-v2.14.12.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.12/agy-cmd-v2.14.12.zip`,
+    assetSha256: sha12
+  });
+
+  // 2. Same version with refreshed SHA-256 asset -> attaches latestRelease with new digest
+  freshRelease = attachTestManifestSignature({
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.11",
+    releaseTag: "v2.14.11",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.11`,
+    assetName: "agy-cmd-v2.14.11.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+    assetSha256: sha11Alt,
+    assetFormat: "zip"
+  });
+  const resAssetChanged = await updater("2.14.11", {
+    expectedAsset: {
+      assetName: "agy-cmd-v2.14.11.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+      assetSha256: sha11
+    }
+  });
+  assert.equal(resAssetChanged.ok, false);
+  assert.equal(resAssetChanged.reason, "releaseChanged");
+  assert.equal(resAssetChanged.latestRelease?.latestVersion, "2.14.11");
+  assert.equal(resAssetChanged.latestRelease?.assetSha256, sha11Alt);
+
+  // 3. Same version with inconsistent assetName vs assetUrl -> releaseChanged without invalid latestRelease
+  freshRelease = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.11",
+    releaseTag: "v2.14.11",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.11`,
+    assetName: "agy-cmd-2.14.11.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+    assetSha256: sha11
+  };
+  const resInconsistentAsset = await updater("2.14.11", {
+    expectedAsset: {
+      assetName: "agy-cmd-v2.14.11.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+      assetSha256: sha11
+    }
+  });
+  assert.equal(resInconsistentAsset.ok, false);
+  assert.equal(resInconsistentAsset.reason, "releaseChanged");
+  assert.equal(resInconsistentAsset.latestRelease, undefined);
+
+  // 4. Already up-to-date -> attaches alreadyCurrent: true + currentVersion
+  freshRelease = {
+    ok: true,
+    status: "current",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.10",
+    releaseTag: "v2.14.10",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.10`
+  };
+  const resCurrent = await updater("2.14.11");
+  assert.equal(resCurrent.ok, false);
+  assert.equal(resCurrent.reason, "releaseChanged");
+  assert.equal(resCurrent.alreadyCurrent, true);
+  assert.equal(resCurrent.currentVersion, "2.14.10");
+
+  // 5. requireManifestSignature: true with unsigned newer release -> does not attach unsigned latestRelease
+  freshRelease = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.12",
+    releaseTag: "v2.14.12",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+    assetName: "agy-cmd-v2.14.12.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.12/agy-cmd-v2.14.12.zip`,
+    assetSha256: sha12
+  };
+  const resUnsignedAuto = await updater("2.14.11", { requireManifestSignature: true });
+  assert.equal(resUnsignedAuto.ok, false);
+  assert.equal(resUnsignedAuto.reason, "releaseChanged");
+  assert.equal(resUnsignedAuto.latestRelease, undefined);
+});
+
+test("Sidecar UI index.html: releaseChanged in-place refresh (newer version, updated asset, alreadyCurrent, legacy fallback) and update-source linked recheck", async () => {
+  const htmlSource = renderPanelHtml("vm-rc-csrf");
+  const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+
+  const elements = new Map();
+  const makeEl = (id, attrs = {}) => {
+    const listeners = new Map();
+    const attrMap = new Map(Object.entries(attrs));
+    const initiallyHidden =
+      id === "version-update-banner" ||
+      id === "version-check-dot" ||
+      id === "version-detail-text" ||
+      id === "version-update-btn" ||
+      id === "version-release-link" ||
+      id === "onboard-card" ||
+      id === "star-milestone-banner";
+    return {
+      id,
+      open: id === "update-source-fold",
+      hidden: initiallyHidden,
+      value: id === "inp-max" ? "3" : "",
+      checked: id === "chk-auto-update-check",
+      disabled: false,
+      textContent: "",
+      href: "",
+      style: { getPropertyValue: () => "" },
+      dataset: {},
+      classList: {
+        _s: new Set(initiallyHidden ? ["hidden"] : []),
+        add(c) {
+          this._s.add(c);
+        },
+        remove(c) {
+          this._s.delete(c);
+        },
+        toggle(c, force) {
+          const on = force === undefined ? !this._s.has(c) : Boolean(force);
+          if (on) this._s.add(c);
+          else this._s.delete(c);
+          return on;
+        },
+        contains(c) {
+          return this._s.has(c);
+        }
+      },
+      getAttribute(k) {
+        return attrMap.has(k) ? attrMap.get(k) : null;
+      },
+      setAttribute(k, v) {
+        attrMap.set(k, String(v));
+      },
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        for (const fn of listeners.get(type) || []) {
+          await fn(ev);
+        }
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const sourceBtns = ["auto", "official", "cn"].map((src) =>
+    makeEl(`src-${src}`, { "data-update-source": src })
+  );
+  const verPill = { textContent: "v2.14.10" };
+  const requests = [];
+  let savedUpdateSource = "auto";
+  let failSettingsSave = false;
+  let stateVersion = "2.14.10";
+
+  const sha11 = "a".repeat(64);
+  const sha12 = "b".repeat(64);
+  const sha12Alt = "c".repeat(64);
+  const sha13 = "d".repeat(64);
+  let versionReply = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.10",
+    latestVersion: "2.14.11",
+    releaseTag: "v2.14.11",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.11`,
+    assetName: "agy-cmd-v2.14.11.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.11/agy-cmd-v2.14.11.zip`,
+    assetSha256: sha11
+  };
+  let updateReplyHandler = () => ({ ok: false, status: "error", reason: "releaseChanged" });
+
+  const makeStatePayload = () => ({
+    ok: true,
+    version: stateVersion,
+    settings: {
+      version: 3,
+      planTier: "free",
+      boostEnabled: false,
+      autoRetryMode: "count",
+      autoRetryMax: 3,
+      autoRetryScope: "smart",
+      freeFallbackEnabled: true,
+      planFallbackEnabled: true,
+      autoUpdateCheck: true,
+      updateSource: savedUpdateSource,
+      configuredByUser: true,
+      onboardingShown: true,
+      stats: { totalAutoRetries: 0 },
+      starPrompt: { state: "pending", shouldShow: false }
+    },
+    summaryZh: "最多重试 3 次",
+    boostStatusZh: "免费版安全模式",
+    deliveryGateStatusZh: "交付测试门禁：关闭"
+  });
+
+  const mockFetch = async (urlPath, opts = {}) => {
+    const body = JSON.parse(opts.body || "{}");
+    requests.push({ urlPath, body, sourceAtCall: savedUpdateSource });
+    const mk = (obj, status = 200) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => structuredClone(obj)
+    });
+    if (urlPath === "/api/state") return mk(makeStatePayload());
+    if (urlPath === "/api/settings") {
+      if (failSettingsSave) {
+        return mk({ ok: false, error: "simulated settings write failure" }, 503);
+      }
+      if ("updateSource" in body) savedUpdateSource = body.updateSource;
+      return mk(makeStatePayload());
+    }
+    if (urlPath === VERSION_ROUTE) return mk(versionReply);
+    if (urlPath === UPDATE_ROUTE) return mk(updateReplyHandler(body));
+    return mk({ ok: true });
+  };
+
+  const sandbox = {
+    window: {
+      location: { reload() {} },
+      addEventListener() {},
+      fetch: mockFetch,
+      sidecar: { conversationId: "conv-rc", fetch: mockFetch }
+    },
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: (sel) => {
+        if (sel === ".ver-pill") return [verPill];
+        if (sel === "[data-update-source]") return sourceBtns;
+        return [];
+      }
+    },
+    navigator: {},
+    Intl,
+    requestAnimationFrame: (fn) => fn(),
+    setInterval: () => 1,
+    clearInterval: () => {},
+    setTimeout: () => 1,
+    clearTimeout: () => {}
+  };
+
+  vm.createContext(sandbox);
+  vm.runInContext(mainScript, sandbox);
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1. Switching update source while banner is closed folds menu & saves setting silently without /api/version
+  getEl("update-source-fold").open = true;
+  await sourceBtns[1].trigger("click"); // official
+  assert.equal(getEl("update-source-fold").open, false);
+  assert.equal(savedUpdateSource, "official");
+  assert.equal(requests.filter((r) => r.urlPath === VERSION_ROUTE).length, 0);
+
+  // 2. Open banner via direct fresh Check Update, then dismiss banner -> switching source MUST stay silent
+  await getEl("version-check-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+  assert.equal(getEl("version-check-label").textContent, "检查更新");
+
+  await getEl("version-dismiss-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").hidden, true);
+  assert.equal(getEl("version-update-banner").dataset.state, "");
+  const verCountBeforeDismissedSwitch = requests.filter((r) => r.urlPath === VERSION_ROUTE).length;
+  getEl("update-source-fold").open = true;
+  await sourceBtns[0].trigger("click"); // auto
+  assert.equal(getEl("update-source-fold").open, false);
+  assert.equal(savedUpdateSource, "auto");
+  assert.equal(
+    requests.filter((r) => r.urlPath === VERSION_ROUTE).length,
+    verCountBeforeDismissedSwitch,
+    "switching update source after dismissing banner must remain silent"
+  );
+  assert.equal(getEl("version-update-banner").hidden, true);
+
+  // 2b. Re-open banner via Check Update -> if /api/settings fails, no /api/version is fired; on success, saves first then fresh rechecks
+  await getEl("version-check-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+
+  failSettingsSave = true;
+  const verCountBeforeFailedSave = requests.filter((r) => r.urlPath === VERSION_ROUTE).length;
+  await sourceBtns[1].trigger("click"); // official (fails save)
+  assert.equal(
+    requests.filter((r) => r.urlPath === VERSION_ROUTE).length,
+    verCountBeforeFailedSave,
+    "failed updateSource save must not fire /api/version"
+  );
+  failSettingsSave = false;
+
+  getEl("update-source-fold").open = true;
+  const reqIdxBeforeSwitch = requests.length;
+  await sourceBtns[2].trigger("click"); // cn
+  assert.equal(getEl("update-source-fold").open, false);
+  const switchCalls = requests.slice(reqIdxBeforeSwitch);
+  assert.equal(switchCalls[0].urlPath, "/api/settings");
+  assert.equal(switchCalls[0].body.updateSource, "cn");
+  assert.equal(switchCalls[1].urlPath, VERSION_ROUTE);
+  assert.deepEqual(switchCalls[1].body, { mode: "manual", fresh: true });
+  assert.equal(switchCalls[1].sourceAtCall, "cn", "/api/version must run only after updateSource persists");
+
+  // 3. releaseChanged carrying newer version latestRelease -> refreshes banner in-place for one-click confirm
+  updateReplyHandler = (body) => {
+    assert.equal(body.version, "2.14.11");
+    assert.equal(body.assetSha256, sha11);
+    return {
+      ok: false,
+      status: "error",
+      reason: "releaseChanged",
+      diagnostics: { step: "verify-release" },
+      latestRelease: {
+        currentVersion: "2.14.10",
+        latestVersion: "2.14.12",
+        releaseTag: "v2.14.12",
+        releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+        assetName: "agy-cmd-v2.14.12.zip",
+        assetUrl: `https://github.com/${REPO}/releases/download/v2.14.12/agy-cmd-v2.14.12.zip`,
+        assetSha256: sha12
+      }
+    };
+  };
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+  assert.match(getEl("version-status-text").textContent, /v2\.14\.12/);
+  assert.match(getEl("version-detail-text").textContent, /线上已发布更新版本 v2\.14\.12/);
+  assert.match(getEl("version-detail-text").textContent, new RegExp(sha12));
+  assert.equal(getEl("version-update-btn").textContent, "立即更新");
+
+  // 4. Same-version asset digest refresh -> updates detail text in-place and submits refreshed digest next click
+  updateReplyHandler = (body) => {
+    assert.equal(body.version, "2.14.12");
+    assert.equal(body.assetSha256, sha12);
+    return {
+      ok: false,
+      status: "error",
+      reason: "releaseChanged",
+      diagnostics: { step: "verify-release" },
+      latestRelease: {
+        currentVersion: "2.14.10",
+        latestVersion: "2.14.12",
+        releaseTag: "v2.14.12",
+        releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+        assetName: "agy-cmd-v2.14.12.zip",
+        assetUrl: `https://github.com/${REPO}/releases/download/v2.14.12/agy-cmd-v2.14.12.zip`,
+        assetSha256: sha12Alt
+      }
+    };
+  };
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+  assert.match(getEl("version-detail-text").textContent, /发行资产摘要已更新/);
+  assert.match(getEl("version-detail-text").textContent, new RegExp(sha12Alt));
+
+  updateReplyHandler = (body) => {
+    assert.equal(body.version, "2.14.12");
+    assert.equal(body.assetSha256, sha12Alt);
+    stateVersion = "2.14.12";
+    return {
+      ok: true,
+      status: "updated",
+      previousVersion: "2.14.10",
+      version: "2.14.12",
+      releaseTag: "v2.14.12",
+      releaseUrl: `${RELEASES_URL}/tag/v2.14.12`,
+      verifiedAssetName: "agy-cmd-v2.14.12.zip",
+      verifiedSha256: sha12Alt
+    };
+  };
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "updated");
+  assert.equal(verPill.textContent, "v2.14.12");
+
+  // 5. releaseChanged with alreadyCurrent transitions cleanly to state="current"
+  versionReply = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.12",
+    latestVersion: "2.14.13",
+    releaseTag: "v2.14.13",
+    releaseUrl: `${RELEASES_URL}/tag/v2.14.13`,
+    assetName: "agy-cmd-v2.14.13.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.13/agy-cmd-v2.14.13.zip`,
+    assetSha256: sha13
+  };
+  await getEl("version-check-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+  updateReplyHandler = () => ({
+    ok: false,
+    status: "error",
+    reason: "releaseChanged",
+    alreadyCurrent: true,
+    currentVersion: "2.14.12"
+  });
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "current");
+  assert.match(getEl("version-status-text").textContent, /v2\.14\.12/);
+
+  // 6. Legacy plain releaseChanged clears stale target & Retry runs fresh /api/version instead of stale /api/update
+  await getEl("version-check-btn").trigger("click");
+  updateReplyHandler = () => ({ ok: false, status: "error", reason: "releaseChanged" });
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "error");
+  assert.equal(getEl("version-check-btn").classList.contains("has-update"), false);
+  assert.equal(getEl("version-check-dot").hidden, true);
+  assert.equal(getEl("version-check-label").textContent, "检查更新");
+  const updateCallsBeforeRetry = requests.filter((r) => r.urlPath === UPDATE_ROUTE).length;
+  const versionCallsBeforeRetry = requests.filter((r) => r.urlPath === VERSION_ROUTE).length;
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(requests.filter((r) => r.urlPath === UPDATE_ROUTE).length, updateCallsBeforeRetry);
+  assert.equal(requests.filter((r) => r.urlPath === VERSION_ROUTE).length, versionCallsBeforeRetry + 1);
+  assert.deepEqual(requests.at(-1).body, { mode: "manual", fresh: true });
+
+  // 7. releaseChanged carrying latestRelease without verified asset falls back to noVerifiedAsset + 重新检查
+  updateReplyHandler = () => ({
+    ok: false,
+    status: "error",
+    reason: "releaseChanged",
+    latestRelease: {
+      currentVersion: "2.14.12",
+      latestVersion: "2.14.14",
+      releaseTag: "v2.14.14",
+      releaseUrl: `${RELEASES_URL}/tag/v2.14.14`
+    }
+  });
+  await getEl("version-update-btn").trigger("click");
+  assert.equal(getEl("version-update-banner").dataset.state, "available");
+  assert.equal(getEl("version-update-btn").textContent, "重新检查");
+  assert.match(getEl("version-detail-text").textContent, /缺少带 SHA-256 摘要/);
 });

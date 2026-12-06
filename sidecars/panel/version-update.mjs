@@ -1448,6 +1448,34 @@ export function createPluginUpdater({
         throw new UpdateError(release.reason === "timeout" ? "timeout" : "releaseCheck");
       }
       const releaseParsed = parseVersion(release?.releaseTag);
+      const buildLatestReleasePayload = () => {
+        if (
+          release?.status !== "update" ||
+          !releaseParsed ||
+          releaseParsed.pre.length > 0 ||
+          releaseParsed.version !== release?.latestVersion ||
+          compareVersions(releaseParsed.version, currentVersion) !== 1
+        ) {
+          return null;
+        }
+        if (
+          requireManifestSignature &&
+          !verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys }).ok
+        ) {
+          return null;
+        }
+        const strictAsset = verifiedAssetIdentity(release, { strictNameMatch: true });
+        return {
+          currentVersion,
+          latestVersion: release.latestVersion,
+          releaseTag: release.releaseTag,
+          releaseUrl: typeof release.releaseUrl === "string" ? release.releaseUrl : "",
+          ...(typeof release.publishedAt === "string" && release.publishedAt
+            ? { publishedAt: release.publishedAt }
+            : {}),
+          ...(strictAsset ? strictAsset : {})
+        };
+      };
       if (
         !releaseParsed ||
         releaseParsed.pre.length > 0 ||
@@ -1456,7 +1484,18 @@ export function createPluginUpdater({
         compareVersions(releaseParsed.version, currentVersion) !== 1 ||
         release?.status !== "update"
       ) {
-        throw new UpdateError("releaseChanged");
+        const extra = {};
+        const latestRelease = buildLatestReleasePayload();
+        if (latestRelease) {
+          extra.latestRelease = latestRelease;
+        } else if (
+          release?.status === "current" ||
+          (releaseParsed && compareVersions(releaseParsed.version, currentVersion) <= 0)
+        ) {
+          extra.alreadyCurrent = true;
+          extra.currentVersion = currentVersion;
+        }
+        return { ...failure("releaseChanged", step), ...extra };
       }
 
       const asset = verifiedAssetIdentity(release);
@@ -1470,7 +1509,12 @@ export function createPluginUpdater({
         pinned.assetSha256 !== asset.assetSha256 ||
         (pinned.assetName !== undefined && pinned.assetName !== asset.assetName)
       )) {
-        throw new UpdateError("releaseChanged");
+        const latestRelease = buildLatestReleasePayload();
+        const extra =
+          latestRelease && latestRelease.assetUrl && latestRelease.assetSha256
+            ? { latestRelease }
+            : {};
+        return { ...failure("releaseChanged", step), ...extra };
       }
 
       step = "download";

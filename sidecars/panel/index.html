@@ -1925,8 +1925,8 @@
       </div>
       <label class="toggle-row" id="row-auto-update-check">
         <div class="row-text">
-          <b id="auto-update-check-label">打开面板时自动检查更新</b>
-          <small id="auto-update-check-help">仅检查新版本，关闭后仍可点顶部「检查更新」手动查看。</small>
+          <b id="auto-update-check-label">后台自动检查更新</b>
+          <small id="auto-update-check-help">允许后台定期检查新版本（为「自动更新」前置开关）；关闭后仍可点顶部「检查更新」手动查看。</small>
         </div>
         <input id="chk-auto-update-check" type="checkbox" role="switch" checked aria-labelledby="auto-update-check-label" aria-describedby="auto-update-check-help">
       </label>
@@ -1976,8 +1976,6 @@
       let autoUpdateInstallEnabled = false;
       let autoUpdateInstallPreference = false;
       let autoUpdateInstallOverrideReason = "";
-      let autoVersionCheckDone = false;
-      let autoVersionCheckTimer = null;
       let versionReloadTimer = null;
       const versionCheckState = {
         checking: false,
@@ -1985,6 +1983,8 @@
         updated: false,
         reloadPending: false,
         manual: false,
+        refreshedNoticeVersion: "",
+        refreshedAssetOnly: false,
         dismissedVersion: "",
         dismissedAutoNoticeVersion: "",
         autoUpdatedNotice: null,
@@ -2413,11 +2413,7 @@
         if (versionCheckLabel) {
           if (versionCheckState.checking) versionCheckLabel.textContent = "检查中...";
           else if (versionCheckState.updating) versionCheckLabel.textContent = "正在更新...";
-          else if (hasUpdate && !versionCheckState.updated) {
-            versionCheckLabel.textContent = `更新 v${avail.latestVersion}`;
-          } else {
-            versionCheckLabel.textContent = "检查更新";
-          }
+          else versionCheckLabel.textContent = "检查更新";
         }
 
         if (!versionBannerEl) return;
@@ -2441,7 +2437,13 @@
           titleText = `发现新版本：v${avail.currentVersion || currentPluginVersion || "--"} → v${avail.latestVersion}`;
           showUpdateBtn = true;
           if (avail.assetUrl && avail.assetSha256) {
-            detailText = `待校验资产：${avail.assetName || "正式发行包"} · SHA-256 ${avail.assetSha256}`;
+            if (versionCheckState.refreshedNoticeVersion === avail.latestVersion) {
+              detailText = versionCheckState.refreshedAssetOnly
+                ? `线上 v${avail.latestVersion} 发行资产摘要已更新（SHA-256 ${avail.assetSha256}），请再次点击「立即更新」确认安装。`
+                : `线上已发布更新版本 v${avail.latestVersion}（SHA-256 ${avail.assetSha256}），请再次点击「立即更新」确认安装。`;
+            } else {
+              detailText = `待校验资产：${avail.assetName || "正式发行包"} · SHA-256 ${avail.assetSha256}`;
+            }
           } else {
             detailText = formatVersionError({ reason: "noVerifiedAsset" }, true);
             updateBtnText = "重新检查";
@@ -2521,6 +2523,8 @@
         if (manual) {
           versionCheckState.updated = false;
           versionCheckState.lastUpdate = null;
+          versionCheckState.refreshedNoticeVersion = "";
+          versionCheckState.refreshedAssetOnly = false;
           versionCheckState.dismissedVersion = "";
         }
         renderVersionUpdateUi();
@@ -2568,27 +2572,7 @@
       }
 
       function handleVersionButtonClick() {
-        const avail = versionCheckState.available;
-        if (avail && avail.latestVersion && !versionCheckState.updated) {
-          if (versionCheckState.dismissedVersion === avail.latestVersion) {
-            versionCheckState.dismissedVersion = "";
-            versionCheckState.manual = true;
-            renderVersionUpdateUi();
-          }
-          if (versionBannerEl && typeof versionBannerEl.scrollIntoView === "function") {
-            versionBannerEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
-          }
-          if (
-            versionUpdateBtn &&
-            !versionUpdateBtn.hidden &&
-            !versionUpdateBtn.disabled &&
-            typeof versionUpdateBtn.focus === "function"
-          ) {
-            versionUpdateBtn.focus();
-          }
-          return null;
-        }
-        return checkForUpdates(true);
+        return checkForUpdates(true, { fresh: true });
       }
 
       function pollForUpdatedRestart(targetVersion, attempt = 0, prevInstanceId = currentServerInstanceId) {
@@ -2634,6 +2618,8 @@
         versionCheckState.updating = true;
         versionCheckState.updated = false;
         versionCheckState.lastUpdate = null;
+        versionCheckState.refreshedNoticeVersion = "";
+        versionCheckState.refreshedAssetOnly = false;
         versionCheckState.manual = true;
         renderVersionUpdateUi();
         try {
@@ -2663,6 +2649,34 @@
             if (versionCheckState.reloadPending) {
               pollForUpdatedRestart(nextVer, 0, currentServerInstanceId);
             }
+          } else if (data.status === "error" && data.reason === "releaseChanged") {
+            const freshRel =
+              data.latestRelease &&
+              typeof data.latestRelease === "object" &&
+              typeof data.latestRelease.latestVersion === "string" &&
+              data.latestRelease.latestVersion
+                ? data.latestRelease
+                : null;
+            if (freshRel) {
+              versionCheckState.available = { status: "update", ...freshRel };
+              versionCheckState.refreshedNoticeVersion = freshRel.latestVersion;
+              versionCheckState.refreshedAssetOnly = freshRel.latestVersion === targetVersion;
+              versionCheckState.lastUpdate = null;
+              versionCheckState.dismissedVersion = "";
+            } else if (data.alreadyCurrent === true) {
+              versionCheckState.available = null;
+              versionCheckState.lastUpdate = null;
+              versionCheckState.lastCheck = {
+                ok: true,
+                status: "current",
+                currentVersion:
+                  (typeof data.currentVersion === "string" && data.currentVersion) ||
+                  currentPluginVersion ||
+                  ""
+              };
+            } else {
+              versionCheckState.available = null;
+            }
           }
           return data;
         } catch {
@@ -2679,6 +2693,7 @@
         if (
           (available && (!available.assetUrl || !available.assetSha256)) ||
           ["releaseChanged", "noVerifiedAsset"].includes(versionCheckState.lastUpdate?.reason) ||
+          (versionCheckState.lastUpdate?.status === "error" && !available) ||
           (versionCheckState.manual && versionCheckState.lastCheck?.status === "error" && !available)
         ) {
           versionCheckState.available = null;
@@ -2702,16 +2717,9 @@
         versionCheckState.updated = false;
         versionCheckState.lastCheck = null;
         versionCheckState.lastUpdate = null;
+        versionCheckState.refreshedNoticeVersion = "";
+        versionCheckState.refreshedAssetOnly = false;
         renderVersionUpdateUi();
-      }
-
-      function scheduleAutoVersionCheck() {
-        if (autoVersionCheckDone) return;
-        autoVersionCheckDone = true;
-        autoVersionCheckTimer = setTimeout(() => {
-          autoVersionCheckTimer = null;
-          return checkForUpdates(false);
-        }, 600);
       }
 
       function renderStarMilestoneBanner(sp) {
@@ -3074,18 +3082,20 @@
         return enqueueMutation(async () => {
           try {
             const patch = typeof patchOrFactory === "function" ? patchOrFactory() : patchOrFactory;
-            if (!patch || typeof patch !== "object") return;
+            if (!patch || typeof patch !== "object") return false;
             const data = await callApi("/api/settings", patch);
-            if (mutSeq < latestAppliedMutationSeq) return;
+            if (mutSeq < latestAppliedMutationSeq) return false;
             latestAppliedMutationSeq = mutSeq;
             render(data);
             const resolvedToast = typeof toastText === "function" ? toastText(data) : toastText;
             showToast(resolvedToast);
+            return true;
           } catch (err) {
             showToast(`保存失败：${err.message}`);
             if (mutSeq === apiMutationSeq && lastRenderedData) {
               render(lastRenderedData);
             }
+            return false;
           }
         });
       }
@@ -3199,7 +3209,7 @@
         chkAutoUpdateCheck.addEventListener("change", () => {
           const on = chkAutoUpdateCheck.checked;
           return savePatch({ autoUpdateCheck: on }, (data) => {
-            if (on) return "已开启打开面板自动检查更新";
+            if (on) return "已开启后台自动检查更新";
             return data?.settings?.autoUpdateInstall === true
               ? "已关闭自动检查更新（自动静默更新同步暂停，仍保留偏好）"
               : "已关闭自动检查更新（仍可手动检查）";
@@ -3240,12 +3250,35 @@
         });
       }
 
+      let updateSourceSwitchSeq = 0;
       document.querySelectorAll("[data-update-source]").forEach((btn) => {
-        btn.addEventListener("click", () => {
+        btn.addEventListener("click", async () => {
           const src = btn.getAttribute("data-update-source");
           if (!src) return;
+          const switchSeq = ++updateSourceSwitchSeq;
+          const fold = $("update-source-fold");
+          if (fold) fold.open = false;
           const labels = { auto: "自动（按语言）", official: "官方直连", cn: "国内镜像" };
-          return savePatch({ updateSource: src }, `更新源已切换为：${labels[src] || src}`);
+          const saved = await savePatch({ updateSource: src }, `更新源已切换为：${labels[src] || src}`);
+          if (!saved || switchSeq !== updateSourceSwitchSeq) return;
+          const avail = versionCheckState.available;
+          const availVisible = Boolean(
+            avail?.latestVersion &&
+              !(versionCheckState.dismissedVersion === avail.latestVersion && !versionCheckState.manual)
+          );
+          const bannerActive =
+            !versionCheckState.checking &&
+            !versionCheckState.updating &&
+            !versionCheckState.updated &&
+            Boolean(
+              availVisible ||
+                versionCheckState.lastUpdate?.status === "error" ||
+                (versionCheckState.manual &&
+                  (versionCheckState.lastCheck?.status === "error" || versionCheckState.lastCheck?.status === "current"))
+            );
+          if (bannerActive) {
+            return checkForUpdates(true, { fresh: true });
+          }
         });
       });
 
@@ -3400,7 +3433,6 @@
       }
 
       refresh();
-      scheduleAutoVersionCheck();
       if (typeof document.addEventListener === "function") {
         document.addEventListener("visibilitychange", () => {
           if (!document.hidden && document.activeElement !== inpMax) {

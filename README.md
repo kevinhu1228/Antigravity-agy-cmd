@@ -123,7 +123,7 @@ Historical design & architecture archive: [Routing research](https://github.com/
 ### 4. Sidecar panel & verified self-updates
 
 - **Instant controls**: change retry caps, trigger scope, test gates, update source, and plan tier in the right-hand **agy-cmd** panel with immediate effect.
-- **Ed25519 + SHA-256 self-updates**: click **Check Update** in the panel header to fetch Ed25519-signed `latest.json` metadata (supporting `auto` / `official` / `cn` mirror sources with strict redirect allowlisting) and update in place with SHA-256 verification and automatic rollback on failure. Startup auto-check is on by default and can be disabled in the panel, via `--auto-update-check off`, or via `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1`. Silent auto-install is **off by default**; when turned on, it only installs same-major releases with verified Ed25519 signatures and SHA-256 digests and trips a per-version circuit breaker on failure.
+- **Ed25519 + SHA-256 self-updates**: click **Check Update** in the panel header anytime for a live fresh check against Ed25519-signed `latest.json` metadata (supporting `auto` / `official` / `cn` mirror sources with strict redirect allowlisting, in-place refresh if a newer release lands before install, and automatic rollback on failure). Background auto-check is on by default and can be disabled in the panel, via `--auto-update-check off`, or via `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1`. Silent auto-install is **off by default**; when turned on, it only installs same-major releases with verified Ed25519 signatures and SHA-256 digests and trips a per-version circuit breaker on failure.
 - **Restrained Star prompt**: click `★ Star` in the header anytime. After 3 successful auto-retry saves, a single dismissible reminder appears once and never returns once resolved.
 - **Chat commands**: ask directly in chat to set auto-retry to 5, enable Boost, or compare built-in Antigravity desktop slash commands.
 
@@ -168,7 +168,7 @@ python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approve
 python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
 python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 
-# Toggle automatic GitHub Releases check on panel open (on by default)
+# Toggle background automatic GitHub Releases check (on by default)
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
 

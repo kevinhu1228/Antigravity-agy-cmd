@@ -3000,8 +3000,19 @@ test("Sidecar UI P2-5 & P1-6: navigator.language takes precedence over static <h
   }
   await new Promise((r) => setTimeout(r, 25));
 
+  assert.equal(
+    apiCalls.some((c) => c.urlPath === "/api/version"),
+    false,
+    "panel open must not trigger an unsolicited auto-check timer"
+  );
+
+  getEl("version-check-btn").click();
+  await new Promise((r) => setTimeout(r, 25));
+
   const versionCall = apiCalls.find((c) => c.urlPath === "/api/version");
-  assert.ok(versionCall, "boot auto-check timer must trigger /api/version");
+  assert.ok(versionCall, "clicking check update must trigger /api/version");
+  assert.equal(versionCall.body.mode, "manual");
+  assert.equal(versionCall.body.fresh, true);
   assert.equal(versionCall.body.lang, "en-US", "navigator.language must override static <html lang='zh-CN'>");
 
   getEl("version-update-btn").click();

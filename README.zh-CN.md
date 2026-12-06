@@ -123,7 +123,7 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 ### 4. 右侧面板与一键自更新
 
 - **即点即生效**：重试次数、触发范围、测试门禁、更新下载源和账号档位，全在右侧「agy-cmd 自动路由」面板可视化开关。
-- **Ed25519 验签 + SHA-256 在线自更新**：点面板右上角「检查更新」即可拉取经离线私钥签名的 `latest.json` 清单（支持 `auto` / `official` / `cn` 多源镜像与严格重定向白名单）并一键升级。先验证清单 Ed25519 签名、再核验 `.zip` 的 SHA-256 摘要，出错自动回滚。打开面板默认自动检查，可通过面板开关、`--auto-update-check off` 或环境变量 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭。面板另设「自动静默更新」开关（默认关闭），开启后仅自动升级同主版本且通过 Ed25519 验签与 SHA-256 校验的 Release，单版本失败自动熔断。
+- **Ed25519 验签 + SHA-256 在线自更新**：点面板右上角「检查更新」即可实时拉取经离线私钥签名的 `latest.json` 清单（支持 `auto` / `official` / `cn` 多源镜像与严格重定向白名单，遇线上新版可原地刷新一步确认安装）并一键升级。先验证清单 Ed25519 签名、再核验 `.zip` 的 SHA-256 摘要，出错自动回滚。后台定期检查默认开启，可通过面板开关、`--auto-update-check off` 或环境变量 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭。面板另设「自动静默更新」开关（默认关闭），开启后仅自动升级同主版本且通过 Ed25519 验签与 SHA-256 校验的 Release，单版本失败自动熔断。
 - **克制的 Star 提醒**：面板右上角可随时点 `★ Star` 关注更新。累计替你自动续跑救场满 3 次后轻提示一次，点过或关闭就永久收起。
 - **聊天直调**：直接在对话里说“把自动重试改成 5 次”“开启 Boost 接入”或“列出 Antigravity 内置斜杠指令的区别”，AI 会直接改好或给出对照。
 
@@ -168,7 +168,7 @@ python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approve
 python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
 python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
 
-# 开关打开面板时自动检查新版本（默认开启）
+# 开关后台定期自动检查新版本（默认开启）
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
 python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
 
