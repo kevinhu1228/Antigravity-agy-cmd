@@ -2052,6 +2052,188 @@ class TestStarFollowupCliAndState(unittest.TestCase):
             self.assertEqual(r_git_inplace.returncode, 0, r_git_inplace.stdout + r_git_inplace.stderr)
             self.assertEqual((p_dir / "hooks.json").read_bytes(), raw_static)
 
+    def test_plugin_migration_preserves_added_modified_and_unverified_legacy_skill_files(self) -> None:
+        # 1. Standalone install with receipt + added personal note + modified managed file + pycache noise
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg-with-receipt"
+            st = Path(tmp) / "state-with-receipt"
+            r_sa = run_cli("--install", "--standalone", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_sa.returncode, 0, r_sa.stdout + r_sa.stderr)
+            legacy_dir = cfg / "skills" / "agy-cmd"
+            self.assertTrue((legacy_dir / "SKILL.md").is_file())
+            self.assertTrue((cfg / router.STANDALONE_RECEIPT_NAME).is_file())
+
+            note_bytes = "个人笔记：不要删\r\n第二行\n".encode("utf-8")
+            edited_bytes = "# 用户自定义修改后的命令矩阵\nkeep-me\n".encode("utf-8")
+            (legacy_dir / "local-notes.md").write_bytes(note_bytes)
+            (legacy_dir / "references" / "desktop-commands-matrix.md").write_bytes(edited_bytes)
+            pycache = legacy_dir / "scripts" / "__pycache__"
+            pycache.mkdir(parents=True, exist_ok=True)
+            (pycache / "setup_auto_router.cpython-312.pyc").write_bytes(b"\x00\x01cache")
+
+            # Migrate to plugin mode (human text output should disclose backup directory)
+            r_mig = run_cli("--install", "--config-dir", str(cfg), "--state-dir", str(st))
+            self.assertEqual(r_mig.returncode, 0, r_mig.stdout + r_mig.stderr)
+            self.assertFalse(legacy_dir.exists(), "legacy skill dir must be vacated from skills/ scan root")
+            self.assertTrue((cfg / "plugins" / "agy-cmd" / "skills" / "agy-cmd" / "SKILL.md").is_file())
+            self.assertFalse((cfg / router.STANDALONE_RECEIPT_NAME).exists())
+
+            discovered_skills = list((cfg / "skills").rglob("SKILL.md")) + list((cfg / "plugins").rglob("SKILL.md"))
+            self.assertEqual(len(discovered_skills), 1, f"expected exactly 1 skill discovered, got {discovered_skills}")
+
+            backups_root = cfg / "backups"
+            backup_dirs = sorted(p for p in backups_root.glob("agy-cmd-legacy-skill-*") if p.is_dir()) if backups_root.is_dir() else []
+            self.assertEqual(len(backup_dirs), 1, f"expected 1 backup dir, got {backup_dirs}")
+            backup_dir = backup_dirs[0]
+            self.assertIn(str(backup_dir), r_mig.stdout)
+            self.assertEqual((backup_dir / "local-notes.md").read_bytes(), note_bytes)
+            self.assertEqual((backup_dir / "references" / "desktop-commands-matrix.md").read_bytes(), edited_bytes)
+            self.assertFalse((backup_dir / "SKILL.md").exists(), "unmodified managed SKILL.md should be cleaned, not backed up")
+            self.assertFalse((backup_dir / "references" / "multi-agent-playbooks.md").exists())
+            self.assertFalse((backup_dir / "scripts" / "__pycache__").exists())
+
+            r_sync = run_cli("--sync-check", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_sync.returncode, 0, r_sync.stdout + r_sync.stderr)
+            self.assertTrue(json.loads(r_sync.stdout)["ok"])
+
+            # Second plugin install must keep backup intact and still expose only one skill
+            r_reinstall = run_cli("--install", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_reinstall.returncode, 0, r_reinstall.stdout + r_reinstall.stderr)
+            self.assertEqual((backup_dir / "local-notes.md").read_bytes(), note_bytes)
+            self.assertEqual((backup_dir / "references" / "desktop-commands-matrix.md").read_bytes(), edited_bytes)
+            discovered_after = list((cfg / "skills").rglob("SKILL.md")) + list((cfg / "plugins").rglob("SKILL.md"))
+            self.assertEqual(len(discovered_after), 1)
+
+        # 2. Legacy standalone install WITHOUT receipt: all unverified files preserved outside skills/
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg-no-receipt"
+            st = Path(tmp) / "state-no-receipt"
+            legacy_dir = cfg / "skills" / "agy-cmd"
+            legacy_dir.mkdir(parents=True)
+            old_skill_bytes = b"# legacy unverified SKILL\n"
+            extra_bytes = b"legacy notes without receipt\n"
+            (legacy_dir / "SKILL.md").write_bytes(old_skill_bytes)
+            (legacy_dir / "local-notes.md").write_bytes(extra_bytes)
+
+            r_mig = run_cli("--install", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_mig.returncode, 0, r_mig.stdout + r_mig.stderr)
+            payload = json.loads(r_mig.stdout)
+            self.assertTrue(payload["ok"])
+            self.assertFalse(legacy_dir.exists())
+            backup_path_str = payload.get("legacySkillBackupDir")
+            self.assertTrue(backup_path_str, f"expected legacySkillBackupDir in JSON payload: {payload}")
+            backup_dir = Path(backup_path_str)
+            self.assertNotIn(cfg / "skills", backup_dir.parents)
+            self.assertNotIn(cfg / "plugins", backup_dir.parents)
+            self.assertEqual(sorted(payload.get("preservedLegacySkillFiles") or []), ["SKILL.md", "local-notes.md"])
+            self.assertEqual((backup_dir / "SKILL.md").read_bytes(), old_skill_bytes)
+            self.assertEqual((backup_dir / "local-notes.md").read_bytes(), extra_bytes)
+            r_sync = run_cli("--sync-check", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_sync.returncode, 0, r_sync.stdout + r_sync.stderr)
+
+        # 3. Clean unmodified standalone install migrates cleanly without creating empty backups/
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "cfg-clean"
+            st = Path(tmp) / "state-clean"
+            r_sa = run_cli("--install", "--standalone", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_sa.returncode, 0, r_sa.stdout + r_sa.stderr)
+            r_mig = run_cli("--install", "--config-dir", str(cfg), "--state-dir", str(st), "--json")
+            self.assertEqual(r_mig.returncode, 0, r_mig.stdout + r_mig.stderr)
+            payload = json.loads(r_mig.stdout)
+            self.assertFalse((cfg / "skills" / "agy-cmd").exists())
+            self.assertFalse((cfg / "backups").exists())
+            self.assertNotIn("legacySkillBackupDir", payload)
+
+        # 4. Busy legacy skill lock returns structured JSON error + exit code 3 (no uncaught traceback)
+        with tempfile.TemporaryDirectory() as tmp:
+            import io
+            from contextlib import redirect_stdout
+
+            cfg = Path(tmp) / "cfg-busy-mig"
+            st = Path(tmp) / "state-busy-mig"
+            legacy_dir = cfg / "skills" / "agy-cmd"
+            legacy_dir.mkdir(parents=True)
+            (legacy_dir / "SKILL.md").write_text("# busy legacy skill\n", encoding="utf-8")
+            lock_path = router._get_update_lock_path(legacy_dir)
+            lock_path.write_text(
+                json.dumps({"pid": os.getpid(), "token": "held-by-standalone", "ts": int(router.time.time() * 1000), "op": "standalone"}) + "\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with patch.object(router, "UPDATE_LOCK_DEFAULT_WAIT_SEC", 0.05):
+                with redirect_stdout(buf):
+                    rc = router.main(["--install", "--config-dir", str(cfg), "--state-dir", str(st), "--json"])
+            self.assertEqual(rc, 3, buf.getvalue())
+            err_payload = json.loads(buf.getvalue())
+            self.assertEqual(err_payload.get("ok"), False)
+            self.assertEqual(err_payload.get("reason"), "busy")
+            self.assertTrue((legacy_dir / "SKILL.md").is_file(), "busy lock must leave legacy skill untouched")
+
+    def test_committed_sync_cannot_delete_concurrent_transaction_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            plugins_dir = Path(tmp) / "cfg" / "plugins"
+            target_dir = plugins_dir / "agy-cmd"
+            marker_path = target_dir / router.UPDATE_MARKER_NAME
+            work_b = plugins_dir / ".agy-cmd-update-txb"
+            token_b = "1122334455667788"
+            injected = {"done": False}
+
+            def after_commit_hook() -> None:
+                # Transaction B reclaims A's committed marker and enters replacing (then crashes)
+                rec = router.recover_interrupted_update(target_dir, reclaim_stale=True, pid_alive_fn=lambda _p: True)
+                self.assertEqual(rec["status"], "cleaned_committed")
+                rel_file = "hooks/lib/state.mjs"
+                orig_bytes = (target_dir / rel_file).read_bytes()
+                (work_b / "next").mkdir(parents=True, exist_ok=True)
+                prev_fp = work_b / "backup" / "prev" / rel_file
+                prev_fp.parent.mkdir(parents=True, exist_ok=True)
+                prev_fp.write_bytes(orig_bytes)
+                (target_dir / rel_file).write_text("// interrupted tx B\n", encoding="utf-8")
+                cur_ver = router._read_plugin_version(target_dir)
+                journal = {
+                    "schemaVersion": 2,
+                    "token": token_b,
+                    "source": "python-cli",
+                    "previousVersion": cur_ver,
+                    "targetVersion": "9.9.9",
+                    "freshInstall": False,
+                    "orderedInstall": [rel_file],
+                    "preexistingPaths": [rel_file],
+                    "obsoleteFiles": [],
+                }
+                (work_b / router.UPDATE_JOURNAL_NAME).write_text(json.dumps(journal), encoding="utf-8")
+                marker_path.write_text(
+                    json.dumps(
+                        {
+                            "schemaVersion": 2,
+                            "pid": 99999999,
+                            "token": token_b,
+                            "source": "python-cli",
+                            "startedAt": int(router.time.time() * 1000) - 1000,
+                            "previousVersion": cur_ver,
+                            "targetVersion": "9.9.9",
+                            "workDirName": work_b.name,
+                            "journalFile": router.UPDATE_JOURNAL_NAME,
+                            "phase": "replacing",
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+                injected["done"] = True
+
+            ok = router.sync_plugin_bundle_if_needed(target_dir, _after_commit_hook=after_commit_hook)
+            self.assertTrue(ok)
+            self.assertTrue(injected["done"])
+            self.assertTrue(marker_path.is_file(), "Transaction A must NOT delete Transaction B's marker")
+            surviving = json.loads(marker_path.read_text(encoding="utf-8"))
+            self.assertEqual(surviving.get("token"), token_b)
+
+            rec_b = router.recover_interrupted_update(target_dir, reclaim_stale=True, pid_alive_fn=lambda _p: False)
+            self.assertEqual(rec_b["status"], "recovered")
+            self.assertNotIn("interrupted tx B", (target_dir / "hooks" / "lib" / "state.mjs").read_text(encoding="utf-8"))
+            self.assertFalse(marker_path.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

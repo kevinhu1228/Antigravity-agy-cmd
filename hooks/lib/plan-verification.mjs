@@ -34,7 +34,8 @@ export {
 const NODE_TEST = /^(?:npm(?:\.cmd|\.exe)? (?:t|test|run test)|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)? (?:run )?test)$/i;
 const PROJECT_CHECK = /^(?:go test \.\/\.\.\.|cargo test|(?:python3?|py) -m (?:pytest|unittest discover)|pytest|node --test)$/i;
 const STATIC_PROJECT_CHECK = /^(?:(?:npx(?:\.cmd|\.exe)?\s+)?tsc(?:\.cmd|\.exe)?\s+--noEmit|go(?:\.exe)?\s+vet\s+\.\/\.\.\.|cargo(?:\.exe)?\s+(?:check|clippy)|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+run\s+(?:typecheck|lint|build|check|verify)|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:typecheck|lint|build|check|verify))$/i;
-const PYTHON_FULL_TEST = /^(?:(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+(?:pytest|unittest(?:\s+discover)?))|(?:uv\s+run\s+pytest)|pytest(?:\.exe)?)(?:\s+(?:-q|--quiet|-v|-vv|--verbose|--tb=(?:short|line|no)|-r[a-zA-Z]+))*$/i;
+const PYTHON_PYTEST_TEST = /^(?:(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest)|(?:uv\s+run\s+pytest)|pytest(?:\.exe)?)(?:\s+(?:-q|--quiet|-v|-vv|--verbose|--tb=(?:short|line|no)|-r[a-zA-Z]+))*$/i;
+const PYTHON_UNITTEST_TEST = /^(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest(?:\s+discover)?(?:\s+(?:-q|--quiet|-v|-vv|--verbose|-b|--buffer|-c|--catch|-f|--failfast))*$/i;
 const GO_FULL_TEST = /^go(?:\.exe)?\s+test(?:\s+(?:-v|-race|-count=1|-short))*\s+\.\/\.\.\.(?:\s+(?:-v|-race|-count=1|-short))*$/i;
 const RUST_FULL_TEST = /^cargo(?:\.exe)?\s+test(?:\s+(?:--workspace|--all-targets|--all-features|--quiet|-q|--verbose|-v))*$/i;
 const RUNTIME_CONFIG = /(?:^|[\\/])(?:package\.json|tsconfig(?:\.[\w-]+)?\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/i;
@@ -67,6 +68,8 @@ const CONTEXTUAL_PLAN_REVISION_EN_RE =
 const LEADING_CD_CMD_RE = /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
 const CD_SEGMENT_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
 const PURE_COMMENT_LINE_RE = /^\s*(?:$|\/\/|\/\*|\*\/|\*(?:\s|$)|<!--|-->|'''|"""|#(?!\[|(?:include|define|ifdef|ifndef|endif|pragma|else|elif|undef)\b|[A-Za-z_$][\w$]*\s*(?:[=;(])))/;
+const CODE_STATEMENT_RE =
+  /(?:[=;{}()[\]]|^\s*"[^"]+"\s*:|^\s*(?:break|continue|pass|return|raise|yield|debugger|fallthrough)\b\s*(?:(?:\/\/|#).*)?$|^\s*(?:(?:async\s+)?(?:for|with)|if|elif|else|while|try|except|finally|match|case|default)\b[^#\r\n]*:\s*(?:(?:\/\/|#).*)?$|^\s*(?:raise|yield|del|assert|global|nonlocal|await|throw|delete|goto|defer)\s+\S|\b(?:return|import|export|def|function|class|const|let|var|package|func)\s+\S)/;
 const MAX_CUSTOM_SEGMENTS = 8;
 const MAX_CHAIN_PARTS = 32;
 const MAX_AUTO_CHAIN_SEGMENTS = 16;
@@ -337,7 +340,7 @@ function changesCode(before, after) {
   const changed = [...oldLines.slice(first, lastOld), ...newLines.slice(first, lastNew)];
   // Omit comment-bearing edits conservatively, including trailing comments and
   // block/docstring boundaries. Unknown mixed prose should not interrupt Stop.
-  return changed.some(line => /(?:[=;{}()[\]]|^\s*"[^"]+"\s*:|\b(?:return|import|export|def|function|class|const|let|var|package|func)\s+\S)/.test(line)) &&
+  return changed.some(line => CODE_STATEMENT_RE.test(line)) &&
     changed.every(line => !/(?:\/\/|\/\*|\*\/|#|<!--|-->|'''|"""|^\s*\*)/.test(line));
 }
 
@@ -352,7 +355,7 @@ function changesCodeForDelivery(before, after) {
   }
   const changed = [...oldLines.slice(first, lastOld), ...newLines.slice(first, lastNew)];
   const codeLines = changed.filter(line => !PURE_COMMENT_LINE_RE.test(line));
-  return codeLines.some(line => /(?:[=;{}()[\]]|^\s*"[^"]+"\s*:|\b(?:return|import|export|def|function|class|const|let|var|package|func)\s+\S)/.test(line));
+  return codeLines.some(line => CODE_STATEMENT_RE.test(line));
 }
 
 function codePaths(tool, args, allowConfig, { delivery = false } = {}) {
@@ -1121,7 +1124,8 @@ export function autoCheckCanonicalKey(cmd) {
   const cleaned = stripTrailingStderrRedirect(decoded(cmd)).replace(/[ \t]+/g, " ").trim();
   if (!cleaned) return "";
   if (NODE_TEST.test(cleaned)) return "node:test";
-  if (PYTHON_FULL_TEST.test(cleaned)) return "python:test";
+  if (PYTHON_PYTEST_TEST.test(cleaned)) return "python:pytest";
+  if (PYTHON_UNITTEST_TEST.test(cleaned)) return "python:unittest";
   if (GO_FULL_TEST.test(cleaned)) return "go:test";
   if (RUST_FULL_TEST.test(cleaned)) return "rust:test";
   if (/^node(?:\.exe)? --test$/i.test(cleaned)) return "node:--test";
@@ -1156,6 +1160,41 @@ function familyForEditedFile(filePath) {
 function deliveryObligationKey(ed) {
   const cmdKey = ed?.command ? autoCheckCanonicalKey(ed.command) : "";
   return cmdKey || ed?.family || "default";
+}
+
+function normalizeScopeObligations(rawObs) {
+  if (!rawObs || typeof rawObs !== "object") return {};
+  const normalized = {};
+  for (const [rawKey, ob] of Object.entries(rawObs)) {
+    if (!ob || typeof ob !== "object") continue;
+    const targetKey = ob.declared
+      ? autoCheckCanonicalKey(ob.declared) || ob.family || rawKey
+      : rawKey === "python:test"
+        ? ob.family || "python"
+        : rawKey;
+    const prev = normalized[targetKey];
+    if (!prev) {
+      normalized[targetKey] = { ...ob };
+      continue;
+    }
+    let boundaries = deliveryEditOrders(prev);
+    for (const ord of deliveryEditOrders(ob)) {
+      boundaries = addEditBoundary(boundaries, ord);
+    }
+    const merged = {
+      ...prev,
+      family: prev.family || ob.family || "",
+      declared: prev.declared || ob.declared || ""
+    };
+    delete merged.editStep;
+    if (boundaries.length > 0) {
+      merged.editOrder = boundaries[boundaries.length - 1];
+      if (boundaries.length > 1) merged.editOrders = boundaries;
+      else delete merged.editOrders;
+    }
+    normalized[targetKey] = merged;
+  }
+  return normalized;
 }
 
 function inspectManifestsInDir(current, fileDir, root) {
@@ -1368,11 +1407,13 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
         const existing = deliveryEditOrders(prev);
         const boundaries = addEditBoundary(existing, order);
         const obKey = deliveryObligationKey(ed);
-        const prevObs = prev.obligations && typeof prev.obligations === "object" ? prev.obligations : {};
+        const rawObs = prev.obligations && typeof prev.obligations === "object" ? prev.obligations : {};
+        const prevObs = normalizeScopeObligations(rawObs);
+        const obsNormalized = JSON.stringify(prevObs) !== JSON.stringify(rawObs);
         const prevOb = prevObs[obKey] || {};
         const existingOb = deliveryEditOrders(prevOb);
         const obBoundaries = addEditBoundary(existingOb, order);
-        const obChanged = obBoundaries !== existingOb || !prevObs[obKey] ||
+        const obChanged = obsNormalized || obBoundaries !== existingOb || !prevObs[obKey] ||
           (prevOb.declared || "") !== (ed.command || "") || (prevOb.family || "") !== (ed.family || "");
 
         if (boundaries !== existing || obChanged) {
@@ -1621,10 +1662,8 @@ export function evaluateDeliveryGateStatus(gate, customCommand = "") {
       continue;
     }
 
-    const obligations =
-      scope.obligations && typeof scope.obligations === "object"
-        ? Object.values(scope.obligations)
-        : [];
+    const normalizedObs = normalizeScopeObligations(scope.obligations);
+    const obligations = Object.values(normalizedObs);
     if (obligations.length > 0) {
       let hasDeclaredInDir = false;
       const dirUntested = [];
@@ -1674,6 +1713,228 @@ export function evaluateDeliveryGateStatus(gate, customCommand = "") {
     unattributedWrites,
     invalidCustomCommand,
     allPassed: pendingChecks.length === 0 && failedChecks.length === 0 && unattributedWrites.length === 0
+  };
+}
+
+/**
+ * Carry an unfinished delivery test gate across `/compact` while retaining valid
+ * post-edit passing receipts per verification command (both `autoChecks` and
+ * `customReceipts`). All carried orders strip pre-compact `stepIdx` and clamp
+ * timestamps strictly below `nowMs` so any subsequent edit invalidates them.
+ */
+export function carryDeliveryGateAcrossCompact(advancedBeforeCompact, customCommand = "", nowMs = Date.now()) {
+  if (!advancedBeforeCompact?.wroteSource) return null;
+  const statusBeforeCompact = evaluateDeliveryGateStatus(advancedBeforeCompact, customCommand);
+  if (statusBeforeCompact.allPassed) return null;
+
+  const safeNow = Number.isFinite(nowMs) && nowMs >= 3 ? Math.floor(nowMs) : 3;
+  const editCapTs = safeNow - 2;
+  const passCapTs = safeNow - 1;
+
+  const stripCarriedEditOrder = (order) => {
+    if (!order || typeof order !== "object") return order;
+    const safeTs = Number.isFinite(order.ts) && order.ts > 0 ? Math.min(order.ts, editCapTs) : editCapTs;
+    return { ...order, stepIdx: null, ts: safeTs };
+  };
+
+  const maxTsOf = (orders) => {
+    let best = 0;
+    for (const o of orders) {
+      if (Number.isFinite(o?.ts) && o.ts > best) best = o.ts;
+    }
+    return best || editCapTs;
+  };
+
+  const bestPassingTs = (receipt, edits) => {
+    let best = 0;
+    for (const rec of receiptFrontier(receipt)) {
+      if (rec.passed && receiptCoversEdits(rec, edits)) {
+        const t = rec.order?.ts;
+        if (Number.isFinite(t) && t > best) best = t;
+      }
+    }
+    return best;
+  };
+
+  const dirtyDirs = new Set([
+    ...statusBeforeCompact.pendingChecks.map((item) => item?.dir).filter(Boolean),
+    ...statusBeforeCompact.failedChecks.map((item) => item?.dir).filter(Boolean),
+    ...statusBeforeCompact.untestedScopes.map((item) => item?.dir).filter(Boolean)
+  ]);
+  const customCheck = inspectCustomCheckCommand(customCommand);
+  const hasCustomCommand = !customCheck.empty;
+  const customSpec = customCheck.ok && !customCheck.empty ? customCheck.spec : null;
+  const carriedScopes = {};
+
+  for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
+    if (!scopeVal || typeof scopeVal !== "object") continue;
+    const scopeDir = scopeVal.dir || scopeKey;
+    if (!hasCustomCommand && dirtyDirs.size > 0 && !dirtyDirs.has(scopeDir) && !dirtyDirs.has(scopeKey)) {
+      continue;
+    }
+    const nextScope = {
+      ...scopeVal,
+      autoChecks: {}
+    };
+    delete nextScope.editStep;
+    if (scopeVal.editOrder && typeof scopeVal.editOrder === "object") {
+      nextScope.editOrder = stripCarriedEditOrder(scopeVal.editOrder);
+    } else if (Number.isSafeInteger(scopeVal.editStep) && scopeVal.editStep >= 0) {
+      nextScope.editOrder = { stepIdx: null, ts: editCapTs, sub: 0 };
+    }
+    if (Array.isArray(scopeVal.editOrders) && scopeVal.editOrders.length > 0) {
+      nextScope.editOrders = scopeVal.editOrders.map(stripCarriedEditOrder);
+    }
+
+    const normalizedObs = normalizeScopeObligations(scopeVal.obligations);
+    const carriedObs = {};
+    if (Object.keys(normalizedObs).length > 0) {
+      for (const [obKey, obVal] of Object.entries(normalizedObs)) {
+        const nextOb = { ...obVal };
+        delete nextOb.editStep;
+        if (obVal.editOrder && typeof obVal.editOrder === "object") {
+          nextOb.editOrder = stripCarriedEditOrder(obVal.editOrder);
+        } else if (Number.isSafeInteger(obVal.editStep) && obVal.editStep >= 0) {
+          nextOb.editOrder = { stepIdx: null, ts: editCapTs, sub: 0 };
+        }
+        if (Array.isArray(obVal.editOrders) && obVal.editOrders.length > 0) {
+          nextOb.editOrders = obVal.editOrders.map(stripCarriedEditOrder);
+        }
+        carriedObs[obKey] = nextOb;
+      }
+      nextScope.obligations = carriedObs;
+    }
+
+    const scopeDirKey = pathKey(scopeDir);
+    const requestedForDir =
+      advancedBeforeCompact.requested && pathKey(advancedBeforeCompact.requested.scope) === scopeDirKey
+        ? advancedBeforeCompact.requested.command
+        : "";
+    const rawAutoChecks = scopeVal.autoChecks && typeof scopeVal.autoChecks === "object" ? scopeVal.autoChecks : {};
+    const nextAutoChecks = {};
+    for (const [cmdKey, receipt] of Object.entries(rawAutoChecks)) {
+      if (!cmdKey || !receipt || cmdKey === "python:test") continue;
+      let matchingOrigEdits = null;
+      let matchingCarriedEdits = null;
+      if (requestedForDir && !requestedForDir.includes("&&")) {
+        if (autoCheckCanonicalKey(requestedForDir) === cmdKey) {
+          matchingOrigEdits = deliveryEditOrders(scopeVal);
+          matchingCarriedEdits = deliveryEditOrders(nextScope);
+        }
+      } else if (Object.keys(normalizedObs).length > 0) {
+        const matchedObs = Object.entries(normalizedObs).filter(
+          ([, ob]) => ob.declared && autoCheckCanonicalKey(ob.declared) === cmdKey
+        );
+        if (matchedObs.length > 0) {
+          const allPassed = matchedObs.every(([, ob]) => receiptStatus(receipt, deliveryEditOrders(ob)) === "passed");
+          if (allPassed) {
+            matchingOrigEdits = matchedObs.flatMap(([, ob]) => deliveryEditOrders(ob));
+            matchingCarriedEdits = matchedObs.flatMap(([k]) => deliveryEditOrders(carriedObs[k]));
+          }
+        }
+      } else if (scopeVal.declared && autoCheckCanonicalKey(scopeVal.declared) === cmdKey) {
+        matchingOrigEdits = deliveryEditOrders(scopeVal);
+        matchingCarriedEdits = deliveryEditOrders(nextScope);
+      }
+      if (
+        matchingOrigEdits &&
+        matchingOrigEdits.length > 0 &&
+        receiptStatus(receipt, matchingOrigEdits) === "passed"
+      ) {
+        const minPassTs = maxTsOf(matchingCarriedEdits) + 1;
+        const origPassTs = bestPassingTs(receipt, matchingOrigEdits);
+        const passTs = Math.min(passCapTs, Math.max(minPassTs, origPassTs || passCapTs));
+        nextAutoChecks[cmdKey] = {
+          order: { stepIdx: null, ts: passTs, sub: 0 },
+          passed: true
+        };
+      }
+    }
+    nextScope.autoChecks = nextAutoChecks;
+    carriedScopes[scopeKey] = nextScope;
+  }
+
+  const activeChainSpec =
+    customSpec ||
+    (!hasCustomCommand && advancedBeforeCompact.requested?.command?.includes("&&")
+      ? parseCustomCheckSpec(advancedBeforeCompact.requested.command)
+      : null);
+  const carriedCustomReceipts = {};
+  if (
+    activeChainSpec &&
+    advancedBeforeCompact.customReceipts &&
+    typeof advancedBeforeCompact.customReceipts === "object"
+  ) {
+    const segsByKey = new Map();
+    for (const seg of activeChainSpec.segments) {
+      if (!segsByKey.has(seg.key)) segsByKey.set(seg.key, []);
+      segsByKey.get(seg.key).push(seg);
+    }
+    for (const [rKey, receipt] of Object.entries(advancedBeforeCompact.customReceipts)) {
+      if (!receipt || !receipt.segKey || !receipt.runDir) continue;
+      const candidateSegs = segsByKey.get(receipt.segKey);
+      if (!candidateSegs || candidateSegs.length === 0) continue;
+      const rDirKey = pathKey(receipt.runDir);
+      let matchedAnyScope = false;
+      let allScopesPassed = true;
+      let maxCarriedEditTs = 0;
+      let bestOrigTs = 0;
+      for (const seg of candidateSegs) {
+        for (const [scopeKey, carriedScope] of Object.entries(carriedScopes)) {
+          const origScope = advancedBeforeCompact.scopes?.[scopeKey];
+          if (!origScope) continue;
+          const origEdits = deliveryEditOrders(origScope);
+          if (!origEdits.length) continue;
+          const dir = origScope.dir || scopeKey;
+          const scopeDirKey = pathKey(dir);
+          const scopeRootKey = pathKey(origScope.root || "");
+          const expectedSubDirKey = seg.subDir ? pathKey(location(seg.subDir, origScope.root || dir)) : "";
+          const scopeMatches = expectedSubDirKey
+            ? rDirKey === expectedSubDirKey
+            : rDirKey === scopeDirKey || (rDirKey === scopeRootKey && inside(receipt.runDir, dir));
+          if (!scopeMatches) continue;
+          matchedAnyScope = true;
+          if (receiptStatus(receipt, origEdits) !== "passed") {
+            allScopesPassed = false;
+            break;
+          }
+          maxCarriedEditTs = Math.max(maxCarriedEditTs, maxTsOf(deliveryEditOrders(carriedScope)));
+          bestOrigTs = Math.max(bestOrigTs, bestPassingTs(receipt, origEdits));
+        }
+        if (!allScopesPassed) break;
+      }
+      if (matchedAnyScope && allScopesPassed) {
+        const minPassTs = (maxCarriedEditTs || editCapTs) + 1;
+        const passTs = Math.min(passCapTs, Math.max(minPassTs, bestOrigTs || passCapTs));
+        carriedCustomReceipts[rKey] = {
+          runDir: receipt.runDir,
+          root: receipt.root || "",
+          segKey: receipt.segKey,
+          order: { stepIdx: null, ts: passTs, sub: 0 },
+          passed: true
+        };
+      }
+    }
+  }
+
+  const carriedUnattributed = Array.isArray(advancedBeforeCompact.unattributedWrites)
+    ? advancedBeforeCompact.unattributedWrites.map((item) =>
+        item && typeof item === "object" && item.order && typeof item.order === "object"
+          ? { ...item, order: stripCarriedEditOrder(item.order) }
+          : item
+      )
+    : undefined;
+
+  return {
+    ...advancedBeforeCompact,
+    carriedAcrossCompact: true,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    progressOrders: [],
+    customReceipts: carriedCustomReceipts,
+    consecutiveNoTestNudges: 0,
+    scopes: carriedScopes,
+    ...(carriedUnattributed ? { unattributedWrites: carriedUnattributed } : {})
   };
 }
 

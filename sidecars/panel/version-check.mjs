@@ -94,7 +94,13 @@ export function parseStaticReleaseManifest(data, { publicKeys = MANIFEST_SIGNING
     assetUrl,
     assetSha256,
     assetFormat: "zip",
-    signatureKeyId: sigCheck.keyId
+    signatureKeyId: sigCheck.keyId,
+    signature: {
+      alg: data.signature.alg.trim().toLowerCase(),
+      keyId: sigCheck.keyId,
+      value: data.signature.value.trim()
+    },
+    manifestVerified: true
   };
 }
 
@@ -336,12 +342,23 @@ export function createVersionChecker({
   failureTtlMs = 30 * 60_000,
   timeoutMs = 5000
 } = {}) {
-  let cached = null;
-  let cachedSourceKey = "";
-  let nextAutoAt = 0;
-  let manualReuseUntil = 0;
-  let inFlight = null;
-  let unspecifiedRateLimits = 0;
+  const sourceStates = new Map();
+  const getSourceState = (sourceKey) => {
+    let slot = sourceStates.get(sourceKey);
+    if (!slot) {
+      slot = {
+        cached: null,
+        nextAutoAt: 0,
+        manualReuseUntil: 0,
+        inFlight: null,
+        inFlightVersion: "",
+        requestGen: 0,
+        unspecifiedRateLimits: 0
+      };
+      sourceStates.set(sourceKey, slot);
+    }
+    return slot;
+  };
 
   async function load(currentVersion, { source, lang } = {}) {
     const makeResult = (status, fields = {}) => ({
@@ -423,7 +440,8 @@ export function createVersionChecker({
             releaseTag,
             releaseUrl,
             publishedAt: typeof data?.published_at === "string" ? data.published_at : "",
-            ...(pkgAsset ? pkgAsset : {})
+            ...(pkgAsset ? pkgAsset : {}),
+            manifestVerified: false
           });
         }
         return makeResult("current", {
@@ -463,61 +481,69 @@ export function createVersionChecker({
       source ?? getUpdateSource?.() ?? "auto",
       lang ?? getLang?.() ?? "zh"
     );
-    const sourceChanged = Boolean(cachedSourceKey && cachedSourceKey !== effectiveSource);
-    if (sourceChanged) {
-      cached = null;
-      manualReuseUntil = 0;
-    }
+    const slot = getSourceState(effectiveSource);
 
     if (
-      cached?.reason === "rateLimit" &&
-      (now() < cached.retryAt || (automatic && unspecifiedRateLimits >= MAX_UNSPECIFIED_RATE_LIMITS))
+      slot.cached?.reason === "rateLimit" &&
+      (now() < slot.cached.retryAt || (automatic && slot.unspecifiedRateLimits >= MAX_UNSPECIFIED_RATE_LIMITS))
     ) {
-      return automatic ? { ok: true, status: "idle", currentVersion } : cached;
+      return automatic ? { ok: true, status: "idle", currentVersion } : slot.cached;
     }
 
     const dedupeManual = !automatic && !fresh;
+    const activeFlight = slot.inFlight && slot.inFlightVersion === currentVersion ? slot.inFlight : null;
     if (
       dedupeManual &&
-      !inFlight &&
-      cached &&
-      cached.status !== "error" &&
-      cached.currentVersion === currentVersion &&
-      now() < manualReuseUntil
+      !activeFlight &&
+      slot.cached &&
+      slot.cached.status !== "error" &&
+      slot.cached.currentVersion === currentVersion &&
+      now() < slot.manualReuseUntil
     ) {
-      return cached;
+      return slot.cached;
     }
 
     const shouldFetch =
-      !inFlight &&
-      (!automatic || !cached || cached.currentVersion !== currentVersion || now() >= nextAutoAt);
+      !activeFlight &&
+      (!automatic || !slot.cached || slot.cached.currentVersion !== currentVersion || now() >= slot.nextAutoAt);
 
+    let pending = activeFlight;
     if (shouldFetch) {
-      inFlight = load(currentVersion, { source, lang })
+      const gen = ++slot.requestGen;
+      const reqPromise = load(currentVersion, { source: effectiveSource, lang })
         .then((value) => {
-          unspecifiedRateLimits =
-            value.reason === "rateLimit" && value.retryAt === null
-              ? Math.min(unspecifiedRateLimits + 1, MAX_UNSPECIFIED_RATE_LIMITS)
-              : 0;
           let normalized = value;
-          if (value.reason === "rateLimit") {
-            const retryAt = value.retryAt ?? now() + 60_000 * 2 ** (unspecifiedRateLimits - 1);
-            normalized = { ...value, retryAt };
+          if (gen === slot.requestGen) {
+            slot.unspecifiedRateLimits =
+              value.reason === "rateLimit" && value.retryAt === null
+                ? Math.min(slot.unspecifiedRateLimits + 1, MAX_UNSPECIFIED_RATE_LIMITS)
+                : 0;
+            if (value.reason === "rateLimit") {
+              const retryAt = value.retryAt ?? now() + 60_000 * 2 ** (slot.unspecifiedRateLimits - 1);
+              normalized = { ...value, retryAt };
+            }
+            slot.cached = normalized;
+            slot.nextAutoAt =
+              normalized.retryAt ?? now() + (normalized.status === "error" ? failureTtlMs : successTtlMs);
+          } else if (value.reason === "rateLimit" && value.retryAt == null) {
+            normalized = { ...value, retryAt: now() + 60_000 };
           }
-          cached = normalized;
-          cachedSourceKey = effectiveSource;
-          nextAutoAt =
-            normalized.retryAt ?? now() + (normalized.status === "error" ? failureTtlMs : successTtlMs);
           return normalized;
         })
         .finally(() => {
-          inFlight = null;
+          if (slot.inFlight === reqPromise) {
+            slot.inFlight = null;
+            slot.inFlightVersion = "";
+          }
         });
+      slot.inFlight = reqPromise;
+      slot.inFlightVersion = currentVersion;
+      pending = reqPromise;
     }
 
-    const value = await (inFlight || cached);
-    if (dedupeManual && value.status !== "error") {
-      manualReuseUntil = now() + MANUAL_DEDUPE_MS;
+    const value = await (pending || slot.cached);
+    if (dedupeManual && value.status !== "error" && slot.cached === value) {
+      slot.manualReuseUntil = now() + MANUAL_DEDUPE_MS;
     }
     if (automatic && value.status === "error") {
       return { ok: true, status: "idle", currentVersion };

@@ -49,7 +49,14 @@ const VERSION_CHECK_ALLOWED_KEYS = new Set(["mode", "fresh", "lang"]);
 const PLUGIN_UPDATE_ALLOWED_KEYS = new Set(["version", "assetName", "assetUrl", "assetSha256", "lang"]);
 const AUTO_UPDATE_ACK_ALLOWED_KEYS = new Set(["dismissNotice"]);
 const RESUME_NORMAL_ALLOWED_KEYS = new Set(["conversationId"]);
-const NON_CIRCUIT_AUTO_FAIL_REASONS = new Set(["gitCheckout", "notInstalled", "managedByHost", "busy", "releaseChanged"]);
+const NON_CIRCUIT_AUTO_FAIL_REASONS = new Set([
+  "gitCheckout",
+  "notInstalled",
+  "managedByHost",
+  "busy",
+  "releaseChanged",
+  "unverifiedSignature"
+]);
 
 let _defaultVersionChecker = null;
 let _defaultPluginUpdater = null;
@@ -540,7 +547,7 @@ export async function handlePluginUpdate(
     };
   }
   const resolvedUpdater = updater || getDefaultPluginUpdater();
-  const updateOpts = { expectedAsset };
+  const updateOpts = { expectedAsset, ...(automatic ? { requireManifestSignature: true } : {}) };
   const savedUpdateSource = stateDir ? readSettings(stateDir)?.updateSource : "";
   if (savedUpdateSource) updateOpts.source = savedUpdateSource;
   if (typeof rawData.lang === "string" && rawData.lang.trim()) updateOpts.lang = rawData.lang.trim();
@@ -647,7 +654,8 @@ export async function runAutoUpdateCycle({
   onUpdated = null,
   env = process.env,
   nowIso = null,
-  currentVersion = null
+  currentVersion = null,
+  manifestPublicKeys
 } = {}) {
   if (_autoCycleInFlight) return _autoCycleInFlight;
 
@@ -672,7 +680,8 @@ export async function runAutoUpdateCycle({
     const eligibility = evaluateAutoInstallEligibility({
       release,
       currentVersion: curVer,
-      failedVersion: settings?.autoUpdateState?.failedVersion || ""
+      failedVersion: settings?.autoUpdateState?.failedVersion || "",
+      ...(manifestPublicKeys ? { publicKeys: manifestPublicKeys } : {})
     });
     if (!eligibility.eligible) {
       return { ok: true, action: "checked", release, autoInstallSkipped: eligibility.skipReason };

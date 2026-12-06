@@ -184,11 +184,17 @@ python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
 python skills/agy-cmd/scripts/setup_auto_router.py --remove
 ```
 
-运行全量测试（Node + Python `-B`）、版本一致性检查与官方插件严格校验：
+运行全量测试（Node + Python `-B`）与官方插件严格校验（源码仓库与解压后的发行 ZIP 根目录均可直接运行）：
 
 ```bash
 npm test
-npm run version:check
 python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
+```
+
+仅源码仓库维护校验（发行 ZIP 不含 `scripts/`）：
+
+```bash
+npm run version:check
+npm run pack:release
 ```

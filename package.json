@@ -15,7 +15,7 @@
   "scripts": {
     "test": "npm run test:js && npm run test:py",
     "test:js": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs",
-    "test:py": "node scripts/run-py-tests.mjs",
+    "test:py": "node test/run-py-tests.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "version:sync": "node scripts/sync-version.mjs",
     "pack:release": "node scripts/pack-release.mjs"

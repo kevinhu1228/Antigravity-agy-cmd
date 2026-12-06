@@ -1657,7 +1657,40 @@ def _check_hook_script_exists(plugin_dir: Path, command: str, hook_name: str, is
                     _append_unique_issue(issues, f"钩子 {hook_name} 引用的脚本不存在：{script_path}")
 
 
-def remove_legacy_duplicate_skill(config_dir: Path, plugin_dir: Path) -> Path | None:
+def _make_unique_legacy_skill_backup_dir(config_dir: Path) -> Path:
+    backups_root = config_dir / "backups"
+    backups_root.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    candidate = backups_root / f"{PLUGIN_NAME}-legacy-skill-{ts}"
+    suffix = 1
+    while candidate.exists() or candidate.is_symlink():
+        candidate = backups_root / f"{PLUGIN_NAME}-legacy-skill-{ts}-{suffix}"
+        suffix += 1
+    candidate.mkdir(parents=True, exist_ok=False)
+    return candidate
+
+
+def _load_standalone_receipt(receipt_path: Path) -> dict[str, str]:
+    try:
+        parsed = json.loads(receipt_path.read_text(encoding="utf-8").lstrip("\ufeff"))
+    except (FileNotFoundError, OSError, ValueError):
+        return {}
+    if not isinstance(parsed, dict):
+        return {}
+    receipt: dict[str, str] = {}
+    for rel, digest in parsed.items():
+        if (
+            isinstance(rel, str)
+            and isinstance(digest, str)
+            and _is_safe_rel_posix(rel)
+            and not Path(rel).drive
+            and re.fullmatch(r"[0-9a-f]{64}", digest.strip().lower())
+        ):
+            receipt[rel] = digest.strip().lower()
+    return receipt
+
+
+def migrate_legacy_duplicate_skill(config_dir: Path, plugin_dir: Path) -> dict | None:
     legacy_skill_dir = config_dir / "skills" / PLUGIN_NAME
     legacy_skill_md = legacy_skill_dir / "SKILL.md"
     plugin_skill_dir = plugin_dir / "skills" / PLUGIN_NAME
@@ -1666,11 +1699,93 @@ def remove_legacy_duplicate_skill(config_dir: Path, plugin_dir: Path) -> Path | 
         return None
     if legacy_skill_dir.is_symlink():
         legacy_skill_dir.unlink()
-        return legacy_skill_dir
+        try:
+            (config_dir / STANDALONE_RECEIPT_NAME).unlink()
+        except OSError:
+            pass
+        return {"removedDir": legacy_skill_dir, "backupDir": None, "preservedFiles": []}
     if legacy_skill_dir.resolve() == plugin_skill_dir.resolve():
         return None
-    shutil.rmtree(legacy_skill_dir)
-    return legacy_skill_dir
+
+    receipt_path = config_dir / STANDALONE_RECEIPT_NAME
+    with _with_update_lock(legacy_skill_dir, op="migrate-legacy-skill"):
+        if not legacy_skill_md.is_file():
+            return None
+        if legacy_skill_dir.is_symlink():
+            legacy_skill_dir.unlink()
+            try:
+                receipt_path.unlink()
+            except OSError:
+                pass
+            return {"removedDir": legacy_skill_dir, "backupDir": None, "preservedFiles": []}
+
+        receipt = _load_standalone_receipt(receipt_path)
+        to_preserve: list[tuple[str, str, Path]] = []
+
+        def collect_entries(cur_dir: Path) -> None:
+            for entry in sorted(cur_dir.iterdir(), key=lambda p: p.name):
+                rel_posix = entry.relative_to(legacy_skill_dir).as_posix()
+                if entry.is_symlink():
+                    to_preserve.append(("symlink", rel_posix, entry))
+                    continue
+                if entry.is_dir():
+                    if entry.name == "__pycache__":
+                        continue
+                    collect_entries(entry)
+                    continue
+                if entry.suffix.lower() in (".pyc", ".pyo"):
+                    continue
+                expected_digest = receipt.get(rel_posix)
+                if expected_digest is not None:
+                    try:
+                        actual_digest = hashlib.sha256(entry.read_bytes()).hexdigest()
+                    except OSError:
+                        actual_digest = ""
+                    if actual_digest == expected_digest:
+                        continue
+                to_preserve.append(("file", rel_posix, entry))
+
+        collect_entries(legacy_skill_dir)
+
+        backup_dir: Path | None = None
+        preserved_files: list[str] = []
+        if to_preserve:
+            backup_dir = _make_unique_legacy_skill_backup_dir(config_dir)
+            for kind, rel_posix, src in to_preserve:
+                dst = backup_dir / rel_posix
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                if kind == "symlink":
+                    link_target = os.readlink(src)
+                    try:
+                        os.symlink(link_target, dst, target_is_directory=src.is_dir())
+                    except OSError:
+                        (dst.parent / f"{dst.name}.symlink.txt").write_text(link_target + "\n", encoding="utf-8")
+                else:
+                    raw_bytes = src.read_bytes()
+                    dst.write_bytes(raw_bytes)
+                    try:
+                        shutil.copystat(src, dst)
+                    except OSError:
+                        pass
+                    if not dst.is_file() or dst.stat().st_size != len(raw_bytes):
+                        raise OSError(f"备份文件校验失败：{dst}")
+                preserved_files.append(rel_posix)
+            preserved_files.sort()
+
+        shutil.rmtree(legacy_skill_dir)
+        try:
+            receipt_path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            pass
+
+    return {"removedDir": legacy_skill_dir, "backupDir": backup_dir, "preservedFiles": preserved_files}
+
+
+def remove_legacy_duplicate_skill(config_dir: Path, plugin_dir: Path) -> Path | None:
+    migrated = migrate_legacy_duplicate_skill(config_dir, plugin_dir)
+    return migrated["removedDir"] if migrated is not None else None
 
 
 def set_plugin_enabled(config_dir: Path, enabled: bool) -> Path:
@@ -1931,7 +2046,7 @@ def _with_update_lock(
     plugin_dir: Path,
     *,
     op: str = "recover",
-    max_wait_sec: float = UPDATE_LOCK_DEFAULT_WAIT_SEC,
+    max_wait_sec: float | None = None,
     stale_sec: float = SETTINGS_LOCK_STALE_SEC,
     pid_alive_fn=None,
 ):
@@ -1941,7 +2056,8 @@ def _with_update_lock(
     acquired = False
 
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, float(max_wait_sec))
+    wait_sec = UPDATE_LOCK_DEFAULT_WAIT_SEC if max_wait_sec is None else float(max_wait_sec)
+    deadline = time.monotonic() + max(0.0, wait_sec)
     while True:
         try:
             lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
@@ -2003,7 +2119,7 @@ def _write_recovery_marker_if_owned(marker_path: Path, expected_token: str, reco
     except OSError:
         return False
     current = _parse_update_marker(raw)
-    if expected_token and current and isinstance(current.get("token"), str) and current.get("token") != expected_token:
+    if expected_token and (not current or current.get("token") != expected_token):
         return False
     payload = dict(record)
     payload["phase"] = "recovery"
@@ -2019,7 +2135,7 @@ def _unlink_marker_if_owned(marker_path: Path, expected_token: str) -> None:
     except OSError:
         return
     current = _parse_update_marker(raw)
-    if expected_token and current and isinstance(current.get("token"), str) and current.get("token") != expected_token:
+    if expected_token and (not current or current.get("token") != expected_token):
         return
     _unlink_with_win_retry(marker_path)
 
@@ -2264,6 +2380,7 @@ def sync_plugin_bundle_if_needed(
     target_plugin_dir: Path,
     *,
     _fail_after_moves: int | None = None,
+    _after_commit_hook=None,
     recovery_info: dict | None = None,
 ) -> bool:
     """Atomically sync runtime files from a source checkout into target_plugin_dir using the shared update journal."""
@@ -2482,8 +2599,11 @@ def sync_plugin_bundle_if_needed(
             _clean_pycache_dirs(target_plugin_dir)
             _write_update_marker(marker_path, {**base_marker, "phase": "committed"})
             committed = True
+            if callable(_after_commit_hook):
+                _after_commit_hook()
             try:
-                _unlink_with_win_retry(marker_path)
+                with _with_update_lock(target_plugin_dir, op="cleanup"):
+                    _unlink_marker_if_owned(marker_path, token)
             except OSError as exc:
                 raise UpdateTransactionError("locked", f"更新已提交，但清理更新标记失败：{marker_path}（{exc}）") from exc
             return True
@@ -2493,16 +2613,18 @@ def sync_plugin_bundle_if_needed(
             try:
                 if replacing_started and journal is not None:
                     _rollback_from_journal(target_plugin_dir, work_dir, journal)
-                _unlink_marker_if_owned(marker_path, token)
+                with _with_update_lock(target_plugin_dir, op="cleanup"):
+                    _unlink_marker_if_owned(marker_path, token)
             except Exception as rb_exc:
                 keep_work_dir = True
                 try:
-                    _write_recovery_marker_if_owned(
-                        marker_path,
-                        token,
-                        {**base_marker, "startedAt": int(time.time() * 1000), "phase": "recovery"},
-                    )
-                except OSError:
+                    with _with_update_lock(target_plugin_dir, op="cleanup"):
+                        _write_recovery_marker_if_owned(
+                            marker_path,
+                            token,
+                            {**base_marker, "startedAt": int(time.time() * 1000), "phase": "recovery"},
+                        )
+                except (OSError, UpdateTransactionError):
                     pass
                 raise UpdateTransactionError(
                     "recovery", f"安装失败且自动回滚失败，已保留备份目录 {work_dir}：{rb_exc}"
@@ -3174,7 +3296,19 @@ def main(argv: list[str] | None = None) -> int:
             had_legacy_rule = standalone_rule_path.is_file()
             if had_legacy_rule:
                 standalone_rule_path.unlink()
-            removed_skill = remove_legacy_duplicate_skill(config_dir, plugin_dir)
+            try:
+                migrated_skill = migrate_legacy_duplicate_skill(config_dir, plugin_dir)
+            except UpdateTransactionError as exc:
+                if args.json:
+                    print(
+                        json.dumps(
+                            {"ok": False, "reason": exc.reason, "error": str(exc)},
+                            ensure_ascii=False,
+                        )
+                    )
+                else:
+                    print(f"ERROR：{exc}", file=sys.stderr)
+                return 3 if exc.reason == "busy" else 2
             if args.json:
                 print(
                     json.dumps(
@@ -3190,6 +3324,14 @@ def main(argv: list[str] | None = None) -> int:
                                 if recovery_info.get("status")
                                 else {}
                             ),
+                            **(
+                                {
+                                    "legacySkillBackupDir": str(migrated_skill["backupDir"]),
+                                    "preservedLegacySkillFiles": migrated_skill["preservedFiles"],
+                                }
+                                if migrated_skill is not None and migrated_skill["backupDir"] is not None
+                                else {}
+                            ),
                         },
                         ensure_ascii=False,
                     )
@@ -3201,8 +3343,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"已确认插件启用状态：{cfg}")
             if had_legacy_rule:
                 print(f"已清理旧版独立规则以防重复加载：{standalone_rule_path}")
-            if removed_skill is not None:
-                print(f"已清理旧版独立 Skill 以防重复加载：{removed_skill}")
+            if migrated_skill is not None:
+                print(f"已清理旧版独立 Skill 以防重复加载：{migrated_skill['removedDir']}")
+                if migrated_skill["backupDir"] is not None:
+                    print(
+                        f"已将旧版独立 Skill 中新增、修改或未核实的文件备份至：{migrated_skill['backupDir']}"
+                        f"（共 {len(migrated_skill['preservedFiles'])} 项）"
+                    )
             print()
             print(POST_INSTALL_REMINDER)
             print_star_followup_hint(mode="install")

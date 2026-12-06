@@ -478,6 +478,7 @@ export function createAutoUpdateScheduler({
   updater = null,
   onUpdated = null,
   env = process.env,
+  manifestPublicKeys,
   runCycle = runAutoUpdateCycle,
   startupDelayMs = 1500,
   intervalMs = 6 * 60 * 60_000,
@@ -493,7 +494,14 @@ export function createAutoUpdateScheduler({
   const triggerNow = () => {
     if (stopped) return Promise.resolve({ ok: true, action: "skipped", reason: "stopped" });
     return Promise.resolve(
-      runCycle({ stateDir, checker, updater, onUpdated, env })
+      runCycle({
+        stateDir,
+        checker,
+        updater,
+        onUpdated,
+        env,
+        ...(manifestPublicKeys ? { manifestPublicKeys } : {})
+      })
     ).catch(() => ({ ok: false, action: "error" }));
   };
 
@@ -600,6 +608,7 @@ export function createStandaloneRuntime({
   versionChecker = null,
   pluginUpdater = null,
   autoUpdateCheckEnabled = null,
+  manifestPublicKeys,
   env = process.env,
   startupDelayMs = 1500,
   intervalMs = 6 * 60 * 60_000,
@@ -643,6 +652,7 @@ export function createStandaloneRuntime({
     updater: pluginUpdater,
     onUpdated: onStandaloneUpdated,
     env,
+    ...(manifestPublicKeys ? { manifestPublicKeys } : {}),
     startupDelayMs,
     intervalMs
   });

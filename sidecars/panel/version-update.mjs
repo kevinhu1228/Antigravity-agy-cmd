@@ -16,6 +16,7 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
 import { downloadArchive, downloadArchiveWithFallback, readReleaseArchive, UpdateError } from "./update-archive.mjs";
 
@@ -278,10 +279,24 @@ async function writeRecoveryMarkerIfOwned(markerPath, expectedToken, record) {
   }
   const raw = await readFile(markerPath, "utf8").catch(() => "");
   const current = parseMarkerJson(raw);
-  if (expectedToken && current?.token && current.token !== expectedToken) {
+  if (expectedToken && (!current || current.token !== expectedToken)) {
     return false;
   }
   await writeMarkerAtomic(markerPath, { ...record, phase: "recovery" });
+  return true;
+}
+
+async function unlinkMarkerIfOwned(markerPath, expectedToken) {
+  const st = await safeLstat(markerPath);
+  if (!st || !st.isFile() || st.isSymbolicLink()) {
+    return false;
+  }
+  const raw = await readFile(markerPath, "utf8").catch(() => "");
+  const current = parseMarkerJson(raw);
+  if (expectedToken && (!current || current.token !== expectedToken)) {
+    return false;
+  }
+  await unlinkWithWinRetry(markerPath);
   return true;
 }
 
@@ -1194,24 +1209,47 @@ async function replaceInstalledFiles(
     await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "committed" });
     committed = true;
     activePath = UPDATE_MARKER_NAME;
-    await unlinkWithWinRetry(markerPath);
+    if (typeof markerOptions.beforeCommitCleanup === "function") {
+      await markerOptions.beforeCommitCleanup({ root, markerPath, token });
+    }
+    await withUpdateLock(
+      root,
+      () => unlinkMarkerIfOwned(markerPath, token),
+      {
+        op: "cleanup",
+        lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
+        isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
+        now: markerNow
+      }
+    );
   } catch (err) {
     if (committed) {
       throw new InstallError(err, activePath);
     }
     const failedPath = activePath;
     const restored = mutatedLive;
+    const cleanupLockOpts = {
+      op: "cleanup",
+      lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
+      isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
+      now: markerNow
+    };
     try {
       if (replacingStarted && mutatedLive && journalRecord) {
         await rollbackFromJournal(root, workDir, journalRecord, move);
       }
       activePath = UPDATE_MARKER_NAME;
-      await unlinkWithWinRetry(markerPath);
+      await withUpdateLock(root, () => unlinkMarkerIfOwned(markerPath, token), cleanupLockOpts);
     } catch (rollbackErr) {
-      await writeRecoveryMarkerIfOwned(markerPath, token, {
-        ...baseMarker,
-        startedAt: markerNow()
-      }).catch(() => {});
+      await withUpdateLock(
+        root,
+        () =>
+          writeRecoveryMarkerIfOwned(markerPath, token, {
+            ...baseMarker,
+            startedAt: markerNow()
+          }),
+        cleanupLockOpts
+      ).catch(() => {});
       if (rollbackErr instanceof InstallError) {
         throw new InstallError(rollbackErr.cause || rollbackErr, rollbackErr.failedPath || activePath, {
           recovery: true
@@ -1242,12 +1280,76 @@ export function verifiedAssetIdentity({ assetName, assetUrl, assetSha256 }, { st
   return { ...(assetName !== undefined && { assetName }), assetUrl, assetSha256: assetSha256.toLowerCase() };
 }
 
+export function verifySignedReleaseManifest(release, { publicKeys = MANIFEST_SIGNING_PUBLIC_KEYS } = {}) {
+  if (!release || typeof release !== "object" || Array.isArray(release)) {
+    return { ok: false, reason: "missingSignature" };
+  }
+  const latest = parseVersion(release.latestVersion);
+  const tagParsed = parseVersion(release.releaseTag);
+  if (
+    !latest ||
+    !tagParsed ||
+    latest.pre.length > 0 ||
+    tagParsed.pre.length > 0 ||
+    latest.version !== tagParsed.version
+  ) {
+    return { ok: false, reason: "invalidVersion" };
+  }
+  const asset = verifiedAssetIdentity(release, { strictNameMatch: true });
+  if (!asset || !asset.assetName) {
+    return { ok: false, reason: "noVerifiedAsset" };
+  }
+  const releaseTag = release.releaseTag.trim();
+  const allowedNames = new Set([`agy-cmd-v${latest.version}.zip`, `agy-cmd-${latest.version}.zip`]);
+  const expectedUrl = `${RELEASE_ASSET_PREFIX}${releaseTag}/${asset.assetName}`;
+  if (!allowedNames.has(asset.assetName) || asset.assetUrl !== expectedUrl) {
+    return { ok: false, reason: "noVerifiedAsset" };
+  }
+  const assetFormat =
+    typeof release.assetFormat === "string" && release.assetFormat.trim()
+      ? release.assetFormat.trim().toLowerCase()
+      : "zip";
+  if (assetFormat !== "zip") {
+    return { ok: false, reason: "noVerifiedAsset" };
+  }
+  const sigCheck = verifyManifestSignature(
+    {
+      version: latest.version,
+      tag: releaseTag,
+      publishedAt: typeof release.publishedAt === "string" ? release.publishedAt : "",
+      assetName: asset.assetName,
+      assetUrl: asset.assetUrl,
+      assetSha256: asset.assetSha256,
+      assetFormat,
+      signature: release.signature
+    },
+    { publicKeys }
+  );
+  if (!sigCheck.ok) {
+    return sigCheck;
+  }
+  if (
+    typeof release.signatureKeyId === "string" &&
+    release.signatureKeyId.trim() &&
+    release.signatureKeyId.trim() !== sigCheck.keyId
+  ) {
+    return { ok: false, reason: "signatureMismatch" };
+  }
+  return { ok: true, keyId: sigCheck.keyId, asset };
+}
+
 /**
  * Evaluate whether a discovered release qualifies for opt-in silent auto-install:
- * requires same major version, a verified SHA-256 release asset, and no open failure
+ * requires same major version, a verified SHA-256 release asset, a valid Ed25519
+ * manifest signature bound to version/tag/asset/digest, and no open failure
  * circuit breaker for the same target version.
  */
-export function evaluateAutoInstallEligibility({ release, currentVersion, failedVersion = "" } = {}) {
+export function evaluateAutoInstallEligibility({
+  release,
+  currentVersion,
+  failedVersion = "",
+  publicKeys = MANIFEST_SIGNING_PUBLIC_KEYS
+} = {}) {
   const cur = parseVersion(currentVersion);
   if (!cur) return { eligible: false, skipReason: "invalidVersion" };
   if (!release || release.status !== "update") {
@@ -1274,11 +1376,15 @@ export function evaluateAutoInstallEligibility({ release, currentVersion, failed
   if (!expectedAsset) {
     return { eligible: false, skipReason: "noVerifiedAsset", targetVersion: latest.version };
   }
+  const sigCheck = verifySignedReleaseManifest(release, { publicKeys });
+  if (!sigCheck.ok) {
+    return { eligible: false, skipReason: "unverifiedSignature", targetVersion: latest.version };
+  }
   const failedParsed = parseVersion(failedVersion);
   if (failedParsed && failedParsed.version === latest.version) {
     return { eligible: false, skipReason: "failedCircuitOpen", targetVersion: latest.version };
   }
-  return { eligible: true, skipReason: null, targetVersion: latest.version, expectedAsset };
+  return { eligible: true, skipReason: null, targetVersion: latest.version, expectedAsset: sigCheck.asset };
 }
 
 /**
@@ -1292,7 +1398,8 @@ export function createPluginUpdater({
   downloadOptions,
   move = rename,
   caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin",
-  markerOptions = {}
+  markerOptions = {},
+  manifestPublicKeys = MANIFEST_SIGNING_PUBLIC_KEYS
 } = {}) {
   let busy = false;
   const failure = (reason, step, details = {}) => ({
@@ -1302,7 +1409,7 @@ export function createPluginUpdater({
     diagnostics: { step, ...details }
   });
 
-  return async function update(expectedVersion, { expectedAsset, source, lang } = {}) {
+  return async function update(expectedVersion, { expectedAsset, source, lang, requireManifestSignature = false } = {}) {
     if (busy) return failure("busy", "start");
     busy = true;
     let workDir;
@@ -1354,6 +1461,10 @@ export function createPluginUpdater({
 
       const asset = verifiedAssetIdentity(release);
       if (!asset) throw new UpdateError("noVerifiedAsset");
+      if (requireManifestSignature) {
+        const sigCheck = verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys });
+        if (!sigCheck.ok) throw new UpdateError("unverifiedSignature");
+      }
       if (pinned && (
         pinned.assetUrl !== asset.assetUrl ||
         pinned.assetSha256 !== asset.assetSha256 ||

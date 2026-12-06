@@ -34,13 +34,13 @@ export function getUpdateMarkerStatus(markerPath, {
     let marker;
     try { marker = JSON.parse(raw.replace(/^\uFEFF/, "")); } catch {}
     if (marker?.phase === "recovery") return "recovery";
+    if (marker?.phase === "committed") return "committed_stale";
     if (Number.isInteger(marker?.pid) && (!requireConfirmedExit || marker.pid > 0)) {
       const alive = marker.pid === process.pid || pidAlive(marker.pid);
       const expired = Number.isFinite(marker.startedAt) && now() - marker.startedAt > staleMs;
       if (alive && (!expired || requireConfirmedExit)) return "active";
       if (requireConfirmedExit && alive !== false) return "recovery";
       if (marker.phase === "replacing") return "interrupted";
-      if (marker.phase === "committed") return "committed_stale";
       if (marker.phase === "staging") return "stale";
       return requireConfirmedExit ? "recovery" : "stale";
     }

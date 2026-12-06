@@ -184,11 +184,17 @@ python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
 python skills/agy-cmd/scripts/setup_auto_router.py --remove
 ```
 
-Run the full test suite (Node + Python `-B`), version check, and strict plugin validation:
+Run the full test suite (Node + Python `-B`) and strict plugin validation (works from both a source checkout and an extracted release ZIP root):
 
 ```bash
 npm test
-npm run version:check
 python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
+```
+
+Source-repository maintainer checks (`scripts/` is intentionally excluded from release ZIPs):
+
+```bash
+npm run version:check
+npm run pack:release
 ```

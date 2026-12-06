@@ -93,6 +93,7 @@ import {
   advanceDeliveryGate,
   advancePlan,
   allowsTestWeakening,
+  autoCheckCanonicalKey,
   classifyPlanReply,
   collapseUnquotedWhitespace,
   compareDeliveryOrder,
@@ -5420,6 +5421,11 @@ test("all five launchers run for a dead staging or committed owner and keep acti
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => true }), "active");
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 111, staleMs: 10, isPidAlive: () => true }), "interrupted");
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => false }), "interrupted");
+  fs.writeFileSync(marker, JSON.stringify({ pid: process.pid, phase: "committed", startedAt: 100 }));
+  assert.equal(
+    getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => true, requireConfirmedExit: true }),
+    "committed_stale"
+  );
   for (const [name, slots] of Object.entries(spec)) {
     const launcher = slots[0].hooks?.[0] ?? slots[0];
     const file = launcher.command.match(
@@ -5435,15 +5441,20 @@ test("all five launchers run for a dead staging or committed owner and keep acti
       return JSON.parse(res.stdout);
     }
     const neutral = ["PreToolUse", "Stop"].includes(name) ? { decision: "allow" } : {};
-    for (const phase of ["staging", "committed"]) {
-      const saved = JSON.stringify({ pid: exited.pid, phase });
+    for (const record of [
+      { pid: exited.pid, phase: "staging" },
+      { pid: exited.pid, phase: "committed" },
+      { pid: process.pid, phase: "committed", startedAt: Date.now() }
+    ]) {
+      const saved = JSON.stringify(record);
       fs.writeFileSync(marker, saved);
-      assert.deepEqual(invoke(), { owner: true }, name);
+      assert.deepEqual(invoke(), { owner: true }, `${name} (${saved})`);
       assert.equal(fs.readFileSync(marker, "utf8"), saved);
       assert.equal(fs.existsSync(lock), false);
     }
     for (const record of [
       { pid: process.pid, phase: "staging", startedAt: 1 },
+      { pid: process.pid, phase: "replacing", startedAt: Date.now() },
       { pid: exited.pid, phase: "replacing" },
       { pid: exited.pid, phase: "recovery" },
       { pid: exited.pid, phase: "unrecognized" },
@@ -12231,4 +12242,424 @@ test("Issue #2: installed Mode A pinned hooks.json runs zero-eval short paths sa
       .map((line) => JSON.parse(line));
     assert.equal(badLog.at(-1).reason, "invalid_hook_args", badScript);
   }
+});
+
+test("Review v2.14.8 #3: pytest gate rejects unittest zero-test run and legacy python:test receipt requires framework re-run", async (t) => {
+  // 1. Canonical keys separate pytest and unittest cleanly
+  assert.equal(autoCheckCanonicalKey("pytest"), "python:pytest");
+  assert.equal(autoCheckCanonicalKey("python -m pytest -q"), "python:pytest");
+  assert.equal(autoCheckCanonicalKey("uv run pytest"), "python:pytest");
+  assert.equal(autoCheckCanonicalKey("python -m unittest discover"), "python:unittest");
+  assert.equal(autoCheckCanonicalKey("python3 -B -m unittest -v"), "python:unittest");
+  assert.notEqual(autoCheckCanonicalKey("pytest"), autoCheckCanonicalKey("python -m unittest discover"));
+
+  // 2. Real pytest-only project: running `unittest discover` (exit 0, Ran 0 tests) must NOT satisfy pytest gate
+  const py = await deliveryGateFixture(t, {
+    settings: { deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 6 },
+    files: {
+      "pytest.ini": "[pytest]\n",
+      "app.py": "def calc(x):\n    return x + 1\n",
+      "test_app.py": "def test_calc():\n    assert True\n"
+    }
+  });
+  await py.edit(1, "app.py");
+  const initialStop = await py.stop();
+  assert.equal(initialStop.decision, "continue");
+  assert.match(initialStop.reason, /pytest/);
+
+  // Execute real unittest discover in the pytest-only temp project (exits 0 with Ran 0 tests)
+  const pyBin = process.platform === "win32" ? "python" : "python3";
+  const unitRun = spawnSync(pyBin, ["-B", "-m", "unittest", "discover"], {
+    cwd: py.workspace,
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(unitRun.status, 0, unitRun.stderr);
+  assert.match(unitRun.stderr + unitRun.stdout, /Ran 0 tests/);
+
+  await py.command(2, "python -m unittest discover", `${unitRun.stderr}\nCommand exited with code 0.`);
+  const afterUnittest = await py.stop();
+  assert.equal(afterUnittest.decision, "continue", "unittest discover must NOT satisfy pytest gate");
+  assert.match(afterUnittest.reason, /pytest/);
+
+  await py.command(3, "pytest", "1 passed in 0.01s\nCommand exited with code 0.");
+  assert.deepEqual(await py.stop(), { decision: "allow" });
+
+  // 3. Explicit unittest requested check rejects pytest and accepts unittest
+  const uniReq = await deliveryGateFixture(t, {
+    settings: { deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 6 },
+    task: "修复模块后运行 `python -m unittest discover` 验证",
+    files: { "app.py": "x = 1\n" }
+  });
+  await uniReq.edit(1, "app.py");
+  await uniReq.command(2, "pytest", "Command exited with code 0.");
+  assert.equal((await uniReq.stop()).decision, "continue");
+  await uniReq.command(3, "python -m unittest discover -v", "Command exited with code 0.");
+  assert.deepEqual(await uniReq.stop(), { decision: "allow" });
+
+  // 4. Legacy persisted `python:test` receipt cannot satisfy pytest; re-edit merges legacy obligation without duplicates
+  const scopeDir = py.workspace;
+  const legacyGate = {
+    key: "turn:1",
+    skipCheck: false,
+    requested: null,
+    wroteSource: true,
+    noCmdNoticed: false,
+    lastProgressStep: -1,
+    consecutiveNoTestNudges: 0,
+    scopes: {
+      [scopeDir.toLowerCase()]: {
+        dir: scopeDir,
+        root: scopeDir,
+        declared: "pytest",
+        family: "python",
+        editOrder: { stepIdx: 1, ts: 1000, sub: 0 },
+        obligations: {
+          "python:test": {
+            family: "python",
+            declared: "pytest",
+            editOrder: { stepIdx: 1, ts: 1000, sub: 0 }
+          }
+        },
+        autoChecks: {
+          "python:test": { order: { stepIdx: 2, ts: 1010, sub: 0 }, passed: true }
+        }
+      }
+    },
+    customReceipts: {}
+  };
+  const legacyStatus = evaluateDeliveryGateStatus(legacyGate);
+  assert.equal(legacyStatus.allPassed, false);
+  assert.equal(legacyStatus.pendingChecks.length, 1);
+  assert.equal(legacyStatus.pendingChecks[0].command, "pytest");
+
+  const reEditEv = classifyToolEvents(
+    {
+      stepIdx: 3,
+      cwd: scopeDir,
+      workspacePaths: [scopeDir],
+      toolCall: {
+        name: "edit_file",
+        args: { Path: path.join(scopeDir, "app.py"), Target: "return x + 1", Replacement: "return x + 2" }
+      },
+      toolResponse: "Made 1 replacement in app.py"
+    },
+    1020,
+    { deliveryGate: legacyGate }
+  );
+  const afterLegacyReEdit = advanceDeliveryGate(legacyGate, reEditEv);
+  const afterReEditStatus = evaluateDeliveryGateStatus(afterLegacyReEdit);
+  assert.equal(afterReEditStatus.pendingChecks.length, 1, "legacy python:test obligation must merge cleanly without duplicate pending checks");
+  assert.equal(afterReEditStatus.pendingChecks[0].command, "pytest");
+
+  const passPytestEv = classifyToolEvents(
+    {
+      stepIdx: 4,
+      cwd: scopeDir,
+      workspacePaths: [scopeDir],
+      toolCall: { name: "run_command", args: { CommandLine: "pytest -q" } },
+      toolResponse: "Command exited with code 0."
+    },
+    1030,
+    { deliveryGate: afterLegacyReEdit }
+  );
+  const clearedLegacy = advanceDeliveryGate(afterLegacyReEdit, passPytestEv);
+  assert.equal(evaluateDeliveryGateStatus(clearedLegacy).allPassed, true);
+});
+
+test("Review v2.14.8 #4: Python control-flow edits trigger delivery test gate while pure comments and docstring prose allow", async (t) => {
+  const controlCases = [
+    ["continue -> break", "        continue", "        break"],
+    ["pass -> return", "    pass", "    return"],
+    ["raise -> pass", "    raise", "    pass"],
+    ["else: -> finally:", "    else:", "    finally:"],
+    ["if ready: -> if not ready:", "    if ready:", "    if not ready:"],
+    ["raise err -> yield err", "    raise err", "    yield err"]
+  ];
+
+  for (const [label, target, replacement] of controlCases) {
+    const py = await deliveryGateFixture(t, {
+      settings: { deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 3 },
+      files: { "pytest.ini": "[pytest]\n", "worker.py": `${target}\n` }
+    });
+    await py.post(
+      1,
+      "edit_file",
+      { Path: path.join(py.workspace, "worker.py"), Target: target, Replacement: replacement },
+      "Made 1 replacement in worker.py"
+    );
+    const stopRes = await py.stop();
+    assert.equal(stopRes.decision, "continue", `Expected delivery gate trigger for ${label}`);
+    assert.match(stopRes.reason, /pytest/, `Expected pytest reminder for ${label}`);
+  }
+
+  // Pure comments and docstring prose edits must NOT trigger delivery gate
+  const commentOnly = await deliveryGateFixture(t, {
+    settings: { deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 3 },
+    files: { "pytest.ini": "[pytest]\n", "worker.py": "# continue\n" }
+  });
+  await commentOnly.post(
+    1,
+    "edit_file",
+    { Path: path.join(commentOnly.workspace, "worker.py"), Target: "    # continue", Replacement: "    # break" },
+    "Made 1 replacement in worker.py"
+  );
+  await commentOnly.post(
+    2,
+    "edit_file",
+    {
+      Path: path.join(commentOnly.workspace, "worker.py"),
+      Target: "    This helper may raise an error when empty.",
+      Replacement: "    This helper may continue when empty."
+    },
+    "Made 1 replacement in worker.py"
+  );
+  assert.deepEqual(await commentOnly.stop(), { decision: "allow" });
+});
+
+test("Review v2.14.8 #7: /compact retains valid post-edit passing receipts per command in polyglot dir and re-requires after new edit", (t) => {
+  const ws = makeTmpDir("agy-cmd-r7-compact-");
+  t.after(() => fs.rmSync(ws, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(ws, "package.json"), JSON.stringify({ name: "poly-compact", scripts: { test: "node --test" } }));
+  fs.writeFileSync(path.join(ws, "pytest.ini"), "[pytest]\n");
+  fs.mkdirSync(path.join(ws, "src"), { recursive: true });
+  fs.writeFileSync(path.join(ws, "src/app.ts"), "export const a = 1;\n");
+  fs.writeFileSync(path.join(ws, "src/worker.py"), "x = 1\n");
+
+  const settings = { deliveryTestGateEnabled: true, autoRetryMode: "count", autoRetryMax: 6 };
+  const s0 = createDefaultState();
+
+  // Turn 1: edit Node + Python in the same root, pass npm test (even with same ms as Node edit!), leave pytest pending
+  const turn1 = evaluatePreInvocation(
+    { lastUserInput: "修改前后端代码", initialNumSteps: 1, invocationNum: 0, workspacePaths: [ws] },
+    [],
+    s0,
+    { settings, nowMs: 1000 }
+  );
+  const gate1 = turn1.nextState.deliveryGate;
+  const evNodeEdit = classifyToolEvents(
+    {
+      stepIdx: 1,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { name: "edit_file", args: { Path: path.join(ws, "src/app.ts"), Target: "a = 1;", Replacement: "a = 2;" } },
+      toolResponse: "Made 1 replacement in src/app.ts"
+    },
+    1000,
+    { deliveryGate: gate1 }
+  );
+  const evPyEdit = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { name: "edit_file", args: { Path: path.join(ws, "src/worker.py"), Target: "x = 1", Replacement: "x = 2" } },
+      toolResponse: "Made 1 replacement in src/worker.py"
+    },
+    1000,
+    { deliveryGate: gate1 }
+  );
+  const evNpmPass = classifyToolEvents(
+    {
+      stepIdx: 3,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 0."
+    },
+    1000,
+    { deliveryGate: gate1 }
+  );
+  const turn1Events = [...evNodeEdit, ...evPyEdit, ...evNpmPass];
+  const preCompactGate = advanceDeliveryGate(gate1, turn1Events);
+  const preStatus = evaluateDeliveryGateStatus(preCompactGate);
+  assert.deepEqual(preStatus.pendingChecks.map((c) => c.command), ["pytest"]);
+
+  // Run /compact at nowMs=2000 with turn1Events
+  const compactRes = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 5, invocationNum: 0, workspacePaths: [ws] },
+    turn1Events,
+    turn1.nextState,
+    { settings, nowMs: 2000 }
+  );
+  assert.equal(compactRes.reasonCode, "compact_reset");
+  const carriedStatus = evaluateDeliveryGateStatus(compactRes.nextState.deliveryGate);
+  assert.deepEqual(
+    carriedStatus.pendingChecks.map((c) => c.command),
+    ["pytest"],
+    "after /compact only pytest should remain pending; already-green npm test must stay passed"
+  );
+
+  // Next coding turn inherits gate; Stop demands ONLY pytest (not npm test)
+  const turn2 = evaluatePreInvocation(
+    { lastUserInput: "继续跑剩下的测试", initialNumSteps: 1, invocationNum: 0, workspacePaths: [ws] },
+    [],
+    compactRes.nextState,
+    { settings, nowMs: 3000 }
+  );
+  const stopOnlyPy = evaluateStop(
+    { lastUserInput: "继续跑剩下的测试", initialNumSteps: 1, workspacePaths: [ws] },
+    [],
+    turn2.nextState,
+    { settings, nowMs: 3010 }
+  );
+  assert.equal(stopOnlyPy.decision, "continue");
+  assert.match(stopOnlyPy.reason, /pytest/);
+  assert.doesNotMatch(stopOnlyPy.reason, /npm test/);
+
+  // Editing Node source AFTER /compact must re-require npm test in addition to pytest
+  const evNodeEditAfterCompact = classifyToolEvents(
+    {
+      stepIdx: 1,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { name: "edit_file", args: { Path: path.join(ws, "src/app.ts"), Target: "a = 2;", Replacement: "a = 3;" } },
+      toolResponse: "Made 1 replacement in src/app.ts"
+    },
+    3020,
+    { deliveryGate: turn2.nextState.deliveryGate }
+  );
+  const stopBothAgain = evaluateStop(
+    { lastUserInput: "继续跑剩下的测试", initialNumSteps: 1, workspacePaths: [ws] },
+    evNodeEditAfterCompact,
+    turn2.nextState,
+    { settings, nowMs: 3030 }
+  );
+  assert.equal(stopBothAgain.decision, "continue");
+  assert.match(stopBothAgain.reason, /npm test/);
+  assert.match(stopBothAgain.reason, /pytest/);
+
+  // Running both after the new edit clears everything
+  const evBothPass = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: ws,
+      workspacePaths: [ws],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test && pytest" } },
+      toolResponse: "Command exited with code 0."
+    },
+    3040,
+    { deliveryGate: stopBothAgain.nextState.deliveryGate }
+  );
+  const stopCleared = evaluateStop(
+    { lastUserInput: "继续跑剩下的测试", initialNumSteps: 1, workspacePaths: [ws] },
+    [...evNodeEditAfterCompact, ...evBothPass],
+    stopBothAgain.nextState,
+    { settings, nowMs: 3050 }
+  );
+  assert.equal(stopCleared.decision, "allow");
+
+  // Also verify custom `&&` command retains passed segment across /compact
+  const customSettings = {
+    deliveryTestGateEnabled: true,
+    deliveryTestCommand: "npm test && pytest",
+    autoRetryMode: "count",
+    autoRetryMax: 6
+  };
+  const cTurn1 = evaluatePreInvocation(
+    { lastUserInput: "改代码", initialNumSteps: 1, invocationNum: 0, workspacePaths: [ws] },
+    [],
+    createDefaultState(),
+    { settings: customSettings, nowMs: 4000 }
+  );
+  const cEvents = [
+    ...classifyToolEvents(
+      {
+        stepIdx: 1,
+        cwd: ws,
+        workspacePaths: [ws],
+        toolCall: { name: "edit_file", args: { Path: path.join(ws, "src/app.ts"), Target: "a = 1;", Replacement: "a = 2;" } },
+        toolResponse: "Made 1 replacement in src/app.ts"
+      },
+      4000,
+      { deliveryGate: cTurn1.nextState.deliveryGate, deliveryTestCommand: customSettings.deliveryTestCommand }
+    ),
+    ...classifyToolEvents(
+      {
+        stepIdx: 2,
+        cwd: ws,
+        workspacePaths: [ws],
+        toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+        toolResponse: "Command exited with code 0."
+      },
+      4010,
+      { deliveryGate: cTurn1.nextState.deliveryGate, deliveryTestCommand: customSettings.deliveryTestCommand }
+    )
+  ];
+  const cCompact = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 3, invocationNum: 0, workspacePaths: [ws] },
+    cEvents,
+    cTurn1.nextState,
+    { settings: customSettings, nowMs: 5000 }
+  );
+  const cStatusAfterCompact = evaluateDeliveryGateStatus(cCompact.nextState.deliveryGate, customSettings.deliveryTestCommand);
+  assert.deepEqual(cStatusAfterCompact.pendingChecks.map((c) => c.command), ["pytest"]);
+
+  // Multi-subdir custom && chain with duplicate command key (`cd pkg-a && npm test && cd ../pkg-b && npm test`)
+  const monoWs = makeTmpDir("agy-cmd-r7-mono-");
+  t.after(() => fs.rmSync(monoWs, { recursive: true, force: true }));
+  for (const pkg of ["pkg-a", "pkg-b"]) {
+    fs.mkdirSync(path.join(monoWs, pkg), { recursive: true });
+    fs.writeFileSync(path.join(monoWs, pkg, "package.json"), JSON.stringify({ name: pkg, scripts: { test: "node --test" } }));
+    fs.writeFileSync(path.join(monoWs, pkg, "index.mjs"), "export const v = 1;\n");
+  }
+  const monoSettings = {
+    deliveryTestGateEnabled: true,
+    deliveryTestCommand: "cd pkg-a && npm test && cd ../pkg-b && npm test",
+    autoRetryMode: "count",
+    autoRetryMax: 6
+  };
+  const mTurn1 = evaluatePreInvocation(
+    { lastUserInput: "改两个子包", initialNumSteps: 1, invocationNum: 0, workspacePaths: [monoWs] },
+    [],
+    createDefaultState(),
+    { settings: monoSettings, nowMs: 6000 }
+  );
+  const mEvents = [
+    ...classifyToolEvents(
+      {
+        stepIdx: 1,
+        cwd: monoWs,
+        workspacePaths: [monoWs],
+        toolCall: { name: "edit_file", args: { Path: path.join(monoWs, "pkg-a/index.mjs"), Target: "v = 1;", Replacement: "v = 2;" } },
+        toolResponse: "Made 1 replacement in pkg-a/index.mjs"
+      },
+      6000,
+      { deliveryGate: mTurn1.nextState.deliveryGate, deliveryTestCommand: monoSettings.deliveryTestCommand }
+    ),
+    ...classifyToolEvents(
+      {
+        stepIdx: 2,
+        cwd: monoWs,
+        workspacePaths: [monoWs],
+        toolCall: { name: "edit_file", args: { Path: path.join(monoWs, "pkg-b/index.mjs"), Target: "v = 1;", Replacement: "v = 2;" } },
+        toolResponse: "Made 1 replacement in pkg-b/index.mjs"
+      },
+      6010,
+      { deliveryGate: mTurn1.nextState.deliveryGate, deliveryTestCommand: monoSettings.deliveryTestCommand }
+    ),
+    ...classifyToolEvents(
+      {
+        stepIdx: 3,
+        cwd: monoWs,
+        workspacePaths: [monoWs],
+        toolCall: { name: "run_command", args: { CommandLine: "cd pkg-a && npm test" } },
+        toolResponse: "Command exited with code 0."
+      },
+      6020,
+      { deliveryGate: mTurn1.nextState.deliveryGate, deliveryTestCommand: monoSettings.deliveryTestCommand }
+    )
+  ];
+  const mCompact = evaluatePreInvocation(
+    { lastUserInput: "/compact", initialNumSteps: 4, invocationNum: 0, workspacePaths: [monoWs] },
+    mEvents,
+    mTurn1.nextState,
+    { settings: monoSettings, nowMs: 7000 }
+  );
+  const mStatusAfterCompact = evaluateDeliveryGateStatus(mCompact.nextState.deliveryGate, monoSettings.deliveryTestCommand);
+  assert.deepEqual(
+    mStatusAfterCompact.pendingChecks.map((c) => c.command),
+    ["cd pkg-b && npm test"],
+    "pkg-a passing receipt must be preserved across /compact when sharing seg.key with pkg-b"
+  );
 });

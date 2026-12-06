@@ -82,6 +82,44 @@ function sha256Hex(buf) {
   return createHash("sha256").update(buf).digest("hex");
 }
 
+const TEST_SIGNING_KEY_ID = "test-self-update-key";
+const TEST_SIGNING_PAIR = generateKeyPairSync("ed25519");
+const TEST_SIGNING_PUB_PEM = TEST_SIGNING_PAIR.publicKey.export({ type: "spki", format: "pem" }).toString("utf8");
+const TEST_SIGNING_PRIV_PEM = TEST_SIGNING_PAIR.privateKey.export({ type: "pkcs8", format: "pem" }).toString("utf8");
+const TEST_MANIFEST_PUBLIC_KEYS = Object.freeze({ [TEST_SIGNING_KEY_ID]: TEST_SIGNING_PUB_PEM });
+
+function attachTestManifestSignature(release) {
+  const version = String(release.latestVersion || "").replace(/^v/i, "");
+  const tag = release.releaseTag || `v${version}`;
+  const assetName = release.assetName || `agy-cmd-v${version}.zip`;
+  const assetUrl = release.assetUrl || `https://github.com/${REPO}/releases/download/${tag}/${assetName}`;
+  const assetFormat = release.assetFormat || "zip";
+  const publishedAt = typeof release.publishedAt === "string" ? release.publishedAt : "";
+  const signed = signReleaseManifest(
+    {
+      version,
+      tag,
+      publishedAt,
+      assetName,
+      assetUrl,
+      assetSha256: String(release.assetSha256 || "").toLowerCase(),
+      assetFormat
+    },
+    TEST_SIGNING_PRIV_PEM,
+    { keyId: TEST_SIGNING_KEY_ID }
+  );
+  return {
+    ...release,
+    publishedAt,
+    assetName,
+    assetUrl,
+    assetFormat,
+    signatureKeyId: TEST_SIGNING_KEY_ID,
+    signature: signed.signature,
+    manifestVerified: true
+  };
+}
+
 function buildZip(entries) {
   const localParts = [];
   const cdParts = [];
@@ -772,14 +810,28 @@ test("manual and automatic updates pin the selected official asset across the fr
     assetUrl: `https://github.com/${REPO}/releases/download/v2.5.0/agy-cmd-v2.5.0.zip`,
     assetSha256: sha256Hex(zip)
   };
-  const release = { status: "update", currentVersion: "2.4.0", latestVersion: version, releaseTag: "v2.5.0", ...asset };
+  const release = attachTestManifestSignature({
+    status: "update",
+    currentVersion: "2.4.0",
+    latestVersion: version,
+    releaseTag: "v2.5.0",
+    ...asset
+  });
   const missingAsset = { assetName: undefined, assetUrl: undefined, assetSha256: undefined };
   const cases = [
     [missingAsset, "noVerifiedAsset"],
     [{ assetSha256: undefined }, "noVerifiedAsset"],
-    [{ assetSha256: "0".repeat(64) }, "releaseChanged"],
-    [{ assetName: "agy-cmd-2.5.0.zip" }, "releaseChanged"],
-    [{ assetUrl: asset.assetUrl.replace(/v2\.5\.0\.zip$/, "2.5.0.zip") }, "releaseChanged"]
+    [attachTestManifestSignature({ ...release, assetSha256: "0".repeat(64) }), "releaseChanged"],
+    [
+      attachTestManifestSignature({
+        ...release,
+        assetName: "agy-cmd-2.5.0.zip",
+        assetUrl: asset.assetUrl.replace(/v2\.5\.0\.zip$/, "2.5.0.zip")
+      }),
+      "releaseChanged"
+    ],
+    [{ assetName: "agy-cmd-2.5.0.zip" }, (mode) => (mode === "auto" ? "unverifiedSignature" : "releaseChanged")],
+    [{ assetUrl: asset.assetUrl.replace(/v2\.5\.0\.zip$/, "2.5.0.zip") }, (mode) => (mode === "auto" ? "unverifiedSignature" : "releaseChanged")]
   ];
 
   function snapshotFiles(root, dir = root) {
@@ -803,6 +855,7 @@ test("manual and automatic updates pin the selected official asset across the fr
     const updater = createPluginUpdater({
       sidecarDirectory: path.join(root, "sidecars", "panel"),
       markerOptions: { isPidAlive: () => false },
+      manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
       checkVersion: async (requestMode, options) => {
         assert.equal(requestMode, "manual");
         assert.deepEqual(options, { fresh: true });
@@ -821,13 +874,15 @@ test("manual and automatic updates pin the selected official asset across the fr
       return (await runAutoUpdateCycle({
         checker: async () => release,
         updater,
+        manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
         env: { AGY_CMD_AUTO_UPDATE_CHECK: "1", AGY_CMD_AUTO_UPDATE_INSTALL: "1" }
       })).result;
     };
     for (const [changes, reason] of cases) {
       fresh = { ...release, ...changes };
       const result = await install();
-      assert.equal(result.reason, reason, mode);
+      const expectedReason = typeof reason === "function" ? reason(mode) : reason;
+      assert.equal(result.reason, expectedReason, mode);
       assert.equal(downloads, 0);
       assert.deepEqual(snapshotFiles(root), initial);
     }
@@ -1277,7 +1332,7 @@ test("Sidecar UI index.html: startup auto-check, retry fresh:true, update flow, 
 
 test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, same-major only, circuit breaker), notice ack & UI toggle", async () => {
   const validSha = "c".repeat(64);
-  const baseRelease = {
+  const baseRelease = attachTestManifestSignature({
     ok: true,
     status: "update",
     currentVersion: "2.5.0",
@@ -1288,11 +1343,15 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
     assetUrl: `https://github.com/${REPO}/releases/download/v2.5.1/agy-cmd-v2.5.1.zip`,
     assetSha256: validSha,
     assetFormat: "zip"
-  };
+  });
 
-  // 1. Pure 4-guardrail eligibility checks
+  // 1. Pure 4-guardrail + Ed25519 eligibility checks
   assert.deepEqual(
-    evaluateAutoInstallEligibility({ release: baseRelease, currentVersion: "2.5.0" }),
+    evaluateAutoInstallEligibility({
+      release: baseRelease,
+      currentVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
+    }),
     {
       eligible: true, skipReason: null, targetVersion: "2.5.1",
       expectedAsset: { assetName: baseRelease.assetName, assetUrl: baseRelease.assetUrl, assetSha256: validSha }
@@ -1301,29 +1360,41 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
   assert.equal(
     evaluateAutoInstallEligibility({
       release: { ...baseRelease, latestVersion: "3.0.0", releaseTag: "v3.0.0" },
-      currentVersion: "2.5.0"
+      currentVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
     }).skipReason,
     "majorUpgrade"
   );
   assert.equal(
     evaluateAutoInstallEligibility({
       release: { ...baseRelease, assetUrl: "", assetSha256: "" },
-      currentVersion: "2.5.0"
+      currentVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
     }).skipReason,
     "noVerifiedAsset"
   );
   assert.equal(
     evaluateAutoInstallEligibility({
       release: { ...baseRelease, assetUrl: "https://example.invalid/agy-cmd-v2.5.1.zip" },
-      currentVersion: "2.5.0"
+      currentVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
     }).skipReason,
     "noVerifiedAsset"
   );
   assert.equal(
     evaluateAutoInstallEligibility({
+      release: { ...baseRelease, signature: undefined, signatureKeyId: undefined },
+      currentVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
+    }).skipReason,
+    "unverifiedSignature"
+  );
+  assert.equal(
+    evaluateAutoInstallEligibility({
       release: baseRelease,
       currentVersion: "2.5.0",
-      failedVersion: "2.5.1"
+      failedVersion: "2.5.1",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
     }).skipReason,
     "failedCircuitOpen"
   );
@@ -1331,7 +1402,8 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
     evaluateAutoInstallEligibility({
       release: baseRelease,
       currentVersion: "2.5.0",
-      failedVersion: "2.5.0"
+      failedVersion: "2.5.0",
+      publicKeys: TEST_MANIFEST_PUBLIC_KEYS
     }).eligible,
     true
   );
@@ -1365,7 +1437,7 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
     };
 
     // Default OFF: checks but never installs
-    const offRes = await runAutoUpdateCycle({ stateDir, checker, updater, currentVersion: "2.5.0", env: {} });
+    const offRes = await runAutoUpdateCycle({ stateDir, checker, updater, manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS, currentVersion: "2.5.0", env: {} });
     assert.equal(offRes.action, "checked");
     assert.equal(offRes.autoInstallSkipped, "installDisabled");
     assert.equal(updateCalls.length, 0);
@@ -1383,7 +1455,7 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
 
     // gitCheckout failure does NOT trip circuit breaker
     updaterMode = "git";
-    const gitFail = await runAutoUpdateCycle({ stateDir, checker, updater, currentVersion: "2.5.0", env: {} });
+    const gitFail = await runAutoUpdateCycle({ stateDir, checker, updater, manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS, currentVersion: "2.5.0", env: {} });
     assert.equal(gitFail.action, "failed");
     assert.equal(readSettings(stateDir).autoUpdateState.failedVersion, "");
 
@@ -1393,6 +1465,7 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
       stateDir,
       checker,
       updater,
+      manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
       currentVersion: "2.5.0",
       env: {},
       nowIso: "2026-11-26T16:00:00.000Z"
@@ -1401,7 +1474,7 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
     assert.equal(readSettings(stateDir).autoUpdateState.failedVersion, "2.5.1");
     assert.equal(readSettings(stateDir).autoUpdateState.failedReason, "locked");
 
-    const skippedRes = await runAutoUpdateCycle({ stateDir, checker, updater, currentVersion: "2.5.0", env: {} });
+    const skippedRes = await runAutoUpdateCycle({ stateDir, checker, updater, manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS, currentVersion: "2.5.0", env: {} });
     assert.equal(skippedRes.action, "checked");
     assert.equal(skippedRes.autoInstallSkipped, "failedCircuitOpen");
     assert.equal(updateCalls.length, 2);
@@ -1414,14 +1487,19 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
 
     // Automatic update success writes autoUpdateNotice and triggers onUpdated callback
     let restarted = false;
+    const autoTargetVer = readLocalVersion(REPO_ROOT) || "2.5.0";
     const autoOk = await runAutoUpdateCycle({
       stateDir,
-      checker: async () => ({
-        ...baseRelease,
-        latestVersion: readLocalVersion(REPO_ROOT) || "2.5.0",
-        releaseTag: `v${readLocalVersion(REPO_ROOT) || "2.5.0"}`
-      }),
+      checker: async () =>
+        attachTestManifestSignature({
+          ...baseRelease,
+          latestVersion: autoTargetVer,
+          releaseTag: `v${autoTargetVer}`,
+          assetName: `agy-cmd-v${autoTargetVer}.zip`,
+          assetUrl: `https://github.com/${REPO}/releases/download/v${autoTargetVer}/agy-cmd-v${autoTargetVer}.zip`
+        }),
       updater,
+      manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
       currentVersion: "2.4.0",
       env: {},
       nowIso: "2026-11-26T16:05:00.000Z",
@@ -1699,20 +1777,22 @@ test("v2.7.0 hardening: plugin.json schema contract, managedByHost guard, POSIX 
     );
 
     updateSettings(stateDir, { autoUpdateInstall: true });
-    const release = {
+    const release = attachTestManifestSignature({
       ok: true,
       status: "update",
       currentVersion: "2.7.0",
       latestVersion: "2.7.1",
       releaseTag: "v2.7.1",
       releaseUrl: `https://github.com/${REPO}/releases/tag/v2.7.1`,
+      assetName: "agy-cmd-v2.7.1.zip",
       assetUrl: `https://github.com/${REPO}/releases/download/v2.7.1/agy-cmd-v2.7.1.zip`,
       assetSha256: "a".repeat(64)
-    };
+    });
     const cycleRes = await runAutoUpdateCycle({
       stateDir,
       checker: async () => release,
       updater: async () => ({ ok: false, status: "error", reason: "managedByHost", diagnostics: { step: "inspect" } }),
+      manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
       currentVersion: "2.7.0",
       env: {}
     });
@@ -1876,7 +1956,7 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
   const curZip = packBundleAsZip(collectRepoBundleFiles("2.8.0"), "agy-cmd-v2.8.0");
   const curSha = sha256Hex(curZip);
   const curAssetUrl = `https://github.com/${REPO}/releases/download/v2.8.0/agy-cmd-v2.8.0.zip`;
-  const curRelease = {
+  const curRelease = attachTestManifestSignature({
     ok: true,
     status: "update",
     currentVersion: "2.2.0",
@@ -1887,12 +1967,13 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
     assetUrl: curAssetUrl,
     assetSha256: curSha,
     assetFormat: "zip"
-  };
+  });
 
   const mkUpdater = (rel, zipBuf) =>
     createPluginUpdater({
       sidecarDirectory: path.join(root, "sidecars", "panel"),
       pluginsDirectory: pluginsDir,
+      manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
       checkVersion: async () => rel,
       downloadOptions: {
         fetchImpl: async (url) => {
@@ -1908,6 +1989,7 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
     stateDir,
     checker: async () => curRelease,
     updater: mkUpdater(curRelease, curZip),
+    manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
     currentVersion: "2.2.0",
     env: {}
   });
@@ -1987,17 +2069,21 @@ test("P1 Batch C · U1: pre/post SHA-256 asset display and oldest-supported (2.2
   assert.match(html, /已通过 SHA-256 校验/);
 });
 
-test("P2 · M1: single-source version check passes and JS verifier/custom-command validators match shared parity fixtures", async () => {
-  const { execFileSync } = await import("node:child_process");
-  const { inspectCustomCheckCommand } = await import("../hooks/lib/plan-verification.mjs");
+test("P2 · M1a: single-source version check passes (source repo)", async (t) => {
   const syncScript = path.join(REPO_ROOT, "scripts/sync-version.mjs");
-  if (fs.existsSync(syncScript)) {
-    const syncOut = execFileSync(process.execPath, [syncScript, "--check"], {
-      encoding: "utf8"
-    });
-    assert.match(syncOut, /OK: all \d+ version targets match/);
+  if (!fs.existsSync(syncScript)) {
+    t.skip("Release ZIP bundles intentionally exclude maintainer scripts/sync-version.mjs");
+    return;
   }
+  const { execFileSync } = await import("node:child_process");
+  const syncOut = execFileSync(process.execPath, [syncScript, "--check"], {
+    encoding: "utf8"
+  });
+  assert.match(syncOut, /OK: all \d+ version targets match/);
+});
 
+test("P2 · M1b: JS verifier/custom-command validators match shared parity fixtures and 3-layer detector DAG exports cleanly", async () => {
+  const { inspectCustomCheckCommand } = await import("../hooks/lib/plan-verification.mjs");
   const fixtures = JSON.parse(
     fs.readFileSync(path.join(REPO_ROOT, "test/fixtures/parity-samples.json"), "utf8")
   );
@@ -2024,7 +2110,8 @@ test("P2 · M1: single-source version check passes and JS verifier/custom-comman
 test("Phase 3 · pack-release.mjs builds verified deterministic ZIP + SHA256SUMS.txt with LF/CRLF & 0755 invariants", async (t) => {
   const packScript = path.join(REPO_ROOT, "scripts/pack-release.mjs");
   if (!fs.existsSync(packScript)) {
-    return; // Release ZIP bundles intentionally exclude maintainer scripts/
+    t.skip("Release ZIP bundles intentionally exclude maintainer scripts/pack-release.mjs");
+    return;
   }
   const { execFileSync } = await import("node:child_process");
   const outDir = makeTmpDir("agy-cmd-pack-");
@@ -2363,10 +2450,12 @@ test("both recovery entries preserve preexisting tail files from a partially com
   }
 });
 
-test("Review #19 & #20: pack-release rejects missing required entrypoint and READMEs use pinned GitHub doc URLs", async (t) => {
+test("Review #19: pack-release rejects missing required entrypoint (source repo)", async (t) => {
   const packScript = path.join(REPO_ROOT, "scripts/pack-release.mjs");
-  if (!fs.existsSync(packScript)) return;
-
+  if (!fs.existsSync(packScript)) {
+    t.skip("Release ZIP bundles intentionally exclude maintainer scripts/pack-release.mjs");
+    return;
+  }
   const { packRelease } = await import("../scripts/pack-release.mjs");
   const tmp = makeTmpDir("agy-cmd-r19-");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
@@ -2380,8 +2469,9 @@ test("Review #19 & #20: pack-release rejects missing required entrypoint and REA
     /Missing or empty required bundle files.*hooks\/pre-invocation\.mjs/
   );
   assert.equal(fs.existsSync(outDir), false, "failed pack must not emit output directory");
+});
 
-  // Review #20: both READMEs point to pinned release tag doc URLs instead of missing relative docs/ links
+test("Review #20: READMEs use pinned GitHub doc URLs", () => {
   const pkgVersion = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "package.json"), "utf8")).version;
   for (const name of ["README.md", "README.zh-CN.md"]) {
     const content = fs.readFileSync(path.join(REPO_ROOT, name), "utf8");
@@ -2539,7 +2629,7 @@ test("Review #24: standalone HTTP runtime installs eligible silent updates on to
   let checkCalls = 0;
   let updateCalls = 0;
   const csrf = "csrf-r24-token";
-  const release = {
+  const release = attachTestManifestSignature({
     status: "update",
     currentVersion: "2.13.4",
     latestVersion: "2.13.5",
@@ -2548,10 +2638,11 @@ test("Review #24: standalone HTTP runtime installs eligible silent updates on to
     assetName: "agy-cmd-v2.13.5.zip",
     assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
     assetSha256: "b".repeat(64)
-  };
+  });
   const runtime = createStandaloneRuntime({
     stateDir: tmp,
     csrfToken: csrf,
+    manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
     startupDelayMs: 30,
     intervalMs: 60_000,
     exitOnUpdate: false,
@@ -3137,4 +3228,409 @@ test("Issue #2: renderPinnedHooksManifest and self-update emit Mode A pinned hoo
     updatedSpec.Stop[0].command.includes(canonicalBoot),
     `Expected pinned bootstrap path ${canonicalBoot}, got ${updatedSpec.Stop[0].command}`
   );
+});
+
+test("Review v2.14.8 #2: silent auto-update strictly binds eligibility and pre-install re-check to Ed25519 signature", async (t) => {
+  resetUpdateRuntimeFlags();
+  const tmpBase = makeTmpDir("agy-cmd-r2-sig-");
+  const stateDir = makeTmpDir("agy-cmd-r2-state-");
+  t.after(() => {
+    resetUpdateRuntimeFlags();
+    fs.rmSync(tmpBase, { recursive: true, force: true });
+    fs.rmSync(stateDir, { recursive: true, force: true });
+  });
+
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString("utf8");
+  const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString("utf8");
+  const testKeys = { "test-key-r2": pubPem };
+
+  const pluginsDir = path.join(tmpBase, "cfg", "plugins");
+  const root = path.join(pluginsDir, "agy-cmd");
+  writeBundleToDir(root, collectRepoBundleFiles("2.14.8"));
+  const nextZip = packBundleAsZip(collectRepoBundleFiles("2.14.9"), "agy-cmd-v2.14.9");
+  const nextSha = sha256Hex(nextZip);
+  const assetUrl = `https://github.com/${REPO}/releases/download/v2.14.9/agy-cmd-v2.14.9.zip`;
+  const signedManifest = signReleaseManifest(
+    {
+      version: "2.14.9",
+      tag: "v2.14.9",
+      publishedAt: "2026-12-06T00:00:00Z",
+      assetName: "agy-cmd-v2.14.9.zip",
+      assetUrl,
+      assetSha256: nextSha,
+      assetFormat: "zip"
+    },
+    privPem,
+    { keyId: "test-key-r2" }
+  );
+
+  // 1. Static manifest fails -> GitHub Releases API fallback returns SHA-256 asset WITHOUT Ed25519 signature
+  const fallbackChecker = createVersionChecker({
+    getCurrentVersion: () => "2.14.8",
+    useStaticManifest: true,
+    manifestPublicKeys: testKeys,
+    fetchImpl: async (url) => {
+      if (url === LATEST_RELEASE_API) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            tag_name: "v2.14.9",
+            published_at: "2026-12-06T00:00:00Z",
+            assets: [
+              {
+                name: "agy-cmd-v2.14.9.zip",
+                browser_download_url: assetUrl,
+                digest: `sha256:${nextSha}`
+              }
+            ]
+          })
+        };
+      }
+      return { ok: false, status: 503, headers: new Map() };
+    }
+  });
+  const unsignedRelease = await fallbackChecker("manual", { fresh: true, source: "official", lang: "en" });
+  assert.equal(unsignedRelease.status, "update", "unsigned API fallback still shows available version");
+  assert.equal(unsignedRelease.assetSha256, nextSha);
+  assert.equal(unsignedRelease.manifestVerified, false);
+
+  const unsignedElig = evaluateAutoInstallEligibility({
+    release: unsignedRelease,
+    currentVersion: "2.14.8",
+    publicKeys: testKeys
+  });
+  assert.equal(unsignedElig.eligible, false);
+  assert.equal(unsignedElig.skipReason, "unverifiedSignature");
+
+  updateSettings(stateDir, { autoUpdateCheck: true, autoUpdateInstall: true });
+  let downloadHits = 0;
+  const fallbackUpdater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    manifestPublicKeys: testKeys,
+    checkVersion: fallbackChecker,
+    downloadOptions: {
+      fetchImpl: async () => {
+        downloadHits += 1;
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => nextZip };
+      }
+    }
+  });
+  const skippedCycle = await runAutoUpdateCycle({
+    stateDir,
+    checker: fallbackChecker,
+    updater: fallbackUpdater,
+    manifestPublicKeys: testKeys,
+    currentVersion: "2.14.8",
+    env: {}
+  });
+  assert.equal(skippedCycle.action, "checked");
+  assert.equal(skippedCycle.autoInstallSkipped, "unverifiedSignature");
+  assert.equal(downloadHits, 0);
+  assert.equal(readLocalVersion(root), "2.14.8");
+
+  // 2. Signed manifest passes eligibility, but pre-install fresh re-check falls back to unsigned API -> must refuse before download
+  let checkCount = 0;
+  const downgradeChecker = createVersionChecker({
+    getCurrentVersion: () => "2.14.8",
+    useStaticManifest: true,
+    manifestPublicKeys: testKeys,
+    fetchImpl: async (url) => {
+      if (url === LATEST_RELEASE_API) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            tag_name: "v2.14.9",
+            published_at: "2026-12-06T00:00:00Z",
+            assets: [
+              {
+                name: "agy-cmd-v2.14.9.zip",
+                browser_download_url: assetUrl,
+                digest: `sha256:${nextSha}`
+              }
+            ]
+          })
+        };
+      }
+      if (checkCount === 0) {
+        checkCount += 1;
+        return { ok: true, status: 200, headers: new Map(), json: async () => signedManifest };
+      }
+      return { ok: false, status: 503, headers: new Map() };
+    }
+  });
+  const downgradeUpdater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    manifestPublicKeys: testKeys,
+    checkVersion: downgradeChecker,
+    downloadOptions: {
+      fetchImpl: async () => {
+        downloadHits += 1;
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => nextZip };
+      }
+    }
+  });
+  const downgradedCycle = await runAutoUpdateCycle({
+    stateDir,
+    checker: downgradeChecker,
+    updater: downgradeUpdater,
+    manifestPublicKeys: testKeys,
+    currentVersion: "2.14.8",
+    env: {}
+  });
+  assert.equal(downgradedCycle.action, "failed");
+  assert.equal(downgradedCycle.result?.reason, "unverifiedSignature");
+  assert.equal(downloadHits, 0);
+  assert.equal(readLocalVersion(root), "2.14.8");
+  assert.equal(readSettings(stateDir).autoUpdateState.failedVersion, "", "transient unsigned fallback must not permanently trip circuit breaker");
+
+  // 3. Valid Ed25519 signature on both initial check and pre-install re-check installs silently
+  const signedChecker = createVersionChecker({
+    getCurrentVersion: () => "2.14.8",
+    useStaticManifest: true,
+    manifestPublicKeys: testKeys,
+    fetchImpl: async (url) => {
+      if (url.endsWith("latest.json")) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => signedManifest };
+      }
+      throw new Error(`unexpected fallback url: ${url}`);
+    }
+  });
+  const signedUpdater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    manifestPublicKeys: testKeys,
+    checkVersion: signedChecker,
+    downloadOptions: {
+      fetchImpl: async () => {
+        downloadHits += 1;
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => nextZip };
+      }
+    }
+  });
+  const okCycle = await runAutoUpdateCycle({
+    stateDir,
+    checker: signedChecker,
+    updater: signedUpdater,
+    manifestPublicKeys: testKeys,
+    currentVersion: "2.14.8",
+    env: {}
+  });
+  assert.equal(okCycle.action, "updated");
+  assert.equal(okCycle.result?.version, "2.14.9");
+  assert.equal(downloadHits, 1);
+  assert.equal(readLocalVersion(root), "2.14.9");
+});
+
+test("Review v2.14.8 #5: committed transaction A cannot delete concurrent transaction B recovery marker under shared lock", async (t) => {
+  const tmpBase = makeTmpDir("agy-cmd-r5-race-");
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmpBase, "cfg", "plugins");
+  const root = path.join(pluginsDir, "agy-cmd");
+  writeBundleToDir(root, collectRepoBundleFiles("2.14.8"));
+  const zip249 = packBundleAsZip(collectRepoBundleFiles("2.14.9"), "agy-cmd-v2.14.9");
+  const sha249 = sha256Hex(zip249);
+  const markerPath = path.join(root, UPDATE_MARKER_NAME);
+
+  const workDirBName = ".agy-cmd-update-txb";
+  const workDirB = path.join(pluginsDir, workDirBName);
+  const tokenB = "bbbbccccddddeeee";
+  let bInjected = false;
+
+  const updaterA = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    checkVersion: async () => ({
+      ok: true,
+      status: "update",
+      currentVersion: "2.14.8",
+      latestVersion: "2.14.9",
+      releaseTag: "v2.14.9",
+      releaseUrl: `https://github.com/${REPO}/releases/tag/v2.14.9`,
+      assetName: "agy-cmd-v2.14.9.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.9/agy-cmd-v2.14.9.zip`,
+      assetSha256: sha249,
+      assetFormat: "zip"
+    }),
+    downloadOptions: {
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Map(), arrayBuffer: async () => zip249 })
+    },
+    markerOptions: {
+      beforeCommitCleanup: async () => {
+        // Transaction B reclaims A's committed marker and begins replacing (then interrupts)
+        const reclaimed = await recoverInterruptedUpdate(root, { markerOptions: { isPidAlive: () => true } });
+        assert.equal(reclaimed.status, "cleaned_committed");
+        const targetRel = "hooks/lib/state.mjs";
+        const origContent = fs.readFileSync(path.join(root, targetRel), "utf8");
+        fs.mkdirSync(path.join(workDirB, "next"), { recursive: true });
+        fs.mkdirSync(path.join(workDirB, "backup", "prev", "hooks", "lib"), { recursive: true });
+        fs.writeFileSync(path.join(workDirB, "backup", "prev", targetRel), origContent, "utf8");
+        fs.writeFileSync(path.join(root, targetRel), "// half-written by tx B\n", "utf8");
+        fs.writeFileSync(
+          path.join(workDirB, UPDATE_JOURNAL_NAME),
+          JSON.stringify({
+            schemaVersion: 2,
+            token: tokenB,
+            source: "sidecar",
+            previousVersion: "2.14.9",
+            targetVersion: "2.15.0",
+            freshInstall: false,
+            orderedInstall: [targetRel],
+            preexistingPaths: [targetRel],
+            obsoleteFiles: []
+          }) + "\n"
+        );
+        fs.writeFileSync(
+          markerPath,
+          JSON.stringify({
+            schemaVersion: 2,
+            pid: 99999999,
+            token: tokenB,
+            source: "sidecar",
+            startedAt: Date.now() - 1000,
+            previousVersion: "2.14.9",
+            targetVersion: "2.15.0",
+            workDirName: workDirBName,
+            journalFile: UPDATE_JOURNAL_NAME,
+            phase: "replacing"
+          }) + "\n"
+        );
+        bInjected = true;
+      }
+    }
+  });
+
+  const resA = await updaterA("2.14.9");
+  assert.equal(resA.status, "updated");
+  assert.equal(bInjected, true);
+  assert.equal(fs.existsSync(markerPath), true, "Transaction A must NOT delete Transaction B's marker");
+  const survivingMarker = JSON.parse(fs.readFileSync(markerPath, "utf8"));
+  assert.equal(survivingMarker.token, tokenB);
+
+  const recB = await recoverInterruptedUpdate(root, { markerOptions: { isPidAlive: () => false } });
+  assert.equal(recB.status, "recovered");
+  assert.equal(fs.readFileSync(path.join(root, "hooks/lib/state.mjs"), "utf8").includes("half-written by tx B"), false);
+  assert.equal(fs.existsSync(markerPath), false);
+});
+
+test("Review v2.14.8 #9: switching update source during an in-flight auto-check does not reuse old-source request or poison cache", async () => {
+  const { LATEST_MANIFEST_JSDELIVR_URL, LATEST_MANIFEST_RAW_URL } = await import(
+    "../sidecars/panel/version-check.mjs"
+  );
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const pubPem = publicKey.export({ type: "spki", format: "pem" }).toString("utf8");
+  const privPem = privateKey.export({ type: "pkcs8", format: "pem" }).toString("utf8");
+  const testKeys = { "test-key-r9": pubPem };
+
+  const mkSigned = (ver) =>
+    signReleaseManifest(
+      {
+        version: ver,
+        tag: `v${ver}`,
+        publishedAt: "2026-12-06T00:00:00Z",
+        assetName: `agy-cmd-v${ver}.zip`,
+        assetUrl: `https://github.com/${REPO}/releases/download/v${ver}/agy-cmd-v${ver}.zip`,
+        assetSha256: "d".repeat(64),
+        assetFormat: "zip"
+      },
+      privPem,
+      { keyId: "test-key-r9" }
+    );
+
+  let resolveCn;
+  const cnPending = new Promise((resolve) => {
+    resolveCn = resolve;
+  });
+  const fetchedUrls = [];
+  const checker = createVersionChecker({
+    getCurrentVersion: () => "2.14.8",
+    useStaticManifest: true,
+    manifestPublicKeys: testKeys,
+    fetchImpl: async (url) => {
+      fetchedUrls.push(url);
+      if (url === LATEST_MANIFEST_JSDELIVR_URL) {
+        await cnPending;
+        return { ok: true, status: 200, headers: new Map(), json: async () => mkSigned("2.14.9") };
+      }
+      if (url === LATEST_MANIFEST_RAW_URL) {
+        return { ok: true, status: 200, headers: new Map(), json: async () => mkSigned("2.15.0") };
+      }
+      return { ok: false, status: 404, headers: new Map() };
+    }
+  });
+
+  // Start slow CN auto-check (still in flight)
+  const cnAutoPromise = checker("auto", { source: "cn", lang: "zh" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.deepEqual(fetchedUrls, [LATEST_MANIFEST_JSDELIVR_URL]);
+
+  // Switch to official and trigger manual fresh refresh while CN is still pending
+  const officialRes = await Promise.race([
+    checker("manual", { fresh: true, source: "official", lang: "en" }),
+    new Promise((_, reject) => setTimeout(() => reject(new Error("manual official refresh stalled on in-flight CN request")), 400))
+  ]);
+  assert.equal(officialRes.status, "update");
+  assert.equal(officialRes.latestVersion, "2.15.0", "must receive official result rather than hanging on CN request");
+  assert.equal(fetchedUrls.includes(LATEST_MANIFEST_RAW_URL), true, "must fetch official source URL");
+
+  // Complete delayed CN request afterwards; must NOT poison official cache
+  resolveCn();
+  const cnRes = await cnAutoPromise;
+  assert.equal(cnRes.latestVersion, "2.14.9");
+
+  const officialCached = await checker("manual", { fresh: false, source: "official", lang: "en" });
+  assert.equal(officialCached.latestVersion, "2.15.0", "delayed CN completion must not overwrite official cache");
+});
+
+test("Review v2.14.8 #8: unpacked release ZIP runs npm test (JS + Python) cleanly without repo scripts/", async (t) => {
+  const packScript = path.join(REPO_ROOT, "scripts/pack-release.mjs");
+  if (process.env.AGY_CMD_SKIP_PACK_SMOKE === "1" || !fs.existsSync(packScript)) {
+    t.skip("pack-and-extract smoke runs from source repository only");
+    return;
+  }
+  const { spawnSync } = await import("node:child_process");
+  const { packRelease } = await import("../scripts/pack-release.mjs");
+  const tmp = makeTmpDir("agy-cmd-r8-zip-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+
+  const outDir = path.join(tmp, "out");
+  const summary = await packRelease({ repoRoot: REPO_ROOT, outDir });
+  const zipBuf = fs.readFileSync(summary.zipPath);
+  const extracted = await readReleaseArchive(zipBuf);
+  assert.equal(extracted.has("test/run-py-tests.mjs"), true, "ZIP must bundle test/run-py-tests.mjs");
+  assert.equal([...extracted.keys()].some((k) => k.startsWith("scripts/")), false, "ZIP must exclude scripts/");
+
+  const extractedRoot = path.join(tmp, "extracted", `agy-cmd-v${summary.version}`);
+  writeBundleToDir(extractedRoot, extracted);
+
+  const childEnv = { ...process.env, AGY_CMD_SKIP_PACK_SMOKE: "1" };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const res =
+    process.platform === "win32"
+      ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm test"], {
+          cwd: extractedRoot,
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 180_000,
+          env: childEnv
+        })
+      : spawnSync("npm", ["test"], {
+          cwd: extractedRoot,
+          encoding: "utf8",
+          windowsHide: true,
+          timeout: 180_000,
+          env: childEnv
+        });
+  const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
+  assert.equal(res.status, 0, `Unpacked release ZIP npm test failed:\n${combined}`);
+  assert.match(combined, /pass \d+/, "JS test runner must execute and pass inside unpacked ZIP");
+  assert.match(combined, /fail 0/, "JS test runner must report 0 failures inside unpacked ZIP");
+  assert.match(combined, /Ran \d+ tests in/i, "Python unittest runner must execute inside unpacked ZIP");
+  assert.match(combined, /\bOK\b/, "Python unittest suite must report OK inside unpacked ZIP");
 });

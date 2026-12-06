@@ -26,6 +26,7 @@ import {
   advancePlan,
   allowsTestWeakening,
   autoCheckCanonicalKey,
+  carryDeliveryGateAcrossCompact,
   compareDeliveryOrder,
   deliveryEditOrders,
   deliveryEventOrder,
@@ -660,12 +661,6 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
     const compactCmd = parseCompactSlashCommand(rawLastUserInput);
     if (compactCmd.isCompact) {
-      const fallbackCarryTs = Math.max(1, nowMs - 1);
-      const stripCarriedOrderStepIdx = (order) => {
-        if (!order || typeof order !== "object") return order;
-        const safeTs = Number.isFinite(order.ts) && order.ts > 0 ? order.ts : fallbackCarryTs;
-        return { ...order, stepIdx: null, ts: safeTs };
-      };
       let carriedDeliveryGate = null;
       if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate && !nextState.deliveryGate.skipCheck) {
         const advancedBeforeCompact = advanceDeliveryGate(
@@ -673,78 +668,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           effectiveEvents,
           effSettings.deliveryTestCommand
         );
-        if (advancedBeforeCompact?.wroteSource) {
-          const statusBeforeCompact = evaluateDeliveryGateStatus(
-            advancedBeforeCompact,
-            effSettings.deliveryTestCommand
-          );
-          if (!statusBeforeCompact.allPassed) {
-            const dirtyDirs = new Set([
-              ...statusBeforeCompact.pendingChecks.map((item) => item?.dir).filter(Boolean),
-              ...statusBeforeCompact.failedChecks.map((item) => item?.dir).filter(Boolean),
-              ...statusBeforeCompact.untestedScopes.map((item) => item?.dir).filter(Boolean)
-            ]);
-            const hasCustomCommand = Boolean(nonEmptyString(effSettings.deliveryTestCommand));
-            const carriedScopes = {};
-            for (const [scopeKey, scopeVal] of Object.entries(advancedBeforeCompact.scopes || {})) {
-              if (!scopeVal || typeof scopeVal !== "object") continue;
-              const scopeDir = scopeVal.dir || scopeKey;
-              if (!hasCustomCommand && dirtyDirs.size > 0 && !dirtyDirs.has(scopeDir) && !dirtyDirs.has(scopeKey)) {
-                continue;
-              }
-              const nextScope = {
-                ...scopeVal,
-                autoChecks: {}
-              };
-              delete nextScope.editStep;
-              if (scopeVal.editOrder && typeof scopeVal.editOrder === "object") {
-                nextScope.editOrder = stripCarriedOrderStepIdx(scopeVal.editOrder);
-              } else if (Number.isSafeInteger(scopeVal.editStep) && scopeVal.editStep >= 0) {
-                nextScope.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
-              }
-              if (Array.isArray(scopeVal.editOrders) && scopeVal.editOrders.length > 0) {
-                nextScope.editOrders = scopeVal.editOrders.map(stripCarriedOrderStepIdx);
-              }
-              if (scopeVal.obligations && typeof scopeVal.obligations === "object") {
-                const nextObs = {};
-                for (const [obKey, obVal] of Object.entries(scopeVal.obligations)) {
-                  if (!obVal || typeof obVal !== "object") continue;
-                  const nextOb = { ...obVal };
-                  delete nextOb.editStep;
-                  if (obVal.editOrder && typeof obVal.editOrder === "object") {
-                    nextOb.editOrder = stripCarriedOrderStepIdx(obVal.editOrder);
-                  } else if (Number.isSafeInteger(obVal.editStep) && obVal.editStep >= 0) {
-                    nextOb.editOrder = { stepIdx: null, ts: fallbackCarryTs, sub: 0 };
-                  }
-                  if (Array.isArray(obVal.editOrders) && obVal.editOrders.length > 0) {
-                    nextOb.editOrders = obVal.editOrders.map(stripCarriedOrderStepIdx);
-                  }
-                  nextObs[obKey] = nextOb;
-                }
-                nextScope.obligations = nextObs;
-              }
-              carriedScopes[scopeKey] = nextScope;
-            }
-            const carriedUnattributed = Array.isArray(advancedBeforeCompact.unattributedWrites)
-              ? advancedBeforeCompact.unattributedWrites.map((item) =>
-                  item && typeof item === "object" && item.order && typeof item.order === "object"
-                    ? { ...item, order: stripCarriedOrderStepIdx(item.order) }
-                    : item
-                )
-              : undefined;
-            carriedDeliveryGate = {
-              ...advancedBeforeCompact,
-              carriedAcrossCompact: true,
-              noCmdNoticed: false,
-              lastProgressStep: -1,
-              progressOrders: [],
-              customReceipts: {},
-              consecutiveNoTestNudges: 0,
-              scopes: carriedScopes,
-              ...(carriedUnattributed ? { unattributedWrites: carriedUnattributed } : {})
-            };
-          }
-        }
+        carriedDeliveryGate = carryDeliveryGateAcrossCompact(
+          advancedBeforeCompact,
+          effSettings.deliveryTestCommand,
+          nowMs
+        );
       }
       nextState.freePlan = null;
       nextState.deliveryGate = carriedDeliveryGate;
