@@ -528,10 +528,21 @@ export async function handlePluginUpdate(
       body: { ok: false, error: "Expected a release asset URL and SHA-256 digest, with an optional archive filename" }
     };
   }
+  if (_updateInFlight) {
+    return {
+      status: 200,
+      body: {
+        ok: false,
+        status: "error",
+        reason: "busy",
+        step: "start"
+      }
+    };
+  }
   const resolvedUpdater = updater || getDefaultPluginUpdater();
   const updateOpts = { expectedAsset };
   const savedUpdateSource = stateDir ? readSettings(stateDir)?.updateSource : "";
-  if (savedUpdateSource && savedUpdateSource !== "auto") updateOpts.source = savedUpdateSource;
+  if (savedUpdateSource) updateOpts.source = savedUpdateSource;
   if (typeof rawData.lang === "string" && rawData.lang.trim()) updateOpts.lang = rawData.lang.trim();
   let result;
   _updateInFlight = true;

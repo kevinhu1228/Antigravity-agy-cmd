@@ -57,22 +57,108 @@ function Resolve-ExpectedSha256([string]$ChecksumsPath, [string]$AssetName) {
   return $unique[0]
 }
 
+function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 60, [long]$MaxBytes = 16777216) {
+  $currentUri = [System.Uri]$Url
+  for ($hop = 0; $hop -le 4; $hop++) {
+    if ($currentUri.Scheme -cne "https" -or -not [string]::IsNullOrEmpty($currentUri.UserInfo)) {
+      Fail-Install "Refusing non-HTTPS or credentialed URL: $($currentUri.AbsoluteUri)"
+    }
+    $req = [System.Net.HttpWebRequest]::Create($currentUri)
+    $req.Method = "GET"
+    $req.AllowAutoRedirect = $false
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $req.UserAgent = "agy-cmd-installer"
+    $resp = $null
+    try {
+      $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+    } catch [System.Net.WebException] {
+      if ($_.Exception.Response) {
+        $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+      } else {
+        throw
+      }
+    }
+    try {
+      $code = [int]$resp.StatusCode
+      if ($code -in 301, 302, 303, 307, 308) {
+        $loc = $resp.Headers["Location"]
+        if ([string]::IsNullOrWhiteSpace($loc)) {
+          Fail-Install "Redirect missing Location header for $($currentUri.AbsoluteUri)"
+        }
+        $currentUri = New-Object System.Uri($currentUri, $loc)
+        continue
+      }
+      if ($code -lt 200 -or $code -ge 300) {
+        Fail-Install "Download failed (HTTP $code): $($currentUri.AbsoluteUri)"
+      }
+      if ($resp.ContentLength -gt $MaxBytes) {
+        Fail-Install "Remote file exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)"
+      }
+      $inStream = $resp.GetResponseStream()
+      $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+      try {
+        $buf = New-Object byte[] 65536
+        [long]$total = 0
+        while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
+          $total += $read
+          if ($total -gt $MaxBytes) {
+            Fail-Install "Downloaded payload exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)"
+          }
+          $outStream.Write($buf, 0, $read)
+        }
+      } finally {
+        $outStream.Dispose()
+        $inStream.Dispose()
+      }
+      return
+    } finally {
+      $resp.Dispose()
+    }
+  }
+  Fail-Install "Too many redirects downloading $Url"
+}
+
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
   Fail-Install "Node.js >= 20 is required. Install Node.js first: https://nodejs.org/"
 }
-$NodeMajorRaw = (& node -e "process.stdout.write(String(parseInt(process.versions.node,10)||0))" 2>$null)
+$NodeMajorRaw = ""
+$NodeExit = 1
+$prevEap = $ErrorActionPreference
+try {
+  $ErrorActionPreference = "Continue"
+  $NodeMajorRaw = (& node -e "process.stdout.write(String(parseInt(process.versions.node,10)||0))" 2>$null)
+  $NodeExit = $LASTEXITCODE
+} finally {
+  $ErrorActionPreference = $prevEap
+}
 $NodeMajor = 0
 [void][int]::TryParse([string]$NodeMajorRaw, [ref]$NodeMajor)
-if ($LASTEXITCODE -ne 0 -or $NodeMajor -lt 20) {
-  $NodeVerStr = (& node -v 2>$null | Out-String).Trim()
+if ($NodeExit -ne 0 -or $NodeMajor -lt 20) {
+  $NodeVerStr = ""
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    $NodeVerStr = (& node -v 2>$null | Out-String).Trim()
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
   Fail-Install "Node.js >= 20 is required (found: $NodeVerStr). Please upgrade Node.js: https://nodejs.org/"
 }
 
 $PythonBin = ""
 foreach ($Cand in @("python", "python3")) {
   if (Get-Command $Cand -ErrorAction SilentlyContinue) {
-    & $Cand -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" 2>$null
-    if ($LASTEXITCODE -eq 0) {
+    $PyExit = 1
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & $Cand -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" 2>$null
+      $PyExit = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    if ($PyExit -eq 0) {
       $PythonBin = $Cand
       break
     }
@@ -143,8 +229,8 @@ try {
       } catch {}
 
       Write-Host "[agy-cmd] Downloading release $Tag ($AssetName) and SHA256SUMS.txt..."
-      Invoke-WebRequest -Uri $SumsUrl -OutFile $SumsFile -TimeoutSec 30 -UseBasicParsing
-      Invoke-WebRequest -Uri $ZipUrl -OutFile $ZipFile -TimeoutSec 60 -UseBasicParsing
+      Download-HttpsFile -Url $SumsUrl -OutFile $SumsFile -TimeoutSec 30 -MaxBytes 65536
+      Download-HttpsFile -Url $ZipUrl -OutFile $ZipFile -TimeoutSec 60 -MaxBytes (16 * 1024 * 1024)
       $ExpectedSha256 = Resolve-ExpectedSha256 $SumsFile $AssetName
     }
 
@@ -164,21 +250,40 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     infos = zf.infolist()
     if len(infos) > 2000:
         raise SystemExit("Too many entries in archive")
-    total = 0
+    max_uncompressed = 64 * 1024 * 1024
+    declared_total = 0
     for info in infos:
         name = info.filename.replace("\\", "/")
         if name.startswith("/") or name.startswith("../") or "/../" in name or name == "..":
             raise SystemExit(f"Unsafe archive path: {info.filename}")
         mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode):
-            raise SystemExit(f"Symlink entry not allowed: {info.filename}")
-        total += info.file_size
-        if total > 64 * 1024 * 1024:
+        if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISSOCK(mode):
+            raise SystemExit(f"Unsafe special entry not allowed: {info.filename}")
+        declared_total += info.file_size
+        if declared_total > max_uncompressed:
             raise SystemExit("Archive uncompressed size exceeds safety limit")
         target = (out_dir / name).resolve()
         if target != out_dir and out_dir not in target.parents:
             raise SystemExit(f"Path traversal blocked: {info.filename}")
-    zf.extractall(out_dir)
+    actual_total = 0
+    for info in infos:
+        name = info.filename.replace("\\", "/")
+        target = (out_dir / name).resolve()
+        if target != out_dir and out_dir not in target.parents:
+            raise SystemExit(f"Path traversal blocked: {info.filename}")
+        if info.is_dir() or name.endswith("/"):
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                actual_total += len(chunk)
+                if actual_total > max_uncompressed:
+                    raise SystemExit("Archive actual uncompressed size exceeds safety limit")
+                dst.write(chunk)
 '@
     $ExtractScript = Join-Path $TempWorkDir "extract.py"
     [System.IO.File]::WriteAllText($ExtractScript, $ExtractCode, (New-Object System.Text.UTF8Encoding($false)))

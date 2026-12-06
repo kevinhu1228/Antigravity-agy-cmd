@@ -112,7 +112,7 @@ download_file() {
   elif command -v wget >/dev/null 2>&1; then
     wget -qO "$OUT" --https-only --timeout=30 --tries=2 "$URL"
   else
-    node -e 'const fs=require("node:fs");const u=new URL(process.argv[1]);if(u.protocol!=="https:")process.exit(1);fetch(u,{signal:AbortSignal.timeout(60000)}).then(async r=>{if(!r.ok)process.exit(1);const b=Buffer.from(await r.arrayBuffer());if(b.byteLength>16*1024*1024)process.exit(1);fs.writeFileSync(process.argv[2],b);}).catch(()=>process.exit(1))' "$URL" "$OUT"
+    node -e 'const fs=require("node:fs");const max=16*1024*1024;const check=u=>{const x=new URL(u);if(x.protocol!=="https:"||x.username||x.password)process.exit(1);return x;};(async()=>{let u=check(process.argv[1]);const sig=AbortSignal.timeout(60000);for(let i=0;i<=4;i++){const r=await fetch(u,{redirect:"manual",signal:sig});if(r.url)check(r.url);if([301,302,303,307,308].includes(r.status)){const loc=r.headers.get("location");if(!loc)process.exit(1);u=check(new URL(loc,u).href);continue;}if(!r.ok)process.exit(1);const cl=Number(r.headers.get("content-length"));if(Number.isFinite(cl)&&cl>max)process.exit(1);if(!r.body)process.exit(1);const rd=r.body.getReader();const chunks=[];let sz=0;for(;;){const{value,done}=await rd.read();if(done){fs.writeFileSync(process.argv[2],Buffer.concat(chunks,sz));return;}sz+=value.byteLength;if(sz>max){rd.cancel().catch(()=>{});process.exit(1);}chunks.push(Buffer.from(value));}}process.exit(1);})().catch(()=>process.exit(1))' "$URL" "$OUT"
   fi
 }
 
@@ -120,7 +120,9 @@ TMP_DIR="$(mktemp -d 2>/dev/null || mktemp -d -t 'agy-cmd-install')"
 cleanup() {
   rm -rf "$TMP_DIR"
 }
-trap cleanup EXIT INT TERM
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 if [ -n "$ARCHIVE_PATH" ]; then
   if [ ! -f "$ARCHIVE_PATH" ]; then
@@ -197,21 +199,43 @@ with zipfile.ZipFile(zip_path, "r") as zf:
     infos = zf.infolist()
     if len(infos) > 2000:
         raise SystemExit("Error: Too many entries in archive.")
-    total = 0
+    max_uncompressed = 64 * 1024 * 1024
+    declared_total = 0
     for info in infos:
         name = info.filename.replace("\\", "/")
         if name.startswith("/") or name.startswith("../") or "/../" in name or name == "..":
             raise SystemExit(f"Error: Unsafe archive path: {info.filename}")
         mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode):
-            raise SystemExit(f"Error: Symlink entry not allowed: {info.filename}")
-        total += info.file_size
-        if total > 64 * 1024 * 1024:
+        if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISSOCK(mode):
+            raise SystemExit(f"Error: Unsafe special entry not allowed: {info.filename}")
+        declared_total += info.file_size
+        if declared_total > max_uncompressed:
             raise SystemExit("Error: Archive uncompressed size exceeds safety limit.")
         target = (out_dir / name).resolve()
         if target != out_dir and out_dir not in target.parents:
             raise SystemExit(f"Error: Path traversal blocked: {info.filename}")
-    zf.extractall(out_dir)
+    actual_total = 0
+    for info in infos:
+        name = info.filename.replace("\\", "/")
+        target = (out_dir / name).resolve()
+        if target != out_dir and out_dir not in target.parents:
+            raise SystemExit(f"Error: Path traversal blocked: {info.filename}")
+        if info.is_dir() or name.endswith("/"):
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src, open(target, "wb") as dst:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                actual_total += len(chunk)
+                if actual_total > max_uncompressed:
+                    raise SystemExit("Error: Archive actual uncompressed size exceeds safety limit.")
+                dst.write(chunk)
+        mode = info.external_attr >> 16
+        if (mode & 0o111) != 0:
+            os.chmod(target, 0o755)
 
 direct = out_dir / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
 if direct.is_file():

@@ -36,13 +36,23 @@ function collectBundleEntries(repoRoot) {
   const entries = [];
   for (const name of BUNDLE_ROOT_FILES) {
     const abs = path.join(repoRoot, name);
-    if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
+    if (!fs.existsSync(abs)) continue;
+    const st = fs.lstatSync(abs);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to package symlink: ${name}`);
+    }
+    if (st.isFile()) {
       entries.push({ rel: name, bytes: fs.readFileSync(abs) });
     }
   }
   const walk = (dirRel) => {
     const absDir = path.join(repoRoot, dirRel);
-    if (!fs.existsSync(absDir) || !fs.statSync(absDir).isDirectory()) return;
+    if (!fs.existsSync(absDir)) return;
+    const dirStat = fs.lstatSync(absDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new Error(`Refusing to package symlink directory: ${dirRel}`);
+    }
+    if (!dirStat.isDirectory()) return;
     const names = fs.readdirSync(absDir).sort();
     for (const name of names) {
       if (name === "__pycache__" || name.endsWith(".pyc") || name.endsWith(".pyo")) continue;

@@ -2509,11 +2509,18 @@
           versionCheckState.dismissedVersion = "";
         }
         renderVersionUpdateUi();
+        function resolveUiUpdateLang() {
+          const navLang = typeof navigator !== "undefined" && typeof navigator.language === "string" ? navigator.language : "";
+          const docLang = typeof document !== "undefined" && document.documentElement?.lang ? document.documentElement.lang : "";
+          const raw = (navLang || docLang || "").trim();
+          return raw ? raw.slice(0, 16) : "";
+        }
+
         try {
           const payload = { mode: manual ? "manual" : "auto" };
           if (fresh) payload.fresh = true;
-          const uiLang = (document.documentElement.lang || navigator.language || "").trim();
-          if (uiLang && !uiLang.toLowerCase().startsWith("zh")) payload.lang = uiLang.slice(0, 16);
+          const uiLang = resolveUiUpdateLang();
+          if (uiLang && !uiLang.toLowerCase().startsWith("zh")) payload.lang = uiLang;
           const res = await callVersionApi("/api/version", payload);
           const data = res?.data;
           if (!data || typeof data.status !== "string" || !["update", "current", "idle", "error"].includes(data.status)) {
@@ -2615,12 +2622,17 @@
         versionCheckState.manual = true;
         renderVersionUpdateUi();
         try {
-          const res = await callVersionApi("/api/update", {
+          const updatePayload = {
             version: targetVersion,
             assetName: available.assetName,
             assetUrl: available.assetUrl,
             assetSha256: available.assetSha256
-          });
+          };
+          const navLang = typeof navigator !== "undefined" && typeof navigator.language === "string" ? navigator.language : "";
+          const docLang = typeof document !== "undefined" && document.documentElement?.lang ? document.documentElement.lang : "";
+          const uiLang = (navLang || docLang || "").trim().slice(0, 16);
+          if (uiLang) updatePayload.lang = uiLang;
+          const res = await callVersionApi("/api/update", updatePayload);
           const data = res?.data;
           if (!data || (data.status !== "updated" && data.status !== "error")) {
             versionCheckState.lastUpdate = { status: "error", reason: "install" };

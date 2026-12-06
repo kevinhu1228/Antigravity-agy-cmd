@@ -33,6 +33,7 @@ MAX_CHAIN_PARTS = 32
 SETTINGS_VERSION = 3
 VALID_LIGHT_EXECUTOR_MODES = ("off", "plan_approved", "auto")
 VALID_LIGHT_EXECUTOR_MODELS = ("flash", "flash_lite")
+VALID_UPDATE_SOURCES = ("auto", "official", "cn")
 SETTINGS_LOCK_STALE_SEC = 2.0
 SETTINGS_LOCK_DEAD_PID_GRACE_SEC = 0.1
 SETTINGS_LOCK_DEFAULT_WAIT_SEC = 1.0
@@ -82,6 +83,7 @@ DEFAULT_REQUIRED_FILES = (
     "sidecars/panel/api-handler.mjs",
     "sidecars/panel/index.html",
     "sidecars/panel/host-liveness.mjs",
+    "sidecars/panel/manifest-signature.mjs",
     "sidecars/panel/version-check.mjs",
     "sidecars/panel/update-archive.mjs",
     "sidecars/panel/version-update.mjs",
@@ -809,6 +811,7 @@ def default_settings() -> dict:
         "planFallbackEnabled": True,
         "autoUpdateCheck": True,
         "autoUpdateInstall": False,
+        "updateSource": "auto",
         "autoUpdateState": normalize_auto_update_state(None),
         "configuredByUser": False,
         "onboardingShown": False,
@@ -881,7 +884,8 @@ def load_settings(state_dir: Path, *, strict: bool = False) -> dict:
             )
         return default_settings()
 
-    base.update({k: v for k, v in raw.items() if k not in ("stats", "starPrompt", "autoUpdateState")})
+    allowed_scalar_keys = set(base.keys()) - {"stats", "starPrompt", "autoUpdateState"}
+    base.update({k: v for k, v in raw.items() if k in allowed_scalar_keys})
     raw_stats = raw.get("stats") if isinstance(raw.get("stats"), dict) else {}
     raw_total = raw_stats.get("totalAutoRetries", 0)
     total_retries = 0
@@ -938,6 +942,8 @@ def load_settings(state_dir: Path, *, strict: bool = False) -> dict:
     )
     base["autoUpdateCheck"] = base["autoUpdateCheck"] if isinstance(base.get("autoUpdateCheck"), bool) else True
     base["autoUpdateInstall"] = base.get("autoUpdateInstall") is True
+    if not isinstance(base.get("updateSource"), str) or base["updateSource"] not in VALID_UPDATE_SOURCES:
+        base["updateSource"] = "auto"
     base["configuredByUser"] = base["configuredByUser"] if isinstance(base.get("configuredByUser"), bool) else False
     base["onboardingShown"] = base["onboardingShown"] if isinstance(base.get("onboardingShown"), bool) else False
     base["updatedAt"] = base["updatedAt"] if isinstance(base.get("updatedAt"), str) else ""
@@ -1009,9 +1015,17 @@ def format_settings_summary(settings: dict) -> str:
         light_str = f"获批后派工·内置 self({light_model}, 1x)"
     else:
         light_str = "关闭"
+    raw_source = settings.get("updateSource", "auto")
+    if raw_source == "official":
+        update_source_str = "官方 GitHub"
+    elif raw_source == "cn":
+        update_source_str = "国内镜像优先"
+    else:
+        update_source_str = "自动（按语言）"
     return (
         f"自动重试={retry_str} | 交付门禁={gate_str} | 套餐档位={tier_str} "
-        f"| 写前计划冷审={pre_review_str} | 独立盲审={review_str} | 轻执行={light_str}"
+        f"| 写前计划冷审={pre_review_str} | 独立盲审={review_str} | 轻执行={light_str} "
+        f"| 更新源={update_source_str}"
     )
 
 
@@ -1053,6 +1067,7 @@ def apply_settings_cli(
     delivery_test_cmd: str | None = None,
     auto_update_check: str | None = None,
     auto_update_install: str | None = None,
+    update_source: str | None = None,
     boost_after_plan_approval: str | None = None,
     free_fallback: str | None = None,
     plan_fallback: str | None = None,
@@ -1116,6 +1131,12 @@ def apply_settings_cli(
             current["autoUpdateInstall"] = want_install
             if want_install and auto_update_check is None and not current.get("autoUpdateCheck", True):
                 current["autoUpdateCheck"] = True
+        if update_source is not None:
+            if update_source not in VALID_UPDATE_SOURCES:
+                raise SystemExit(
+                    f"ERROR：无效的 --update-source 值 '{update_source}'（可选：auto / official / cn）"
+                )
+            current["updateSource"] = update_source
         if reset_stats:
             current["stats"] = {
                 "totalAutoRetries": 0,
@@ -1246,7 +1267,7 @@ def validate_sidecar(plugin_dir: Path) -> list[str]:
         if not fp.is_file():
             issues.append(f"缺少右侧边栏面板文件：{fp}")
     checked_sources: list[str] = []
-    for entry_name in ("server.mjs", "server-runtime.mjs", "api-handler.mjs", "version-update.mjs"):
+    for entry_name in ("server.mjs", "server-runtime.mjs", "api-handler.mjs", "version-check.mjs", "version-update.mjs"):
         entry_fp = panel_dir / entry_name
         if entry_fp.is_file():
             try:
@@ -1259,6 +1280,7 @@ def validate_sidecar(plugin_dir: Path) -> list[str]:
         "bundle-manifest.json",
         "api-handler.mjs",
         "host-liveness.mjs",
+        "manifest-signature.mjs",
         "version-check.mjs",
         "update-archive.mjs",
         "version-update.mjs",
@@ -2473,7 +2495,13 @@ def main(argv: list[str] | None = None) -> int:
         "--auto-update-install",
         choices=["on", "off"],
         default=None,
-        help="开启或关闭发现同主版本且通过 SHA-256 校验的新版本时静默自动更新（默认关闭）",
+        help="开启或关闭发现同主版本且通过 Ed25519 + SHA-256 校验的新版本时静默自动更新（默认关闭）",
+    )
+    parser.add_argument(
+        "--update-source",
+        choices=list(VALID_UPDATE_SOURCES),
+        default=None,
+        help="设置自更新下载源：auto（默认，按语言自动）/ official（仅 GitHub 官方）/ cn（国内加速镜像优先，均强制 Ed25519 + SHA-256 验签）",
     )
     parser.add_argument(
         "--reset-stats",
@@ -2520,6 +2548,7 @@ def main(argv: list[str] | None = None) -> int:
             args.plan_fallback,
             args.auto_update_check,
             args.auto_update_install,
+            args.update_source,
         )
     )
     has_lifecycle_action = any((args.install, args.remove, args.status, args.sync_check, args.tier))
@@ -2552,6 +2581,7 @@ def main(argv: list[str] | None = None) -> int:
                 delivery_test_cmd=args.delivery_test_cmd,
                 auto_update_check=args.auto_update_check,
                 auto_update_install=args.auto_update_install,
+                update_source=args.update_source,
                 boost_after_plan_approval=args.boost_after_plan_approval,
                 free_fallback=args.free_fallback,
                 plan_fallback=args.plan_fallback,

@@ -2879,3 +2879,128 @@ test("PR #63 P1: index.html enforces zero commercial/OS fonts, supports --surfac
   assert.equal(stateFetchCount, countAfterBoot + 1, "Visible unfocused document must refresh immediately on visibilitychange");
   assert.equal(getEl("inp-max").value, "9");
 });
+
+test("Sidecar UI P2-5 & P1-6: navigator.language takes precedence over static <html lang='zh-CN'> on /api/version and /api/update", async (t) => {
+  const dir = makeTmpDir("agy-cmd-ui-lang-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  const html = renderPanelHtml("lang-csrf-token");
+  const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scripts[scripts.length - 1][1];
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const listeners = new Map();
+      elements.set(id, {
+        id,
+        value: "",
+        textContent: "",
+        hidden: false,
+        disabled: false,
+        dataset: {},
+        style: {},
+        classList: { toggle() {}, add() {}, remove() {}, contains: () => false },
+        setAttribute() {},
+        getAttribute: () => "",
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        click() {
+          for (const fn of listeners.get("click") || []) fn({ preventDefault() {}, target: this });
+        },
+        focus() {},
+        scrollIntoView() {},
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        appendChild() {},
+        replaceChildren() {},
+        _listeners: listeners
+      });
+    }
+    return elements.get(id);
+  };
+
+  const apiCalls = [];
+  const docObj = {
+    hidden: false,
+    activeElement: null,
+    documentElement: {
+      lang: "zh-CN",
+      style: { getPropertyValue: () => "" },
+      setAttribute() {},
+      removeAttribute() {}
+    },
+    getElementById: getEl,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    createElement: (tag) => getEl(`created-${tag}-${Math.random()}`),
+    addEventListener() {}
+  };
+  const scheduledTimers = [];
+  const ctx = {
+    document: docObj,
+    window: {
+      getComputedStyle: () => ({ getPropertyValue: () => "" }),
+      addEventListener() {},
+      fetch: async (urlPath, opts = {}) => {
+        const body = JSON.parse(opts.body || "{}");
+        apiCalls.push({ urlPath, body });
+        if (urlPath === "/api/version") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              ok: true,
+              status: "update",
+              currentVersion: "2.14.6",
+              latestVersion: "2.14.7",
+              releaseTag: "v2.14.7",
+              releaseUrl: "https://github.com/zou172866/Antigravity-agy-cmd/releases/tag/v2.14.7",
+              assetName: "agy-cmd-v2.14.7.zip",
+              assetUrl: "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v2.14.7/agy-cmd-v2.14.7.zip",
+              assetSha256: "c".repeat(64),
+              assetFormat: "zip"
+            })
+          };
+        }
+        if (urlPath === "/api/update") {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ ok: true, status: "updated", version: "2.14.7", previousVersion: "2.14.6" })
+          };
+        }
+        const out = dispatchPanelApi(urlPath, body, { stateDir: dir });
+        return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+      }
+    },
+    navigator: { language: "en-US" },
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: (fn) => {
+      scheduledTimers.push(fn);
+      return scheduledTimers.length;
+    },
+    clearTimeout() {},
+    setInterval: () => 1
+  };
+  ctx.window.window = ctx.window;
+
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 25));
+  for (const fn of scheduledTimers.splice(0)) {
+    await fn();
+  }
+  await new Promise((r) => setTimeout(r, 25));
+
+  const versionCall = apiCalls.find((c) => c.urlPath === "/api/version");
+  assert.ok(versionCall, "boot auto-check timer must trigger /api/version");
+  assert.equal(versionCall.body.lang, "en-US", "navigator.language must override static <html lang='zh-CN'>");
+
+  getEl("version-update-btn").click();
+  await new Promise((r) => setTimeout(r, 25));
+
+  const updateCall = apiCalls.find((c) => c.urlPath === "/api/update");
+  assert.ok(updateCall, "clicking update must trigger /api/update");
+  assert.equal(updateCall.body.lang, "en-US", "/api/update must forward resolved UI language");
+});

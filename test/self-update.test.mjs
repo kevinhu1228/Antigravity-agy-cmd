@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -37,9 +37,16 @@ import {
   verifyArchiveSha256
 } from "../sidecars/panel/update-archive.mjs";
 import {
+  DEFAULT_SIGNING_KEY_ID,
+  MANIFEST_SIGNING_PUBLIC_KEYS,
+  signReleaseManifest,
+  verifyManifestSignature
+} from "../sidecars/panel/manifest-signature.mjs";
+import {
   compareVersions,
   createVersionChecker,
   LATEST_RELEASE_API,
+  parseStaticReleaseManifest,
   parseVersion,
   readLocalVersion,
   REPO,
@@ -2588,10 +2595,29 @@ test("multi-source static manifest: language prioritization, zero GitHub API cal
   assert.equal(enCandidates[1].url, LATEST_MANIFEST_JSDELIVR_URL);
 
   const sha = createHash("sha256").update(Buffer.from("valid-zip-bytes")).digest("hex");
+  const { publicKey: testPub, privateKey: testPriv } = generateKeyPairSync("ed25519");
+  const testPubPem = testPub.export({ type: "spki", format: "pem" }).toString("utf8");
+  const testPrivPem = testPriv.export({ type: "pkcs8", format: "pem" }).toString("utf8");
+  const testKeys = { "test-key-1": testPubPem };
+  const signedManifest = signReleaseManifest(
+    {
+      version: "2.13.5",
+      tag: "v2.13.5",
+      publishedAt: "2026-12-05T12:00:00Z",
+      assetName: "agy-cmd-v2.13.5.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
+      assetSha256: sha,
+      assetFormat: "zip"
+    },
+    testPrivPem,
+    { keyId: "test-key-1" }
+  );
+
   const seenUrls = [];
   const checker = createVersionChecker({
     getCurrentVersion: () => "2.13.4",
     useStaticManifest: true,
+    manifestPublicKeys: testKeys,
     fetchImpl: async (url) => {
       seenUrls.push(url);
       if (url === LATEST_MANIFEST_JSDELIVR_URL) {
@@ -2599,14 +2625,7 @@ test("multi-source static manifest: language prioritization, zero GitHub API cal
           ok: true,
           status: 200,
           headers: new Map(),
-          json: async () => ({
-            version: "2.13.5",
-            tag: "v2.13.5",
-            assetName: "agy-cmd-v2.13.5.zip",
-            assetUrl: `https://github.com/${REPO}/releases/download/v2.13.5/agy-cmd-v2.13.5.zip`,
-            assetSha256: sha,
-            assetFormat: "zip"
-          })
+          json: async () => signedManifest
         };
       }
       throw new Error(`unexpected url: ${url}`);
@@ -2615,6 +2634,7 @@ test("multi-source static manifest: language prioritization, zero GitHub API cal
   const res = await checker("manual", { fresh: true, source: "auto", lang: "zh" });
   assert.equal(res.status, "update");
   assert.equal(res.latestVersion, "2.13.5");
+  assert.equal(res.signatureKeyId, "test-key-1");
   assert.deepEqual(seenUrls, [LATEST_MANIFEST_JSDELIVR_URL]);
 
   // Download fallback: first mirror returns corrupted bytes (SHA-256 mismatch), second mirror succeeds
@@ -2638,4 +2658,265 @@ test("multi-source static manifest: language prioritization, zero GitHub API cal
   });
   assert.equal(buf.toString(), "valid-zip-bytes");
   assert.equal(dlSeen.length, 2);
+});
+
+test("security P0-1: Ed25519 manifest signature enforcement, redirect/size blocking, and exact assetUrl matching", async () => {
+  const { LATEST_MANIFEST_JSDELIVR_URL, LATEST_MANIFEST_RAW_URL } = await import(
+    "../sidecars/panel/version-check.mjs"
+  );
+  const { publicKey: testPub, privateKey: testPriv } = generateKeyPairSync("ed25519");
+  const testPubPem = testPub.export({ type: "spki", format: "pem" }).toString("utf8");
+  const testPrivPem = testPriv.export({ type: "pkcs8", format: "pem" }).toString("utf8");
+  const testKeys = { [DEFAULT_SIGNING_KEY_ID]: testPubPem };
+
+  // Pinned production public key parses cleanly as Ed25519
+  assert.ok(MANIFEST_SIGNING_PUBLIC_KEYS[DEFAULT_SIGNING_KEY_ID].includes("BEGIN PUBLIC KEY"));
+
+  const goodSha = "a".repeat(64);
+  const baseManifest = {
+    version: "2.15.0",
+    tag: "v2.15.0",
+    publishedAt: "2026-12-06T00:00:00Z",
+    assetName: "agy-cmd-v2.15.0.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.15.0/agy-cmd-v2.15.0.zip`,
+    assetSha256: goodSha,
+    assetFormat: "zip"
+  };
+  const signed = signReleaseManifest(baseManifest, testPrivPem, { keyId: DEFAULT_SIGNING_KEY_ID });
+
+  assert.equal(verifyManifestSignature(signed, { publicKeys: testKeys }).ok, true);
+  assert.ok(parseStaticReleaseManifest(signed, { publicKeys: testKeys }));
+
+  // Unsigned, tampered, wrong keyId, malformed base64, and cross-tag assetUrl manifests are all rejected
+  assert.equal(parseStaticReleaseManifest(baseManifest, { publicKeys: testKeys }), null);
+  assert.equal(
+    parseStaticReleaseManifest({ ...signed, assetSha256: "b".repeat(64) }, { publicKeys: testKeys }),
+    null
+  );
+  assert.equal(
+    parseStaticReleaseManifest({ ...signed, version: "2.15.1", tag: "v2.15.1" }, { publicKeys: testKeys }),
+    null
+  );
+  assert.equal(
+    parseStaticReleaseManifest({ ...signed, publishedAt: "2026-12-07T00:00:00Z" }, { publicKeys: testKeys }),
+    null
+  );
+  assert.equal(
+    parseStaticReleaseManifest(
+      { ...signed, signature: { ...signed.signature, keyId: "unknown-key" } },
+      { publicKeys: testKeys }
+    ),
+    null
+  );
+  assert.equal(
+    parseStaticReleaseManifest(
+      { ...signed, signature: { ...signed.signature, value: "not-valid-b64!!!" } },
+      { publicKeys: testKeys }
+    ),
+    null
+  );
+  const wrongTagUrlSigned = signReleaseManifest(
+    {
+      ...baseManifest,
+      assetUrl: `https://github.com/${REPO}/releases/download/v9.9.9/agy-cmd-v2.15.0.zip`
+    },
+    testPrivPem,
+    { keyId: DEFAULT_SIGNING_KEY_ID }
+  );
+  assert.equal(parseStaticReleaseManifest(wrongTagUrlSigned, { publicKeys: testKeys }), null);
+
+  // selectReleasePackageAsset also enforces exact tag/name path match
+  assert.equal(
+    selectReleasePackageAsset(
+      [
+        {
+          name: "agy-cmd-v2.15.0.zip",
+          browser_download_url: `https://github.com/${REPO}/releases/download/v9.9.9/agy-cmd-v2.15.0.zip`,
+          digest: `sha256:${goodSha}`
+        }
+      ],
+      "2.15.0",
+      "v2.15.0"
+    ),
+    null
+  );
+
+  // Hijacked mirrors returning: (1) HTTP downgrade redirect, (2) off-allowlist redirect, (3) >64KB payload, (4) forged unsigned manifest
+  // -> ALL rejected, falling through cleanly to authoritative GitHub Releases API
+  const seen = [];
+  const checker = createVersionChecker({
+    getCurrentVersion: () => "2.14.6",
+    useStaticManifest: true,
+    manifestPublicKeys: testKeys,
+    fetchImpl: async (url, init) => {
+      seen.push({ url, redirect: init?.redirect });
+      if (url === LATEST_MANIFEST_JSDELIVR_URL) {
+        assert.equal(init?.redirect, "manual", "manifest fetch must enforce manual redirects");
+        return {
+          ok: false,
+          status: 302,
+          headers: new Map([["location", "http://evil.example/latest.json"]])
+        };
+      }
+      if (url.startsWith("https://ghfast.top/")) {
+        return {
+          ok: false,
+          status: 302,
+          headers: new Map([["location", "https://evil.example/latest.json"]])
+        };
+      }
+      if (url.startsWith("https://gh-proxy.com/")) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map([["content-length", String(128 * 1024)]]),
+          text: async () => "x".repeat(128 * 1024)
+        };
+      }
+      if (url === LATEST_MANIFEST_RAW_URL) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => baseManifest // unsigned -> must reject
+        };
+      }
+      if (url === LATEST_RELEASE_API) {
+        return {
+          ok: true,
+          status: 200,
+          headers: new Map(),
+          json: async () => ({
+            tag_name: "v2.15.0",
+            published_at: "2026-12-06T00:00:00Z",
+            assets: [
+              {
+                name: "agy-cmd-v2.15.0.zip",
+                browser_download_url: `https://github.com/${REPO}/releases/download/v2.15.0/agy-cmd-v2.15.0.zip`,
+                digest: `sha256:${goodSha}`
+              }
+            ]
+          })
+        };
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }
+  });
+  const fallbackRes = await checker("manual", { fresh: true, source: "cn", lang: "zh" });
+  assert.equal(fallbackRes.status, "update");
+  assert.equal(fallbackRes.latestVersion, "2.15.0");
+  assert.equal(fallbackRes.assetSha256, goodSha);
+  assert.equal(seen.length, 5);
+  assert.equal(seen[4].url, LATEST_RELEASE_API);
+  assert.equal(seen.some((entry) => entry.url.includes("evil.example")), false);
+});
+
+test("security P1-6 & P1-9: default updateSource:'auto' uses mirror fallback and concurrent /api/update preserves _updateInFlight", async () => {
+  resetUpdateRuntimeFlags();
+  const stateDir = makeTmpDir("agy-cmd-auto-src-");
+  const pluginsDir = makeTmpDir("agy-cmd-auto-plugins-");
+  const root = path.join(pluginsDir, "agy-cmd");
+  writeBundleToDir(root, collectRepoBundleFiles("2.14.6"));
+  const zip247 = packBundleAsZip(collectRepoBundleFiles("2.14.7"), "agy-cmd-v2.14.7");
+  const sha247 = createHash("sha256").update(zip247).digest("hex");
+  const asset = {
+    assetName: "agy-cmd-v2.14.7.zip",
+    assetUrl: `https://github.com/${REPO}/releases/download/v2.14.7/agy-cmd-v2.14.7.zip`,
+    assetSha256: sha247
+  };
+  const release = {
+    ok: true,
+    status: "update",
+    currentVersion: "2.14.6",
+    latestVersion: "2.14.7",
+    releaseTag: "v2.14.7",
+    releaseUrl: `https://github.com/${REPO}/releases/tag/v2.14.7`,
+    ...asset
+  };
+
+  // 1. Default updateSource:"auto" with stateDir routes through mirror fallback on download
+  const seenDownloadUrls = [];
+  const updater = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    markerOptions: { isPidAlive: () => false },
+    checkVersion: async () => release,
+    downloadOptions: {
+      fetchImpl: async (url) => {
+        seenDownloadUrls.push(url);
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => zip247 };
+      }
+    }
+  });
+  const resAuto = await handlePluginUpdate({ version: "2.14.7", ...asset }, { stateDir, updater });
+  assert.equal(resAuto.status, 200);
+  assert.equal(resAuto.body.status, "updated");
+  assert.ok(seenDownloadUrls[0].startsWith("https://ghfast.top/"), "default auto/zh must attempt CN mirror first");
+
+  // 2. Passing lang:"en-US" under updateSource:"auto" prioritizes official GitHub
+  const zip248 = packBundleAsZip(collectRepoBundleFiles("2.14.8"), "agy-cmd-v2.14.8");
+  const sha248 = createHash("sha256").update(zip248).digest("hex");
+  const seenEnUrls = [];
+  const updaterEn = createPluginUpdater({
+    sidecarDirectory: path.join(root, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    markerOptions: { isPidAlive: () => false },
+    checkVersion: async () => ({
+      ...release,
+      currentVersion: "2.14.7",
+      latestVersion: "2.14.8",
+      releaseTag: "v2.14.8",
+      assetName: "agy-cmd-v2.14.8.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.8/agy-cmd-v2.14.8.zip`,
+      assetSha256: sha248
+    }),
+    downloadOptions: {
+      fetchImpl: async (url) => {
+        seenEnUrls.push(url);
+        return { ok: true, status: 200, headers: new Map(), arrayBuffer: async () => zip248 };
+      }
+    }
+  });
+  const resEn = await handlePluginUpdate(
+    {
+      version: "2.14.8",
+      assetName: "agy-cmd-v2.14.8.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.14.8/agy-cmd-v2.14.8.zip`,
+      assetSha256: sha248,
+      lang: "en-US"
+    },
+    { stateDir, updater: updaterEn }
+  );
+  assert.equal(resEn.body.status, "updated");
+  assert.equal(seenEnUrls[0], `https://github.com/${REPO}/releases/download/v2.14.8/agy-cmd-v2.14.8.zip`);
+
+  // 3. Overlapping /api/update must NOT prematurely clear _updateInFlight while Request 1 is still active
+  let releaseFirst;
+  let startedFirst;
+  const firstStartedPromise = new Promise((resolve) => {
+    startedFirst = resolve;
+  });
+  const slowUpdater = async (ver) => {
+    startedFirst();
+    await new Promise((resolve) => {
+      releaseFirst = resolve;
+    });
+    return { ok: true, status: "updated", version: ver, previousVersion: "2.14.8", releaseTag: `v${ver}` };
+  };
+
+  const p1 = handlePluginUpdate({ version: "2.14.9" }, { stateDir, updater: slowUpdater });
+  await firstStartedPromise;
+  assert.equal(isPluginUpdateInFlight(), true);
+
+  const r2 = await handlePluginUpdate({ version: "2.14.9" }, { stateDir, updater: slowUpdater });
+  assert.equal(r2.status, 200);
+  assert.equal(r2.body.status, "error");
+  assert.equal(r2.body.reason, "busy");
+  assert.equal(isPluginUpdateInFlight(), true, "overlapping busy request must not clear _updateInFlight");
+  assert.equal(isPluginUpdateBusy(), true);
+
+  releaseFirst();
+  const r1 = await p1;
+  assert.equal(r1.body.status, "updated");
+  assert.equal(isPluginUpdateInFlight(), false);
 });

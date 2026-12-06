@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
 
 export const REPO = "zou172866/Antigravity-agy-cmd";
 export const RELEASES_URL = `https://github.com/${REPO}/releases`;
@@ -14,6 +15,17 @@ export const CN_MIRROR_PREFIXES = Object.freeze([
 export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 export const VERSION_ROUTE = "/api/version";
 const RELEASE_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+const MANIFEST_ALLOWED_HOSTS = new Set([
+  "cdn.jsdelivr.net",
+  "raw.githubusercontent.com",
+  "ghfast.top",
+  "gh-proxy.com",
+  "github.com",
+  "objects.githubusercontent.com"
+]);
+const MANIFEST_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_MANIFEST_REDIRECTS = 4;
 
 export function normalizeUpdateSource(source) {
   return typeof source === "string" && VALID_UPDATE_SOURCES.has(source.trim())
@@ -49,7 +61,7 @@ export function buildVersionCheckCandidates({ source = "auto", lang = "zh", useS
   ];
 }
 
-export function parseStaticReleaseManifest(data) {
+export function parseStaticReleaseManifest(data, { publicKeys = MANIFEST_SIGNING_PUBLIC_KEYS } = {}) {
   if (!data || typeof data !== "object" || Array.isArray(data)) return null;
   const rawTag = typeof data.tag === "string" ? data.tag.trim() : "";
   const rawVer = typeof data.version === "string" ? data.version.trim() : rawTag;
@@ -62,24 +74,27 @@ export function parseStaticReleaseManifest(data) {
   const assetName = typeof data.assetName === "string" ? data.assetName.trim() : "";
   const assetUrl = typeof data.assetUrl === "string" ? data.assetUrl.trim() : "";
   const assetSha256 = typeof data.assetSha256 === "string" ? data.assetSha256.trim().toLowerCase() : "";
+  const assetFormat = typeof data.assetFormat === "string" ? data.assetFormat.trim().toLowerCase() : "";
   const allowedNames = new Set([`agy-cmd-v${parsed.version}.zip`, `agy-cmd-${parsed.version}.zip`]);
+  const expectedAssetUrl = `${RELEASE_DOWNLOAD_PREFIX}${releaseTag}/${assetName}`;
   const hasValidAsset =
     allowedNames.has(assetName) &&
-    assetUrl.startsWith(RELEASE_DOWNLOAD_PREFIX) &&
+    assetFormat === "zip" &&
+    assetUrl === expectedAssetUrl &&
     /^[0-9a-f]{64}$/.test(assetSha256);
+  if (!hasValidAsset) return null;
+  const sigCheck = verifyManifestSignature(data, { publicKeys });
+  if (!sigCheck.ok) return null;
   return {
     latestVersion: parsed.version,
     releaseTag,
     releaseUrl,
     publishedAt: typeof data.publishedAt === "string" ? data.publishedAt : "",
-    ...(hasValidAsset
-      ? {
-          assetName,
-          assetUrl,
-          assetSha256,
-          assetFormat: "zip"
-        }
-      : {})
+    assetName,
+    assetUrl,
+    assetSha256,
+    assetFormat: "zip",
+    signatureKeyId: sigCheck.keyId
   };
 }
 
@@ -175,22 +190,123 @@ function getRetryAt(headers, currentNow) {
   return Math.max(retryAt, resetAt) || null;
 }
 
+function approvedManifestUrl(value, base) {
+  if (typeof value !== "string" || !value.trim()) return null;
+  let url = null;
+  try {
+    url = base ? new URL(value, base) : new URL(value);
+  } catch {
+    return null;
+  }
+  if (
+    !url ||
+    url.protocol !== "https:" ||
+    !MANIFEST_ALLOWED_HOSTS.has(url.hostname) ||
+    url.port ||
+    url.username ||
+    url.password
+  ) {
+    return null;
+  }
+  return url.href;
+}
+
+async function readBoundedJson(res, signal, maxBytes = MAX_MANIFEST_BYTES) {
+  const declaredLength = Number(getHeader(res.headers, "content-length"));
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    void res.body?.cancel?.().catch(() => {});
+    return { ok: false, reason: "invalidRelease" };
+  }
+  if (res.body && typeof res.body.getReader === "function") {
+    const chunks = [];
+    let size = 0;
+    const reader = res.body.getReader();
+    try {
+      while (true) {
+        signal.throwIfAborted();
+        const { value, done } = await reader.read();
+        if (done) {
+          const text = Buffer.concat(chunks, size).toString("utf8").replace(/^\uFEFF/, "");
+          return { ok: true, data: JSON.parse(text) };
+        }
+        size += value.byteLength;
+        if (size > maxBytes) {
+          void reader.cancel?.().catch(() => {});
+          return { ok: false, reason: "invalidRelease" };
+        }
+        chunks.push(Buffer.from(value));
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  if (typeof res.arrayBuffer === "function") {
+    const buf = Buffer.from(await res.arrayBuffer());
+    if (buf.byteLength > maxBytes) return { ok: false, reason: "invalidRelease" };
+    return { ok: true, data: JSON.parse(buf.toString("utf8").replace(/^\uFEFF/, "")) };
+  }
+  if (typeof res.text === "function") {
+    const text = String(await res.text());
+    if (Buffer.byteLength(text, "utf8") > maxBytes) return { ok: false, reason: "invalidRelease" };
+    return { ok: true, data: JSON.parse(text.replace(/^\uFEFF/, "")) };
+  }
+  if (typeof res.json === "function") {
+    return { ok: true, data: await res.json() };
+  }
+  return { ok: false, reason: "invalidRelease" };
+}
+
+async function fetchManifestJson(startUrl, { fetchImpl, signal, maxBytes = MAX_MANIFEST_BYTES }) {
+  let url = approvedManifestUrl(startUrl);
+  if (!url) return { ok: false, reason: "redirect" };
+
+  for (let hop = 0; hop <= MAX_MANIFEST_REDIRECTS; hop++) {
+    const res = await fetchImpl(url, {
+      headers: {
+        Accept: "application/json",
+        "User-Agent": "agy-cmd"
+      },
+      redirect: "manual",
+      signal
+    });
+    if (res.url && !approvedManifestUrl(res.url)) {
+      void res.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: "redirect" };
+    }
+    if (MANIFEST_REDIRECT_STATUSES.has(res.status)) {
+      void res.body?.cancel?.().catch(() => {});
+      const nextUrl = approvedManifestUrl(getHeader(res.headers, "location"), url);
+      if (!nextUrl) return { ok: false, reason: "redirect" };
+      url = nextUrl;
+      continue;
+    }
+    if (!res.ok) {
+      void res.body?.cancel?.().catch(() => {});
+      return { ok: false, reason: res.status === 404 ? "noRelease" : "http", httpStatus: res.status };
+    }
+    return readBoundedJson(res, signal, maxBytes);
+  }
+  return { ok: false, reason: "redirect" };
+}
+
 /**
  * Select a published ZIP release archive asset when GitHub provides a valid SHA-256 digest.
  * Prefers `agy-cmd-v<version>.zip` to match the release workflow, while also supporting
  * `agy-cmd-<version>.zip`.
  */
-export function selectReleasePackageAsset(assets, version) {
+export function selectReleasePackageAsset(assets, version, releaseTag = "") {
   if (!Array.isArray(assets) || !version) return null;
+  const expectedTags = releaseTag ? [releaseTag] : [`v${version}`, version];
   const candidates = [
     { name: `agy-cmd-v${version}.zip`, format: "zip" },
     { name: `agy-cmd-${version}.zip`, format: "zip" }
   ];
   for (const candidate of candidates) {
+    const allowedUrls = new Set(expectedTags.map((t) => `${RELEASE_DOWNLOAD_PREFIX}${t}/${candidate.name}`));
     for (const asset of assets) {
       if (!asset || asset.name !== candidate.name) continue;
       const url = typeof asset.browser_download_url === "string" ? asset.browser_download_url.trim() : "";
-      if (!url.startsWith(RELEASE_DOWNLOAD_PREFIX)) continue;
+      if (!allowedUrls.has(url)) continue;
       const digest = typeof asset.digest === "string" ? asset.digest.trim() : "";
       const match = /^sha256:([0-9a-f]{64})$/i.exec(digest);
       if (!match) continue;
@@ -213,6 +329,7 @@ export function createVersionChecker({
   getUpdateSource = () => "auto",
   getLang = () => "zh",
   useStaticManifest = false,
+  manifestPublicKeys = MANIFEST_SIGNING_PUBLIC_KEYS,
   fetchImpl = (...args) => fetch(...args),
   now = Date.now,
   successTtlMs = 6 * 60 * 60_000,
@@ -245,20 +362,15 @@ export function createVersionChecker({
       const signal = AbortSignal.timeout(timeoutMs);
       try {
         if (candidate.kind === "manifest") {
-          const res = await fetchImpl(candidate.url, {
-            headers: {
-              Accept: "application/json",
-              "User-Agent": "agy-cmd"
-            },
-            redirect: "follow",
-            signal
-          });
-          if (!res.ok) {
-            lastError = makeError(res.status === 404 ? "noRelease" : "http", { httpStatus: res.status });
+          const fetched = await fetchManifestJson(candidate.url, { fetchImpl, signal });
+          if (!fetched.ok) {
+            lastError = makeError(
+              fetched.reason,
+              fetched.httpStatus !== undefined ? { httpStatus: fetched.httpStatus } : {}
+            );
             continue;
           }
-          const data = await res.json();
-          const parsed = parseStaticReleaseManifest(data);
+          const parsed = parseStaticReleaseManifest(fetched.data, { publicKeys: manifestPublicKeys });
           if (!parsed) {
             lastError = makeError("invalidRelease");
             continue;
@@ -304,7 +416,7 @@ export function createVersionChecker({
         const releaseTag = data.tag_name.trim();
         const releaseUrl = `${RELEASES_URL}/tag/${encodeURIComponent(releaseTag)}`;
         const isNewer = compareVersions(latest.version, currentVersion) > 0;
-        const pkgAsset = selectReleasePackageAsset(data?.assets, latest.version);
+        const pkgAsset = selectReleasePackageAsset(data?.assets, latest.version, releaseTag);
         if (isNewer) {
           return makeResult("update", {
             latestVersion: latest.version,

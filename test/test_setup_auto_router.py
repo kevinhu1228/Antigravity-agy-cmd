@@ -1224,6 +1224,15 @@ class TestStarFollowupCliAndState(unittest.TestCase):
         self.assertIn("process.versions.node", ps_text)
         self.assertIn("sys.version_info >= (3, 8)", ps_text)
         self.assertIn("-TimeoutSec", ps_text)
+        self.assertIn('redirect:"manual"', sh_text)
+        self.assertIn("trap 'exit 130' INT", sh_text)
+        self.assertIn("trap 'exit 143' TERM", sh_text)
+        self.assertIn('zf.open(info, "r")', sh_text)
+        self.assertNotIn("zf.extractall", sh_text)
+        self.assertIn("AllowAutoRedirect = $false", ps_text)
+        self.assertIn('$ErrorActionPreference = "Continue"', ps_text)
+        self.assertIn('zf.open(info, "r")', ps_text)
+        self.assertNotIn("zf.extractall", ps_text)
 
     def test_light_executor_cli_and_legacy_normalization(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1793,6 +1802,53 @@ class TestStarFollowupCliAndState(unittest.TestCase):
                 Path(js_res["stateRel"]).resolve(),
                 gem_home.resolve() / ".gemini" / "antigravity" / "plugin_data" / "agy-cmd",
             )
+
+    def test_update_source_cli_and_full_keyset_parity(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            st_py = Path(tmp) / "py"
+            st_js = Path(tmp) / "js"
+            st_py.mkdir()
+            st_js.mkdir()
+
+            # 1. CLI --update-source supports official, cn, auto and reflects in summary
+            for src, label in (("official", "官方 GitHub"), ("cn", "国内镜像优先"), ("auto", "自动（按语言）")):
+                r = run_cli("--update-source", src, "--state-dir", str(st_py), "--json")
+                self.assertEqual(r.returncode, 0, r.stderr)
+                settings = json.loads(r.stdout)["settings"]
+                self.assertEqual(settings["updateSource"], src)
+                self.assertIn(label, router.format_settings_summary(settings))
+
+            # 2. Full keyset & dirty-input normalization parity with Node hooks/lib/settings.mjs
+            dirty = {
+                "version": 3,
+                "planTier": "paid",
+                "boostEnabled": "yes",
+                "updateSource": "bogus",
+                "strayKey": 123,
+                "autoRetryMax": 999,
+            }
+            (st_py / "settings.json").write_text(json.dumps(dirty), encoding="utf-8")
+            (st_js / "settings.json").write_text(json.dumps(dirty), encoding="utf-8")
+            py_norm = router.load_settings(st_py)
+
+            js_url = (PLUGIN_ROOT / "hooks" / "lib" / "settings.mjs").resolve().as_uri()
+            js_code = (
+                f"import {{ createDefaultSettings, readSettings }} from {json.dumps(js_url)};"
+                "console.log(JSON.stringify({ defaults: createDefaultSettings(), norm: readSettings(process.argv[1]) }));"
+            )
+            js_run = subprocess.run(
+                ["node", "--input-type=module", "-e", js_code, str(st_js)],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                check=False,
+            )
+            self.assertEqual(js_run.returncode, 0, js_run.stderr)
+            js_out = json.loads(js_run.stdout)
+            self.assertEqual(set(router.default_settings().keys()), set(js_out["defaults"].keys()))
+            self.assertEqual(py_norm, js_out["norm"])
+            self.assertNotIn("strayKey", py_norm)
+            self.assertEqual(py_norm["updateSource"], "auto")
 
 
 if __name__ == "__main__":

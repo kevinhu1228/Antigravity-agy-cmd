@@ -45,6 +45,10 @@ python3 scripts/setup_auto_router.py --free-plan-review on
 # 内置 6 维智能成本门控：自动跳过原生 Orchestrator、紧耦合调试、微调小改、强语境短句、同价非超长窗口（<120k）与全自动单文件低体量（XHigh <60k / 常规 <100k）；统一附带 OWNS/DONE_WHEN 与 2 次失败熔断
 python3 scripts/setup_auto_router.py --light-executor auto --light-executor-model flash
 
+# 自更新检查/静默安装与下载源（auto 按语言默认 / official 官方 GitHub / cn 国内镜像优先；全部静态清单强制 Ed25519 验签 + SHA-256 校验）
+python3 scripts/setup_auto_router.py --auto-update-check on --auto-update-install off
+python3 scripts/setup_auto_router.py --update-source auto
+
 # 极速查套餐 / 完整状态 / 同步安装 / 零漂移校验 / 停用
 python3 scripts/setup_auto_router.py --tier --json
 python3 scripts/setup_auto_router.py --status

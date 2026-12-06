@@ -11,10 +11,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { verifyManifestSignature } from "../sidecars/panel/manifest-signature.mjs";
+import { REPO } from "../sidecars/panel/version-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 const SEMVER_RE = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+const SHA256_RE = /^[0-9a-f]{64}$/;
 
 function readUtf8(relPath) {
   return fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
@@ -112,11 +115,58 @@ function buildTargets(version) {
   ];
 }
 
+function validateLatestManifest(expectedVersion, { requireVersionMatch = false, requireSignature = false } = {}) {
+  const latestPath = path.join(REPO_ROOT, "latest.json");
+  if (!fs.existsSync(latestPath)) {
+    return ["Missing latest.json"];
+  }
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(latestPath, "utf8").replace(/^\uFEFF/, ""));
+  } catch (err) {
+    return [`Invalid JSON in latest.json: ${err.message}`];
+  }
+  const issues = [];
+  const manifestVer = typeof data?.version === "string" ? data.version.trim() : "";
+  if (!SEMVER_RE.test(manifestVer)) {
+    issues.push(`latest.json version '${manifestVer}' is not valid SemVer`);
+  } else {
+    const tag = `v${manifestVer}`;
+    const expectedAsset = `agy-cmd-${tag}.zip`;
+    const expectedUrl = `https://github.com/${REPO}/releases/download/${tag}/${expectedAsset}`;
+    if (data.tag !== tag) issues.push(`latest.json tag '${data.tag}' !== '${tag}'`);
+    if (data.assetName !== expectedAsset) issues.push(`latest.json assetName '${data.assetName}' !== '${expectedAsset}'`);
+    if (data.assetUrl !== expectedUrl) issues.push(`latest.json assetUrl '${data.assetUrl}' !== '${expectedUrl}'`);
+    if (!SHA256_RE.test(String(data.assetSha256 || ""))) issues.push("latest.json assetSha256 is invalid");
+    if (data.assetFormat !== "zip") issues.push(`latest.json assetFormat '${data.assetFormat}' !== 'zip'`);
+    if (requireVersionMatch && manifestVer !== expectedVersion) {
+      issues.push(`latest.json version '${manifestVer}' !== expected '${expectedVersion}'`);
+    }
+    if (data.signature !== undefined || requireSignature) {
+      const sigRes = verifyManifestSignature(data);
+      if (!sigRes.ok) {
+        issues.push(`latest.json signature verification failed (${sigRes.reason})`);
+      }
+    }
+  }
+  return issues;
+}
+
 function main() {
   const args = process.argv.slice(2);
   const checkOnly = args.includes("--check");
+  const requireManifestVersion = args.includes("--check-manifest-version");
+  const requireSignedManifest = args.includes("--require-signed-manifest");
   const setIdx = args.indexOf("--set");
-  const rawSet = setIdx >= 0 ? String(args[setIdx + 1] || "").trim().replace(/^v/, "") : "";
+  let rawSet = "";
+  if (setIdx >= 0) {
+    const nextArg = args[setIdx + 1];
+    if (!nextArg || nextArg.startsWith("-")) {
+      console.error("Missing SemVer value after --set (example: --set 2.14.7)");
+      process.exit(1);
+    }
+    rawSet = String(nextArg).trim().replace(/^v/, "");
+  }
   const pkgVersion = JSON.parse(readUtf8("package.json")).version;
   const version = rawSet || pkgVersion;
 
@@ -133,8 +183,17 @@ function main() {
         drifted.push(t.relPath);
       }
     }
-    if (drifted.length > 0) {
-      console.error(`Version drift detected (expected ${version}): ${drifted.join(", ")}`);
+    const manifestIssues = validateLatestManifest(version, {
+      requireVersionMatch: requireManifestVersion,
+      requireSignature: requireSignedManifest
+    });
+    if (drifted.length > 0 || manifestIssues.length > 0) {
+      if (drifted.length > 0) {
+        console.error(`Version drift detected (expected ${version}): ${drifted.join(", ")}`);
+      }
+      for (const issue of manifestIssues) {
+        console.error(`Manifest check failed: ${issue}`);
+      }
       process.exit(2);
     }
     console.log(`OK: all ${targets.length} version targets match ${version}`);

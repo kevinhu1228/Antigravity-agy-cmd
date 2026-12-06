@@ -48,6 +48,7 @@
     "sidecars/panel/api-handler.mjs",
     "sidecars/panel/index.html",
     "sidecars/panel/host-liveness.mjs",
+    "sidecars/panel/manifest-signature.mjs",
     "sidecars/panel/version-check.mjs",
     "sidecars/panel/update-archive.mjs",
     "sidecars/panel/version-update.mjs",

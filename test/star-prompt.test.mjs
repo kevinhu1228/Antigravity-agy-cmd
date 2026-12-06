@@ -815,21 +815,27 @@ test("star-5: /api/star-prompt security hardening, SidecarApp contract & zero AI
     }
 
     // Also verify Python CLI preserves terminal starPrompt state written by Node
-    const pyCheck = spawnSync(
-      "python",
-      [
-        path.join(ROOT, "skills", "agy-cmd", "scripts", "setup_auto_router.py"),
-        "--auto-retry",
-        "6",
-        "--state-dir",
-        tmpDir
-      ],
-      { encoding: "utf8", windowsHide: true }
-    );
-    if (!pyCheck.error && pyCheck.status === 0) {
-      assert.equal(readSettings(tmpDir).starPrompt.state, "clicked");
-      assert.equal(readSettings(tmpDir).autoRetryMax, 6);
+    let pyCheck = null;
+    for (const pyBin of ["python3", "python"]) {
+      const probe = spawnSync(
+        pyBin,
+        [
+          path.join(ROOT, "skills", "agy-cmd", "scripts", "setup_auto_router.py"),
+          "--auto-retry",
+          "6",
+          "--state-dir",
+          tmpDir
+        ],
+        { encoding: "utf8", windowsHide: true }
+      );
+      if (!probe.error && probe.status === 0) {
+        pyCheck = probe;
+        break;
+      }
     }
+    assert.ok(pyCheck && pyCheck.status === 0, "Python CLI must execute cleanly and preserve starPrompt");
+    assert.equal(readSettings(tmpDir).starPrompt.state, "clicked");
+    assert.equal(readSettings(tmpDir).autoRetryMax, 6);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
