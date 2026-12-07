@@ -14,8 +14,8 @@
     "url": "https://github.com/zou172866/Antigravity-agy-cmd/issues"
   },
   "scripts": {
-    "test": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs",
-    "test:js": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs",
+    "test": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs test/glama-mcp.test.mjs",
+    "test:js": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs test/glama-mcp.test.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "version:sync": "node scripts/sync-version.mjs",
     "prefix:budget": "node scripts/check-prefix-budget.mjs",

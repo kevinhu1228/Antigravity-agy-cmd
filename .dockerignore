@@ -1,0 +1,11 @@
+.git
+.gitignore
+node_modules
+assets
+docs
+evals
+scripts
+test
+*.zip
+*.tmp
+SHA256SUMS.txt

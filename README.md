@@ -9,6 +9,7 @@
 **Guardrail & auto-router plugin for Google Antigravity Desktop / IDE: never stop on failing tests · fresh-perspective recovery · free-tier safe · no skipped approvals**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤_Support-ec4899.svg)](#sponsors--support)
 [![QQ Group](https://img.shields.io/badge/QQ_Group-1131633447-12B7F5.svg)](#community--custom-workflows)
@@ -75,6 +76,8 @@ If installed via `agy plugin install` or Marketplace (`installedFrom`), update t
 npx -y skills add zou172866/Antigravity-agy-cmd -g --all
 node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalone
 ```
+
+- **Optional standalone MCP stdio server** (for external MCP clients or registry inspection; not auto-mounted inside Antigravity Desktop so chat sessions incur zero `<mcp_servers>` prefix overhead): run `node mcp/server.mjs` from a Git clone (add `--sandbox-tmp` for isolated `/tmp` state).
 
 ## First Two Settings to Check
 

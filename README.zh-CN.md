@@ -9,6 +9,7 @@
 **Google Antigravity 桌面端 / IDE 护航插件：测试没过不许停 · 卡壳换视角排查 · 免费号防报错 · 审批零偷跑**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤_赞助支持-ec4899.svg)](#赞助与支持)
 [![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
@@ -75,6 +76,8 @@ node "$HOME\.gemini\config\plugins\agy-cmd\skills\agy-cmd\scripts\setup-auto-rou
 npx -y skills add zou172866/Antigravity-agy-cmd -g --all
 node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalone
 ```
+
+- **可选独立 MCP stdio 服务**（供外部 MCP 客户端或协议扫描按需接入；Antigravity 桌面端默认不挂载 `mcp_config.json`，保持 0 常驻前缀 Token）：在克隆目录运行 `node mcp/server.mjs`（容器或临时沙盒可加 `--sandbox-tmp`）。
 
 ## 装好先看这两项
 
