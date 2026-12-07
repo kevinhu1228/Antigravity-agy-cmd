@@ -37,8 +37,8 @@ const SELF_PATH = path.resolve(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(path.dirname(SELF_PATH), "..");
 const MAX_JSONRPC_FRAME_BYTES = 1024 * 1024;
 const MAX_TOOL_TEXT_BYTES = 16 * 1024;
-const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
-const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
+const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
+const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"]);
 
 function readPackageVersion() {
   try {
@@ -160,14 +160,110 @@ function validateAllowedKeys(args, allowedSet, toolName) {
   return "";
 }
 
+const PANEL_STATE_OUTPUT_PROPERTIES = Object.freeze({
+  ok: {
+    type: "boolean",
+    description: "True when the status, settings, or maintenance operation succeeded."
+  },
+  version: {
+    type: "string",
+    description: "Installed agy-cmd plugin SemVer version read from plugin.json."
+  },
+  runningVersion: {
+    type: "string",
+    description: "Active runtime SemVer version of the agy-cmd process."
+  },
+  autoUpdateCheckEffective: {
+    type: "boolean",
+    description: "Effective background update-check flag after AGY_CMD_DISABLE_AUTO_UPDATE_CHECK overrides."
+  },
+  autoUpdateCheckOverrideReason: {
+    type: "string",
+    description: "Environment override reason for update checks, or empty string when not overridden."
+  },
+  autoUpdateInstallEffective: {
+    type: "boolean",
+    description: "Effective background auto-install flag after AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL overrides."
+  },
+  autoUpdateInstallOverrideReason: {
+    type: "string",
+    description: "Environment override reason for auto-install, or empty string when not overridden."
+  },
+  autoUpdateNotice: {
+    type: ["object", "null"],
+    description: "Details of the last verified automatic plugin update, or null when no notice is active."
+  },
+  updateRecoveryNeeded: {
+    type: "boolean",
+    description: "True when an interrupted plugin update marker requires recovery."
+  },
+  updateRecoveryHasJournal: {
+    type: "boolean",
+    description: "True when a valid recovery journal exists to repair an interrupted update."
+  },
+  recoveryCliCommand: {
+    type: "string",
+    description: "Suggested CLI recovery command when update recovery is available, or empty string."
+  },
+  settings: {
+    type: "object",
+    description: "Effective normalized agy-cmd configuration object stored in settings.json."
+  },
+  starPrompt: {
+    type: "object",
+    description: "Read-only star-prompt milestone state."
+  },
+  summaryZh: {
+    type: "string",
+    description: "Human-readable summary of Stop-hook auto-retry settings."
+  },
+  deliveryGateStatusZh: {
+    type: "string",
+    description: "Human-readable summary of the Delivery Test Gate configuration."
+  },
+  lightExecutorStatusZh: {
+    type: "string",
+    description: "Human-readable summary of Plan-High / Execute-Light delegation settings."
+  },
+  prePlanReviewStatusZh: {
+    type: "string",
+    description: "Human-readable summary of pre-plan risk-check settings."
+  },
+  planReviewStatusZh: {
+    type: "string",
+    description: "Human-readable summary of post-plan review settings."
+  },
+  deliveryCommandError: {
+    type: "string",
+    description: "Validation error message for the saved deliveryTestCommand, or empty string when valid."
+  },
+  boostStatusZh: {
+    type: "string",
+    description: "Human-readable summary of planTier and /boost routing status."
+  },
+  trackedSessions: {
+    type: "integer",
+    description: "Count of tracked session state files in stateDir."
+  },
+  activeSession: {
+    type: ["object", "null"],
+    description: "Matched session state summary (with 12-char truncated conversationId), or null when omitted or unmatched."
+  },
+  hostDiagnostics: {
+    type: "object",
+    description: "Aggregated host diagnostics counters by bucket read from diagnostics.json."
+  }
+});
+
 const RAW_TOOL_DEFINITIONS = [
   {
     name: "cmd_status",
-    description:
-      "Inspect effective agy-cmd guardrail settings, account tier, Boost and Light-Executor routing status, delivery test gate summary, update recovery state, tracked session count, and host diagnostics. " +
-      "Use this tool when checking current agy-cmd configuration or diagnosing a specific conversationId before changing settings. " +
-      "Precedence: reads from AGY_CMD_STATE_DIR when set, falling back to the platform plugin_data directory (or /tmp sandbox when started with --sandbox-tmp), without mutating star-prompt state. " +
-      "Returns a JSON object containing version, settings, human-readable status summaries, trackedSessions, activeSession (when conversationId is matched), and hostDiagnostics.",
+    description: [
+      "Inspect effective agy-cmd guardrail settings, routing summaries, update recovery, session count, and host diagnostics without modifying disk state.",
+      "Use when: checking config or diagnosing a conversationId before edits. Prefer cmd_configure for edits, cmd_validate_check_command for command checks, cmd_route_guide for playbooks, and cmd_session_reset to reset sessions/diagnostics.",
+      "Params: conversationId is optional (activeSession:null if omitted or unmatched). Safe [A-Za-z0-9._-]+ IDs <=96 chars map to sessions/<id>.state.json; other IDs hash to h_<24hex>. Matched activeSession.conversationId truncates to 12 chars.",
+      "Behavior & output: never mutates star-prompt or creates missing files (falls back to defaults). State precedence: AGY_CMD_STATE_DIR > plugin_data (or /tmp via --sandbox-tmp); honors AGY_CMD_DISABLE_AUTO_UPDATE_* env. Bad args return isError:true."
+    ].join("\n"),
     annotations: {
       title: "Inspect agy-cmd Guardrail Status & Diagnostics",
       readOnlyHint: true,
@@ -186,15 +282,28 @@ const RAW_TOOL_DEFINITIONS = [
             "Optional Antigravity conversation ID to include active turn retry count, debug streak, /swarm or /goal autonomy state, and last Stop-hook verification outcome."
         }
       }
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: true,
+      required: ["ok", "version", "settings", "trackedSessions", "activeSession", "hostDiagnostics", "stateDir"],
+      properties: {
+        ...PANEL_STATE_OUTPUT_PROPERTIES,
+        stateDir: {
+          type: "string",
+          description: "Resolved absolute local state directory path inspected by this call."
+        }
+      }
     }
   },
   {
     name: "cmd_configure",
-    description:
-      "Atomically validate and update agy-cmd auto-router and Stop-hook guardrail settings in local plugin state. " +
-      "Use this tool when toggling free vs paid account tier, changing Stop-hook autoRetryMode or autoRetryMax (1..50), configuring Light-Executor delegation, or enabling the Delivery Test Gate with a custom verification command. " +
-      "Precedence: switching planTier to 'free' automatically forces boostEnabled to false to prevent paid-command errors; deliveryTestCommand is strictly validated as a safe single-line && chain before write. " +
-      "Returns a JSON object with ok, updated settings, and refreshed status summaries, or a structured validation error.",
+    description: [
+      "Atomically validate and apply a partial settings patch to local agy-cmd auto-router and Stop-hook guardrail state.",
+      "Use when: changing tier, Boost, plan-review, Light-Executor, auto-retry, Delivery Test Gate, or update settings. Prefer cmd_validate_check_command to dry-check commands, cmd_status to inspect, and cmd_session_reset to clear sessions.",
+      "Params: partial patch across 18 optional keys (omitted keys preserved; unknown keys fail). Couplings: planTier='free' forces boostEnabled=false; free->paid or boostEnabled=true alone sets paid+boost; autoRetryMax applies only with autoRetryMode='count', lightExecutorModel only when lightExecutorMode!='off'; autoUpdateInstall=true enables autoUpdateCheck unless set; empty deliveryTestCommand restores auto-detection.",
+      "Behavior & output: locks .settings.lock and validates all fields (including strict deliveryTestCommand && safety) before one atomic write—any error aborts with zero disk changes (isError:true; SETTINGS_LOCK_TIMEOUT retryable, SETTINGS_CORRUPT preserves existing file)."
+    ].join("\n"),
     annotations: {
       title: "Configure agy-cmd Routing & Stop-Hook Guardrails",
       readOnlyHint: false,
@@ -215,7 +324,7 @@ const RAW_TOOL_DEFINITIONS = [
         boostEnabled: {
           type: "boolean",
           description:
-            "Whether to enable automatic Boost subagent dispatch on hard debugging tasks and repeated failures (requires or promotes planTier to 'paid' unless planTier is explicitly 'free')."
+            "Whether to enable automatic Boost subagent dispatch on hard debugging tasks and repeated failures."
         },
         boostAfterPlanApproval: {
           type: "boolean",
@@ -272,7 +381,7 @@ const RAW_TOOL_DEFINITIONS = [
           type: "string",
           maxLength: MAX_DELIVERY_CMD_LEN,
           description:
-            "Optional custom single-line verification command or strict && chain (up to 240 chars, e.g. 'npm run typecheck && npm test'); pass an empty string to revert to auto-detected project tests."
+            "Optional custom single-line verification command or strict && chain (up to 240 chars, e.g. 'npm run typecheck && npm test'); empty string reverts to auto-detected tests."
         },
         freeFallbackEnabled: {
           type: "boolean",
@@ -306,15 +415,24 @@ const RAW_TOOL_DEFINITIONS = [
             "When set to true, resets cumulative totalAutoRetries telemetry counters to zero during the atomic settings update."
         }
       }
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: true,
+      required: ["ok", "version", "settings", "trackedSessions", "hostDiagnostics"],
+      properties: {
+        ...PANEL_STATE_OUTPUT_PROPERTIES
+      }
     }
   },
   {
     name: "cmd_validate_check_command",
-    description:
-      "Validate and normalize a candidate custom verification command string for agy-cmd's Delivery Test Gate without modifying saved settings. " +
-      "Use this tool when testing whether a single command or multi-step && chain (such as 'cd packages/web && npm run lint && npm test') satisfies agy-cmd's shell-safety, cd-target, and 240-character rules before calling cmd_configure. " +
-      "Precedence: empty or whitespace-only strings return ok:true with empty:true (meaning auto-detect project tests); unsafe shell operators (;, ||, |, &, subshells, redirects other than 2>&1) return ok:false with an explicit errorCode. " +
-      "Returns a JSON object with ok, empty, normalized, segmentCount, segments, errorCode, and error.",
+    description: [
+      "Statically validate and normalize a candidate custom verification command for agy-cmd's Delivery Test Gate without modifying saved settings.",
+      "Use when: dry-checking a command or && chain (e.g. 'cd packages/web && npm run lint && npm test') before saving via cmd_configure. Prefer cmd_configure to persist settings or cmd_status to read them.",
+      "Params: blank input returns ok:true, empty:true (auto-detect tests). Schema allows <=512 chars so >240-char commands return structured errorCode:'too_long'. 'normalized' trims and collapses unquoted spaces/tabs while keeping quotes; segments[].key strips cd/2>&1, canonicalizes runner aliases (.exe/.cmd, python3->python, npm t->npm test), redacts secrets, and deduplicates (subDir, key).",
+      "Behavior & output: purely static (no shell, disk, or network I/O). Deterministic error order: control_chars -> empty -> too_long (>240) -> syntax (rejects |, ||, &, backticks, $(), non-cd ;) -> unsupported_cd -> <=8 segments (too_many_segments/no_command_segment). Rejections return isError:false with ok:false + errorCode; only invalid arg types return isError:true."
+    ].join("\n"),
     annotations: {
       title: "Validate Custom Delivery Verification Command",
       readOnlyHint: true,
@@ -334,15 +452,76 @@ const RAW_TOOL_DEFINITIONS = [
             "Candidate single-line verification command or && chain to validate against agy-cmd Delivery Test Gate safety rules."
         }
       }
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ok", "empty", "maxLength", "normalized", "segmentCount", "segments", "errorCode", "error"],
+      properties: {
+        ok: {
+          type: "boolean",
+          description: "True when the candidate command passed all static safety checks."
+        },
+        empty: {
+          type: "boolean",
+          description: "True when the input was empty or whitespace-only (meaning auto-detect project tests)."
+        },
+        maxLength: {
+          type: "integer",
+          description: "Maximum permitted normalized command length in characters (240)."
+        },
+        normalized: {
+          type: "string",
+          description: "Trimmed command with unquoted spaces/tabs collapsed while preserving quoted substrings."
+        },
+        segmentCount: {
+          type: "integer",
+          description: "Count of deduplicated executable segments extracted from the command chain."
+        },
+        segments: {
+          type: "array",
+          description: "Ordered deduplicated executable segments parsed from the chain.",
+          items: {
+            type: "object",
+            description: "Parsed executable command segment with display form, normalized key, and subdirectory.",
+            additionalProperties: false,
+            required: ["raw", "key", "subDir"],
+            properties: {
+              raw: {
+                type: "string",
+                description: "Display form of the segment prefixed with its effective cd target when present."
+              },
+              key: {
+                type: "string",
+                description: "Canonicalized, secret-redacted matching key for this executable segment."
+              },
+              subDir: {
+                type: "string",
+                description: "Effective subdirectory tracked from preceding cd/pushd/Set-Location steps, or empty string."
+              }
+            }
+          }
+        },
+        errorCode: {
+          type: "string",
+          description:
+            "Machine-readable rejection code (e.g. control_chars, too_long, unsupported_syntax, unsupported_cd, too_many_segments, no_command_segment), or empty string when valid."
+        },
+        error: {
+          type: "string",
+          description: "Human-readable validation failure reason, or empty string when valid."
+        }
+      }
     }
   },
   {
     name: "cmd_route_guide",
-    description:
-      "Query agy-cmd's built-in Antigravity Desktop/IDE slash-command matrix, free-tier safety boundaries, CLI flag reference, and multi-agent Swarm/Workflow playbooks. " +
-      "Use this tool when deciding between main-session execution, Subagents, /plan, /grill-me, /boost, /swarm, /run-workflow, /goal, /teamwork, or /compact, or when looking up exact CLI flags. " +
-      "Precedence: defaults to topic 'overview' when omitted; when 'query' is provided, filters matching Markdown sections case-insensitively and falls back to available section headings if no section matches. " +
-      "Returns a JSON object containing topic, title, matchedSections, totalSections, and bounded markdown content.",
+    description: [
+      "Query agy-cmd's bundled Antigravity Desktop/IDE slash-command matrix, free-tier rules, CLI flag reference, and agent playbooks.",
+      "Use when: choosing between main-session work, Subagents, /plan, /grill-me, /boost, /swarm, /run-workflow, /goal, /teamwork, or /compact, or checking CLI flags. Prefer cmd_status for live state, cmd_configure for edits, cmd_validate_check_command for commands, and cmd_session_reset for resets.",
+      "Params: query does case-insensitive substring matching on headings and bodies within the chosen topic (blank returns all sections); maxChars truncates post-filter content ('\\n...[truncated]') while keeping full headings.",
+      "Behavior & output: reads static local Markdown (no network or state writes). Unmatched queries return ok:true, matchedSections:0, and available headings; output stays <=16 KB UTF-8. Invalid topic/maxChars or missing files return isError:true."
+    ].join("\n"),
     annotations: {
       title: "Query Antigravity Command & Multi-Agent Playbooks",
       readOnlyHint: true,
@@ -356,6 +535,7 @@ const RAW_TOOL_DEFINITIONS = [
       properties: {
         topic: {
           type: "string",
+          default: "overview",
           enum: [
             "overview",
             "commands-matrix",
@@ -365,7 +545,7 @@ const RAW_TOOL_DEFINITIONS = [
             "goal-teamwork-playbook"
           ],
           description:
-            "Reference card to inspect: 'overview' (routing rules), 'commands-matrix' (slash commands & free-tier parity), 'cli-config' (26 CLI flags), 'swarm-playbook', 'workflow-playbook', or 'goal-teamwork-playbook'."
+            "Bundled reference card to inspect: 'overview' (routing rules), 'commands-matrix' (slash commands & free-tier parity), 'cli-config' (26 CLI flags), 'swarm-playbook', 'workflow-playbook', or 'goal-teamwork-playbook'."
         },
         query: {
           type: "string",
@@ -375,21 +555,74 @@ const RAW_TOOL_DEFINITIONS = [
         },
         maxChars: {
           type: "integer",
+          default: 6000,
           minimum: 400,
           maximum: 12000,
           description:
-            "Optional maximum character budget for the returned Markdown excerpt (integer from 400 to 12000; defaults to 6000)."
+            "Optional maximum character budget for the returned Markdown excerpt (integer from 400 to 12000)."
+        }
+      }
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: false,
+      required: ["ok", "topic", "title", "query", "matchedSections", "totalSections", "headings", "content"],
+      properties: {
+        ok: {
+          type: "boolean",
+          description: "True when the bundled reference guide was loaded successfully."
+        },
+        topic: {
+          type: "string",
+          enum: [
+            "overview",
+            "commands-matrix",
+            "cli-config",
+            "swarm-playbook",
+            "workflow-playbook",
+            "goal-teamwork-playbook"
+          ],
+          description: "Reference card topic that was queried."
+        },
+        title: {
+          type: "string",
+          description: "Human-readable title of the queried reference card."
+        },
+        query: {
+          type: "string",
+          description: "Normalized lowercase search query, or empty string when unfiltered."
+        },
+        matchedSections: {
+          type: "integer",
+          description: "Count of Markdown sections matching query (0 when no section matched)."
+        },
+        totalSections: {
+          type: "integer",
+          description: "Total count of Markdown sections in the selected topic."
+        },
+        headings: {
+          type: "array",
+          description: "All section headings available in the selected topic.",
+          items: {
+            type: "string",
+            description: "Markdown section heading text."
+          }
+        },
+        content: {
+          type: "string",
+          description: "Bounded Markdown excerpt (capped by maxChars and 16 KB UTF-8 budget), or available headings list when matchedSections is 0."
         }
       }
     }
   },
   {
     name: "cmd_session_reset",
-    description:
-      "Perform idempotent recovery maintenance on an agy-cmd conversation session or local host diagnostics counters. " +
-      "Use this tool when a conversation finished a /swarm or /goal run and should return to normal Stop-hook and Plan-Mode guardrails ('resume_normal'), or when clearing accumulated host diagnostics buckets ('reset_diagnostics'). " +
-      "Precedence: action 'resume_normal' requires a non-empty conversationId and records anti-revival step watermarks so interrupted turns cannot revive stale autonomy flags; 'reset_diagnostics' clears diagnostics.json across host buckets. " +
-      "Returns a JSON object with ok, action, and the refreshed panel/session status snapshot.",
+    description: [
+      "Reset an agy-cmd session's /swarm or /goal exemption or zero local host diagnostics without altering guardrail settings.",
+      "Use when: restoring Stop-hook/Plan-Mode checks after /swarm or /goal ('resume_normal') or clearing diagnostics buckets ('reset_diagnostics'). Prefer cmd_status to read state, cmd_configure to edit settings, and cmd_route_guide for playbooks.",
+      "Params: 'resume_normal' requires non-empty conversationId (safe [A-Za-z0-9._-]+ <=96 chars maps directly; other IDs hash to h_<24hex>, creating a clean cleared state if absent). 'reset_diagnostics' clears all buckets globally; optional conversationId only sets activeSession.",
+      "Behavior & output: local-only (needs stateDir write access, no auth/network). 'resume_normal' locks the session file and writes anti-revival step watermarks to block stale autonomy flags; 'reset_diagnostics' rewrites diagnostics.json atomically. Invalid args or busy locks fail atomically (isError:true, retryable:true when busy) with no partial writes."
+    ].join("\n"),
     annotations: {
       title: "Resume Normal Session Guardrails or Reset Diagnostics",
       readOnlyHint: false,
@@ -406,13 +639,26 @@ const RAW_TOOL_DEFINITIONS = [
           type: "string",
           enum: ["resume_normal", "reset_diagnostics"],
           description:
-            "Maintenance action to execute: 'resume_normal' exits /swarm or /goal exemption for conversationId; 'reset_diagnostics' zeroes local host diagnostics counters."
+            "Maintenance action to execute: 'resume_normal' exits /swarm or /goal exemption for conversationId; 'reset_diagnostics' zeroes all local host diagnostics counters."
         },
         conversationId: {
           type: "string",
           maxLength: 128,
           description:
-            "Target conversation ID (required when action is 'resume_normal'; optional context session ID when action is 'reset_diagnostics')."
+            "Antigravity conversation ID (trimmed string, 1..128 chars; required for 'resume_normal', optional snapshot context for 'reset_diagnostics')."
+        }
+      }
+    },
+    outputSchema: {
+      type: "object",
+      additionalProperties: true,
+      required: ["ok", "action", "version", "settings", "trackedSessions", "activeSession", "hostDiagnostics"],
+      properties: {
+        ...PANEL_STATE_OUTPUT_PROPERTIES,
+        action: {
+          type: "string",
+          enum: ["resume_normal", "reset_diagnostics"],
+          description: "Maintenance action executed by this call."
         }
       }
     }
@@ -432,12 +678,17 @@ const SESSION_RESET_KEYS = new Set(["action", "conversationId"]);
 const CONFIGURE_KEYS = new Set(Object.keys(RAW_TOOL_DEFINITIONS[1].inputSchema.properties));
 
 function formatToolResult(payload, isError = false) {
+  const errFlag = Boolean(isError);
   const text =
     typeof payload === "string" ? clampUtf8Text(payload) : clampUtf8Text(JSON.stringify(payload, null, 2));
-  return {
+  const result = {
     content: [{ type: "text", text }],
-    isError: Boolean(isError)
+    isError: errFlag
   };
+  if (!errFlag && isPlainObject(payload)) {
+    result.structuredContent = payload;
+  }
+  return result;
 }
 
 function executeTool(name, args, env = process.env) {
@@ -545,7 +796,14 @@ function executeTool(name, args, env = process.env) {
         ? matched.map((sec) => sec.body).join("\n\n")
         : `No sections matched query '${needle}'. Available headings:\n` +
           allSections.map((sec) => `- ${sec.heading}`).join("\n");
-    const content = combinedText.length > maxChars ? `${combinedText.slice(0, maxChars)}\n...[truncated]` : combinedText;
+    const headings = allSections.map((sec) => sec.heading);
+    const charBounded = combinedText.length > maxChars ? `${combinedText.slice(0, maxChars)}\n...[truncated]` : combinedText;
+    const envelopeOverheadBytes = Buffer.byteLength(
+      JSON.stringify({ ok: true, topic, title: meta.title, query: needle, matchedSections: matched.length, totalSections: allSections.length, headings, content: "" }, null, 2),
+      "utf8"
+    );
+    const contentByteBudget = Math.max(512, MAX_TOOL_TEXT_BYTES - envelopeOverheadBytes - 512);
+    const content = clampUtf8Text(charBounded, contentByteBudget);
 
     return formatToolResult(
       {
@@ -555,7 +813,7 @@ function executeTool(name, args, env = process.env) {
         query: needle,
         matchedSections: matched.length,
         totalSections: allSections.length,
-        headings: allSections.map((sec) => sec.heading),
+        headings,
         content
       },
       false

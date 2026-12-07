@@ -222,17 +222,56 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       "tools/list must maintain canonical recursive key sorting"
     );
 
+    const toolsByName = new Map(tools.map((tool) => [tool.name, tool]));
+    const assertStructuredSuccess = (callResp, toolName) => {
+      assert.equal(callResp.result?.isError, false, `${toolName} should succeed`);
+      const textPayload = JSON.parse(callResp.result?.content?.[0]?.text || "{}");
+      assert.ok(
+        callResp.result?.structuredContent && typeof callResp.result.structuredContent === "object",
+        `${toolName} must return structuredContent matching outputSchema`
+      );
+      assert.deepEqual(callResp.result.structuredContent, textPayload);
+      const requiredOut = toolsByName.get(toolName)?.outputSchema?.required || [];
+      for (const reqKey of requiredOut) {
+        assert.ok(
+          Object.hasOwn(callResp.result.structuredContent, reqKey),
+          `${toolName} structuredContent missing required outputSchema field '${reqKey}'`
+        );
+      }
+      return textPayload;
+    };
+
     for (const tool of tools) {
       assert.ok(
-        typeof tool.description === "string" && tool.description.length >= 220,
-        `tool ${tool.name} must provide a rich TDQS description (>=220 chars)`
+        typeof tool.description === "string" && tool.description.length >= 300 && tool.description.length <= 1120,
+        `tool ${tool.name} must provide a rich, concise TDQS description (300..1120 chars), got ${tool.description?.length}`
       );
-      assert.match(tool.description, /\bUse this tool when\b/);
+      assert.match(
+        tool.description,
+        /^[^\n]+\nUse when: [^\n]+\nParams: [^\n]+\nBehavior & output: [^\n]+$/,
+        `tool ${tool.name} description must follow the scannable 4-line TDQS layout`
+      );
+      const useWhenLine = tool.description.split("\n")[1] || "";
+      const siblingNames = expectedNames.filter((name) => name !== tool.name);
+      assert.ok(
+        siblingNames.some((sibling) => useWhenLine.includes(sibling)),
+        `tool ${tool.name} Use when line must contrast at least one named sibling tool`
+      );
       assert.equal(tool.inputSchema?.additionalProperties, false);
       assert.deepEqual(
         collectMissingSchemaDescriptions(tool.inputSchema, ""),
         [],
         `tool ${tool.name} must document every inputSchema property`
+      );
+      assert.equal(tool.outputSchema?.type, "object", `tool ${tool.name} must declare an object outputSchema`);
+      assert.ok(
+        Array.isArray(tool.outputSchema?.required) && tool.outputSchema.required.length > 0,
+        `tool ${tool.name} outputSchema must declare required fields`
+      );
+      assert.deepEqual(
+        collectMissingSchemaDescriptions(tool.outputSchema, ""),
+        [],
+        `tool ${tool.name} must document every outputSchema property`
       );
 
       const ann = tool.annotations;
@@ -252,8 +291,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_status",
       arguments: {}
     });
-    assert.equal(statusCall.result?.isError, false);
-    const statusPayload = JSON.parse(statusCall.result?.content?.[0]?.text || "{}");
+    const statusPayload = assertStructuredSuccess(statusCall, "cmd_status");
     assert.equal(statusPayload.ok, true);
     assert.equal(statusPayload.version, PKG_VERSION);
     assert.equal(statusPayload.settings?.planTier, "free");
@@ -265,8 +303,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_validate_check_command",
       arguments: { command: "npm run prefix:budget && npm test" }
     });
-    assert.equal(validCmdCall.result?.isError, false);
-    const validCmdPayload = JSON.parse(validCmdCall.result?.content?.[0]?.text || "{}");
+    const validCmdPayload = assertStructuredSuccess(validCmdCall, "cmd_validate_check_command");
     assert.equal(validCmdPayload.ok, true);
     assert.equal(validCmdPayload.segmentCount, 2);
 
@@ -274,8 +311,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_validate_check_command",
       arguments: { command: "npm test; whoami" }
     });
-    assert.equal(unsafeCmdCall.result?.isError, false);
-    const unsafeCmdPayload = JSON.parse(unsafeCmdCall.result?.content?.[0]?.text || "{}");
+    const unsafeCmdPayload = assertStructuredSuccess(unsafeCmdCall, "cmd_validate_check_command");
     assert.equal(unsafeCmdPayload.ok, false);
     assert.ok(unsafeCmdPayload.errorCode);
 
@@ -290,8 +326,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
         deliveryTestCommand: "npm test"
       }
     });
-    assert.equal(cfgPaidCall.result?.isError, false);
-    const cfgPaidPayload = JSON.parse(cfgPaidCall.result?.content?.[0]?.text || "{}");
+    const cfgPaidPayload = assertStructuredSuccess(cfgPaidCall, "cmd_configure");
     assert.equal(cfgPaidPayload.settings?.planTier, "paid");
     assert.equal(cfgPaidPayload.settings?.boostEnabled, true);
     assert.equal(cfgPaidPayload.settings?.autoRetryMax, 5);
@@ -302,8 +337,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_configure",
       arguments: { planTier: "free" }
     });
-    assert.equal(cfgFreeCall.result?.isError, false);
-    const cfgFreePayload = JSON.parse(cfgFreeCall.result?.content?.[0]?.text || "{}");
+    const cfgFreePayload = assertStructuredSuccess(cfgFreeCall, "cmd_configure");
     assert.equal(cfgFreePayload.settings?.planTier, "free");
     assert.equal(cfgFreePayload.settings?.boostEnabled, false);
 
@@ -312,25 +346,32 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       arguments: { unexpectedField: true }
     });
     assert.equal(cfgBadKey.result?.isError, true);
+    assert.equal(cfgBadKey.result?.structuredContent, undefined);
 
-    // 4. Read-only cmd_route_guide with topic & keyword section filter
+    // 4. Read-only cmd_route_guide with topic, keyword filter, and maxChars UTF-8 JSON safety
     const guideCall = await client.request("tools/call", {
       name: "cmd_route_guide",
       arguments: { topic: "swarm-playbook", query: "Gemini 4", maxChars: 2000 }
     });
-    assert.equal(guideCall.result?.isError, false);
-    const guidePayload = JSON.parse(guideCall.result?.content?.[0]?.text || "{}");
+    const guidePayload = assertStructuredSuccess(guideCall, "cmd_route_guide");
     assert.equal(guidePayload.ok, true);
     assert.equal(guidePayload.topic, "swarm-playbook");
     assert.ok(guidePayload.matchedSections >= 1);
     assert.match(guidePayload.content, /Gemini 4/i);
 
+    const largeGuideCall = await client.request("tools/call", {
+      name: "cmd_route_guide",
+      arguments: { topic: "swarm-playbook", maxChars: 12000 }
+    });
+    const largeGuidePayload = assertStructuredSuccess(largeGuideCall, "cmd_route_guide");
+    assert.ok(Buffer.byteLength(largeGuideCall.result.content[0].text, "utf8") <= 16 * 1024);
+    assert.equal(largeGuidePayload.ok, true);
+
     const overviewGuideCall = await client.request("tools/call", {
       name: "cmd_route_guide",
       arguments: { query: "Pre-flight" }
     });
-    assert.equal(overviewGuideCall.result?.isError, false);
-    assert.ok(JSON.parse(overviewGuideCall.result?.content?.[0]?.text || "{}").matchedSections >= 1);
+    assert.ok(assertStructuredSuccess(overviewGuideCall, "cmd_route_guide").matchedSections >= 1);
 
     // 5. cmd_session_reset (resume_normal anti-revival & reset_diagnostics)
     const sandboxStateDir = path.join(tmpDir, "agy-cmd-state");
@@ -348,9 +389,9 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_session_reset",
       arguments: { action: "resume_normal", conversationId: convId }
     });
-    assert.equal(resetSessionCall.result?.isError, false);
-    const resetSessionPayload = JSON.parse(resetSessionCall.result?.content?.[0]?.text || "{}");
+    const resetSessionPayload = assertStructuredSuccess(resetSessionCall, "cmd_session_reset");
     assert.equal(resetSessionPayload.ok, true);
+    assert.equal(resetSessionPayload.action, "resume_normal");
     assert.equal(resetSessionPayload.activeSession?.swarmActive, false);
     assert.equal(resetSessionPayload.activeSession?.goalActive, false);
 
@@ -358,8 +399,16 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       name: "cmd_session_reset",
       arguments: { action: "reset_diagnostics" }
     });
-    assert.equal(resetDiagCall.result?.isError, false);
-    assert.equal(JSON.parse(resetDiagCall.result?.content?.[0]?.text || "{}").ok, true);
+    const resetDiagPayload = assertStructuredSuccess(resetDiagCall, "cmd_session_reset");
+    assert.equal(resetDiagPayload.ok, true);
+    assert.equal(resetDiagPayload.action, "reset_diagnostics");
+
+    const resetMissingId = await client.request("tools/call", {
+      name: "cmd_session_reset",
+      arguments: { action: "resume_normal" }
+    });
+    assert.equal(resetMissingId.result?.isError, true);
+    assert.equal(resetMissingId.result?.structuredContent, undefined);
 
     // Error handling checks
     const unknownTool = await client.request("tools/call", { name: "nonexistent_tool", arguments: {} });
