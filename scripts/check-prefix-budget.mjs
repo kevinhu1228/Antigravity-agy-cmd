@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
- * Prefix, skill, and dynamic-injection token/byte budget guard for agy-cmd.
- * Prevents always-on context prefix and on-demand skill docs from silently bloating.
+ * Prefix, skill, reference-card, and dynamic-injection byte budget guard for agy-cmd.
+ * Prevents always-on context prefix, on-demand skill/reference docs, and single/combined
+ * PreInvocation injections from silently bloating.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -11,11 +12,24 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const BUDGETS = Object.freeze({
-  rulesAgentsBytes: 2180,
+  rulesAgentsBytes: 1800,
   skillFrontmatterBytes: 240,
-  skillMdBytes: 8900,
-  maxSingleInjectBytes: 1900
+  skillMdBytes: 7400,
+  maxSingleInjectBytes: 1500,
+  maxCompactUnknownBareBytes: 750,
+  maxCombinedInjectBytes: 2150,
+  multiPlaybooksStubBytes: 900,
+  maxRefCardBytes: 12600
 });
+
+const EXPECTED_REF_FILES = Object.freeze([
+  "cli-config.md",
+  "desktop-commands-matrix.md",
+  "goal-teamwork-playbook.md",
+  "multi-agent-playbooks.md",
+  "swarm-playbook.md",
+  "workflow-playbook.md"
+]);
 
 function utf8Bytes(str) {
   return Buffer.byteLength(str, "utf8");
@@ -36,6 +50,7 @@ async function runBudgetCheck() {
 
   const rulesPath = path.join(REPO_ROOT, "rules", "AGENTS.md");
   const skillPath = path.join(REPO_ROOT, "skills", "agy-cmd", "SKILL.md");
+  const refsDir = path.join(REPO_ROOT, "skills", "agy-cmd", "references");
   const cliPath = path.join(REPO_ROOT, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
 
   const rulesRaw = normalizeLf(fs.readFileSync(rulesPath, "utf8"));
@@ -65,33 +80,122 @@ async function runBudgetCheck() {
     failures.push(`SKILL.md frontmatter (${fmBytes} B) exceeds budget (${BUDGETS.skillFrontmatterBytes} B)`);
   }
 
-  // Verify the largest dynamic PreInvocation injections remain within budget
+  // Reference cards: verify expected set exists (prevents silent file deletion) + per-card caps
+  const diskRefs = fs.readdirSync(refsDir).filter((f) => f.endsWith(".md")).sort();
+  for (const expected of EXPECTED_REF_FILES) {
+    if (!diskRefs.includes(expected)) {
+      failures.push(`Missing expected reference card: skills/agy-cmd/references/${expected}`);
+    }
+  }
+  for (const name of diskRefs) {
+    const raw = normalizeLf(fs.readFileSync(path.join(refsDir, name), "utf8"));
+    const bytes = utf8Bytes(raw);
+    const limit = name === "multi-agent-playbooks.md" ? BUDGETS.multiPlaybooksStubBytes : BUDGETS.maxRefCardBytes;
+    const label = name === "multi-agent-playbooks.md" ? `ref:${name} (stub)` : `ref:${name}`;
+    rows.push([label, bytes, limit]);
+    if (bytes === 0 || !raw.trim()) {
+      failures.push(`skills/agy-cmd/references/${name} must be non-empty`);
+    } else if (bytes > limit) {
+      failures.push(`skills/agy-cmd/references/${name} (${bytes} B) exceeds budget (${limit} B)`);
+    }
+    if (name === "multi-agent-playbooks.md") {
+      for (const target of ["swarm-playbook.md", "workflow-playbook.md", "goal-teamwork-playbook.md", "desktop-commands-matrix.md"]) {
+        if (!raw.includes(target)) {
+          failures.push(`multi-agent-playbooks.md stub missing link to ${target}`);
+        }
+      }
+    }
+  }
+
+  // Dynamic PreInvocation injection samples (single & combined worst-case fixtures)
   const { evaluatePreInvocation } = await import("../hooks/lib/detector.mjs");
-  const samples = [
-    [
-      "inject:approved_plan_boost",
-      evaluatePreInvocation(
-        {
-          invocationNum: 0,
-          initialNumSteps: 5,
-          lastUserInput: "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>"
-        },
+  const { classifyToolEvents } = await import("../hooks/lib/detector-facts.mjs");
+
+  const basePlan = {
+    key: "plan:budget",
+    active: true,
+    wroteSource: true,
+    hasApprovedPlanSpec: true,
+    planArtifactLabel: "implementation_plan.md",
+    reviewRequested: false,
+    scopes: {}
+  };
+  const failEv = classifyToolEvents(
+    { stepIdx: 1, toolCall: { name: "run_command", args: { CommandLine: "npm test" } }, toolResponse: "Command exited with code 1." },
+    800,
+    { plan: basePlan }
+  )[0];
+  const auditEditEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: "test/auth.test.mjs",
+          Target: 'test("a", () => {\n  assert.equal(a, 1);\n  assert.equal(b, 2);\n});',
+          Replacement: 'test.skip("a", () => {\n  assert.equal(a, 1);\n});'
+        }
+      },
+      toolResponse: "Made 1 replacement."
+    },
+    850,
+    { plan: basePlan }
+  )[0];
+  const planBlockEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: "/tmp/brain/x/implementation_plan.md",
+          ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "Plan" }
+        }
+      },
+      error: "Tool write_file is not allowed in read-only Plan Mode"
+    },
+    900
+  )[0];
+  const twoOsc = [
+    { ts: 800, kind: "edit", files: ["src/auth.ts"], applied: true, stepIdx: 2 },
+    { ts: 820, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true, stepIdx: 3 },
+    { ts: 850, kind: "edit", files: ["src/auth.ts"], applied: true, stepIdx: 4 },
+    { ts: 870, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true, stepIdx: 5 }
+  ];
+  const threeOsc = [
+    ...twoOsc,
+    { ts: 900, kind: "edit", files: ["src/auth.ts"], applied: true, stepIdx: 6 },
+    { ts: 920, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true, stepIdx: 7 }
+  ];
+  const planApproveInput =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>";
+  const threeFileInput = "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略并补单测";
+  const migrationInput = "请帮我做整个项目的仓库级迁移，从 Vue 2 升到 Vue 3";
+  const appTx = "/home/u/.gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl";
+  const ideTx = "/home/u/.gemini/antigravity-ide/brain/c1/.system_generated/logs/transcript.jsonl";
+  const gateCmd = "npm run typecheck && npm test";
+  const compactFocus = "保留鉴权排查结论和下一步计划";
+
+  const injectionChecks = [
+    {
+      label: "inject:approved_plan_boost",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "approved_plan_boost",
+      mustMatch: [/\[agy-cmd → 计划获批，自动 Boost\]/, /TypeName='DeepCoder'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 5, lastUserInput: planApproveInput },
         [],
         null,
-        {
-          nowMs: 1000,
-          settings: { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true }
-        }
+        { nowMs: 1000, settings: { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true } }
       )
-    ],
-    [
-      "inject:light_executor_auto",
-      evaluatePreInvocation(
-        {
-          invocationNum: 0,
-          initialNumSteps: 1,
-          lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略并补单测"
-        },
+    },
+    {
+      label: "inject:light_executor_auto",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "light_executor_auto",
+      mustMatch: [/\[agy-cmd → 强规划·轻执行\]/, /TypeName='self', Model='flash', and Workspace='inherit'/],
+      mustNotMatch: [/TypeName='research'/, /Delivery Test Gate is enabled/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: threeFileInput },
         [],
         null,
         {
@@ -100,69 +204,290 @@ async function runBudgetCheck() {
           transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
         }
       )
-    ],
-    [
-      "inject:pre_plan_cold_review",
-      evaluatePreInvocation(
-        {
-          invocationNum: 0,
-          initialNumSteps: 1,
-          lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略"
-        },
+    },
+    {
+      label: "inject:pre_plan_cold_review",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "pre_plan_cold_review",
+      mustMatch: [/\[agy-cmd → 写码前计划冷审\]/, /TypeName='research' and Workspace='inherit'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略" },
+        [],
+        null,
+        { nowMs: 1000, settings: { prePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
+    },
+    {
+      label: "inject:approved_free_plan_review",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "approved_free_plan_review",
+      mustMatch: [
+        /TypeName='research' and Workspace='inherit'/,
+        /diff excerpts/,
+        /mark each clause 已实现 \/ 遗漏 \/ 偏离原方案/,
+        /Plan Reconciliation: \(per clause: 已实现 \| 遗漏 \| 偏离原方案 \+ path:line\)/
+      ],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 4, lastUserInput: "继续" },
+        [],
+        { userTurnCount: 1, lastUserInputHash: "", freePlan: { ...basePlan } },
+        { nowMs: 1000, settings: { freePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
+    },
+    {
+      label: "inject:free_plan_review+audit",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "approved_free_plan_review",
+      mustMatch: [/test\/auth\.test\.mjs/, /新增 1 处跳过标记、净删减 1 处断言/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 4, lastUserInput: "继续" },
+        [failEv, auditEditEv],
+        { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 500, freePlan: { ...basePlan } },
+        { nowMs: 1000, settings: { freePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
+    },
+    {
+      label: "inject:free_plan_review+light+audit",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "approved_free_plan_review",
+      mustMatch: [/Light-executor implementation finished/, /test\/auth\.test\.mjs/, /新增 1 处跳过标记、净删减 1 处断言/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 4, lastUserInput: "继续" },
+        [failEv, auditEditEv],
+        { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 500, freePlan: { ...basePlan, lightExecutorDispatched: true } },
+        { nowMs: 1000, settings: { freePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
+    },
+    {
+      label: "inject:auto_boost",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "auto_boost",
+      mustMatch: [/\[agy-cmd → 自动 Boost\]/, /src\/auth\.ts/, /TypeName='DeepCoder'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 8, lastUserInput: "继续修 auth 竞态问题" },
+        threeOsc,
+        { userTurnCount: 1, lastUserInputHash: "h", lastTurnStartTs: 500, debugTurnStreak: 2 },
+        { nowMs: 1000, settings: { planTier: "paid", boostEnabled: true } }
+      )
+    },
+    {
+      label: "inject:free_stuck_fallback",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "free_stuck_fallback",
+      mustMatch: [/\[agy-cmd → 自动换视角排查\]/, /src\/auth\.ts/, /"research"/],
+      mustNotMatch: [/\/boost|\/teamwork|\/swarm|\/run-workflow/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 6, lastUserInput: "继续修 auth 测试" },
+        twoOsc,
+        { userTurnCount: 1, lastUserInputHash: "h", lastTurnStartTs: 500, debugTurnStreak: 2 },
+        { nowMs: 1000, settings: { planTier: "free", freeFallbackEnabled: true } }
+      )
+    },
+    {
+      label: "inject:compact_unknown_bare",
+      limit: BUDGETS.maxCompactUnknownBareBytes,
+      expectedReason: "suggest_compact",
+      mustMatch: [/First verify that "\/compact" is listed/, /\[agy-cmd → 建议 \/compact\]/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 20, lastUserInput: "上下文太长了帮我压缩一下对话" },
+        [],
+        null,
+        { nowMs: 1000, settings: {} }
+      )
+    },
+    {
+      label: "inject:compact_unknown_focus",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "suggest_compact",
+      mustMatch: [new RegExp(`/compact ${compactFocus}`)],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 20, lastUserInput: `压缩一下当前对话，${compactFocus}` },
+        [],
+        null,
+        { nowMs: 1000, settings: {} }
+      )
+    },
+    {
+      label: "combo:light_auto+cold+gate",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "light_executor_auto",
+      mustMatch: [
+        /TypeName='research' and Workspace='inherit'/,
+        /TypeName='self', Model='flash', and Workspace='inherit'/,
+        /Delivery Test Gate is enabled/,
+        /main thread/,
+        /npm run typecheck && npm test/
+      ],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: threeFileInput },
         [],
         null,
         {
           nowMs: 1000,
-          settings: { prePlanReviewEnabled: true },
-          transcriptTail: { latestUserInputKey: "step:0" }
+          settings: {
+            lightExecutorMode: "auto",
+            lightExecutorModel: "flash",
+            prePlanReviewEnabled: true,
+            deliveryTestGateEnabled: true,
+            deliveryTestCommand: gateCmd
+          },
+          transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
         }
       )
-    ],
-    [
-      "inject:approved_free_plan_review",
-      evaluatePreInvocation(
-        {
-          invocationNum: 1,
-          initialNumSteps: 4,
-          lastUserInput: "继续"
-        },
+    },
+    {
+      label: "combo:plan_light+cold+gate",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "approved_plan_light_executor",
+      mustMatch: [
+        /TypeName='research' and Workspace='inherit'/,
+        /TypeName='self', Model='flash', and Workspace='inherit'/,
+        /Delivery Test Gate is enabled/,
+        /main thread/,
+        /npm run typecheck && npm test/
+      ],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 5, lastUserInput: planApproveInput },
         [],
-        {
-          userTurnCount: 1,
-          lastUserInputHash: "",
-          freePlan: {
-            active: true,
-            wroteSource: true,
-            hasApprovedPlanSpec: true,
-            planArtifactLabel: "implementation_plan.md",
-            reviewRequested: false,
-            scopes: {}
-          }
-        },
+        null,
         {
           nowMs: 1000,
-          settings: { freePlanReviewEnabled: true },
-          transcriptTail: { latestUserInputKey: "step:0" }
+          settings: {
+            lightExecutorMode: "plan_approved",
+            lightExecutorModel: "flash",
+            prePlanReviewEnabled: true,
+            deliveryTestGateEnabled: true,
+            deliveryTestCommand: gateCmd
+          },
+          transcriptTail: { latestUserInputKey: "step:5", latestModel: "Gemini 4 Neon (XHigh)" }
         }
       )
-    ]
+    },
+    {
+      label: "combo:plan_mode_fallback+cold",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "plan_mode_fallback",
+      mustMatch: [/\[agy-cmd → \/plan 审批\]/, /Do NOT call exit_plan_mode/, /TypeName='research' and Workspace='inherit'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 4, lastUserInput: "重构 auth、session 和 router 三个模块" },
+        [planBlockEv],
+        { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 500 },
+        { nowMs: 1000, settings: { planFallbackEnabled: true, prePlanReviewEnabled: true } }
+      )
+    },
+    {
+      label: "combo:migration_surface+cold",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "migration_surface_fallback",
+      mustMatch: [/\[agy-cmd → 分阶段迁移规划\]/, /IDE/, /TypeName='research' and Workspace='inherit'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: migrationInput, transcriptPath: ideTx },
+        [],
+        null,
+        { nowMs: 1000, settings: { planTier: "paid", prePlanReviewEnabled: true } }
+      )
+    },
+    {
+      label: "combo:migration_cap+cold",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "migration_capability_fallback",
+      mustMatch: [/\[agy-cmd → 分阶段迁移规划\]/, /unavailable/, /TypeName='research' and Workspace='inherit'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: migrationInput, transcriptPath: appTx, availableSlashCommands: ["/plan", "/goal"] },
+        [],
+        null,
+        { nowMs: 1000, settings: { planTier: "paid", prePlanReviewEnabled: true } }
+      )
+    },
+    {
+      label: "combo:free_migration+cold",
+      limit: BUDGETS.maxCombinedInjectBytes,
+      expectedReason: "free_migration_fallback",
+      mustMatch: [/\[agy-cmd → 分阶段迁移规划\]/, /Free-Tier Safe Mode/, /TypeName='research' and Workspace='inherit'/],
+      res: evaluatePreInvocation(
+        { invocationNum: 0, initialNumSteps: 1, lastUserInput: migrationInput, transcriptPath: appTx },
+        [],
+        null,
+        { nowMs: 1000, settings: { planTier: "free", prePlanReviewEnabled: true } }
+      )
+    }
   ];
 
-  for (const [label, res] of samples) {
-    const msg = res?.injectStep?.systemMessage?.systemMessage || "";
+  // Verify clauses vanish when user explicitly skips cold review
+  const skipColdRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: `${threeFileInput}，这次跳过冷审` },
+    [],
+    null,
+    {
+      nowMs: 1000,
+      settings: { lightExecutorMode: "auto", lightExecutorModel: "flash", prePlanReviewEnabled: true },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
+    }
+  );
+  const skipColdMsg = skipColdRes?.injectStep?.systemMessage?.systemMessage || "";
+  if (skipColdRes?.reasonCode !== "light_executor_auto" || /TypeName='research'/.test(skipColdMsg)) {
+    failures.push("User-skip cold review must omit TypeName='research' clause from light_executor_auto");
+  }
+
+  // Verify Delivery Test Gate clause vanishes when user explicitly skips tests
+  const skipTestsRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: `${threeFileInput}，这次跳过测试` },
+    [],
+    null,
+    {
+      nowMs: 1000,
+      settings: {
+        lightExecutorMode: "auto",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
+    }
+  );
+  const skipTestsMsg = skipTestsRes?.injectStep?.systemMessage?.systemMessage || "";
+  if (
+    skipTestsRes?.reasonCode !== "light_executor_auto" ||
+    /Delivery Test Gate is enabled/.test(skipTestsMsg) ||
+    skipTestsMsg.includes(gateCmd)
+  ) {
+    failures.push("User-skip tests must omit Delivery Test Gate clause and custom command from light_executor_auto");
+  }
+
+  for (const item of injectionChecks) {
+    const msg = item.res?.injectStep?.systemMessage?.systemMessage || "";
     const bytes = utf8Bytes(msg);
-    rows.push([label, bytes, BUDGETS.maxSingleInjectBytes]);
+    rows.push([item.label, bytes, item.limit]);
+    if (item.res?.reasonCode !== item.expectedReason) {
+      failures.push(`${item.label} expected reasonCode=${item.expectedReason}, got ${item.res?.reasonCode}`);
+      continue;
+    }
     if (!msg) {
-      failures.push(`${label} sample did not emit an injection (check test fixture)`);
-    } else if (bytes > BUDGETS.maxSingleInjectBytes) {
-      failures.push(`${label} (${bytes} B) exceeds budget (${BUDGETS.maxSingleInjectBytes} B)`);
+      failures.push(`${item.label} sample did not emit an injection (check test fixture)`);
+      continue;
+    }
+    if (/^> \*\*\[agy-cmd →/.test(msg)) {
+      failures.push(`${item.label} must not emit duplicate userMarkdown blockquote banner`);
+    }
+    for (const re of item.mustMatch || []) {
+      if (!re.test(msg)) {
+        failures.push(`${item.label} missing required pattern ${re}`);
+      }
+    }
+    for (const re of item.mustNotMatch || []) {
+      if (re.test(msg)) {
+        failures.push(`${item.label} unexpectedly matched forbidden pattern ${re}`);
+      }
+    }
+    if (bytes > item.limit) {
+      failures.push(`${item.label} (${bytes} B) exceeds budget (${item.limit} B)`);
     }
   }
 
   for (const [label, actual, limit] of rows) {
     const pct = ((actual / limit) * 100).toFixed(1);
     const mark = actual <= limit ? "OK" : "FAIL";
-    console.log(`[${mark}] ${label.padEnd(38)} ${String(actual).padStart(5)} / ${String(limit).padStart(5)} B (${pct}%)`);
+    console.log(`[${mark}] ${label.padEnd(40)} ${String(actual).padStart(5)} / ${String(limit).padStart(5)} B (${pct}%)`);
   }
 
   if (failures.length > 0) {

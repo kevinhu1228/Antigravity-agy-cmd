@@ -533,6 +533,58 @@ test("Phase 0 / Baseline 4: standalone skill mode (isolated copy without hooks/l
     0
   );
 
+  // Installed standalone CLI (without bundle-manifest.json) validates DEFAULT_STANDALONE_SKILL_FILES:
+  // missing or zero-byte legacy/new reference cards must fail --sync-check (exit 2) naming the file
+  const installedSaCli = resolveStandaloneCliPath(destSkill);
+  assert.equal(fs.existsSync(path.join(saCfg, "sidecars", "panel", "bundle-manifest.json")), false);
+  assert.equal(
+    runCli(["--standalone", "--sync-check", "--config-dir", saCfg, "--state-dir", saState, "--json"], {
+      script: installedSaCli
+    }).status,
+    0
+  );
+  const standaloneRefCards = [
+    "references/cli-config.md",
+    "references/desktop-commands-matrix.md",
+    "references/multi-agent-playbooks.md",
+    "references/swarm-playbook.md",
+    "references/workflow-playbook.md",
+    "references/goal-teamwork-playbook.md"
+  ];
+  for (const rel of standaloneRefCards) {
+    const abs = path.join(destSkill, rel);
+    const orig = fs.readFileSync(abs);
+    assert.ok(orig.length > 0, `standalone installed card must be non-empty: ${rel}`);
+    // Missing card -> exit 2 naming file
+    fs.unlinkSync(abs);
+    const rMiss = runCli(["--standalone", "--sync-check", "--config-dir", saCfg, "--state-dir", saState, "--json"], {
+      script: installedSaCli
+    });
+    assert.equal(rMiss.status, 2, `missing ${rel} should exit 2: ${rMiss.stdout}`);
+    assert.ok(
+      JSON.parse(rMiss.stdout).issues.some((i) => i.includes(path.basename(rel))),
+      `missing ${rel} issue should name file: ${rMiss.stdout}`
+    );
+    // Zero-byte card -> exit 2 naming file
+    fs.writeFileSync(abs, "", "utf8");
+    const rEmpty = runCli(["--standalone", "--sync-check", "--config-dir", saCfg, "--state-dir", saState, "--json"], {
+      script: installedSaCli
+    });
+    assert.equal(rEmpty.status, 2, `empty ${rel} should exit 2: ${rEmpty.stdout}`);
+    assert.ok(
+      JSON.parse(rEmpty.stdout).issues.some((i) => i.includes(path.basename(rel))),
+      `empty ${rel} issue should name file: ${rEmpty.stdout}`
+    );
+    // Restore -> exit 0
+    fs.writeFileSync(abs, orig);
+    assert.equal(
+      runCli(["--standalone", "--sync-check", "--config-dir", saCfg, "--state-dir", saState, "--json"], {
+        script: installedSaCli
+      }).status,
+      0
+    );
+  }
+
   // 3. Migrate standalone -> plugin mode backs up user-added & user-modified files and removes legacy skill dir
   const rMig = runCli(["--install", "--config-dir", saCfg, "--state-dir", saState, "--json"]);
   assert.equal(rMig.status, 0, rMig.stdout + rMig.stderr);
@@ -698,26 +750,23 @@ test("Phase 0 / Baseline 6: parity-samples.json custom commands & legacy verifie
   assert.ok(JSON.parse(rMissingMod.stdout).issues.some((i) => i.includes("state.mjs")));
 });
 
-test("Phase 0 / Baseline 7: real v2.14.13 Git tag updater upgrades to candidate ZIP, handles interrupted rollback, and boots upgraded CLI", async (t) => {
-  const packScript = path.join(PLUGIN_ROOT, "scripts", "pack-release.mjs");
-  if (!fs.existsSync(packScript) || !fs.existsSync(path.join(PLUGIN_ROOT, ".git"))) {
-    t.skip("real v2.14.13 git tag upgrade test runs from source repository only");
-    return;
-  }
-  const tagProbe = spawnSync("git", ["-C", PLUGIN_ROOT, "rev-parse", "--verify", "refs/tags/v2.14.13"], {
-    encoding: "utf8",
-    windowsHide: true
-  });
-  if (tagProbe.status !== 0) {
-    t.skip("git tag v2.14.13 not present in local checkout");
-    return;
-  }
+const EXPECTED_SPLIT_REF_RELS = Object.freeze([
+  "skills/agy-cmd/references/multi-agent-playbooks.md",
+  "skills/agy-cmd/references/cli-config.md",
+  "skills/agy-cmd/references/swarm-playbook.md",
+  "skills/agy-cmd/references/workflow-playbook.md",
+  "skills/agy-cmd/references/goal-teamwork-playbook.md"
+]);
 
-  const tmp = makeTmpDir(t, "agy-cmd-v21413-upgrade-");
+async function buildCandidateReleaseFixture(t, prefix) {
+  const packScript = path.join(PLUGIN_ROOT, "scripts", "pack-release.mjs");
+  if (!fs.existsSync(packScript)) {
+    return null;
+  }
+  const tmp = makeTmpDir(t, prefix);
   const { packRelease } = await import(pathToFileURL(packScript).href);
   const { readReleaseArchive } = await import(pathToFileURL(path.join(PLUGIN_ROOT, "sidecars/panel/update-archive.mjs")).href);
 
-  // Build candidate repo copy bumped to synthetic 2.99.0 so v2.14.13's real updater sees a genuine upgrade
   const candRepo = path.join(tmp, "cand-repo");
   copyDirClean(PLUGIN_ROOT, candRepo);
   const candVersion = "2.99.0";
@@ -732,27 +781,6 @@ test("Phase 0 / Baseline 7: real v2.14.13 Git tag updater upgrades to candidate 
   const packOut = path.join(tmp, "packed");
   const packed = await packRelease({ repoRoot: candRepo, outDir: packOut });
   const candZipBuf = fs.readFileSync(packed.zipPath);
-
-  async function extractV21413InstalledDir(slotName) {
-    const archiveZip = path.join(tmp, `${slotName}-v21413.zip`);
-    const arch = spawnSync(
-      "git",
-      ["-C", PLUGIN_ROOT, "archive", "--format=zip", "--prefix=agy-cmd-v2.14.13/", "-o", archiveZip, "v2.14.13"],
-      { encoding: "utf8", windowsHide: true }
-    );
-    assert.equal(arch.status, 0, arch.stderr);
-    const extracted = await readReleaseArchive(fs.readFileSync(archiveZip));
-    const cfgDir = path.join(tmp, slotName, "cfg");
-    const installedRoot = path.join(cfgDir, "plugins", "agy-cmd");
-    for (const [rel, buf] of extracted) {
-      if (rel.startsWith("scripts/") || rel.startsWith("docs/")) continue;
-      const dst = path.join(installedRoot, rel);
-      fs.mkdirSync(path.dirname(dst), { recursive: true });
-      fs.writeFileSync(dst, buf);
-    }
-    return { cfgDir, installedRoot };
-  }
-
   const assetUrl = `https://github.com/zou172866/Antigravity-agy-cmd/releases/download/${candTag}/${packed.assetName}`;
   const mockFetch = async (url) => {
     if (String(url) === assetUrl) {
@@ -763,44 +791,111 @@ test("Phase 0 / Baseline 7: real v2.14.13 Git tag updater upgrades to candidate 
     }
     return new Response("not found", { status: 404 });
   };
+  return { tmp, candVersion, candTag, packed, candZipBuf, assetUrl, mockFetch, readReleaseArchive };
+}
 
-  // A. Normal upgrade executed by v2.14.13's REAL version-update.mjs
-  const slotOk = await extractV21413InstalledDir("ok");
-  const v21413ModUrl = `${pathToFileURL(path.join(slotOk.installedRoot, "sidecars", "panel", "version-update.mjs")).href}?slot=ok`;
-  const v21413Mod = await import(v21413ModUrl);
+async function extractGitTagInstalledDir(tmp, tag, slotName, readReleaseArchive) {
+  const archiveZip = path.join(tmp, `${slotName}-${tag}.zip`);
+  const arch = spawnSync(
+    "git",
+    ["-C", PLUGIN_ROOT, "archive", "--format=zip", `--prefix=agy-cmd-${tag}/`, "-o", archiveZip, tag],
+    { encoding: "utf8", windowsHide: true }
+  );
+  assert.equal(arch.status, 0, arch.stderr);
+  const extracted = await readReleaseArchive(fs.readFileSync(archiveZip));
+  const cfgDir = path.join(tmp, slotName, "cfg");
+  const installedRoot = path.join(cfgDir, "plugins", "agy-cmd");
+  for (const [rel, buf] of extracted) {
+    if (rel.startsWith("scripts/") || rel.startsWith("docs/")) continue;
+    const dst = path.join(installedRoot, rel);
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.writeFileSync(dst, buf);
+  }
+  return { cfgDir, installedRoot };
+}
+
+test("Phase 0 / Baseline 7a: candidate ZIP includes non-empty split cards & legacy stub, and prepareReleaseFiles rejects empty stub or missing card", async (t) => {
+  const fx = await buildCandidateReleaseFixture(t, "agy-cmd-cand-zip-");
+  if (!fx) {
+    t.skip("pack-release.mjs runs from source repository only");
+    return;
+  }
+  const candEntries = await fx.readReleaseArchive(fx.candZipBuf);
+  for (const rel of EXPECTED_SPLIT_REF_RELS) {
+    const buf = candEntries.get(rel);
+    assert.ok(buf && buf.length > 0, `candidate ZIP must contain non-empty ${rel}`);
+  }
+  const { prepareReleaseFiles } = await import(pathToFileURL(path.join(PLUGIN_ROOT, "sidecars/panel/version-update.mjs")).href);
+  const emptyStubMap = new Map(candEntries);
+  emptyStubMap.set("skills/agy-cmd/references/multi-agent-playbooks.md", Buffer.alloc(0));
+  assert.throws(
+    () => prepareReleaseFiles(emptyStubMap, fx.candVersion),
+    (err) => err?.reason === "incomplete",
+    "zero-byte multi-agent-playbooks.md stub must fail prepareReleaseFiles with incomplete"
+  );
+  const missingCardMap = new Map(candEntries);
+  missingCardMap.delete("skills/agy-cmd/references/swarm-playbook.md");
+  assert.throws(
+    () => prepareReleaseFiles(missingCardMap, fx.candVersion),
+    (err) => err?.reason === "incomplete",
+    "missing new reference card must fail prepareReleaseFiles with incomplete"
+  );
+});
+
+test("Phase 0 / Baseline 7b: real v2.14.13 Git tag updater upgrades to candidate ZIP, handles interrupted rollback, and boots upgraded CLI", async (t) => {
+  if (!fs.existsSync(path.join(PLUGIN_ROOT, "scripts", "pack-release.mjs")) || !fs.existsSync(path.join(PLUGIN_ROOT, ".git"))) {
+    t.skip("real v2.14.13 git tag upgrade test runs from source repository only");
+    return;
+  }
+  const tagProbe = spawnSync("git", ["-C", PLUGIN_ROOT, "rev-parse", "--verify", "refs/tags/v2.14.13"], {
+    encoding: "utf8",
+    windowsHide: true
+  });
+  if (tagProbe.status !== 0) {
+    t.skip("git tag v2.14.13 not present in local checkout");
+    return;
+  }
+
+  const fx = await buildCandidateReleaseFixture(t, "agy-cmd-v21413-upgrade-");
   const releaseInfo = {
     status: "update",
     currentVersion: "2.14.13",
-    latestVersion: candVersion,
-    releaseTag: candTag,
-    assetName: packed.assetName,
-    assetUrl,
-    assetSha256: packed.sha256,
-    releaseUrl: `${GITHUB_REPO_URL}/releases/tag/${candTag}`
+    latestVersion: fx.candVersion,
+    releaseTag: fx.candTag,
+    assetName: fx.packed.assetName,
+    assetUrl: fx.assetUrl,
+    assetSha256: fx.packed.sha256,
+    releaseUrl: `${GITHUB_REPO_URL}/releases/tag/${fx.candTag}`
   };
+
+  // A. Normal upgrade executed by v2.14.13's REAL version-update.mjs
+  const slotOk = await extractGitTagInstalledDir(fx.tmp, "v2.14.13", "ok", fx.readReleaseArchive);
+  const v21413Mod = await import(`${pathToFileURL(path.join(slotOk.installedRoot, "sidecars", "panel", "version-update.mjs")).href}?slot=ok`);
   const updateOk = v21413Mod.createPluginUpdater({
     sidecarDirectory: path.join(slotOk.installedRoot, "sidecars", "panel"),
     pluginsDirectory: path.dirname(slotOk.installedRoot),
-    downloadOptions: { fetchImpl: mockFetch },
+    downloadOptions: { fetchImpl: fx.mockFetch },
     checkVersion: async () => releaseInfo
   });
-  const upRes = await updateOk(candVersion, {
-    expectedAsset: { assetName: packed.assetName, assetUrl, assetSha256: packed.sha256 }
+  const upRes = await updateOk(fx.candVersion, {
+    expectedAsset: { assetName: fx.packed.assetName, assetUrl: fx.assetUrl, assetSha256: fx.packed.sha256 }
   });
   assert.equal(upRes.ok, true, `v2.14.13 real updater failed: ${JSON.stringify(upRes)}`);
-  assert.equal(JSON.parse(fs.readFileSync(path.join(slotOk.installedRoot, "plugin.json"), "utf8")).version, candVersion);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(slotOk.installedRoot, "plugin.json"), "utf8")).version, fx.candVersion);
   assert.equal(fs.existsSync(path.join(slotOk.installedRoot, UPDATE_MARKER_NAME)), false);
+  for (const rel of EXPECTED_SPLIT_REF_RELS) {
+    assert.ok(fs.statSync(path.join(slotOk.installedRoot, rel)).size > 0, `v2.14.13 upgraded install must have non-empty ${rel}`);
+  }
 
   // Upgraded installation CLI boots cleanly and passes --sync-check --json
-  const upgradedCli = resolveInstalledCliPath(slotOk.installedRoot);
-  const rChk = runCli(["--sync-check", "--config-dir", slotOk.cfgDir, "--state-dir", path.join(tmp, "ok-st"), "--json"], {
-    script: upgradedCli
+  const rChk = runCli(["--sync-check", "--config-dir", slotOk.cfgDir, "--state-dir", path.join(fx.tmp, "ok-st"), "--json"], {
+    script: resolveInstalledCliPath(slotOk.installedRoot)
   });
   assert.equal(rChk.status, 0, rChk.stdout + rChk.stderr);
   assert.equal(JSON.parse(rChk.stdout).ok, true);
 
   // B. Interrupted mid-replace rollback executed by v2.14.13's REAL version-update.mjs restores v2.14.13 cleanly
-  const slotRb = await extractV21413InstalledDir("rb");
+  const slotRb = await extractGitTagInstalledDir(fx.tmp, "v2.14.13", "rb", fx.readReleaseArchive);
   const v21413ModRb = await import(
     `${pathToFileURL(path.join(slotRb.installedRoot, "sidecars", "panel", "version-update.mjs")).href}?slot=rb`
   );
@@ -817,12 +912,12 @@ test("Phase 0 / Baseline 7: real v2.14.13 Git tag updater upgrades to candidate 
   const updateRb = v21413ModRb.createPluginUpdater({
     sidecarDirectory: path.join(slotRb.installedRoot, "sidecars", "panel"),
     pluginsDirectory: path.dirname(slotRb.installedRoot),
-    downloadOptions: { fetchImpl: mockFetch },
+    downloadOptions: { fetchImpl: fx.mockFetch },
     move: failingMove,
     checkVersion: async () => releaseInfo
   });
-  const rbRes = await updateRb(candVersion, {
-    expectedAsset: { assetName: packed.assetName, assetUrl, assetSha256: packed.sha256 }
+  const rbRes = await updateRb(fx.candVersion, {
+    expectedAsset: { assetName: fx.packed.assetName, assetUrl: fx.assetUrl, assetSha256: fx.packed.sha256 }
   });
   assert.equal(rbRes.ok, false);
   assert.equal(rbRes.diagnostics?.restored, true, `Expected clean rollback: ${JSON.stringify(rbRes)}`);
@@ -831,30 +926,98 @@ test("Phase 0 / Baseline 7: real v2.14.13 Git tag updater upgrades to candidate 
   assert.equal(fs.existsSync(path.join(slotRb.installedRoot, "hooks", "stop.mjs")), true);
 });
 
+test("Phase 0 / Baseline 7c: real v2.15.0 Git tag updater upgrades cleanly to candidate ZIP and boots upgraded CLI", async (t) => {
+  if (!fs.existsSync(path.join(PLUGIN_ROOT, "scripts", "pack-release.mjs")) || !fs.existsSync(path.join(PLUGIN_ROOT, ".git"))) {
+    t.skip("real v2.15.0 git tag upgrade test runs from source repository only");
+    return;
+  }
+  const tag215Probe = spawnSync("git", ["-C", PLUGIN_ROOT, "rev-parse", "--verify", "refs/tags/v2.15.0"], {
+    encoding: "utf8",
+    windowsHide: true
+  });
+  if (tag215Probe.status !== 0) {
+    t.skip("git tag v2.15.0 not present in local checkout");
+    return;
+  }
+
+  const fx = await buildCandidateReleaseFixture(t, "agy-cmd-v2150-upgrade-");
+  const slot215 = await extractGitTagInstalledDir(fx.tmp, "v2.15.0", "v2150", fx.readReleaseArchive);
+  const v215Mod = await import(`${pathToFileURL(path.join(slot215.installedRoot, "sidecars", "panel", "version-update.mjs")).href}?slot=v2150`);
+  const releaseInfo215 = {
+    status: "update",
+    currentVersion: "2.15.0",
+    latestVersion: fx.candVersion,
+    releaseTag: fx.candTag,
+    assetName: fx.packed.assetName,
+    assetUrl: fx.assetUrl,
+    assetSha256: fx.packed.sha256,
+    releaseUrl: `${GITHUB_REPO_URL}/releases/tag/${fx.candTag}`
+  };
+  const update215 = v215Mod.createPluginUpdater({
+    sidecarDirectory: path.join(slot215.installedRoot, "sidecars", "panel"),
+    pluginsDirectory: path.dirname(slot215.installedRoot),
+    downloadOptions: { fetchImpl: fx.mockFetch },
+    checkVersion: async () => releaseInfo215
+  });
+  const up215 = await update215(fx.candVersion, {
+    expectedAsset: { assetName: fx.packed.assetName, assetUrl: fx.assetUrl, assetSha256: fx.packed.sha256 }
+  });
+  assert.equal(up215.ok, true, `v2.15.0 real updater failed: ${JSON.stringify(up215)}`);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(slot215.installedRoot, "plugin.json"), "utf8")).version, fx.candVersion);
+  for (const rel of EXPECTED_SPLIT_REF_RELS) {
+    assert.ok(fs.statSync(path.join(slot215.installedRoot, rel)).size > 0, `v2.15.0 upgraded install must have non-empty ${rel}`);
+  }
+  const chk215 = runCli(["--sync-check", "--config-dir", slot215.cfgDir, "--state-dir", path.join(fx.tmp, "v2150-st"), "--json"], {
+    script: resolveInstalledCliPath(slot215.installedRoot)
+  });
+  assert.equal(chk215.status, 0, chk215.stdout + chk215.stderr);
+  assert.equal(JSON.parse(chk215.stdout).ok, true);
+});
+
 test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks/matrix/detector invariants, and manifest schema", async () => {
   const cli = await import(pathToFileURL(MJS_SCRIPT).href);
   const disk = normalizeLf(fs.readFileSync(PLUGIN_RULE_PATH, "utf8"));
   assert.equal(disk, normalizeLf(cli.RULE_BODY));
   for (const needle of [
-    "exit_plan_mode", "[agy-cmd → /plan 审批]", "[agy-cmd → 自动换视角排查]", "sidecar://agy-cmd/panel/",
-    "Swarm 成员", "前后强依赖或紧耦合改动禁止强行并行", "[agy-cmd → /swarm]", "--tier --json",
-    "重型准入", "纯只读任务免写审批直接选轨", "获批执行轨", "用户点名 `/goal` 且授权不必逐轮询问时",
-    "待确认清单", "改记待确认清单并跳过以继续其他独立任务", "若技能列表含 `swarm_pane` 则先读"
+    "仅桌面", "exit_plan_mode", "[agy-cmd → /grill-me 追问]", "[agy-cmd → /plan 审批]",
+    "`[agy-cmd 自动路由](sidecar://agy-cmd/panel/)`", "Swarm 成员", "强依赖或紧耦合禁止强行并行",
+    "[agy-cmd → /swarm]", "[agy-cmd → /run-workflow]", "--tier --json", "重型准入",
+    "纯只读免写审批", "获批执行轨", "点名 `/goal` 且授权免逐轮询问时", "待确认清单",
+    "记待确认清单，跳过，续做独立项", "禁 `exit_plan_mode` 绕过"
   ]) {
     assert.equal(disk.includes(needle), true, `rules/AGENTS.md missing: ${needle}`);
   }
   assert.equal(disk.includes("[agy-cmd → 建议 /swarm]"), false);
   assert.equal(disk.startsWith("---"), false);
-  const heavyGate = disk.split("\n").find((l) => l.includes("planTier=paid"));
-  assert.ok(heavyGate && heavyGate.includes("Antigravity App") && heavyGate.includes("免费、未知或 IDE"));
-  assert.ok(disk.indexOf(heavyGate) < disk.indexOf("[agy-cmd → /run-workflow]"));
-  assert.ok(disk.indexOf(heavyGate) < disk.indexOf("[agy-cmd → /swarm]"));
+  const heavyGateProhibition = "免费、未知、IDE 或未读技能禁主动、禁亮重型徽标、禁私调 `swarm`";
+  const workflowBadgePos = disk.indexOf("[agy-cmd → /run-workflow]");
+  const swarmBadgePos = disk.indexOf("[agy-cmd → /swarm]");
+  assert.ok(workflowBadgePos >= 0 && swarmBadgePos >= 0);
+  for (const gateToken of [
+    "重型先读 `agy-cmd`",
+    "--tier --json",
+    "planTier=paid",
+    "Antigravity App",
+    "开放对应工具",
+    heavyGateProhibition
+  ]) {
+    const pos = disk.indexOf(gateToken);
+    assert.ok(pos >= 0, `rules/AGENTS.md missing gate clause: ${gateToken}`);
+    assert.ok(pos < workflowBadgePos, `${gateToken} (pos ${pos}) must precede [agy-cmd → /run-workflow] (pos ${workflowBadgePos})`);
+    assert.ok(pos < swarmBadgePos, `${gateToken} (pos ${pos}) must precede [agy-cmd → /swarm] (pos ${swarmBadgePos})`);
+  }
 
-  const skill = fs.readFileSync(path.join(PLUGIN_ROOT, "skills/agy-cmd/SKILL.md"), "utf8");
+  const skillDir = path.join(PLUGIN_ROOT, "skills", "agy-cmd");
+  const refsDir = path.join(skillDir, "references");
+  const skill = fs.readFileSync(path.join(skillDir, "SKILL.md"), "utf8");
   for (const needle of [
     'model="inherit"', "编码选内置 `self`，只读选内置 `research`", "/swarm execute our plan",
-    "显式工具调用授权", "swarm_pane", "两类未知二分法", "decision-complete", "open_board",
-    "Goal · 长程治理闭环", "swarm_monitor", "[agy-cmd → 建议 /compact]", "/compact <保留重点与后续任务>"
+    "显式工具调用授权", "含 `swarm_pane` 先读", "先读 `run-workflow`", "`OWNS`/`MUST NOT TOUCH`/`DONE MEANS`",
+    "两类未知二分法", "decision-complete", "open_board",
+    "Goal · 长程治理闭环", "swarm_monitor", "[agy-cmd → 建议 /compact]", "/compact <保留重点与后续任务>",
+    "[agy-cmd → 自动换视角排查]", "configRev",
+    "references/cli-config.md", "references/desktop-commands-matrix.md",
+    "references/swarm-playbook.md", "references/workflow-playbook.md", "references/goal-teamwork-playbook.md"
   ]) {
     assert.equal(skill.includes(needle), true, `SKILL.md missing: ${needle}`);
   }
@@ -862,28 +1025,81 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
     assert.equal(skill.includes(banned), false, `SKILL.md must not mention deprecated ${banned}`);
   }
 
-  const playbooks = fs.readFileSync(path.join(PLUGIN_ROOT, "skills/agy-cmd/references/multi-agent-playbooks.md"), "utf8");
-  for (const needle of [
-    "**Goal · 长程治理闭环", "默认省略 `model`", "新版 Swarm 运行时协议要点", "open_board",
-    "#seq", "GOAL_COMPLETE", "选模合规", "flash_lite", "swarm_pane", "swarm_monitor"
+  const cliDoc = fs.readFileSync(path.join(refsDir, "cli-config.md"), "utf8");
+  for (const flag of [
+    "--install", "--remove", "--status", "--tier", "--sync-check", "--reset-stats", "--standalone", "--json",
+    "--auto-retry", "--retry-scope", "--plan-tier", "--boost", "--boost-after-plan-approval",
+    "--pre-plan-review", "--free-plan-review", "--light-executor", "--light-executor-model",
+    "--delivery-test-gate", "--delivery-test-cmd", "--free-fallback", "--plan-fallback",
+    "--auto-update-check", "--auto-update-install", "--update-source", "--config-dir", "--state-dir",
+    "-h", "--help", "setup_auto_router.py"
   ]) {
-    assert.equal(playbooks.includes(needle), true, `playbooks missing: ${needle}`);
+    assert.equal(cliDoc.includes(flag), true, `cli-config.md missing CLI option: ${flag}`);
   }
 
-  const matrix = fs.readFileSync(path.join(PLUGIN_ROOT, "skills/agy-cmd/references/desktop-commands-matrix.md"), "utf8");
-  for (const needle of ["[skip-interview]", "TypeName='teamwork'", "v2.21.0+", "v1.2.15+", "IDE / IDE 扩展不支持", "/compact <保留重点与后续任务>"]) {
+  const swarmCard = fs.readFileSync(path.join(refsDir, "swarm-playbook.md"), "utf8");
+  for (const needle of [
+    "默认省略 `model`", "新版 Swarm 运行时协议要点", "open_board", "#seq",
+    "选模合规", "flash_lite", "swarm_pane", "swarm_monitor", "Team Harness", "Swarm 启动前自检清单"
+  ]) {
+    assert.equal(swarmCard.includes(needle), true, `swarm-playbook.md missing: ${needle}`);
+  }
+
+  const workflowCard = fs.readFileSync(path.join(refsDir, "workflow-playbook.md"), "utf8");
+  for (const needle of ["Workflow 1", "Workflow 2", "Fan-in Guard", "免费默认或 IDE"]) {
+    assert.equal(workflowCard.includes(needle), true, `workflow-playbook.md missing: ${needle}`);
+  }
+
+  const goalCard = fs.readFileSync(path.join(refsDir, "goal-teamwork-playbook.md"), "utf8");
+  for (const needle of ["Goal · 长程治理闭环", "GOAL_COMPLETE", "Teamwork", "development", "Subagents", "Boost"]) {
+    assert.equal(goalCard.includes(needle), true, `goal-teamwork-playbook.md missing: ${needle}`);
+  }
+
+  const playbooksStub = fs.readFileSync(path.join(refsDir, "multi-agent-playbooks.md"), "utf8");
+  assert.ok(Buffer.byteLength(normalizeLf(playbooksStub), "utf8") > 0);
+  assert.ok(Buffer.byteLength(normalizeLf(playbooksStub), "utf8") <= 900);
+  for (const target of ["swarm-playbook.md", "workflow-playbook.md", "goal-teamwork-playbook.md", "desktop-commands-matrix.md"]) {
+    assert.equal(playbooksStub.includes(target), true, `multi-agent-playbooks.md stub missing: ${target}`);
+  }
+
+  const matrix = fs.readFileSync(path.join(refsDir, "desktop-commands-matrix.md"), "utf8");
+  for (const needle of [
+    "[skip-interview]", "TypeName='teamwork'", "v2.21.0+", "v1.2.15+",
+    "IDE / IDE 扩展不支持", "/compact <保留重点与后续任务>",
+    "swarm-playbook.md", "workflow-playbook.md", "goal-teamwork-playbook.md"
+  ]) {
     assert.equal(matrix.includes(needle), true, `matrix missing: ${needle}`);
   }
 
+  // Verify every relative markdown link in SKILL.md and references/*.md resolves to an existing file
+  const linkDocs = [
+    path.join(skillDir, "SKILL.md"),
+    ...fs.readdirSync(refsDir).filter((f) => f.endsWith(".md")).map((f) => path.join(refsDir, f))
+  ];
+  for (const docPath of linkDocs) {
+    const content = fs.readFileSync(docPath, "utf8");
+    for (const m of content.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+      const target = m[1].trim();
+      if (/^(https?:|sidecar:|mailto:|#)/.test(target)) continue;
+      const cleanRel = target.split("#")[0];
+      if (!cleanRel) continue;
+      const resolved = path.resolve(path.dirname(docPath), cleanRel);
+      assert.equal(fs.existsSync(resolved), true, `Broken relative link ${target} in ${path.relative(PLUGIN_ROOT, docPath)}`);
+    }
+  }
+
   const detectorSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks/lib/detector.mjs"), "utf8");
-  for (const needle of ["1-based line number", "existing test assertions", "Plan Reconciliation:", "已实现 / 遗漏 / 偏离原方案", "pre_plan_cold_review"]) {
+  for (const needle of [
+    "1-based line number", "existing test assertions", "Plan Reconciliation:",
+    "已实现 / 遗漏 / 偏离原方案", "pre_plan_cold_review", "[agy-cmd → 自动换视角排查]"
+  ]) {
     assert.equal(detectorSrc.includes(needle), true, `detector.mjs missing: ${needle}`);
   }
   assert.equal(detectorSrc.includes("TypeName='cmd-verifier'"), false);
   assert.equal(detectorSrc.includes('"dart-reviewer"'), false);
   assert.equal(fs.existsSync(path.join(PLUGIN_ROOT, "agents")), false, "deprecated agents/ dir must not exist");
 
-  // Manifest, hooks, sidecar & bundle-manifest schema (including relative standaloneSkillFiles path)
+  // Manifest, hooks, sidecar & bundle-manifest schema (including relative standaloneSkillFiles <-> DEFAULT_STANDALONE_SKILL_FILES parity)
   const pluginMeta = JSON.parse(fs.readFileSync(PLUGIN_JSON_PATH, "utf8"));
   const pkgMeta = JSON.parse(fs.readFileSync(PACKAGE_JSON_PATH, "utf8"));
   assert.equal(pluginMeta.name, "agy-cmd");
@@ -894,8 +1110,12 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
     true
   );
   const bm = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "sidecars/panel/bundle-manifest.json"), "utf8"));
+  assert.deepEqual([...bm.standaloneSkillFiles].sort(), [...cli.DEFAULT_STANDALONE_SKILL_FILES].sort());
+  for (const rel of bm.standaloneSkillFiles) {
+    assert.equal(rel.startsWith("skills/agy-cmd/"), false, `standaloneSkillFiles must stay skill-relative: ${rel}`);
+    assert.equal(bm.requiredFiles.includes(`skills/agy-cmd/${rel}`), true, `requiredFiles missing skills/agy-cmd/${rel}`);
+  }
   assert.equal(bm.standaloneSkillFiles.includes("scripts/setup-auto-router.mjs"), true);
-  assert.equal(bm.standaloneSkillFiles.includes("skills/agy-cmd/scripts/setup-auto-router.mjs"), false);
   assert.equal(bm.requiredFiles.includes("skills/agy-cmd/scripts/setup-auto-router.mjs"), true);
   assert.equal(bm.requiredFiles.includes("skills/agy-cmd/scripts/setup_auto_router.py"), true);
   assert.equal(bm.replaceTailFiles.includes("skills/agy-cmd/scripts/setup-auto-router.mjs"), true);

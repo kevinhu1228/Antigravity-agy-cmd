@@ -32,8 +32,12 @@
   ],
   "standaloneSkillFiles": [
     "SKILL.md",
+    "references/cli-config.md",
     "references/desktop-commands-matrix.md",
     "references/multi-agent-playbooks.md",
+    "references/swarm-playbook.md",
+    "references/workflow-playbook.md",
+    "references/goal-teamwork-playbook.md",
     "scripts/setup-auto-router.mjs",
     "scripts/setup_auto_router.py"
   ],
@@ -73,8 +77,12 @@
     "hooks/lib/state.mjs",
     "hooks/lib/transcript.mjs",
     "skills/agy-cmd/SKILL.md",
+    "skills/agy-cmd/references/cli-config.md",
     "skills/agy-cmd/references/desktop-commands-matrix.md",
     "skills/agy-cmd/references/multi-agent-playbooks.md",
+    "skills/agy-cmd/references/swarm-playbook.md",
+    "skills/agy-cmd/references/workflow-playbook.md",
+    "skills/agy-cmd/references/goal-teamwork-playbook.md",
     "skills/agy-cmd/scripts/setup-auto-router.mjs",
     "skills/agy-cmd/scripts/setup_auto_router.py"
   ]

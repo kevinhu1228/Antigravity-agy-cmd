@@ -211,14 +211,13 @@ function planDeclaresMultiAgentTrack(planText) {
  * `metadata` fields on `systemMessage` (`DiscardUnknown: false`), so we emit ONLY
  * `{ systemMessage: { systemMessage: "..." } }` (identical to working SessionStart hooks).
  */
-function buildInjectStep({ userMarkdown, systemMessage, uiOnly = false }) {
-  if (uiOnly) {
+function buildInjectStep({ systemMessage, uiOnly = false }) {
+  if (uiOnly || !systemMessage) {
     return null;
   }
-  const text = [userMarkdown, systemMessage].filter(Boolean).join("\n");
   return {
     systemMessage: {
-      systemMessage: text
+      systemMessage: String(systemMessage)
     }
   };
 }
@@ -226,9 +225,9 @@ function buildInjectStep({ userMarkdown, systemMessage, uiOnly = false }) {
 const ISOLATION_FORBIDDEN_REASONING =
   "main-session reasoning, self-justifications, summaries, or chat history";
 const CROSS_FILE_CALLER_SEARCH_SUFFIX =
-  "—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs.";
+  "—search repo-wide (grep/symbol) for cross-file callers, refs, and configs.";
 const HARD_ADJUDICATION_CLAUSE =
-  "Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging.";
+  "Classify every finding as Blocking or non-blocking (不阻断/不改变结论); no hedging.";
 const DEEP_WORKER_REUSE_CLAUSE =
   "send_message to the SAME worker's conversationId—NEVER spawn a second DeepCoder/DeepInvestigator instance.";
 
@@ -238,14 +237,13 @@ function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}
       ? "then dispatch TypeName='self'"
       : "then proceed to plan approval (RequestFeedback: true or inline plan)";
   return (
-    "First ensure a concrete draft plan and verifiable codebase/requirement context actually exist (skip for already-approved cross-window plan, pure handoff brief, or missing context; never invoke 'research' with empty or missing context). " +
-    "Call invoke_subagent once (strictly at most 1 round; NEVER loop for a second review round) with TypeName='research' and Workspace='inherit' (1x read-only; NEVER invoke custom/plugin agents). " +
-    "Isolation: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history; send ONLY (1) requirements/constraints, (2) draft plan (paths, edits, edge cases, checks), (3) repo-relative paths. " +
-    "Audit: (1) assumptions vs files/configs, (2) missing requirements/edge cases, (3) boundary/ownership conflicts or regressions. " +
-    `Do NOT limit checks to the file paths listed by the main thread${CROSS_FILE_CALLER_SEARCH_SUFFIX} ` +
-    "Reply: Verdict: 通过 | 需修订, Blocking: (item + repo-relative path:line 1-based line number or missing req, or None), Assumptions & Edge Cases: (list or None). " +
+    "Skip if no concrete draft plan/repo context, already-approved cross-window plan, or pure handoff brief (never invoke 'research' with empty or missing context). " +
+    "Call invoke_subagent once (<=1 round; NEVER loop) with TypeName='research' and Workspace='inherit' (1x read-only; NEVER invoke custom/plugin agents). " +
+    "Isolation: no main reasoning/justifications/thought traces/summaries/history; send ONLY (1) reqs/constraints, (2) draft plan (paths/edits/edge cases/checks), (3) repo-relative paths. " +
+    `Audit: (1) assumptions vs files/configs, (2) missing reqs/edge cases, (3) boundary/ownership conflicts or regressions; go beyond listed paths${CROSS_FILE_CALLER_SEARCH_SUFFIX} ` +
+    "Reply: Verdict: 通过 | 需修订, Blocking: (item + repo-relative path:line 1-based line number/missing req, or None), Assumptions & Edge Cases: (list/None). " +
     `${HARD_ADJUDICATION_CLAUSE} Revise once for blockers, ${nextAction}. ` +
-    "If unavailable/fails, note skipped and proceed normally without blocking approval or execution. Honor user skip."
+    "If unavailable/fails, note skipped & proceed unblocked. Honor user skip."
   );
 }
 
@@ -259,11 +257,11 @@ function buildLightExecutorInjectStep({
 }) {
   const safeModel = model === "flash_lite" ? "flash_lite" : "flash";
   const briefContract = (editContractLabel) =>
-    `Brief (do NOT paste full source files): (1) OWNS / MUST NOT TOUCH (paths, ranges/symbols, ${editContractLabel}, non-goals), (2) DONE_WHEN (verify cmds/criteria), (3) MAX_RETRIES=2 (stop & return raw output if same check fails 2 times in a row), (4) raw receipt (changed repo-relative paths & verbatim terminal command outputs).`;
+    `Brief (do NOT paste full source files): (1) OWNS / MUST NOT TOUCH (paths/symbols, ${editContractLabel}, non-goals), (2) DONE_WHEN (verify cmds/criteria), (3) MAX_RETRIES=2 (stop & return raw output if same check fails 2 times in a row), (4) raw receipt (repo-relative paths & verbatim terminal command outputs).`;
   const gateClause = deliveryTestGateEnabled
     ? deliveryTestCommand
-      ? ` Delivery Test Gate is enabled (${JSON.stringify(deliveryTestCommand)}): run once on main thread during acceptance so Stop hook records an authoritative receipt.`
-      : " Delivery Test Gate is enabled: run final verify command once on main thread during acceptance so Stop hook records an authoritative receipt."
+      ? ` Delivery Test Gate is enabled (${JSON.stringify(deliveryTestCommand)}): run once on main thread so Stop hook records an authoritative receipt.`
+      : " Delivery Test Gate is enabled: run final verify cmd once on main thread so Stop hook records an authoritative receipt."
     : "";
   const preReviewClause = prePlanReviewEnabled
     ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_light_exec" })}`
@@ -274,21 +272,15 @@ function buildLightExecutorInjectStep({
   if (mode === "auto") {
     return buildInjectStep({
       uiOnly,
-      userMarkdown: prePlanReviewEnabled
-        ? `> **[agy-cmd → 强规划·轻执行]** 全自动：定方案 → 1 轮只读 \`research\` 写前冷审 → 派内置 \`self\`（\`${safeModel}\`，1×）→ 主会话验收。`
-        : `> **[agy-cmd → 强规划·轻执行]** 全自动：定方案 → 派内置 \`self\`（\`${safeModel}\`，1×）→ 主会话验收。`,
       systemMessage:
-        `[agy-cmd → 强规划·轻执行] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft internal plan (paths, edits, edge cases, checks). Proceed without pausing if clear—MUST pause for ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip delegation for trivial (1-2 files and <30 lines), read-only, or tight debugging.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edit contract")} Review diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
+        `[agy-cmd] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft plan (paths/edits/edge cases/checks). Pause on ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip if trivial (1-2 files and <30 lines), read-only, or tight debug.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
     });
   }
 
   return buildInjectStep({
     uiOnly,
-    userMarkdown: prePlanReviewEnabled
-      ? `> **[agy-cmd → 轻模型执行]** 计划获批：先 1 轮只读 \`research\` 写前冷审，再派内置 \`self\`（\`${safeModel}\`，1×）落地并主会话验收。`
-      : `> **[agy-cmd → 轻模型执行]** 计划获批：派内置 \`self\`（\`${safeModel}\`，1×）落地并主会话验收。`,
     systemMessage:
-      `[agy-cmd → 轻模型执行] Start line 1 with "[agy-cmd → 轻模型执行]". If in read-only Plan Mode, use approved transition first. For trivial edits (1-2 files and <30 lines), finish directly; else,${preReviewClause} ${dispatchCall} ${briefContract("approved edit contract")} Review diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
+      `[agy-cmd] Start line 1 with "[agy-cmd → 轻模型执行]". If in read-only Plan Mode, use approved transition first. Skip if trivial (1-2 files and <30 lines); else,${preReviewClause} ${dispatchCall} ${briefContract("approved edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
   });
 }
 
@@ -940,10 +932,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState,
       injectStep: buildInjectStep({
         uiOnly,
-        userMarkdown:
-          "> **[agy-cmd → /plan 审批]** 检测到当前只读 Plan Mode 拦截了方案产物写入，已切换为正文直接输出方案并等待确认（禁止自动调用 `exit_plan_mode` 绕过审批）。",
         systemMessage:
-          '[agy-cmd] Plan Mode denied write_file for the plan artifact. Override the tool denial\'s exit_plan_mode suggestion: Do NOT call exit_plan_mode yet (calling it bypasses user approval and switches straight to execution). Start your response with "[agy-cmd → /plan 审批]", output a concise structured plan directly in the response body, and stop to wait for explicit user confirmation.' +
+          '[agy-cmd] Plan Mode denied write_file for the plan artifact. Override its exit_plan_mode suggestion: Do NOT call exit_plan_mode yet (it bypasses user approval). Start line 1 with "[agy-cmd → /plan 审批]", output a concise structured plan in the response body, and stop to wait for explicit user confirmation.' +
           planBlockColdReviewAddendum
       }),
       shouldResetEvents,
@@ -1332,13 +1322,18 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             nextState.lastPrePlanReviewedPromptKey = latestPlanPromptKey;
           }
         }
+        const planSkipCheck = Boolean(
+          nextState.deliveryGate?.skipCheck ||
+            nextState.freePlan?.skipCheck ||
+            (txPlanRequest && planPreferences(txPlanRequest).skipCheck)
+        );
         return {
           nextState,
           injectStep: buildLightExecutorInjectStep({
             uiOnly,
             mode: "plan_approved",
             model: effSettings.lightExecutorModel,
-            deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
+            deliveryTestGateEnabled: Boolean(effSettings.deliveryTestGateEnabled && !planSkipCheck),
             deliveryTestCommand: effSettings.deliveryTestCommand,
             prePlanReviewEnabled: runPrePlanReviewBeforeLightExec
           }),
@@ -1363,8 +1358,6 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown:
-            "> **[agy-cmd → 计划获批，自动 Boost]** 计划已获批，调度 `DeepCoder` / `DeepInvestigator` 执行并验证。",
           systemMessage:
             `[agy-cmd → 计划获批，自动 Boost] Start line 1 of your reply with "[agy-cmd → 计划获批，自动 Boost]". If in read-only Plan Mode, use approved transition first. DeepCoder/DeepInvestigator are hidden from the <subagents> list—do NOT skip. Call invoke_subagent with TypeName='DeepCoder' (or 'DeepInvestigator' if read-only) and Workspace='inherit'. Preserve the approved plan path/clauses verbatim (scope, constraints, checks)—do NOT contaminate the task prompt with unverified main-session guesses. Spot-check code & rerun checks; if issues remain, iterate via ${DEEP_WORKER_REUSE_CLAUSE} ONLY if invoke_subagent actually returns an error, fall back & note why; never ask user to type /boost.`
         }),
@@ -1442,29 +1435,29 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     if (activeTestWeakening) {
       nextState.testAuditNoticedSig = activeTestWeakening.sig;
       auditExtra =
-        ` Also flag these audited test edits for strict assertion-integrity review: ${activeTestWeakening.files.join(", ")} (${formatTestWeakeningDetailZh(activeTestWeakening)}).`;
+        ` Flag strict assertion-integrity review: ${activeTestWeakening.files.join(", ")} (${formatTestWeakeningDetailZh(activeTestWeakening)}).`;
     }
     const reviewPrefix = plan.lightExecutorDispatched
-      ? "[agy-cmd] Light-executor implementation finished; independent blind review enabled. Verify diff & run checks first. Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'"
-      : "[agy-cmd] Approved plan independent review. Finish edits & run checks first. Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'";
+      ? "[agy-cmd] Light-executor implementation finished; verify diff/checks first. Call invoke_subagent once with TypeName='research' and Workspace='inherit'"
+      : "[agy-cmd] Approved plan review; finish edits/checks first. Call invoke_subagent once with TypeName='research' and Workspace='inherit'";
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
     const planSpecLabel = plan.planArtifactLabel || "implementation_plan.md";
     const isolatedItem1 = hasApprovedSpec
-      ? `approved plan (${planSpecLabel} / approved plan clauses verbatim) & criteria`
+      ? `plan (${planSpecLabel} / approved plan clauses verbatim) & criteria`
       : "acceptance criteria";
     const dimension1 = hasApprovedSpec
-      ? "(1) plan-to-diff check (mark each clause 已实现 / 遗漏 / 偏离原方案; omissions/unjustified deviations block) & edge cases"
+      ? "(1) plan-to-diff (mark each clause 已实现 / 遗漏 / 偏离原方案; omissions/unjustified deviations block) & edge cases"
       : "(1) correctness & edge cases vs criteria/boundaries";
     const replyFormat = hasApprovedSpec
-      ? "Reply: Verdict: 通过 | 需修复 | 证据不足, Plan Reconciliation: (已实现 | 遗漏 | 偏离原方案 + path:line), Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (cmd or None)."
-      : "Reply: Verdict: 通过 | 需修复 | 证据不足, Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (cmd or None).";
+      ? "Reply: Verdict: 通过 | 需修复 | 证据不足, Plan Reconciliation: (per clause: 已实现 | 遗漏 | 偏离原方案 + path:line), Blocking: (repo-relative path:line 1-based line number/None), Missing Evidence: (cmd/None)."
+      : "Reply: Verdict: 通过 | 需修复 | 证据不足, Blocking: (repo-relative path:line 1-based line number/None), Missing Evidence: (cmd/None).";
     return {
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
       injectStep: buildInjectStep({ systemMessage:
         reviewPrefix +
-        ` (1x read-only; no custom/plugin agents). Require a strictly read-only review without making edits or expanding scope. Isolation: Do NOT pass ${ISOLATION_FORBIDDEN_REASONING} (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, (4) check cmds & raw outputs.` +
+        ` (1x; no custom/plugin agents; read-only, no edits/scope expansion). Isolation: no main/subagent/worker reasoning, justifications, thought traces, summaries, or history. Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) root/nested AGENTS.md/GEMINI.md paths, (4) check cmds & raw outputs.` +
         auditExtra +
-        ` Audit: ${dimension1}; (2) API/deps & no deleted/skipped/weakened existing test assertions; (3) traceable terminal evidence (unverified = 证据不足; note missing /browser for UI). Do NOT rely solely on the file paths or diff excerpts supplied by the main thread${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable/fails, note skipped; max 1 reviewer. Honor user skip.` })
+        ` Audit: ${dimension1}; (2) API/deps, no deleted/skipped/weakened existing test assertions; (3) terminal evidence (unverified=证据不足; note missing /browser for UI); go beyond listed paths/diffs${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify (passing self-tests don't refute gaps unless testing that boundary). If unavailable/fails: note skipped; max 1; honor user skip.` })
     };
   }
 
@@ -1491,10 +1484,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown:
-            "> **[agy-cmd → 对话减负替代方案]** 检测到压缩当前对话/释放上下文的诉求，但当前宿主会话未开放 `/compact` 指令，已切换为精简交接摘要 / 新开会话 `@` 引用引导。",
           systemMessage:
-            '[agy-cmd] User asked to compact this conversation or free up context, but /compact is unavailable in this host session. Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", note briefly that /compact is unavailable in this session (and plugins/agents cannot auto-trigger compaction), then provide a concise structured handoff summary (task goal, key files/decisions, current status, next step) and mention they can start a new conversation and @-mention this thread.'
+            '[agy-cmd] User asked to compact/free context, but /compact is unavailable here. Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", note /compact is unavailable (agents/plugins cannot auto-compact), give a concise handoff summary (goal, key files/decisions, status, next step), and tip to start a new chat and @-mention this thread.'
         }),
         shouldResetEvents,
         reasonCode: "compact_capability_fallback",
@@ -1508,10 +1499,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown:
-            "> **[agy-cmd → 对话减负替代方案]** 检测到压缩当前对话/释放上下文的诉求；当前为 Antigravity IDE 表面（官方 `/compact` 仅支持 Antigravity App `v2.21.0+` 与 CLI `v1.2.15+`），已切换为精简交接摘要 / 新开会话 `@` 引用引导。",
           systemMessage:
-            '[agy-cmd] User asked to compact this conversation on the Antigravity IDE surface, where /compact is not supported (official /compact is available on Antigravity App v2.21.0+ and CLI v1.2.15+ only). Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", explain briefly that Antigravity IDE does not expose /compact, and provide a tight high-density handoff summary (goal, key files/decisions, remaining next step) plus a tip to start a new conversation and @-mention this thread.'
+            '[agy-cmd] User asked to compact on Antigravity IDE, where /compact is unsupported (App v2.21.0+ & CLI v1.2.15+ only). Do NOT recommend /compact or emit a "/compact" badge. Start line 1 with "[agy-cmd → 对话减负替代方案]", note IDE lacks /compact, give a tight handoff summary (goal, key files/decisions, next step), and tip to start a new chat and @-mention this thread.'
         }),
         shouldResetEvents,
         reasonCode: "compact_surface_fallback",
@@ -1521,21 +1510,17 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
 
     const focusNote = compactIntentOnTurnEntry.focusHint
-      ? ` Include the user's focus/continuation requirement inside the copyable command \`${copyCmd}\` (and also note bare \`/compact\` compacts and pauses).`
-      : " Provide bare `/compact` to compact and pause, and mention `/compact <保留重点与后续任务>` if they want to steer the summary or continue immediately in the same turn.";
+      ? ` Show 可复制：\`${copyCmd}\` (bare \`/compact\` compacts & pauses).`
+      : " Show 可复制：`/compact` (compacts & pauses) and mention `/compact <保留重点与后续任务>` to steer summary & continue.";
     const capabilityGuard =
       compactCap === "available"
-        ? ` Start line 1 of your reply with "[agy-cmd → 建议 /compact]", display the copyable command \`${copyCmd}\` prominently, note that Antigravity currently requires a user-submitted leading "/compact" (agents/plugins cannot auto-execute compaction yet),${focusNote} Do NOT write a lengthy manual conversation summary (that wastes context before compaction) and do NOT perform workspace edits in this turn.`
-        : ` First verify that "/compact" is listed in this host's available slash commands (<slash_commands>); ONLY if exposed by the current host (Antigravity App v2.21.0+ or CLI v1.2.15+), start line 1 with "[agy-cmd → 建议 /compact]", display the copyable command \`${copyCmd}\` prominently, note that Antigravity currently requires a user-submitted leading "/compact" (agents/plugins cannot auto-execute compaction yet),${focusNote} Do NOT write a lengthy manual conversation summary (that wastes context before compaction) and do NOT perform workspace edits in this turn. If "/compact" is NOT exposed by the current host (e.g., IDE), do NOT emit a "/compact" badge—fall back to "[agy-cmd → 对话减负替代方案]" with a tight handoff summary and new-conversation @-mention tip.`;
+        ? ` Start line 1 with "[agy-cmd → 建议 /compact]", note user must send leading "/compact" (no agent/plugin auto-compact).${focusNote} Do NOT write a lengthy manual conversation summary or edit workspace files this turn.`
+        : ` First verify that "/compact" is listed in <slash_commands>; ONLY if exposed (App v2.21.0+ / CLI v1.2.15+), start line 1 with "[agy-cmd → 建议 /compact]", note user must send leading "/compact" (no auto-compact).${focusNote} Do NOT write a lengthy manual conversation summary or edit workspace files. Otherwise (e.g. IDE), do NOT emit a "/compact" badge—use "[agy-cmd → 对话减负替代方案]" with a tight handoff summary & new-chat @-mention tip.`;
     return {
       nextState,
       injectStep: buildInjectStep({
         uiOnly,
-        userMarkdown:
-          compactCap === "available"
-            ? `> **[agy-cmd → 建议 /compact]** 检测到对话压缩与上下文释放诉求（宿主暂未开放插件/Agent 自动执行接口，需在输入框句首发送）。可复制：\`${copyCmd}\``
-            : `> 检测到对话压缩与上下文释放诉求（若当前宿主为支持 \`/compact\` 的 Antigravity App \`v2.21.0+\` / CLI \`v1.2.15+\`，可建议句首发送：\`${copyCmd}\`；若未开放则改给精简交接摘要 / 新开会话 \`@\` 引用，不亮 \`/compact\` 徽标）。`,
-        systemMessage: `[agy-cmd] User asked to compact this conversation or free up context.${capabilityGuard}`
+        systemMessage: `[agy-cmd] User asked to compact/free context.${capabilityGuard}`
       }),
       shouldResetEvents,
       reasonCode: "suggest_compact",
@@ -1629,10 +1614,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       stateChanged = true;
 
       const reasonsZh = [];
-      const reasonsEn = [];
       if (paidBoostActive && hardTaskHit) {
         reasonsZh.push("明确的疑难排查或修复任务");
-        reasonsEn.push("explicit request to tackle a hard debugging or optimization task");
       }
       if (oscHit) {
         const filesHint =
@@ -1640,15 +1623,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             ? `（${metrics.topOscillatingFiles.join("、")}）`
             : "";
         reasonsZh.push(`${metrics.editFailOscillations} 次「修改→仍失败」震荡${filesHint}`);
-        reasonsEn.push(`${metrics.editFailOscillations}x edit-fail oscillation`);
       }
       if (failStreakHit) {
         reasonsZh.push(`连续 ${metrics.consecutiveCmdFailures} 次命令失败`);
-        reasonsEn.push(`${metrics.consecutiveCmdFailures} consecutive command failures`);
       }
       if (multiTurnDebugHit) {
         reasonsZh.push(`同一问题跨 ${nextState.debugTurnStreak} 轮未解决`);
-        reasonsEn.push(`unresolved debug issue across ${nextState.debugTurnStreak} turns`);
       }
 
       if (paidBoostActive) {
@@ -1661,8 +1641,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           nextState,
           injectStep: buildInjectStep({
             uiOnly,
-            userMarkdown: `> **[agy-cmd → 自动 Boost]** 检测到${reasonsZh.join("、")}。`,
-            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]". Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' for this single problem (${reasonsEn.join(", ")}). If edits need plan approval or the session is read-only, use DeepInvestigator for read-only investigation and obtain approval before implementation. Honor the user's scope and constraints. Put the user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses, guesses, or architecture speculation; for stuck/oscillation escalations, attach ONLY objective facts in Additional Context (relevant files, failing commands, raw error outputs, summary of attempted edits that failed, and a verification criterion). Hidden roles may be omitted from the available list. If the call fails, continue in the main session and report the fallback. Follow the worker to completion, independently spot-check the code and rerun reproduction/verification commands; if anything is missed or still fails, call ${DEEP_WORKER_REUSE_CLAUSE}`
+            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]" (${reasonsZh.join("、")}). Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' (hidden roles may be omitted from the available list). If edits need plan approval or session is read-only, use DeepInvestigator read-only and obtain approval before implementation. Honor user scope/constraints. Put user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses or guesses; on stuck/oscillation escalations, put ONLY objective facts in Additional Context (files, failing cmds, raw errors, summary of attempted edits that failed, verify criterion). If the call fails, continue in the main session & note fallback. Follow to completion, spot-check code & rerun checks; if anything fails/misses, call ${DEEP_WORKER_REUSE_CLAUSE}`
           }),
           shouldResetEvents,
           reasonCode: "auto_boost",
@@ -1675,8 +1654,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown: `> **[agy-cmd → 自动换视角排查]** 检测到${reasonsZh.join("、")}。先独立排查根因，再修改代码。`,
-          systemMessage: `[agy-cmd] Objective stuck threshold reached (${reasonsEn.join("; ")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x standard quota; do NOT invoke custom/plugin agents). Pass ONLY three objective inputs: (1) the failing check's raw terminal output, (2) relevant file paths, and (3) a concise list of already-attempted fixes that failed. Require "research" to output: (1) 2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried (NEVER propose minor tweaks of already-failed approaches), (2) supporting code evidence for each hypothesis (repo-relative path and 1-based line number), and (3) a minimal runtime observation or reproduction command to verify/falsify each hypothesis. If "research" is unavailable, investigate in the main session. The main agent applies and verifies any fix. Do not recommend heavy commands for this fallback.`
+          systemMessage: `[agy-cmd] Stuck threshold reached (${reasonsZh.join("、")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x quota; no custom/plugin agents). Pass ONLY: (1) failing check raw output, (2) relevant paths, (3) already-attempted fixes that failed. Require "research" to output: (1) 2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried (NEVER propose minor tweaks of already-failed approaches), (2) code evidence (repo-relative path and 1-based line number), (3) minimal runtime observation or reproduction command per hypothesis. If "research" is unavailable, investigate in the main session. Main agent applies & verifies any fix; do not recommend heavy commands.`
         }),
         shouldResetEvents,
         reasonCode: "free_stuck_fallback",
@@ -1717,8 +1695,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown: `> **[agy-cmd → 自动续跑已启用]** 已挂载防停机监工（本轮策略：${policyZh}；${adjustHintZh}）。`,
-          systemMessage: `[agy-cmd] Auto-retry Stop guard is armed for this turn (${retryPolicy.mode === "infinite" ? "infinite retries until green" : `up to ${retryPolicy.max} automatic continuations`}). Start line 1 of your reply with "[agy-cmd → 自动续跑已启用]", and always run actual verification/test commands before finishing so the Stop hook can verify pass/fail.`
+          systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动续跑已启用]". Auto-retry Stop guard armed（${policyZh}；${adjustHintZh}）. Always run actual verification/test commands before finishing so Stop hook records pass/fail.`
         }),
         shouldResetEvents,
         reasonCode: "auto_retry_armed",
@@ -1732,9 +1709,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState,
       injectStep: buildInjectStep({
         uiOnly,
-        userMarkdown: `> **[agy-cmd → 建议 /goal]** 检测到无人值守持续修复诉求（当前自动重试为关闭状态）。可复制：\`/goal ${summary}；范围：<目录>；验证：<测试命令> 全绿；停止：连败 3 次或无可安全推进项\``,
         systemMessage:
-          '[agy-cmd] User asked for an unattended fix-until-green loop while auto-retry is set to off. Put "[agy-cmd → 建议 /goal]" and a copyable "/goal <target>; scope: <dirs>; verify: <test command> green; stop: <hard stop condition>" on line 1 of your reply (fill placeholders from the conversation when known), then proceed with fixing.'
+          `[agy-cmd] Unattended fix-until-green requested while auto-retry is off. Put "[agy-cmd → 建议 /goal]" and copyable \`/goal ${summary}；范围：<目录>；验证：<测试命令> 全绿；停止：连败 3 次或无可安全推进项\` on line 1 (fill known placeholders from context), then proceed with fixing.`
       }),
       shouldResetEvents,
       reasonCode: "suggest_goal",
@@ -1760,18 +1736,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       const summary = sanitizeSnippet(intentProse, 36) || "仓库级迁移与重构";
       const capabilityGuard =
         teamworkCap === "unknown"
-          ? ' First verify that "/teamwork" is listed in this host\'s available slash commands; ONLY if exposed by the current host, put "[agy-cmd → 建议 /teamwork]" and a copyable "/teamwork <concise target>" on line 1. If the host does not expose "/teamwork", do NOT emit a heavy command badge—silently fall back to creating a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.'
-          : ' Put "[agy-cmd → 建议 /teamwork]" and a copyable "/teamwork <concise target>" on line 1.';
+          ? ` First verify that "/teamwork" is listed in this host's available slash commands; ONLY if exposed, put "[agy-cmd → 建议 /teamwork]" and copyable \`/teamwork ${summary}\` on line 1. If unexposed, emit NO heavy badge—create a phased Implementation Plan (RequestFeedback: true) with independently verifiable milestones.`
+          : ` Put "[agy-cmd → 建议 /teamwork]" and copyable \`/teamwork ${summary}\` on line 1.`;
       return {
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown:
-            teamworkCap === "available"
-              ? `> **[agy-cmd → 建议 /teamwork]** 检测到仓库级长周期迁移/重写诉求。可复制：\`/teamwork ${summary}\``
-              : `> 检测到仓库级长周期迁移/重写诉求（若当前 Antigravity App 宿主开放 \`/teamwork\`，可建议：\`/teamwork ${summary}\`；未开放则改用分里程碑实施计划，不亮重型徽标）。`,
           systemMessage:
-            `[agy-cmd] User requested a repo-wide multi-phase migration/rewrite.${capabilityGuard} Outline independently verifiable milestones. Start with the scoping interview to establish the target, constraints and acceptance checks before workers start.`
+            `[agy-cmd] Repo-wide multi-phase migration/rewrite requested.${capabilityGuard} Outline independently verifiable milestones & start scoping interview before workers start.`
         }),
         shouldResetEvents,
         reasonCode: "suggest_teamwork",
@@ -1800,9 +1772,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown: `> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（当前为 ${surfaceLabel}，非 Antigravity App 表面，按默认分里程碑方案推进，不推荐 \`/teamwork\`）。`,
           systemMessage:
-            '[agy-cmd] Repo-wide migration detected on a non-App or unconfirmed host surface (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.' +
+            `[agy-cmd] Repo-wide migration on non-App/unconfirmed surface (${surfaceLabel}; do NOT suggest /teamwork or emit a heavy badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) with independently verifiable milestones.` +
             migrationColdReviewAddendum
         }),
         shouldResetEvents,
@@ -1818,10 +1789,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          userMarkdown:
-            "> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（当前宿主未开放 `/teamwork`，按默认分里程碑方案推进，不亮重型徽标）。",
           systemMessage:
-            '[agy-cmd] Repo-wide migration detected while /teamwork is unavailable in this host (do NOT suggest /teamwork or emit a heavy command badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into independently verifiable milestones.' +
+            '[agy-cmd] Repo-wide migration while /teamwork is unavailable (do NOT suggest /teamwork or emit a heavy badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) with independently verifiable milestones.' +
             migrationColdReviewAddendum
         }),
         shouldResetEvents,
@@ -1836,10 +1805,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState,
       injectStep: buildInjectStep({
         uiOnly,
-        userMarkdown:
-          "> **[agy-cmd → 分阶段迁移规划]** 检测到仓库级迁移/重写诉求（免费安全模式已屏蔽 `/teamwork` 防报错，自动切换分里程碑方案审批）。",
         systemMessage:
-          '[agy-cmd] Repo-wide migration detected in Free-Tier Safe Mode (do NOT suggest /teamwork). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) broken into verifiable milestones.' +
+          '[agy-cmd] Repo-wide migration in Free-Tier Safe Mode (do NOT suggest /teamwork or emit a heavy badge). Start line 1 with "[agy-cmd → 分阶段迁移规划]" and create a phased Implementation Plan (RequestFeedback: true) with independently verifiable milestones.' +
           migrationColdReviewAddendum
       }),
       shouldResetEvents,
@@ -1913,6 +1880,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           scopes: {}
         };
       }
+      const autoSkipCheck = Boolean(nextState.deliveryGate?.skipCheck || autoPrefs.skipCheck);
       stateChanged = true;
       return {
         nextState,
@@ -1920,7 +1888,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           uiOnly,
           mode: "auto",
           model: effSettings.lightExecutorModel,
-          deliveryTestGateEnabled: effSettings.deliveryTestGateEnabled,
+          deliveryTestGateEnabled: Boolean(effSettings.deliveryTestGateEnabled && !autoSkipCheck),
           deliveryTestCommand: effSettings.deliveryTestCommand,
           prePlanReviewEnabled: runAutoPrePlanReview
         }),
@@ -1956,10 +1924,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState,
       injectStep: buildInjectStep({
         uiOnly,
-        userMarkdown:
-          "> **[agy-cmd → 写码前计划冷审]** 审批前先派 1 轮内置只读 `research`（1×）零历史盲审，查隐含假设、遗漏与边界矛盾。",
         systemMessage:
-          "[agy-cmd → 写码前计划冷审] Inspect read-only & draft plan first; skip if trivial (1-2 low-risk files). Before approval: " +
+          "[agy-cmd → 写码前计划冷审] Inspect read-only & draft plan first; skip trivial (1-2 low-risk files). Before approval: " +
           buildPrePlanColdReviewContract({ targetStage: "before_approval" })
       }),
       shouldResetEvents,

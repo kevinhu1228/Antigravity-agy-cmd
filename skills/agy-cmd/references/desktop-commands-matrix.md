@@ -1,6 +1,6 @@
 # Antigravity 桌面端与 IDE 指令速查矩阵
 
-用户查询完整指令列表、易混命令差异、远程执行模式或 CLI 专属命令替代方式时读取本卡。多智能体分流、Gemini 4 选模与 Swarm 模板见 [multi-agent-playbooks.md](multi-agent-playbooks.md)。
+用户查询完整指令列表、易混命令差异、远程执行模式或 CLI 专属命令替代方式时读取本卡。多智能体分流、Gemini 4 选模与 Swarm 模板见 [swarm-playbook.md](swarm-playbook.md)，Workflow 模板见 [workflow-playbook.md](workflow-playbook.md)，`/goal`·`/teamwork`·Subagent/Boost 模板见 [goal-teamwork-playbook.md](goal-teamwork-playbook.md)。
 
 ---
 
@@ -20,7 +20,7 @@
 | --- | --- | --- | --- | --- |
 | 主会话 / Orchestrator | 日常开发默认留主会话；Orchestrator 由规划模型（默认 Neon）只读规划、执行模型（默认 Hydrogen）落地，遇阻（如验证连败 2 次、异常或用户插话）自动回交规划模型 | 普通会话全端；Orchestrator 看当前模型选择器 | 普通会话全套餐；Orchestrator 面向合资格 Pro / Ultra / Enterprise | 沿用当前模型 |
 | Subagents（`invoke_subagent`） | 查一条调用链或验一个页面等单项独立旁支，主会话复核 | App、CLI、IDE 扩展、Antigravity IDE | 全套餐 | 用宿主开放角色；不可用留主会话 |
-| `/goal` | 单一明确目标持续推进，按测试或产物验收；长程任务在独立 worktree 中每批单独 commit 作回滚点（替代 CLI 专属 `/undo`、`/rewind`），模板见 [multi-agent-playbooks.md](multi-agent-playbooks.md) | App、CLI、IDE 扩展、Antigravity IDE | 全套餐 | 普通会话按同一验收条件推进 |
+| `/goal` | 单一明确目标持续推进，按测试或产物验收；长程任务在独立 worktree 中每批单独 commit 作回滚点（替代 CLI 专属 `/undo`、`/rewind`），模板见 [goal-teamwork-playbook.md](goal-teamwork-playbook.md) | App、CLI、IDE 扩展、Antigravity IDE | 全套餐 | 普通会话按同一验收条件推进 |
 | `/boost` | 竞态、疑难算法或高耦合故障，需多假设独立挑战与验证 | App、CLI、IDE 扩展、Antigravity IDE | 付费 | 提可反驳假设，用同一复现实验逐项验证 |
 | `/swarm` | 可拆成互不撞文件的独立 Lane（多模块写码、多视角只读评审、只读排障、Best-of-N、多模型匿名评议） | App（`v2.30.0+` 侧栏 `Board · Members · Graph`；`v2.33.0+` 含商业/企业账户，受组织策略约束）、CLI（预览） | 全套餐（组织账户受策略约束） | 单写手分模块实施，按需补只读核查 |
 | `/run-workflow` | ≥5 个同质对象跑同一检查并交结构化结果，或把高频 Swarm 流程固化为脚本 | App、CLI | 全套餐 | 主会话顺序分批；纯匹配用本地命令 |
@@ -76,4 +76,4 @@
 - **把当前对话分叉成两路**（无 `/branch`、`/fork`）：新开对话窗口，在输入框敲 `@` 引用刚才的历史对话继续试另一套方案。
 - **切思考强度或看剩余额度**（无 `/effort`、`/usage`）：在输入框下方模型选择器切换模型档位，在左侧 **Settings** 面板查看配额。
 
-> 需要多智能体四条分流判据、Gemini 4 三层选模、Swarm 启动自检或可复制提示词模板，读取 [multi-agent-playbooks.md](multi-agent-playbooks.md)。
+> 需要拆并行判据、Gemini 4 选模、Swarm 启动自检或 Swarm 模板读 [swarm-playbook.md](swarm-playbook.md)；批量 Workflow 读 [workflow-playbook.md](workflow-playbook.md)；`/goal`·`/teamwork`·Subagent/Boost 读 [goal-teamwork-playbook.md](goal-teamwork-playbook.md)。

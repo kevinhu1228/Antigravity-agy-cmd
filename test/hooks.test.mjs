@@ -340,7 +340,7 @@ test("paid Boost hands an approved plan to the executor once through the desktop
   ]) {
     const result = await run(name, steps);
     const injected = result.injectSteps[0].systemMessage.systemMessage;
-    assert.match(injected, /> \*\*\[agy-cmd → 计划获批，自动 Boost\]\*\*/);
+    assert.doesNotMatch(injected, /^> \*\*\[agy-cmd →/);
     assert.match(injected, /Start line 1 of your reply with "\[agy-cmd → 计划获批，自动 Boost\]"/);
     assert.match(injected, /hidden from the <subagents>/);
     assert.match(injected, /invoke_subagent.*DeepCoder.*Workspace='inherit'/s);
@@ -2360,7 +2360,7 @@ test("real Antigravity runtime: pre-flush background/workflow wakeup repeating l
     24000
   );
   assert.equal(realTurn2.injectSteps?.length, 1);
-  assert.match(realTurn2.injectSteps[0].systemMessage.systemMessage, /unresolved debug issue across 2 turns/);
+  assert.match(realTurn2.injectSteps[0].systemMessage.systemMessage, /同一问题跨 2 轮未解决/);
   assert.equal(readState(dir, "dbg-wake").userTurnCount, 2);
 });
 
@@ -3828,11 +3828,11 @@ test("Frozen Rules: test assertion weakening soft audit (positive triggers, zero
   const reviewMsg = reviewRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   assert.match(reviewMsg, /TypeName='research'.*Workspace='inherit'/);
   assert.doesNotMatch(reviewMsg, /cmd-verifier|dart-reviewer/);
-  assert.match(reviewMsg, /strictly read-only review without making edits or expanding scope/);
-  assert.match(reviewMsg, /explicit paths of applicable root\/nested AGENTS\.md or GEMINI\.md rule files/);
+  assert.match(reviewMsg, /read-only, no edits\/scope expansion/);
+  assert.match(reviewMsg, /root\/nested AGENTS\.md\/GEMINI\.md paths/);
   assert.match(reviewMsg, /Verdict: 通过 \| 需修复 \| 证据不足/);
   assert.match(reviewMsg, /1-based line number/);
-  assert.match(reviewMsg, /Do NOT pass main-session reasoning, self-justifications, summaries, or chat history/);
+  assert.match(reviewMsg, /Isolation: no main\/subagent\/worker reasoning, justifications, thought traces, summaries, or history/);
   assert.match(reviewMsg, /app\.test\.ts.*新增 1 处跳过标记、净删减 1 处断言/);
   // Follow-up PreInvocation does not duplicate the audit notice already folded into research dispatch
   assert.deepEqual(await f.pre(), {});
@@ -7333,7 +7333,7 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
     const msg = reviewRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
     assert.match(msg, /TypeName='research'.*Workspace='inherit'/);
     assert.doesNotMatch(msg, /DeepCoder|cmd-verifier/);
-    assert.match(msg, /Do NOT pass main-session reasoning, self-justifications, summaries, or chat history \(nor any subagent\/worker reasoning or thought traces\)/);
+    assert.match(msg, /Isolation: no main\/subagent\/worker reasoning, justifications, thought traces, summaries, or history/);
     // Replay does not re-trigger
     assert.deepEqual(await f.pre(), {});
   }
@@ -7428,7 +7428,7 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
     const reviewMsg = reviewRes.injectStep?.systemMessage?.systemMessage || "";
     assert.match(reviewMsg, /Light-executor implementation finished/);
     assert.match(reviewMsg, /TypeName='research' and Workspace='inherit'/);
-    assert.match(reviewMsg, /nor any subagent\/worker reasoning or thought traces/);
+    assert.match(reviewMsg, /main\/subagent\/worker reasoning, justifications, thought traces/);
 
     // Second wakeup must NOT re-trigger
     const secondWakeup = evaluatePreInvocation(
@@ -7762,9 +7762,9 @@ test("Pre-code plan cold review (prePlanReviewEnabled): default off, >=3 files /
   assert.match(preMsg, /\[agy-cmd → 写码前计划冷审\]/);
   assert.match(preMsg, /TypeName='research' and Workspace='inherit'/);
   assert.match(preMsg, /NEVER invoke custom\/plugin agents/);
-  assert.match(preMsg, /Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history/);
-  assert.match(preMsg, /strictly at most 1 round; NEVER loop for a second review round/);
-  assert.match(preMsg, /proceed normally without blocking approval or execution/);
+  assert.match(preMsg, /Isolation: no main reasoning\/justifications\/thought traces\/summaries\/history/);
+  assert.match(preMsg, /<=1 round; NEVER loop/);
+  assert.match(preMsg, /proceed unblocked/);
   assert.doesNotMatch(preMsg, /cmd-verifier|DeepCoder/);
 
   const midTurnNoLoop = evaluatePreInvocation(
@@ -8113,8 +8113,9 @@ test("Post-code blind review anti-drift reconciliation: approved plan clauses vs
   const reviewMsg = reviewOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   assert.match(reviewMsg, /TypeName='research' and Workspace='inherit'/);
   assert.match(reviewMsg, /implementation_plan_v2\.md \/ approved plan clauses verbatim/);
-  assert.match(reviewMsg, /已实现 \/ 遗漏 \/ 偏离原方案/);
-  assert.match(reviewMsg, /Plan Reconciliation:/);
+  assert.match(reviewMsg, /diff excerpts/);
+  assert.match(reviewMsg, /mark each clause 已实现 \/ 遗漏 \/ 偏离原方案/);
+  assert.match(reviewMsg, /Plan Reconciliation: \(per clause: 已实现 \| 遗漏 \| 偏离原方案 \+ path:line\)/);
   assert.match(reviewMsg, /app\.test\.ts/);
   assert.match(reviewMsg, /strict assertion-integrity review/);
   assert.match(reviewMsg, /证据不足/);
@@ -8927,18 +8928,18 @@ test("Optimization P0/P1 contracts: Boost verbatim/reuse, cold & blind review ha
   );
   assert.equal(preCold.reasonCode, "pre_plan_cold_review");
   const preColdMsg = preCold.injectStep?.systemMessage?.systemMessage || "";
-  assert.match(preColdMsg, /explicitly classified either under Blocking or explicitly marked as non-blocking \/ does not change the verdict/i);
-  assert.match(preColdMsg, /NEVER leave ambiguous hedging/i);
+  assert.match(preColdMsg, /Classify every finding as Blocking or non-blocking \(不阻断\/不改变结论\)/i);
+  assert.match(preColdMsg, /no hedging/i);
 
   // 4. approved_free_plan_review: hard adjudication clause + anti-self-test-blindspot clause
   const f = await freePlanFixture(t, { settings: { freePlanReviewEnabled: true } });
   await f.edit(3);
   const reviewRes = await f.pre();
   const reviewMsg = reviewRes.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-  assert.match(reviewMsg, /explicitly classified either under Blocking or explicitly marked as non-blocking \/ does not change the verdict/i);
+  assert.match(reviewMsg, /Classify every finding as Blocking or non-blocking \(不阻断\/不改变结论\)/i);
   assert.match(
     reviewMsg,
-    /A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary\./
+    /passing self-tests don't refute gaps unless testing that boundary/i
   );
 
   // 5. free_stuck_fallback: failed-attempt exclusion list + 2-3 orthogonal hypotheses + minimal reproduction command
@@ -9697,7 +9698,7 @@ test("Pre-code plan cold review suppresses cross-window pre-approved plans & han
   assert.match(contractMsg, /already-approved cross-window plan/);
   assert.match(contractMsg, /pure handoff brief/);
   assert.match(contractMsg, /never invoke 'research' with empty or missing context/i);
-  assert.match(contractMsg, /First ensure a concrete draft plan and verifiable codebase\/requirement context actually exist/);
+  assert.match(contractMsg, /Skip if no concrete draft plan\/repo context/);
 
   // 5. Blind-review hardened boundary regressions (all 5 blocking counterexample families + activeSlash fallback)
   // 5A. Q&A, single-file tweaks, and handoff briefs mentioning "写前冷审" must NOT trigger pre_plan_cold_review
@@ -9837,7 +9838,7 @@ test("Blind review hardening: Stop verifies post-request research invocation (ma
   assert.equal(preCold.reasonCode, "pre_plan_cold_review");
   assert.match(
     preCold.injectStep?.systemMessage?.systemMessage || "",
-    /Do NOT limit checks to the file paths listed by the main thread—independently search across the repository \(grep\/symbol search\) for all cross-file callers, references, and linked configs/i
+    /go beyond listed paths—search repo-wide \(grep\/symbol\) for cross-file callers, refs, and configs/i
   );
 
   // 2. End-to-end hook flow: missing post-request research nudges strictly once without incrementing totalAutoRetries
@@ -9848,7 +9849,7 @@ test("Blind review hardening: Stop verifies post-request research invocation (ma
     const reviewMsg = reviewPre.injectSteps?.[0]?.systemMessage?.systemMessage || "";
     assert.match(
       reviewMsg,
-      /Do NOT rely solely on the file paths or diff excerpts supplied by the main thread—independently search across the repository \(grep\/symbol search\) for all cross-file callers, references, and linked configs/i
+      /go beyond listed paths\/diffs—search repo-wide \(grep\/symbol\) for cross-file callers, refs, and configs/i
     );
     // Delivery gate takes precedence before blind review when tests have not run yet
     const gateStop = await f.stop();
@@ -12870,4 +12871,238 @@ test("Footprint optimization: command-intent split, hook fast-paths, transcript 
   const shortRemoved = maybeGcStaleSessions(shortGcDir, nowMs, 1000);
   assert.equal(shortRemoved, 1, "short maxAgeMs must clamp staleTmpMs and reap dead-PID zombie lock");
   assert.equal(fs.existsSync(shortDeadLock), false, "short dead-PID zombie lock must be removed");
+});
+
+test("Scope 1 context-slim boundary: preserves full custom cmd with quotes/multibyte, full compact focus, and multi-file audit without banner duplication", () => {
+  const longCmd = 'npm run "verify:核心" -- --filter="auth & session" && node -e "console.log(\'测试通过\')"';
+  const combo = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略并补单测"
+    },
+    [],
+    null,
+    {
+      nowMs: 2000,
+      settings: {
+        lightExecutorMode: "auto",
+        lightExecutorModel: "flash",
+        prePlanReviewEnabled: true,
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: longCmd
+      },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
+    }
+  );
+  assert.equal(combo.reasonCode, "light_executor_auto");
+  const comboMsg = combo.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(comboMsg, /^> \*\*\[agy-cmd →/);
+  assert.equal(comboMsg.includes(JSON.stringify(longCmd)), true, "custom command with quotes/multibyte must not be truncated");
+  assert.match(comboMsg, /TypeName='research' and Workspace='inherit'/);
+  assert.match(comboMsg, /TypeName='self', Model='flash', and Workspace='inherit'/);
+
+  // Compact focus preservation (single occurrence, no duplicate banner)
+  const focus = "保留鉴权竞态排查结论、数据库迁移回滚方案和下一阶段接口契约验证清单";
+  const compactRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 20, lastUserInput: `压缩一下对话，${focus}` },
+    [],
+    null,
+    { nowMs: 2000, settings: {} }
+  );
+  assert.equal(compactRes.reasonCode, "suggest_compact");
+  const compactMsg = compactRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(compactMsg, /^> \*\*\[agy-cmd →/);
+  assert.equal(compactMsg.includes(`/compact ${focus}`), true, "full compact focus must be preserved verbatim");
+  assert.equal(compactMsg.split(`/compact ${focus}`).length - 1, 1, "copyable /compact command must appear exactly once");
+
+  // Multi-file test-weakening audit preservation on approved_free_plan_review
+  const planObj = {
+    key: "plan:multi-audit",
+    active: true,
+    wroteSource: true,
+    lightExecutorDispatched: true,
+    hasApprovedPlanSpec: true,
+    planArtifactLabel: "implementation_plan.md",
+    reviewRequested: false,
+    scopes: {}
+  };
+  const failEv = classifyToolEvents(
+    { stepIdx: 1, toolCall: { name: "run_command", args: { CommandLine: "npm test" } }, toolResponse: "Command exited with code 1." },
+    1800,
+    { plan: planObj }
+  )[0];
+  const editA = classifyToolEvents(
+    {
+      stepIdx: 2,
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: "test/auth.test.mjs",
+          Target: 'test("a", () => {\n  assert.equal(a, 1);\n  assert.equal(b, 2);\n});',
+          Replacement: 'test.skip("a", () => {\n  assert.equal(a, 1);\n});'
+        }
+      },
+      toolResponse: "Made 1 replacement."
+    },
+    1850,
+    { plan: planObj }
+  )[0];
+  const editB = classifyToolEvents(
+    {
+      stepIdx: 3,
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: "test/session.test.mjs",
+          Target: 'test("b", () => {\n  expect(x).toBe(1);\n});',
+          Replacement: 'test.skip("b", () => {\n  expect(x).toBe(1);\n});'
+        }
+      },
+      toolResponse: "Made 1 replacement."
+    },
+    1900,
+    { plan: planObj }
+  )[0];
+  const auditReview = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 5, lastUserInput: "继续" },
+    [failEv, editA, editB],
+    { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 1500, freePlan: planObj },
+    { nowMs: 2000, settings: { freePlanReviewEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+  );
+  assert.equal(auditReview.reasonCode, "approved_free_plan_review");
+  const auditMsg = auditReview.injectStep?.systemMessage?.systemMessage || "";
+  assert.equal(auditMsg.includes("test/auth.test.mjs"), true);
+  assert.equal(auditMsg.includes("test/session.test.mjs"), true);
+  assert.match(auditMsg, /新增 2 处跳过标记、净删减 1 处断言/);
+
+  // Light-executor (both auto and plan_approved) must omit Delivery Test Gate prompt when user explicitly skips tests
+  const gateCmd = "npm run typecheck && npm test";
+  const autoSkipRes = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略，这次跳过测试"
+    },
+    [],
+    null,
+    {
+      nowMs: 2100,
+      settings: {
+        lightExecutorMode: "auto",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini 4 Neon (XHigh)" }
+    }
+  );
+  assert.equal(autoSkipRes.reasonCode, "light_executor_auto");
+  assert.equal(autoSkipRes.nextState.deliveryGate?.skipCheck, true);
+  const autoSkipMsg = autoSkipRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(autoSkipMsg, /Delivery Test Gate is enabled/);
+  assert.equal(autoSkipMsg.includes(gateCmd), false, "auto light-exec must not prompt skipped custom test command");
+
+  const planApproveInlineSkip = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput: "按计划执行"
+    },
+    [],
+    null,
+    {
+      nowMs: 2200,
+      settings: {
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      },
+      transcriptTail: {
+        latestUserInputKey: "step:5",
+        latestUserInput: "按计划执行",
+        latestInputFollowsPlan: true,
+        latestModel: "Gemini 4 Neon (XHigh)",
+        planRequest: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略，这次跳过测试"
+      }
+    }
+  );
+  assert.equal(planApproveInlineSkip.reasonCode, "approved_plan_light_executor");
+  assert.equal(planApproveInlineSkip.nextState.deliveryGate?.skipCheck, true);
+  const planSkipMsg = planApproveInlineSkip.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(planSkipMsg, /Delivery Test Gate is enabled/);
+  assert.equal(planSkipMsg.includes(gateCmd), false, "plan_approved light-exec (inline) must honor skip-tests from plan request");
+
+  // Button approval when planRequest rolled out of transcript tail -> inherits prevState.lastTurnSignals.skipCheck
+  const planApproveInheritedSkip = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput:
+        "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>"
+    },
+    [],
+    {
+      userTurnCount: 1,
+      lastTurnInitialSteps: 1,
+      lastUserInputHash: "prev",
+      lastTurnSignals: { skipCheck: true }
+    },
+    {
+      nowMs: 2250,
+      settings: {
+        planTier: "paid",
+        boostEnabled: false,
+        freePlanReviewEnabled: false,
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      },
+      transcriptTail: {
+        latestUserInputKey: "step:5",
+        latestModel: "Gemini 4 Neon (XHigh)"
+      }
+    }
+  );
+  assert.equal(planApproveInheritedSkip.reasonCode, "approved_plan_light_executor");
+  assert.equal(planApproveInheritedSkip.nextState.deliveryGate?.skipCheck, true);
+  const planInheritedSkipMsg = planApproveInheritedSkip.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(planInheritedSkipMsg, /Delivery Test Gate is enabled/);
+  assert.equal(planInheritedSkipMsg.includes(gateCmd), false, "plan_approved light-exec must honor inherited skipCheck");
+
+  // Skip-tests stated on original plan request turn must also suppress Delivery Test Gate clause on button approval
+  const planApproveSkipOnRequest = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput:
+        "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>"
+    },
+    [],
+    null,
+    {
+      nowMs: 2300,
+      settings: {
+        planTier: "paid",
+        boostEnabled: false,
+        freePlanReviewEnabled: false,
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      },
+      transcriptTail: {
+        latestUserInputKey: "step:5",
+        latestModel: "Gemini 4 Neon (XHigh)",
+        planRequest: "重构 src/a.mjs、src/b.mjs 和 src/c.mjs 的重试策略，这次跳过测试"
+      }
+    }
+  );
+  assert.equal(planApproveSkipOnRequest.reasonCode, "approved_plan_light_executor");
+  assert.equal(planApproveSkipOnRequest.nextState.deliveryGate?.skipCheck, true);
+  const planReqSkipMsg = planApproveSkipOnRequest.injectStep?.systemMessage?.systemMessage || "";
+  assert.doesNotMatch(planReqSkipMsg, /Delivery Test Gate is enabled/);
+  assert.equal(planReqSkipMsg.includes(gateCmd), false, "plan_approved light-exec must honor skip-tests from original plan request");
 });
