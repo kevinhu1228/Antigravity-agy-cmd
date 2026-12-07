@@ -2854,8 +2854,8 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const rawEventSig = `${effectiveEvents.length}:${metrics.latestEventTs}`;
   const currentEventSig = gateMissingCheck || missingReview ? rawEventSig : progressEventSig;
   if ((nextState.turnAutoRetries || 0) > 0 && nextState.lastContinueEventSig === currentEventSig) {
-    nextState.lastContinueEventSig = "";
-    stateChanged = true;
+    // Keep lastContinueEventSig intact until a new user turn or green verify so subsequent
+    // system/TTL wakeups with zero new progress stay allowed instead of re-firing retry 2/3.
     return finalizeStop(
       {
         decision: "allow",

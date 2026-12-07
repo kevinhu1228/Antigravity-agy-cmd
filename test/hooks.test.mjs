@@ -3344,6 +3344,27 @@ test("P1-6: requestedProjectCheck recognizes static checks & && chains, and no_p
   );
   assert.equal(c2.decision, "allow");
   assert.equal(c2.reasonCode, "no_progress_guard");
+  assert.equal(c2.nextState.lastContinueEventSig, c1.nextState.lastContinueEventSig);
+
+  // Subsequent system/TTL keep-alive wakeup with zero new progress stays allowed (never re-fires 2/3)
+  const c3 = evaluateStop(
+    { terminationReason: "model_stop", executionNum: 3, fullyIdle: true },
+    [...initialEvents, { ts: 1050, kind: "cmd", cmd: "git status", failed: false, isReadOnlyCmd: true }],
+    c2.nextState,
+    { settings }
+  );
+  assert.equal(c3.decision, "allow");
+  assert.equal(c3.reasonCode, "no_progress_guard");
+
+  // Starting a fresh user turn clears lastContinueEventSig so a subsequent turn's failure is still caught
+  const freshPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 10, lastUserInput: "换个方案继续修" },
+    initialEvents,
+    c3.nextState,
+    { settings, nowMs: 2000 }
+  );
+  assert.equal(freshPre.nextState.lastContinueEventSig, "");
+  assert.equal(freshPre.nextState.turnAutoRetries, 0);
 });
 
 test("zero-edit env probes (run_checks & read-only run_command) and confirm-before-edit prompts never false-trigger Stop auto-retry", async (t) => {
