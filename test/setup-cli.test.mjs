@@ -1753,6 +1753,30 @@ test("Audit Regression Suite 14: symlink/junction hook checks, standalone fallba
   assert.equal(migrated.stats.totalAutoRetries, 0);
   assert.equal(migrated.starPrompt.state, "pending");
 
+  // Standalone fallback preserves terminal `copied_cli` Star state across unrelated CLI mutations
+  fs.writeFileSync(
+    path.join(loneSt, "settings.json"),
+    JSON.stringify({
+      ...migrated,
+      starPrompt: {
+        state: "copied_cli",
+        triggeredAt: "2026-06-01T00:00:00.000Z",
+        resolvedAt: "2026-06-01T00:01:00.000Z",
+        milestoneAutoRetries: 5
+      }
+    }) + "\n",
+    "utf8"
+  );
+  const rKeepCopied = runCli(["--auto-retry", "4", "--state-dir", loneSt, "--config-dir", loneCfg, "--json"], {
+    script: loneScript
+  });
+  assert.equal(rKeepCopied.status, 0, rKeepCopied.stderr);
+  const afterCopiedMut = JSON.parse(rKeepCopied.stdout).settings;
+  assert.equal(afterCopiedMut.autoRetryMax, 4);
+  assert.equal(afterCopiedMut.starPrompt.state, "copied_cli", "standalone fallback must preserve copied_cli terminal state");
+  assert.equal(afterCopiedMut.starPrompt.resolvedAt, "2026-06-01T00:01:00.000Z");
+  assert.equal(afterCopiedMut.starPrompt.milestoneAutoRetries, 5);
+
   // validateVerifier(dir, null) accepts a valid verifier and rejects an invalid one without libs
   const vDir = path.join(tmp, "ver-fallback");
   fs.mkdirSync(path.join(vDir, "agents"), { recursive: true });

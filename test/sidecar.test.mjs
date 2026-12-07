@@ -3438,3 +3438,207 @@ test("listenOnSafeLoopbackPort skips WHATWG bad ephemeral ports when port === 0 
   assert.equal(boundPinned, 5060);
   assert.equal(explicitCloseCalls, 0, "explicit non-zero port must not be rejected or retried");
 });
+
+test("Audit v2.15.3 regressions: /api/resume-normal-session seals canceled-turn swarm steps, clears/renders goalActive, and rejects prototype smuggling", async (t) => {
+  const dir = makeTmpDir("agy-cmd-audit-2153-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = makeEnv(dir);
+
+  // 1. Swarm turn calls `swarm` at step 4 then terminates via USER_CANCELED before updating swarmLastActivityStep;
+  //    clicking panel /api/resume-normal-session must prevent resurrection on mid-turn & next ordinary turn,
+  //    while still allowing a brand-new explicit `/swarm` turn later.
+  const swarmConv = "audit-canceled-swarm";
+  const swarmTx = path.join(dir, "audit-canceled-swarm.jsonl");
+  fs.writeFileSync(
+    swarmTx,
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm 并行修改\n</USER_REQUEST>" }) + "\n",
+    "utf8"
+  );
+  await runPreInvocation(
+    { conversationId: swarmConv, transcriptPath: swarmTx, invocationNum: 0, initialNumSteps: 2, lastUserInput: "/swarm 并行修改" },
+    env,
+    1000
+  );
+  fs.appendFileSync(
+    swarmTx,
+    JSON.stringify({
+      step_index: 4,
+      type: "PLANNER_RESPONSE",
+      content: "Spawning worker",
+      tool_calls: [{ name: "swarm", args: { action: "add", name: "worker-a" } }]
+    }) + "\n",
+    "utf8"
+  );
+  await runStop(
+    {
+      conversationId: swarmConv,
+      transcriptPath: swarmTx,
+      terminationReason: "USER_CANCELED",
+      fullyIdle: true,
+      lastUserInput: "/swarm 并行修改"
+    },
+    env,
+    1500
+  );
+  assert.equal(readState(dir, swarmConv).swarmActive, true);
+  assert.equal(readState(dir, swarmConv).swarmLastActivityStep, 0);
+
+  const resumedSwarm = dispatchPanelApi("/api/resume-normal-session", { conversationId: swarmConv }, { stateDir: dir });
+  assert.equal(resumedSwarm.status, 200);
+  assert.equal(resumedSwarm.body.activeSession?.swarmActive, false);
+  assert.equal(readState(dir, swarmConv).manualResumePending, true);
+
+  // Mid-turn continuation echoing the interrupted `/swarm` prompt must NOT resurrect swarmActive
+  await runPreInvocation(
+    { conversationId: swarmConv, transcriptPath: swarmTx, invocationNum: 1, initialNumSteps: 4, lastUserInput: "/swarm 并行修改" },
+    env,
+    1800
+  );
+  assert.equal(readState(dir, swarmConv).swarmActive, false);
+
+  // Next ordinary user turn consumes manualResumePending and keeps swarmActive === false
+  fs.appendFileSync(
+    swarmTx,
+    JSON.stringify({ step_index: 5, type: "USER_INPUT", content: "<USER_REQUEST>\n普通修复任务\n</USER_REQUEST>" }) + "\n",
+    "utf8"
+  );
+  await runPreInvocation(
+    { conversationId: swarmConv, transcriptPath: swarmTx, invocationNum: 0, initialNumSteps: 6, lastUserInput: "普通修复任务" },
+    env,
+    2000
+  );
+  const afterOrdinary = readState(dir, swarmConv);
+  assert.equal(afterOrdinary.swarmActive, false);
+  assert.equal(afterOrdinary.manualResumePending, false);
+  assert.ok(afterOrdinary.swarmClearedAtStep >= 6);
+
+  // Explicit new `/swarm` after another panel resume still activates cleanly
+  dispatchPanelApi("/api/resume-normal-session", { conversationId: swarmConv }, { stateDir: dir });
+  fs.appendFileSync(
+    swarmTx,
+    JSON.stringify({ step_index: 7, type: "USER_INPUT", content: "<USER_REQUEST>\n/swarm 新一轮并行任务\n</USER_REQUEST>" }) + "\n",
+    "utf8"
+  );
+  await runPreInvocation(
+    { conversationId: swarmConv, transcriptPath: swarmTx, invocationNum: 0, initialNumSteps: 8, lastUserInput: "/swarm 新一轮并行任务" },
+    env,
+    3000
+  );
+  assert.equal(readState(dir, swarmConv).swarmActive, true);
+  assert.equal(readState(dir, swarmConv).manualResumePending, false);
+
+  // 2. Active `/goal` exposes activeSession.goalActive, renders `#row-swarm-resume` with `/goal` label, and clears via button
+  const goalConv = "audit-active-goal";
+  const goalTx = path.join(dir, "audit-active-goal.jsonl");
+  fs.writeFileSync(
+    goalTx,
+    JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n/goal 长程清理编译告警\n</USER_REQUEST>" }) + "\n",
+    "utf8"
+  );
+  await runPreInvocation(
+    { conversationId: goalConv, transcriptPath: goalTx, invocationNum: 0, initialNumSteps: 1, lastUserInput: "/goal 长程清理编译告警" },
+    env,
+    4000
+  );
+  const goalPanelState = dispatchPanelApi("/api/state", { conversationId: goalConv }, { stateDir: dir });
+  assert.equal(goalPanelState.status, 200);
+  assert.equal(goalPanelState.body.activeSession?.goalActive, true);
+  assert.equal(goalPanelState.body.activeSession?.swarmActive, false);
+
+  const html = renderPanelHtml("tok");
+  const scriptBlocks = [...html.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+  const elements = new Map();
+  const makeEl = (id = "") => ({
+    id,
+    value: "",
+    checked: false,
+    hidden: false,
+    disabled: false,
+    textContent: "",
+    href: "",
+    dataset: {},
+    listeners: {},
+    style: { getPropertyValue: () => "" },
+    setAttribute() {},
+    classList: {
+      set: new Set(),
+      add(c) { this.set.add(c); },
+      remove(c) { this.set.delete(c); },
+      toggle(c, force) { if (force) this.set.add(c); else this.set.delete(c); },
+      contains(c) { return this.set.has(c); }
+    },
+    addEventListener(ev, fn) { (this.listeners[ev] ||= []).push(fn); },
+    async trigger(ev, arg = {}) { for (const fn of this.listeners[ev] || []) await fn(arg); }
+  });
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: (id) => getEl(id),
+      querySelectorAll: () => []
+    },
+    window: {
+      addEventListener() {},
+      sidecar: {
+        conversationId: goalConv,
+        async fetch(url, init = {}) {
+          const out = dispatchPanelApi(url, init.body ? JSON.parse(init.body) : {}, { stateDir: dir, defaultConvId: goalConv });
+          return { ok: out.status >= 200 && out.status < 300, status: out.status, async json() { return structuredClone(out.body); } };
+        }
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    setInterval: () => 1,
+    clearInterval: () => {}
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(getEl("row-swarm-resume").hidden, false);
+  assert.match(getEl("lbl-active-mode-exempt").textContent, /\/goal 长程治理豁免模式/);
+
+  await getEl("btn-resume-normal").trigger("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(getEl("row-swarm-resume").hidden, true);
+  assert.equal(dispatchPanelApi("/api/state", { conversationId: goalConv }, { stateDir: dir }).body.activeSession?.goalActive, false);
+
+  fs.appendFileSync(
+    goalTx,
+    JSON.stringify({ step_index: 2, type: "USER_INPUT", content: "<USER_REQUEST>\n普通问答\n</USER_REQUEST>" }) + "\n",
+    "utf8"
+  );
+  await runPreInvocation(
+    { conversationId: goalConv, transcriptPath: goalTx, invocationNum: 0, initialNumSteps: 3, lastUserInput: "普通问答" },
+    env,
+    5000
+  );
+  assert.equal(readState(dir, goalConv).goalActive, false);
+
+  // 3. Prototype-smuggled objects are rejected by dispatchPanelApi and updateSettings
+  recordAutoRetryStat(dir, "proto-conv");
+  assert.equal(readSettings(dir).stats.totalAutoRetries, 1);
+
+  const smuggledBody = Object.create({ planTier: "paid", boostEnabled: true, resetStats: true, conversationId: "evil" });
+  const apiRes = dispatchPanelApi("/api/settings", smuggledBody, { stateDir: dir });
+  assert.equal(apiRes.status, 400);
+  assert.match(apiRes.body.error || "", /JSON object/);
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.equal(readSettings(dir).stats.totalAutoRetries, 1);
+
+  assert.throws(
+    () => updateSettings(dir, Object.create({ planTier: "paid", resetStats: true })),
+    (err) => err?.statusCode === 400
+  );
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.equal(readSettings(dir).stats.totalAutoRetries, 1);
+});

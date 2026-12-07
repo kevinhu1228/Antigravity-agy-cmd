@@ -2308,6 +2308,8 @@ test("Phase 3 · pack-release.mjs builds verified deterministic ZIP + SHA256SUMS
   verifyArchiveSha256(zipBuf, summary.sha256);
 
   const extracted = await readReleaseArchive(zipBuf);
+  assert.equal(extracted.has("LICENSE"), true);
+  assert.equal(extracted.has("SECURITY.md"), true);
   assert.equal(extracted.has("hooks/lib/fs-atomic.mjs"), true);
   assert.equal(extracted.has("hooks/lib/test-audit.mjs"), true);
   assert.equal(extracted.has("scripts/pack-release.mjs"), false);

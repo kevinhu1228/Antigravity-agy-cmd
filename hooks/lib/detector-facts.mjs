@@ -331,7 +331,18 @@ function mergeMonotonicClearPosition(prevKey, prevStep, candKey, candStep) {
     return { key: pKey, step: pStep };
   }
   const nextStep = pStep !== null && cStep !== null ? Math.max(pStep, cStep) : cStep ?? pStep;
-  const nextKey = cKey || (nextStep !== null ? `step:${nextStep}` : pKey);
+  const pPos = parseStepKeyPosition(pKey);
+  const cPos = parseStepKeyPosition(cKey);
+  let nextKey;
+  if (pPos?.kind === "byte" && (!cKey || cPos?.kind === "step")) {
+    nextKey = pKey;
+  } else if (cPos?.kind === "byte") {
+    nextKey = cKey;
+  } else if (cKey && (!cPos || nextStep === null || (cPos.kind === "step" && cPos.value >= nextStep))) {
+    nextKey = cKey;
+  } else {
+    nextKey = nextStep !== null ? `step:${nextStep}` : cKey || pKey;
+  }
   return { key: nextKey, step: nextStep };
 }
 

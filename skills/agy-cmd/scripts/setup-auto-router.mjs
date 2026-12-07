@@ -453,7 +453,7 @@ const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]);
 const VALID_LIGHT_MODES = new Set(["off", "plan_approved", "auto"]);
 const VALID_LIGHT_MODELS = new Set(["flash", "flash_lite"]);
 const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
-const VALID_STAR_STATES = new Set(["pending", "clicked", "dismissed"]);
+const VALID_STAR_STATES = new Set(["pending", "clicked", "dismissed", "copied_cli"]);
 const CD_SEG_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
 
 function collapseUnquotedWs(raw) {

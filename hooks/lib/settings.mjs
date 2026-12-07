@@ -426,7 +426,13 @@ export function writeSettings(stateDir, settings) {
  * Throws an Error with `statusCode = 400` if explicit invalid fields are sent.
  */
 export function updateSettings(stateDir, patch = {}, options = {}) {
-  if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+  const patchProto = patch && typeof patch === "object" ? Object.getPrototypeOf(patch) : null;
+  if (
+    !patch ||
+    typeof patch !== "object" ||
+    Array.isArray(patch) ||
+    (patchProto !== Object.prototype && patchProto !== null)
+  ) {
     const err = new Error("Settings patch must be a JSON object");
     err.statusCode = 400;
     throw err;
@@ -441,7 +447,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       autoUpdateState: normalizeAutoUpdateState(current.autoUpdateState)
     };
 
-    if ("planTier" in patch) {
+    if (Object.hasOwn(patch, "planTier")) {
       if (!VALID_PLAN_TIERS.has(patch.planTier)) {
         const err = new Error(`Invalid planTier '${patch.planTier}'. Expected 'free' or 'paid'.`);
         err.statusCode = 400;
@@ -452,12 +458,12 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       // if switching to free, force boostEnabled off to prevent free-tier /boost errors.
       if (patch.planTier === "free") {
         next.boostEnabled = false;
-      } else if (patch.planTier === "paid" && !("boostEnabled" in patch) && current.planTier === "free") {
+      } else if (patch.planTier === "paid" && !Object.hasOwn(patch, "boostEnabled") && current.planTier === "free") {
         next.boostEnabled = true;
       }
     }
 
-    if ("boostEnabled" in patch) {
+    if (Object.hasOwn(patch, "boostEnabled")) {
       if (typeof patch.boostEnabled !== "boolean") {
         const err = new Error("boostEnabled must be a boolean");
         err.statusCode = 400;
@@ -467,7 +473,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         // Switching boost on automatically upgrades planTier to paid only if explicitly requested via allowTierPromote,
         // otherwise reject or promote cleanly: promoting to "paid" when user toggles "开启 Boost (需会员)" in UI is ergonomic,
         // UNLESS planTier: "free" was sent in the exact same patch!
-        if (patch.planTier === "free") {
+        if (Object.hasOwn(patch, "planTier") && patch.planTier === "free") {
           next.boostEnabled = false;
         } else {
           next.planTier = "paid";
@@ -478,7 +484,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       }
     }
 
-    if ("autoRetryMode" in patch) {
+    if (Object.hasOwn(patch, "autoRetryMode")) {
       if (!VALID_RETRY_MODES.has(patch.autoRetryMode)) {
         const err = new Error(
           `Invalid autoRetryMode '${patch.autoRetryMode}'. Expected 'off', 'count', or 'infinite'.`
@@ -489,7 +495,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.autoRetryMode = patch.autoRetryMode;
     }
 
-    if ("autoRetryMax" in patch) {
+    if (Object.hasOwn(patch, "autoRetryMax")) {
       const rawNum = Number(patch.autoRetryMax);
       if (!Number.isFinite(rawNum) || rawNum < MIN_RETRY_MAX || rawNum > MAX_RETRY_MAX) {
         const err = new Error(
@@ -501,7 +507,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.autoRetryMax = Math.floor(rawNum);
     }
 
-    if ("autoRetryScope" in patch) {
+    if (Object.hasOwn(patch, "autoRetryScope")) {
       if (!VALID_RETRY_SCOPES.has(patch.autoRetryScope)) {
         const err = new Error(
           `Invalid autoRetryScope '${patch.autoRetryScope}'. Expected 'smart', 'all_failures', or 'goal_only'.`
@@ -512,7 +518,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.autoRetryScope = patch.autoRetryScope;
     }
 
-    if ("deliveryTestGateEnabled" in patch) {
+    if (Object.hasOwn(patch, "deliveryTestGateEnabled")) {
       if (typeof patch.deliveryTestGateEnabled !== "boolean") {
         const err = new Error("deliveryTestGateEnabled must be a boolean");
         err.statusCode = 400;
@@ -521,11 +527,11 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.deliveryTestGateEnabled = patch.deliveryTestGateEnabled;
     }
 
-    if ("deliveryTestCommand" in patch) {
+    if (Object.hasOwn(patch, "deliveryTestCommand")) {
       next.deliveryTestCommand = sanitizeDeliveryTestCommand(patch.deliveryTestCommand, { strict: true });
     }
 
-    if ("boostAfterPlanApproval" in patch) {
+    if (Object.hasOwn(patch, "boostAfterPlanApproval")) {
       if (typeof patch.boostAfterPlanApproval !== "boolean") {
         const err = new Error("boostAfterPlanApproval must be a boolean");
         err.statusCode = 400;
@@ -534,7 +540,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.boostAfterPlanApproval = patch.boostAfterPlanApproval;
     }
 
-    if ("prePlanReviewEnabled" in patch) {
+    if (Object.hasOwn(patch, "prePlanReviewEnabled")) {
       if (typeof patch.prePlanReviewEnabled !== "boolean") {
         const err = new Error("prePlanReviewEnabled must be a boolean");
         err.statusCode = 400;
@@ -543,7 +549,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.prePlanReviewEnabled = patch.prePlanReviewEnabled;
     }
 
-    if ("freePlanReviewEnabled" in patch) {
+    if (Object.hasOwn(patch, "freePlanReviewEnabled")) {
       if (typeof patch.freePlanReviewEnabled !== "boolean") {
         const err = new Error("freePlanReviewEnabled must be a boolean");
         err.statusCode = 400;
@@ -552,7 +558,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.freePlanReviewEnabled = patch.freePlanReviewEnabled;
     }
 
-    if ("lightExecutorMode" in patch) {
+    if (Object.hasOwn(patch, "lightExecutorMode")) {
       if (typeof patch.lightExecutorMode !== "string" || !VALID_LIGHT_EXECUTOR_MODES.has(patch.lightExecutorMode)) {
         const err = new Error(
           `Invalid lightExecutorMode '${patch.lightExecutorMode}'. Expected 'off', 'plan_approved', or 'auto'.`
@@ -563,7 +569,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.lightExecutorMode = patch.lightExecutorMode;
     }
 
-    if ("lightExecutorModel" in patch) {
+    if (Object.hasOwn(patch, "lightExecutorModel")) {
       if (typeof patch.lightExecutorModel !== "string" || !VALID_LIGHT_EXECUTOR_MODELS.has(patch.lightExecutorModel)) {
         const err = new Error(
           `Invalid lightExecutorModel '${patch.lightExecutorModel}'. Expected 'flash' or 'flash_lite' (built-in self 1x quota only).`
@@ -574,7 +580,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.lightExecutorModel = patch.lightExecutorModel;
     }
 
-    if ("freeFallbackEnabled" in patch) {
+    if (Object.hasOwn(patch, "freeFallbackEnabled")) {
       if (typeof patch.freeFallbackEnabled !== "boolean") {
         const err = new Error("freeFallbackEnabled must be a boolean");
         err.statusCode = 400;
@@ -583,7 +589,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.freeFallbackEnabled = patch.freeFallbackEnabled;
     }
 
-    if ("planFallbackEnabled" in patch) {
+    if (Object.hasOwn(patch, "planFallbackEnabled")) {
       if (typeof patch.planFallbackEnabled !== "boolean") {
         const err = new Error("planFallbackEnabled must be a boolean");
         err.statusCode = 400;
@@ -592,7 +598,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.planFallbackEnabled = patch.planFallbackEnabled;
     }
 
-    if ("autoUpdateCheck" in patch) {
+    if (Object.hasOwn(patch, "autoUpdateCheck")) {
       if (typeof patch.autoUpdateCheck !== "boolean") {
         const err = new Error("autoUpdateCheck must be a boolean");
         err.statusCode = 400;
@@ -601,19 +607,19 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.autoUpdateCheck = patch.autoUpdateCheck;
     }
 
-    if ("autoUpdateInstall" in patch) {
+    if (Object.hasOwn(patch, "autoUpdateInstall")) {
       if (typeof patch.autoUpdateInstall !== "boolean") {
         const err = new Error("autoUpdateInstall must be a boolean");
         err.statusCode = 400;
         throw err;
       }
       next.autoUpdateInstall = patch.autoUpdateInstall;
-      if (patch.autoUpdateInstall === true && !("autoUpdateCheck" in patch) && next.autoUpdateCheck === false) {
+      if (patch.autoUpdateInstall === true && !Object.hasOwn(patch, "autoUpdateCheck") && next.autoUpdateCheck === false) {
         next.autoUpdateCheck = true;
       }
     }
 
-    if ("updateSource" in patch) {
+    if (Object.hasOwn(patch, "updateSource")) {
       if (typeof patch.updateSource !== "string" || !VALID_UPDATE_SOURCES.has(patch.updateSource)) {
         const err = new Error("updateSource must be one of: auto, official, cn");
         err.statusCode = 400;
@@ -622,18 +628,18 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.updateSource = patch.updateSource;
     }
 
-    if ("configuredByUser" in patch && typeof patch.configuredByUser === "boolean") {
+    if (Object.hasOwn(patch, "configuredByUser") && typeof patch.configuredByUser === "boolean") {
       next.configuredByUser = patch.configuredByUser;
     } else if (options.markConfigured !== false) {
       next.configuredByUser = true;
       next.onboardingShown = true;
     }
 
-    if ("onboardingShown" in patch && typeof patch.onboardingShown === "boolean") {
+    if (Object.hasOwn(patch, "onboardingShown") && typeof patch.onboardingShown === "boolean") {
       next.onboardingShown = patch.onboardingShown;
     }
 
-    if (patch.resetStats === true) {
+    if (Object.hasOwn(patch, "resetStats") && patch.resetStats === true) {
       next.stats = {
         totalAutoRetries: 0,
         lastAutoRetryAt: "",

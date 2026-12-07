@@ -1402,7 +1402,7 @@
           <span class="status-muted" id="lbl-plan-review-status">—</span>
         </div>
         <div class="status-line" id="row-swarm-resume" hidden>
-          <span class="status-muted">当前会话处于 Swarm 协调器豁免模式</span>
+          <span class="status-muted" id="lbl-active-mode-exempt">当前会话处于 Swarm 协调器豁免模式</span>
           <button id="btn-resume-normal" class="link-btn" type="button">恢复普通会话</button>
         </div>
         <div class="status-line" id="row-stop-outcome" hidden>
@@ -1602,6 +1602,7 @@
       const lightExecBox = $("light-exec-box");
       const lightExecBoostWarn = $("light-exec-boost-warn");
       const rowSwarmResume = $("row-swarm-resume");
+      const lblActiveModeExempt = $("lbl-active-mode-exempt");
       const btnResumeNormal = $("btn-resume-normal");
       const rowStopOutcome = $("row-stop-outcome");
       const lblStopOutcome = $("lbl-stop-outcome");
@@ -2509,7 +2510,14 @@
           setElementHidden(deliveryCmdError, !cmdErr);
         }
         setElementHidden(deliveryOffWarn, !(gateOn && s.autoRetryMode === "off"));
-        setElementHidden(rowSwarmResume, !(data.activeSession && data.activeSession.swarmActive === true));
+        const activeSwarm = Boolean(data.activeSession && data.activeSession.swarmActive === true);
+        const activeGoal = Boolean(data.activeSession && data.activeSession.goalActive === true);
+        if (lblActiveModeExempt) {
+          lblActiveModeExempt.textContent = activeSwarm
+            ? "当前会话处于 Swarm 协调器豁免模式"
+            : "当前会话处于 /goal 长程治理豁免模式";
+        }
+        setElementHidden(rowSwarmResume, !(activeSwarm || activeGoal));
         const stopOut = data.activeSession?.lastStopOutcome;
         if (rowStopOutcome && lblStopOutcome) {
           if (stopOut && stopOut.verificationStatusZh) {

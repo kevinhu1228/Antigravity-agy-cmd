@@ -81,6 +81,7 @@ export function createDefaultState() {
     goalLastStartStep: null,
     goalClearedAfterKey: "",
     goalClearedAtStep: null,
+    manualResumePending: false,
     lastTurnUserInputKey: "",
     lastTurnStartTs: 0,
     turnUnattendedGoal: false,
@@ -300,6 +301,7 @@ export function readState(stateDir, convId) {
         merged.lastUserInputHash = hashLegacyUserInput(parsed.lastUserInput);
       }
       delete merged.lastUserInput;
+      merged.manualResumePending = merged.manualResumePending === true;
       const rawRev = Number(merged.rev);
       merged.rev = Number.isFinite(rawRev) && rawRev >= 0 ? Math.floor(rawRev) : 0;
       return merged;

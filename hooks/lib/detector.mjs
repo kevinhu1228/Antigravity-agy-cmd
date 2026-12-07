@@ -189,6 +189,19 @@ function advanceGoalClearWatermark(state, candidates = []) {
   return acc;
 }
 
+function advanceSwarmClearWatermark(state, candidates = []) {
+  const rawKey = nonEmptyString(state?.swarmClearedAfterKey);
+  let acc = {
+    key: rawKey === "__manual__" ? "" : rawKey,
+    step: Number.isSafeInteger(state?.swarmClearedAtStep) ? state.swarmClearedAtStep : null
+  };
+  for (const cand of candidates) {
+    if (!cand) continue;
+    acc = mergeMonotonicClearPosition(acc.key, acc.step, cand.key, cand.step);
+  }
+  return acc;
+}
+
 function planDeclaresMultiAgentTrack(planText) {
   if (typeof planText !== "string" || !planText.trim()) {
     return false;
@@ -946,17 +959,27 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   // Active Swarm Coordinator sessions manage their own shared board, @verifier and @monitor.
   // Never interrupt them with Boost/fallback/goal/delivery-gate injections, while still supporting
   // clean lifecycle exit on verifiable teardown events or explicit "恢复普通会话" requests.
-  const wantsLeadingSwarm = hasFreshInput
+  const rawWantsLeadingSwarm = hasFreshInput
     ? LEADING_SWARM_SLASH_RE.test(rawLastUserInput)
     : Boolean(midTurnSignals?.leadingSwarm);
+  const rawWantsLeadingGoal = hasFreshInput
+    ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
+    : Boolean(midTurnSignals?.leadingGoal);
+  const hasManualResumePending = nextState.manualResumePending === true;
+  const isFreshInteractiveTurn = Boolean(isNewUserTurn && !isBgTaskWakeup);
+  const wantsLeadingSwarm =
+    hasManualResumePending && !isFreshInteractiveTurn ? false : rawWantsLeadingSwarm;
   const hostSwarmEnded = isHostSwarmEndedPayload(payload);
   const explicitResumeNormal =
     isNewUserTurn && !isBgTaskWakeup && !wantsLeadingSwarm && isResumeNormalSessionRequest(rawLastUserInput);
   const txSwarmEnded = transcriptTail?.swarmLifecycle === "ended";
-  const freshTxSwarm = hasFreshTranscriptSwarmActivity(transcriptTail, nextState);
   const txSwarmKey = nonEmptyString(transcriptTail?.latestSwarmActivityKey);
   const txSwarmStep = Number.isSafeInteger(transcriptTail?.latestSwarmActivityStep)
     ? transcriptTail.latestSwarmActivityStep
+    : null;
+  const txSwarmEndKey = nonEmptyString(transcriptTail?.latestSwarmEndKey);
+  const txSwarmEndStep = Number.isSafeInteger(transcriptTail?.latestSwarmEndStep)
+    ? transcriptTail.latestSwarmEndStep
     : null;
 
   const readableTxForGoal = hasReadableTranscriptTail(transcriptTail);
@@ -998,6 +1021,44 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
     return wasGoalActive;
   };
+
+  if (hasManualResumePending) {
+    const newExplicitSwarmTurn = Boolean(isFreshInteractiveTurn && rawWantsLeadingSwarm);
+    const newExplicitGoalTurn = Boolean(isFreshInteractiveTurn && rawWantsLeadingGoal);
+    const mergedSwarm = advanceSwarmClearWatermark(nextState, [
+      { key: txSwarmEndKey, step: txSwarmEndStep },
+      { key: txSwarmKey, step: txSwarmStep },
+      { key: nextState.swarmLastActivityKey, step: nextState.swarmLastActivityStep },
+      ...(!newExplicitSwarmTurn && Number.isSafeInteger(initialNumSteps)
+        ? [{ key: `step:${initialNumSteps}`, step: initialNumSteps }]
+        : [])
+    ]);
+    if (
+      (!newExplicitSwarmTurn && nextState.swarmActive) ||
+      nextState.swarmClearedAfterKey !== mergedSwarm.key ||
+      nextState.swarmClearedAtStep !== mergedSwarm.step
+    ) {
+      if (!newExplicitSwarmTurn) {
+        nextState.swarmActive = false;
+      }
+      nextState.swarmClearedAfterKey = mergedSwarm.key;
+      nextState.swarmClearedAtStep = mergedSwarm.step;
+      stateChanged = true;
+    }
+    clearGoalStateInPre(newExplicitGoalTurn ? null : initialNumSteps);
+    if (!newExplicitSwarmTurn && activeSlash.has("swarm")) {
+      activeSlash.delete("swarm");
+    }
+    if (!newExplicitGoalTurn && activeSlash.has("goal")) {
+      activeSlash.delete("goal");
+    }
+    if (isFreshInteractiveTurn && (readableTxForGoal || initialNumSteps !== null)) {
+      nextState.manualResumePending = false;
+      stateChanged = true;
+    }
+  }
+
+  const freshTxSwarm = hasFreshTranscriptSwarmActivity(transcriptTail, nextState);
 
   if (wantsLeadingSwarm || (freshTxSwarm && !hostSwarmEnded && !explicitResumeNormal)) {
     const activityKey = txSwarmKey || nextState.swarmLastActivityKey || "";
@@ -1066,9 +1127,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
   // Track native `/goal` lifecycle until official `<!-- GOAL_COMPLETE -->` / `<!-- GOAL_CANCELLED -->`
   // so an active `/goal` avoids conflicting injections and cleanly resumes normal routing on the next ordinary turn.
-  const wantsLeadingGoal = hasFreshInput
-    ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
-    : Boolean(midTurnSignals?.leadingGoal);
+  const wantsLeadingGoal =
+    hasManualResumePending && !isFreshInteractiveTurn ? false : rawWantsLeadingGoal;
   const txGoalEnded = readableTxForGoal && isTranscriptGoalEnded(transcriptTail);
   const postGoalEndUserTurn = readableTxForGoal && isTranscriptUserTurnAfterGoalEnd(transcriptTail);
   const freshTxGoal = readableTxForGoal && hasFreshTranscriptGoalActivity(transcriptTail, nextState);
@@ -2290,9 +2350,12 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     ? extractActiveSlashCommands(rawLastUserInput)
     : new Set(Array.isArray(savedSignals?.activeSlash) ? savedSignals.activeSlash : []);
   const readableTxForGoal = hasReadableTranscriptTail(transcriptTail);
-  const wantsLeadingGoal = hasFreshInput
-    ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
-    : Boolean(savedSignals?.leadingGoal);
+  const manualResumeInStop = nextState.manualResumePending === true;
+  const wantsLeadingGoal = manualResumeInStop
+    ? false
+    : hasFreshInput
+      ? LEADING_GOAL_SLASH_RE.test(rawLastUserInput)
+      : Boolean(savedSignals?.leadingGoal);
   const explicitResumeNormalForGoal =
     hasFreshInput && !wantsLeadingGoal && isResumeNormalSessionRequest(rawLastUserInput);
   const txGoalEnded = readableTxForGoal && isTranscriptGoalEnded(transcriptTail);
@@ -2350,6 +2413,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   };
 
   if (
+    manualResumeInStop ||
     explicitResumeNormalForGoal ||
     (effectiveTxGoalEnded && !wantsLeadingGoal && (postGoalEndUserTurn || unflushedOrdinaryAfterGoalEnd)) ||
     (!readableTxForGoal && nextState.goalActive && hasFreshInput && !wantsLeadingGoal && !activeSlash.has("goal"))
@@ -2396,20 +2460,48 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       );
     }
   }
-  const wantsLeadingSwarm = hasFreshInput
-    ? LEADING_SWARM_SLASH_RE.test(rawLastUserInput)
-    : Boolean(savedSignals?.leadingSwarm);
-  const wantsLeadingAutonomy = hasFreshInput
-    ? LEADING_AUTONOMY_SLASH_RE.test(rawLastUserInput)
-    : Boolean(savedSignals?.leadingAutonomy);
+  const wantsLeadingSwarm = manualResumeInStop
+    ? false
+    : hasFreshInput
+      ? LEADING_SWARM_SLASH_RE.test(rawLastUserInput)
+      : Boolean(savedSignals?.leadingSwarm);
+  const wantsLeadingAutonomy = manualResumeInStop
+    ? false
+    : hasFreshInput
+      ? LEADING_AUTONOMY_SLASH_RE.test(rawLastUserInput)
+      : Boolean(savedSignals?.leadingAutonomy);
   const hostSwarmEnded = isHostSwarmEndedPayload(payload);
   const explicitResumeNormal = hasFreshInput && !wantsLeadingSwarm && isResumeNormalSessionRequest(rawLastUserInput);
   const postTeardownUserTurn = isTranscriptUserTurnAfterSwarmEnd(transcriptTail);
-  const freshTxSwarm = hasFreshTranscriptSwarmActivity(transcriptTail, nextState);
   const txSwarmKey = nonEmptyString(transcriptTail?.latestSwarmActivityKey);
   const txSwarmStep = Number.isSafeInteger(transcriptTail?.latestSwarmActivityStep)
     ? transcriptTail.latestSwarmActivityStep
     : null;
+  if (manualResumeInStop) {
+    const txSwarmEndKey = nonEmptyString(transcriptTail?.latestSwarmEndKey);
+    const txSwarmEndStep = Number.isSafeInteger(transcriptTail?.latestSwarmEndStep)
+      ? transcriptTail.latestSwarmEndStep
+      : null;
+    const mergedSwarm = advanceSwarmClearWatermark(nextState, [
+      { key: txSwarmEndKey, step: txSwarmEndStep },
+      { key: txSwarmKey, step: txSwarmStep },
+      { key: nextState.swarmLastActivityKey, step: nextState.swarmLastActivityStep }
+    ]);
+    if (
+      nextState.swarmActive ||
+      nextState.swarmClearedAfterKey !== mergedSwarm.key ||
+      nextState.swarmClearedAtStep !== mergedSwarm.step
+    ) {
+      nextState.swarmActive = false;
+      nextState.swarmClearedAfterKey = mergedSwarm.key;
+      nextState.swarmClearedAtStep = mergedSwarm.step;
+      stateChanged = true;
+    }
+    if (activeSlash.has("swarm")) {
+      activeSlash.delete("swarm");
+    }
+  }
+  const freshTxSwarm = hasFreshTranscriptSwarmActivity(transcriptTail, nextState);
 
   let hasActiveSwarm = false;
   if (wantsLeadingSwarm || (freshTxSwarm && !hostSwarmEnded && !explicitResumeNormal)) {

@@ -435,6 +435,7 @@ export function buildPanelStatePayload(
         turnAutoRetries: st.turnAutoRetries || 0,
         debugTurnStreak: st.debugTurnStreak || 0,
         swarmActive: Boolean(st.swarmActive),
+        goalActive: Boolean(st.goalActive),
         lastStopOutcome: formatStopOutcomeForPanel(st.lastStopOutcome)
       };
     }
@@ -870,7 +871,7 @@ export function dispatchPanelApi(
   const data =
     rawData === undefined || rawData === null
       ? {}
-      : typeof rawData === "object" && !Array.isArray(rawData)
+      : isPlainJsonObject(rawData)
         ? rawData
         : null;
 
@@ -881,9 +882,10 @@ export function dispatchPanelApi(
     };
   }
 
+  const rawConv = Object.hasOwn(data, "conversationId") ? data.conversationId : undefined;
   const convId =
-    typeof data.conversationId === "string" && data.conversationId.trim()
-      ? data.conversationId.trim()
+    typeof rawConv === "string" && rawConv.trim()
+      ? rawConv.trim()
       : defaultConvId;
 
   if (pathname === "/api/state") {
@@ -977,16 +979,58 @@ export function dispatchPanelApi(
     try {
       withSessionLock(stateDir, safeId, () => {
         const st = readState(stateDir, safeId);
-        const stepCandidates = [st.swarmLastActivityStep, st.lastInitialNumSteps, st.swarmClearedAtStep].filter(
-          (n) => Number.isSafeInteger(n) && n >= 0
-        );
-        const clearedAtStep = stepCandidates.length > 0 ? Math.max(...stepCandidates) : null;
-        const clearedAfterKey = st.swarmLastActivityKey || st.swarmClearedAfterKey || "__manual__";
+        const swarmStepCandidates = [
+          st.swarmLastActivityStep,
+          st.lastInitialNumSteps,
+          st.swarmClearedAtStep
+        ].filter((n) => Number.isSafeInteger(n) && n >= 0);
+        const swarmClearedAtStep =
+          swarmStepCandidates.length > 0 ? Math.max(...swarmStepCandidates) : null;
+        const prevSwarmClearedKey =
+          st.swarmClearedAfterKey && st.swarmClearedAfterKey !== "__manual__"
+            ? st.swarmClearedAfterKey
+            : "";
+        const swarmClearedAfterKey =
+          st.swarmLastActivityKey ||
+          prevSwarmClearedKey ||
+          (swarmClearedAtStep !== null ? `step:${swarmClearedAtStep}` : "");
+
+        const goalStepCandidates = [
+          st.goalLastStartStep,
+          st.lastInitialNumSteps,
+          st.goalClearedAtStep
+        ].filter((n) => Number.isSafeInteger(n) && n >= 0);
+        const goalClearedAtStep =
+          goalStepCandidates.length > 0 ? Math.max(...goalStepCandidates) : null;
+        const goalClearedAfterKey =
+          st.goalLastStartKey ||
+          st.goalClearedAfterKey ||
+          (goalClearedAtStep !== null ? `step:${goalClearedAtStep}` : "");
+
+        const nextSignals =
+          st.lastTurnSignals && typeof st.lastTurnSignals === "object"
+            ? {
+                ...st.lastTurnSignals,
+                leadingSwarm: false,
+                leadingGoal: false,
+                leadingAutonomy: false,
+                activeSlash: Array.isArray(st.lastTurnSignals.activeSlash)
+                  ? st.lastTurnSignals.activeSlash.filter((c) => c !== "swarm" && c !== "goal")
+                  : []
+              }
+            : st.lastTurnSignals;
+
         writeState(stateDir, safeId, {
           ...st,
+          manualResumePending: true,
           swarmActive: false,
-          swarmClearedAfterKey: clearedAfterKey,
-          swarmClearedAtStep: clearedAtStep,
+          swarmClearedAfterKey,
+          swarmClearedAtStep,
+          goalActive: false,
+          goalClearedAfterKey,
+          goalClearedAtStep,
+          turnUnattendedGoal: false,
+          lastTurnSignals: nextSignals,
           boostAlerted: false,
           boostDetected: false
         });
