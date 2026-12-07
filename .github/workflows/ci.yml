@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        node-version: ["20", "22"]
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run full test suite (zero npm dependencies)
+        run: npm test
+
+      - name: Verify prefix & injection byte budgets
+        run: npm run prefix:budget
+
+      - name: Verify version synchronization across all targets
+        run: npm run version:check
+
+      - name: Verify deterministic release packaging & SHA-256 round-trip
+        run: npm run pack:release
