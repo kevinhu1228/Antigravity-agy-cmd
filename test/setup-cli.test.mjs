@@ -1040,7 +1040,8 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
   const swarmCard = fs.readFileSync(path.join(refsDir, "swarm-playbook.md"), "utf8");
   for (const needle of [
     "默认省略 `model`", "新版 Swarm 运行时协议要点", "open_board", "#seq",
-    "选模合规", "flash_lite", "swarm_pane", "swarm_monitor", "Team Harness", "Swarm 启动前自检清单"
+    "选模合规", "flash_lite", "swarm_pane", "swarm_monitor", "Team Harness", "Swarm 启动前自检清单",
+    "[dead_end]", "仅停当前分支", "复现清单"
   ]) {
     assert.equal(swarmCard.includes(needle), true, `swarm-playbook.md missing: ${needle}`);
   }
@@ -1051,7 +1052,7 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
   }
 
   const goalCard = fs.readFileSync(path.join(refsDir, "goal-teamwork-playbook.md"), "utf8");
-  for (const needle of ["Goal · 长程治理闭环", "GOAL_COMPLETE", "Teamwork", "development", "Subagents", "Boost"]) {
+  for (const needle of ["Goal · 长程治理闭环", "GOAL_COMPLETE", "Teamwork", "development", "Subagents", "Boost", "复现清单"]) {
     assert.equal(goalCard.includes(needle), true, `goal-teamwork-playbook.md missing: ${needle}`);
   }
 

@@ -2142,6 +2142,146 @@ test("P2 · M1b: JS verifier/custom-command validators match shared parity fixtu
   assert.equal(detector.classifyToolEvents, facts.classifyToolEvents);
   assert.equal(detector.unwrapCliFilterCommand, facts.unwrapCliFilterCommand);
   assert.equal(detector.reconcileEventsWithTranscript, ledger.reconcileEventsWithTranscript);
+
+  // Static file-level import DAG & layering boundary guard across hooks/lib/*.mjs
+  const stripJsComments = (source) => {
+    let out = "";
+    let state = "code"; // code | single | double | template | line | block
+    for (let i = 0; i < source.length; i += 1) {
+      const ch = source[i];
+      const next = source[i + 1];
+      if (state === "line") {
+        if (ch === "\n") {
+          state = "code";
+          out += "\n";
+        }
+        continue;
+      }
+      if (state === "block") {
+        if (ch === "*" && next === "/") {
+          state = "code";
+          i += 1;
+          out += " ";
+        } else if (ch === "\n") {
+          out += "\n";
+        }
+        continue;
+      }
+      if (state === "single" || state === "double" || state === "template") {
+        out += ch;
+        if (ch === "\\" && i + 1 < source.length) {
+          out += next;
+          i += 1;
+        } else if (
+          (state === "single" && ch === "'") ||
+          (state === "double" && ch === "\"") ||
+          (state === "template" && ch === "`")
+        ) {
+          state = "code";
+        }
+        continue;
+      }
+      if (ch === "/" && next === "/") {
+        state = "line";
+        i += 1;
+        out += " ";
+      } else if (ch === "/" && next === "*") {
+        state = "block";
+        i += 1;
+        out += " ";
+      } else {
+        if (ch === "'") state = "single";
+        else if (ch === "\"") state = "double";
+        else if (ch === "`") state = "template";
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  const extractRelativeImports = (source) => {
+    const cleaned = stripJsComments(source);
+    const specs = [];
+    const re =
+      /(?:^|[\r\n;])\s*(?:import|export)\s+(?:[\s\S]*?\s+from\s+)?["'](\.[^"']+)["']|\bimport\s*\(\s*["'](\.[^"']+)["']\s*\)/g;
+    for (const m of cleaned.matchAll(re)) {
+      const spec = m[1] || m[2];
+      if (spec) specs.push(spec);
+    }
+    return specs;
+  };
+
+  const findImportCycles = (graph) => {
+    const color = new Map(); // 1=visiting, 2=done
+    const stack = [];
+    const cycles = [];
+    const dfs = (node) => {
+      color.set(node, 1);
+      stack.push(node);
+      for (const target of graph.get(node) || []) {
+        const st = color.get(target);
+        if (st === 1) {
+          cycles.push([...stack.slice(stack.indexOf(target)), target].join(" -> "));
+        } else if (!st && graph.has(target)) {
+          dfs(target);
+        }
+      }
+      stack.pop();
+      color.set(node, 2);
+    };
+    for (const node of [...graph.keys()].sort()) {
+      if (!color.has(node)) dfs(node);
+    }
+    return cycles;
+  };
+
+  // Self-check cycle detector (proves contrapositive detection works on intra-directory cycles)
+  assert.deepEqual(
+    findImportCycles(new Map([["a.mjs", ["b.mjs"]], ["b.mjs", ["c.mjs"]], ["c.mjs", []]])),
+    []
+  );
+  assert.equal(
+    findImportCycles(new Map([["a.mjs", ["b.mjs"]], ["b.mjs", ["a.mjs"]]])).length > 0,
+    true,
+    "cycle detector must catch synthetic 2-node file cycle"
+  );
+
+  const hooksLibDir = path.join(REPO_ROOT, "hooks/lib");
+  const libFiles = fs.readdirSync(hooksLibDir).filter((f) => f.endsWith(".mjs")).sort();
+  assert.ok(libFiles.length >= 10, `expected hooks/lib/*.mjs files, got ${libFiles.length}`);
+
+  const libGraph = new Map();
+  const forbiddenEdges = [];
+  for (const file of libFiles) {
+    const fromRel = `hooks/lib/${file}`;
+    const src = fs.readFileSync(path.join(hooksLibDir, file), "utf8");
+    const targets = [];
+    for (const spec of extractRelativeImports(src)) {
+      const targetRel = path.posix.normalize(path.posix.join("hooks/lib", spec));
+      assert.equal(
+        fs.existsSync(path.join(REPO_ROOT, targetRel)),
+        true,
+        `broken relative import: ${fromRel} -> ${spec} (${targetRel})`
+      );
+      if (targetRel.startsWith("sidecars/") || targetRel.startsWith("skills/")) {
+        forbiddenEdges.push(`${fromRel} -> ${targetRel} (hooks/lib must not depend on sidecars/ or skills/)`);
+      }
+      if (
+        file === "detector-facts.mjs" &&
+        (targetRel === "hooks/lib/detector-ledger.mjs" || targetRel === "hooks/lib/detector.mjs")
+      ) {
+        forbiddenEdges.push(`${fromRel} -> ${targetRel} (Layer 1 must not depend on Layer 2/3)`);
+      }
+      if (file === "detector-ledger.mjs" && targetRel === "hooks/lib/detector.mjs") {
+        forbiddenEdges.push(`${fromRel} -> ${targetRel} (Layer 2 must not depend on Layer 3)`);
+      }
+      targets.push(targetRel);
+    }
+    libGraph.set(fromRel, targets);
+  }
+  assert.deepEqual(forbiddenEdges, [], `hooks/lib layering violation:\n${forbiddenEdges.join("\n")}`);
+  const libCycles = findImportCycles(libGraph);
+  assert.deepEqual(libCycles, [], `hooks/lib file-level cycle detected: ${libCycles.join("; ")}`);
 });
 
 test("Phase 3 · pack-release.mjs builds verified deterministic ZIP + SHA256SUMS.txt with LF/CRLF & 0755 invariants", async (t) => {

@@ -63,25 +63,25 @@
 **Swarm 2 · 多模块并行写码 + worktree 隔离 + 跨模型验收（App）**
 
 ```text
-/swarm 按 @docs/retry-contract.md 给 @src/http/ 和 @src/webhooks/ 增加退避重试。Coordinator 只负责拆分、派单和汇总，不亲自改业务代码；每个目录由一名 Worker 独占（重叠构建时各开独立 working copy / worktree，合并后再清理），公共配置交同一人串行改。每条 brief 写清 OWNS / MUST NOT TOUCH / DONE MEANS，完工发 @verifier [done] 并附仓库相对路径与 1-based 行号（未阻塞勿 @coordinator）。@verifier 使用与 Worker 不同的模型审 Diff、禁止删减既有断言并实跑 npm test，无真实命令输出一律打回。
+/swarm 按 @docs/retry-contract.md 给 @src/http/ 和 @src/webhooks/ 增加退避重试。Coordinator 只负责拆分、派单和汇总，不亲自改业务代码；每个目录由一名 Worker 独占（重叠构建时各开独立 working copy / worktree，合并后再清理），公共配置交同一人串行改。每条 brief 写清 OWNS / MUST NOT TOUCH / DONE MEANS，完工发 @verifier [done] 并附仓库相对路径与 1-based 行号。@verifier 使用与 Worker 不同的模型审 Diff、禁止删减既有断言并实跑 npm test，无真实命令输出一律打回。
 ```
 
 **Swarm 3 · 多视角只读评审团（Team of Reviewers，零写冲突，Windows 脏工作区适用）**
 
 ```text
-/swarm 用四位只读评审员并行审阅当前分支：@ux、@simplicity、@edge-cases、@security。每人严禁改文件，发现的问题必须附仓库相对路径和 1-based 行号，完成后 @verifier [done]（未阻塞勿 @coordinator）。@verifier 逐条交叉核验路径、行号与事实后汇总给 Coordinator；确认后再派单名写手修复，并由新评审复核直到全部通过（评审模型与写手不同）。
+/swarm 用四位只读评审员并行审阅当前分支：@ux、@simplicity、@edge-cases、@security。每人严禁改文件，发现的问题必须附仓库相对路径和 1-based 行号，完成后 @verifier [done]。@verifier 逐条交叉核验路径、行号与事实后汇总给 Coordinator；确认后再派单名写手修复，并由新评审复核直到全部通过（评审模型与写手不同）。
 ```
 
 **Swarm 4 · 并行只读排障（Read-Only First，新仓库首次用 Swarm 推荐）**
 
 ```text
-/swarm 排查我们的 CLI 启动耗时 4 秒的原因。派三位只读调查员分别检查模块导入、配置加载和插件发现，严禁修改任何文件；每条结论附仓库相对路径、1-based 行号和实测命令输出，完成后 @verifier [done] 交叉核验，最后由 Coordinator 在留言板输出按收益排序的修复清单。
+/swarm 排查我们的 CLI 启动耗时 4 秒的原因。派三位只读调查员分别检查模块导入、配置加载和插件发现，各写清互斥假设与证伪止损条件，严禁修改文件；假设证伪时在板面标 [dead_end] + 证据并仅停当前分支。有效结论附仓库相对路径、1-based 行号与实测输出，交 @verifier [done] 交叉核验，最后由 Coordinator 输出按收益排序的修复清单。
 ```
 
 **Swarm 5 · 同题多解择优（Best of N，须有确定性测试 / 基准）**
 
 ```text
-/swarm 创建 @try-1 到 @try-4 四名 Worker，各自在独立 working copy 中优化 @src/search/rank.ts 且不得改变其公共 API。每轮改动都跑 npm run bench 和 npm test，把真实命令输出与耗时表发给 @verifier [done]（未阻塞勿 @coordinator）。@verifier 复跑确认无删改断言且全绿，Coordinator 仅保留最快且通过的版本。
+/swarm 创建 @try-1 到 @try-4 四名 Worker，各占互斥方向在独立 working copy 中优化 @src/search/rank.ts（禁改公共 API）；证伪方向在板面标 [dead_end] + 实测数据后仅停当前分支。达标者跑 npm run bench 与 npm test，附复现清单（候选 worktree/路径、基线 commit、命令、参数、指标与容差）发给 @verifier [done]。@verifier 复跑确认无删改断言且全绿，Coordinator 仅保留最快且通过的版本。
 ```
 
 **Swarm 6 · 多模型匿名评审团（Council of Models，无自动测试的架构 / UI 选型）**
