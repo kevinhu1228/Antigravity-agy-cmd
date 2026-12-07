@@ -1,14 +1,14 @@
 {
-  "version": "2.15.2",
-  "tag": "v2.15.2",
-  "publishedAt": "2026-12-07T09:52:16Z",
-  "assetName": "agy-cmd-v2.15.2.zip",
-  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v2.15.2/agy-cmd-v2.15.2.zip",
-  "assetSha256": "2ec8fc2c24a6fca744a51ff34335956e781e445ae47dadeb21438f86664a0ba2",
+  "version": "2.15.3",
+  "tag": "v2.15.3",
+  "publishedAt": "2026-12-07T10:23:21Z",
+  "assetName": "agy-cmd-v2.15.3.zip",
+  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v2.15.3/agy-cmd-v2.15.3.zip",
+  "assetSha256": "28066c3e452b9488de92e375469c94274367f0c5b9e53bf09c2f8cf129669347",
   "assetFormat": "zip",
   "signature": {
     "alg": "ed25519",
     "keyId": "agy-cmd-release-2026-01",
-    "value": "B2EpYKiqlMJc33HLqZWDuriO+d/BLAWKPmDg/mQfOZtzHAvvqPeaD1gM74+q/McyUy8t/EoOqUJouXYiEWADAg=="
+    "value": "QieKDnkvxoL66t7DTsspu4wlU7y/jSFzcW/5gVqXOBEWis3PP2NDmaCqyubfqLnbc/v1jG++cA2pLvE8V50MDw=="
   }
 }
