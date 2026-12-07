@@ -11,6 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤_赞助支持-ec4899.svg)](#赞助与支持)
+[![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
 [![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
 
 [快速安装](#快速安装) · [核心功能](#核心功能) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [命令行管理](#命令行管理)
@@ -239,7 +240,9 @@ npm run pack:release
 
 ## 社群交流与定制合作
 
-- **开发者微信交流群**：添加作者微信 **`zhijianzhizou`**（请备注 `Antigravity` 或 `agy`），拉你进「**AI 编程省流与 Agent 实战交流群**」，第一时间获取多智能体调度实战经验、额度优化技巧与版本动态。
+- **开发者交流群（QQ 群 / 微信群）**：
+  - **QQ 交流群**：**`1131633447`**（直接搜群号加入「AI 编程省流与 Agent 实战交流群」）；
+  - **微信交流群**：添加作者微信 **`zhijianzhizou`**（请备注 `Antigravity` 或 `agy` 邀你入群），第一时间获取多智能体调度实战经验、额度优化技巧与版本动态。
 - **企业工作流定制与技术顾问**：承接以下商业交付与咨询服务：
   1. **团队级 AI 编码护栏与自动路由落地**：针对 Google Antigravity / Claude Code / Codex 的任务分级门禁、交付测试守卫与配额成本治理；
   2. **私有 MCP Server & 高阶 Skills 定制开发**：连接企业内部业务系统、防幻觉知识工程及自动化生产管线定制；

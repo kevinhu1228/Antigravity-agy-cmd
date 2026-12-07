@@ -11,6 +11,7 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
 [![Sponsor](https://img.shields.io/badge/Sponsor-❤_Support-ec4899.svg)](#sponsors--support)
+[![QQ Group](https://img.shields.io/badge/QQ_Group-1131633447-12B7F5.svg)](#community--custom-workflows)
 [![Contact](https://img.shields.io/badge/Custom_MCP_&_Consulting-mr.prj%40qq.com-07c160.svg)](#community--custom-workflows)
 
 [Quick Install](#quick-install) · [Features](#features) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [CLI Management](#cli-management)
@@ -238,7 +239,9 @@ While `agy-cmd` enforces **task routing, delivery test gates, approval guardrail
 
 ## Community & Custom Workflows
 
-- **Developer WeChat Group**: Add WeChat **`zhijianzhizou`** (note `Antigravity` or `agy`) to join the **AI Coding Efficiency & Agent Workflow Group** for multi-agent routing tips, quota optimization, and release updates.
+- **Developer Community (QQ Group & WeChat)**:
+  - **QQ Group**: **`1131633447`** (direct join for multi-agent routing & quota optimization discussions);
+  - **WeChat Group**: Add WeChat **`zhijianzhizou`** (note `Antigravity` or `agy`) for multi-agent routing tips, quota optimization, and release updates.
 - **Custom MCP / Skills & Team Consulting**: Available for commercial engagements:
   1. **Team AI Guardrails & Routing**: Custom approval gates, automated test verification hooks, and quota governance for Google Antigravity, Claude Code, and Codex;
   2. **Custom MCP Servers & Production Skills**: Private internal tool integrations, anti-hallucination knowledge pipelines, and automated delivery workflows;
