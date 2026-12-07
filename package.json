@@ -1,6 +1,6 @@
 {
   "name": "agy-cmd",
-  "version": "2.14.13",
+  "version": "2.15.0",
   "private": true,
   "type": "module",
   "description": "Google Antigravity Desktop/IDE plugin: task-based command and multi-agent routing, opt-in delivery test gate with custom verification commands, auto Boost for hard debugging, read-only stuck recovery, anti-bypass plan guard, Stop-hook auto-retry, and right-hand panel with one-click self-update.",
