@@ -13000,6 +13000,8 @@ test("Scope 1 context-slim boundary: preserves full custom cmd with quotes/multi
   assert.equal(autoSkipRes.reasonCode, "light_executor_auto");
   assert.equal(autoSkipRes.nextState.deliveryGate?.skipCheck, true);
   const autoSkipMsg = autoSkipRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.equal(autoSkipMsg.includes("draft internal plan"), true, "auto light-exec must keep internal-plan cue");
+  assert.equal(autoSkipMsg.includes("Pause ONLY on"), true, "auto light-exec must keep non-pausing cue");
   assert.doesNotMatch(autoSkipMsg, /Delivery Test Gate is enabled/);
   assert.equal(autoSkipMsg.includes(gateCmd), false, "auto light-exec must not prompt skipped custom test command");
 
@@ -13105,4 +13107,98 @@ test("Scope 1 context-slim boundary: preserves full custom cmd with quotes/multi
   const planReqSkipMsg = planApproveSkipOnRequest.injectStep?.systemMessage?.systemMessage || "";
   assert.doesNotMatch(planReqSkipMsg, /Delivery Test Gate is enabled/);
   assert.equal(planReqSkipMsg.includes(gateCmd), false, "plan_approved light-exec must honor skip-tests from original plan request");
+
+  // Fenced code blocks in original planRequest must NOT trigger false-positive skipCheck or skipReview
+  // (keeps PreInvocation Delivery Test Gate clause aligned with Stop enforcement across all tiers/review configs)
+  const fencedPlanReq = [
+    "重构 src/a.mjs、src/b.mjs 和 src/c.mjs，保留下列文档注释样例：",
+    "```md",
+    "单轮「这次跳过测试」豁免；也可写「跳过独立复核」",
+    "```"
+  ].join("\n");
+  const tmpRepo = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-fenced-plan-"));
+  try {
+    fs.mkdirSync(path.join(tmpRepo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(tmpRepo, "package.json"), JSON.stringify({ name: "demo", scripts: { test: "node -e 0" } }));
+    const srcFile = path.join(tmpRepo, "src", "a.mjs");
+    fs.writeFileSync(srcFile, "export const v = 1;\n");
+    for (const [label, tierCfg] of [
+      ["paid_no_review", { planTier: "paid", boostEnabled: false, freePlanReviewEnabled: false }],
+      ["paid_with_review", { planTier: "paid", boostEnabled: false, freePlanReviewEnabled: true }],
+      ["free_no_review", { planTier: "free", boostEnabled: false, freePlanReviewEnabled: false }]
+    ]) {
+      const settings = {
+        ...tierCfg,
+        lightExecutorMode: "plan_approved",
+        lightExecutorModel: "flash",
+        deliveryTestGateEnabled: true,
+        deliveryTestCommand: gateCmd
+      };
+      const approveInput =
+        "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>";
+      const preRes = evaluatePreInvocation(
+        {
+          invocationNum: 0,
+          initialNumSteps: 5,
+          lastUserInput: approveInput,
+          workspacePaths: [tmpRepo]
+        },
+        [],
+        null,
+        {
+          nowMs: 2400,
+          settings,
+          transcriptTail: {
+            latestUserInputKey: "step:5",
+            latestModel: "Gemini 4 Neon (XHigh)",
+            planRequest: fencedPlanReq
+          }
+        }
+      );
+      assert.equal(preRes.reasonCode, "approved_plan_light_executor", `${label}: expected approved_plan_light_executor`);
+      assert.equal(preRes.nextState.deliveryGate?.skipCheck, false, `${label}: fenced code must not set deliveryGate.skipCheck`);
+      if (preRes.nextState.freePlan) {
+        assert.equal(preRes.nextState.freePlan.skipCheck, false, `${label}: fenced code must not set freePlan.skipCheck`);
+        assert.equal(preRes.nextState.freePlan.skipReview, false, `${label}: fenced code must not set freePlan.skipReview`);
+      }
+      const preMsg = preRes.injectStep?.systemMessage?.systemMessage || "";
+      assert.match(preMsg, /Delivery Test Gate is enabled/, `${label}: PreInvocation must keep Delivery Test Gate clause`);
+      assert.equal(preMsg.includes(gateCmd), true, `${label}: PreInvocation must keep custom gateCmd`);
+
+      const editEvs = classifyToolEvents(
+        {
+          stepIdx: 6,
+          cwd: tmpRepo,
+          workspacePaths: [tmpRepo],
+          toolCall: {
+            name: "edit_file",
+            args: { Path: srcFile, Target: "export const v = 1;", Replacement: "export const v = 2;" }
+          },
+          toolResponse: "Made 1 replacement in src/a.mjs"
+        },
+        2450,
+        {
+          plan: preRes.nextState.freePlan,
+          deliveryGate: preRes.nextState.deliveryGate,
+          deliveryTestCommand: gateCmd,
+          workspacePaths: [tmpRepo]
+        }
+      );
+      const stopRes = evaluateStop(
+        {
+          terminationReason: "NO_TOOL_CALL",
+          fullyIdle: true,
+          lastUserInput: approveInput,
+          workspacePaths: [tmpRepo]
+        },
+        editEvs,
+        preRes.nextState,
+        { settings, nowMs: 2500 }
+      );
+      assert.equal(stopRes.decision, "continue", `${label}: Stop must enforce Delivery Test Gate`);
+      assert.equal(stopRes.reasonCode, "delivery_gate_missing_verification", `${label}: Stop reason must match`);
+    }
+  } finally {
+    fs.rmSync(tmpRepo, { recursive: true, force: true });
+  }
 });

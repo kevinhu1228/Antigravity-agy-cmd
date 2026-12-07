@@ -273,7 +273,7 @@ function buildLightExecutorInjectStep({
     return buildInjectStep({
       uiOnly,
       systemMessage:
-        `[agy-cmd] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft plan (paths/edits/edge cases/checks). Pause on ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip if trivial (1-2 files and <30 lines), read-only, or tight debug.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
+        `[agy-cmd] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft internal plan (paths/edits/edge cases/checks). Pause ONLY on ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip if trivial (1-2 files and <30 lines), read-only, or tight debug.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
     });
   }
 
@@ -1187,12 +1187,10 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.lastPlanBoostPromptKey = latestPlanPromptKey;
       stateChanged = true;
       if (planLedgerActive) {
-        const prefs = txPlanRequest
-          ? planPreferences(txPlanRequest)
-          : {
-              skipCheck: Boolean(inheritedPlanSignals?.skipCheck),
-              skipReview: Boolean(inheritedPlanSignals?.skipReview)
-            };
+        const prefs = {
+          skipCheck: Boolean(inheritedPlanSignals?.skipCheck),
+          skipReview: Boolean(inheritedPlanSignals?.skipReview)
+        };
         const planAllowTestWeakening = Boolean(
           inheritedPlanSignals?.allowTestWeakening || allowsTestWeakening(rawLastUserInput)
         );
@@ -1322,11 +1320,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             nextState.lastPrePlanReviewedPromptKey = latestPlanPromptKey;
           }
         }
-        const planSkipCheck = Boolean(
-          nextState.deliveryGate?.skipCheck ||
-            nextState.freePlan?.skipCheck ||
-            (txPlanRequest && planPreferences(txPlanRequest).skipCheck)
-        );
+        const planSkipCheck = Boolean(nextState.deliveryGate?.skipCheck);
         return {
           nextState,
           injectStep: buildLightExecutorInjectStep({
