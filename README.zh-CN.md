@@ -35,7 +35,7 @@
 
 ## 快速安装
 
-环境要求：**Google Antigravity 桌面版**、**Node.js 20+**、**Python 3.8+**。
+环境要求：**Google Antigravity 桌面版**与 **Node.js 20+**（无需 Python）。
 
 打开终端，跑一行对应系统的固定版本安装命令（下载同源 `SHA256SUMS.txt` 并校验正式发行 ZIP 摘要后才解压安装），然后重启或刷新 Antigravity 窗口。
 
@@ -60,16 +60,16 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14
 
 ```powershell
 git clone https://github.com/zou172866/Antigravity-agy-cmd "$HOME\.gemini\config\plugins\agy-cmd"
-python "$HOME\.gemini\config\plugins\agy-cmd\skills\agy-cmd\scripts\setup_auto_router.py" --install
+node "$HOME\.gemini\config\plugins\agy-cmd\skills\agy-cmd\scripts\setup-auto-router.mjs" --install
 ```
 
-Linux / macOS / SSH 宿主机若无 `python` 软链，把命令里的 `python` 换成 `python3`。通过 `agy plugin install` 或官方 Marketplace 安装的用户，请直接用插件管理器更新。
+通过 `agy plugin install` 或官方 Marketplace 安装的用户，请直接用插件管理器更新。
 
 - **只装纯文字规则**（不含自动续跑钩子和右侧面板）：
 
 ```bash
 npx -y skills add zou172866/Antigravity-agy-cmd -g --all
-python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standalone
+node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalone
 ```
 
 ## 装好先看这两项
@@ -129,66 +129,65 @@ python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standal
 
 ## 命令行管理
 
-除了点面板和在聊天框口头交代，也能在终端用脚本直接管：
+除了点面板和在聊天框口头交代，也能在终端用纯 Node.js 脚本直接管（`skills/agy-cmd/scripts/setup_auto_router.py` 保留为薄转发兼容壳）：
 
 ```bash
 # 极速只读查询当前套餐档位、Boost 开关与配置修订号（免目录扫盘）
-python skills/agy-cmd/scripts/setup_auto_router.py --tier --json
+node skills/agy-cmd/scripts/setup-auto-router.mjs --tier --json
 
 # 查看插件状态与当前设置
-python skills/agy-cmd/scripts/setup_auto_router.py --status
+node skills/agy-cmd/scripts/setup-auto-router.mjs --status
 
 # 修改自动重试次数（off / 1..50 / infinite）与触发范围（smart / all_failures / goal_only）
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5 --retry-scope smart
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry infinite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry 5 --retry-scope smart
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry infinite
 
 # 切换免费版或会员版，并可选控制计划获批后自动 Boost / 卡壳换视角 / Plan Mode 兜底
-python skills/agy-cmd/scripts/setup_auto_router.py --plan-tier free
-python skills/agy-cmd/scripts/setup_auto_router.py --plan-tier paid --boost on
-python skills/agy-cmd/scripts/setup_auto_router.py --boost-after-plan-approval on
-python skills/agy-cmd/scripts/setup_auto_router.py --free-fallback on --plan-fallback on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --plan-tier free
+node skills/agy-cmd/scripts/setup-auto-router.mjs --plan-tier paid --boost on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --boost-after-plan-approval on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --free-fallback on --plan-fallback on
 
 # 清空累计自动重试统计（不改账号档位与 Boost）
-python skills/agy-cmd/scripts/setup_auto_router.py --reset-stats
+node skills/agy-cmd/scripts/setup-auto-router.mjs --reset-stats
 
 # 开关交付前强制测试门禁（默认关闭），可选配置自定义验证命令
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate on
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-cmd "npm run typecheck && npm test"
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-cmd "npm run typecheck && npm test"
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate off
 
 # 全套餐开启写码前计划冷审（默认关，审批或轻执行前最多 1 轮内置只读 1x research）
-python skills/agy-cmd/scripts/setup_auto_router.py --pre-plan-review on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
 
 # 全套餐开启计划或轻执行完工后一次独立盲审（内置只读 1x research，含批准计划条款 vs Diff 防跑偏核销）
-python skills/agy-cmd/scripts/setup_auto_router.py --free-plan-review on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --free-plan-review on
 
 # 强规划 · 轻执行三档（off / plan_approved / auto）与内置 self 档位（1x 原价：flash / flash_lite）
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approved --light-executor-model flash
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor plan_approved --light-executor-model flash
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model flash_lite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor off
 
 # 开关后台定期自动检查新版本（默认开启）
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-check off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-check on
 
 # 开关同主版本 + Ed25519/SHA-256 静默自动更新（默认关闭），并指定下载源（auto / official / cn）
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install on
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install off
-python skills/agy-cmd/scripts/setup_auto_router.py --update-source auto
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-install on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-install off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --update-source auto
 
 # 检查插件文件完整性与本机同步
-python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
+node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check
 
 # 停用插件
-python skills/agy-cmd/scripts/setup_auto_router.py --remove
+node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 ```
 
-运行全量测试（Node + Python `-B`）与官方插件严格校验（源码仓库与解压后的发行 ZIP 根目录均可直接运行）：
+运行全量纯 Node.js 测试与官方插件严格校验（源码仓库与解压后的发行 ZIP 根目录均可直接运行，无需 Python）：
 
 ```bash
 npm test
-python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
 ```
 
@@ -196,5 +195,6 @@ agy plugin validate --strict .
 
 ```bash
 npm run version:check
+npm run prefix:budget
 npm run pack:release
 ```

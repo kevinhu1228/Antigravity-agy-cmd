@@ -16,12 +16,17 @@ import {
 } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
+import {
+  getUpdateMarkerStatus as getUpdateMarkerStatusShared,
+  isPidAlive as defaultIsPidAlive,
+  UPDATE_MARKER_NAME
+} from "../../hooks/lib/fs-atomic.mjs";
 import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
 import { downloadArchive, downloadArchiveWithFallback, readReleaseArchive, UpdateError } from "./update-archive.mjs";
 
 export const UPDATE_ROUTE = "/api/update";
-export const UPDATE_MARKER_NAME = ".update-in-progress";
+export { UPDATE_MARKER_NAME };
 export const UPDATE_JOURNAL_NAME = "journal.json";
 const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
 
@@ -71,16 +76,6 @@ function isSamePath(a, b) {
   return process.platform === "win32" ? normA.toLowerCase() === normB.toLowerCase() : normA === normB;
 }
 
-function defaultIsPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
-
 function parseMarkerJson(raw) {
   try {
     const parsed = JSON.parse(String(raw || "").replace(/^\uFEFF/, ""));
@@ -106,7 +101,7 @@ function isSafeWorkDirName(name) {
   );
 }
 
-function isSafeRelPosixPath(rel) {
+export function isSafeRelPosixPath(rel) {
   if (typeof rel !== "string" || !rel || rel.startsWith("/") || rel.includes("\\") || rel.includes("\0")) {
     return false;
   }
@@ -329,19 +324,7 @@ export function getUpdateMarkerStatus(
   markerPath,
   { now = Date.now, staleMs = STALE_MARKER_MS, isPidAlive = defaultIsPidAlive } = {}
 ) {
-  let st;
-  try {
-    st = lstatSync(markerPath);
-  } catch {
-    return "clean";
-  }
-  if (!st.isFile() || st.isSymbolicLink()) return "recovery";
-  try {
-    const raw = readFileSync(markerPath, "utf8");
-    return evaluateMarkerState(raw, st.mtimeMs, { now, staleMs, isPidAlive });
-  } catch {
-    return "recovery";
-  }
+  return getUpdateMarkerStatusShared(markerPath, { now, staleMs, isPidAlive, requireConfirmedExit: false });
 }
 
 /**
@@ -778,10 +761,9 @@ export function renderPinnedHooksManifest(hooksBuf, installedRoot, { platform = 
   }
 }
 
-export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
-  const { command } = installedSidecar || {};
+export function isPinnedNodeCommand(command) {
   if (typeof command !== "string" || !command || /[\x00-\x1f\r\n]/.test(command)) {
-    return sidecarBuf;
+    return false;
   }
   const isWindowsNode =
     win32.isAbsolute(command) &&
@@ -792,7 +774,12 @@ export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
     posix.isAbsolute(command) &&
     !command.startsWith("//") &&
     posix.basename(command) === "node";
-  if (isWindowsNode || isPosixNode) {
+  return isWindowsNode || isPosixNode;
+}
+
+export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
+  const { command } = installedSidecar || {};
+  if (isPinnedNodeCommand(command)) {
     try {
       const sidecar = JSON.parse(sidecarBuf.toString("utf8").replace(/^\uFEFF/, ""));
       sidecar.command = command;
@@ -1025,7 +1012,7 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
   return selectedFiles;
 }
 
-function isPreservedLocalFile(relPosix) {
+export function isPreservedLocalFile(relPosix) {
   if (PRESERVED_HIDDEN_FILES.has(relPosix)) return true;
   if (/^rules\/[^/]+\.local\.md$/i.test(relPosix)) return true;
   return false;

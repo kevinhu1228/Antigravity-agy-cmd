@@ -3625,7 +3625,7 @@ test("Review v2.14.8 #9: switching update source during an in-flight auto-check 
   assert.equal(officialCached.latestVersion, "2.15.0", "delayed CN completion must not overwrite official cache");
 });
 
-test("Review v2.14.8 #8: unpacked release ZIP runs npm test (JS + Python) cleanly without repo scripts/", async (t) => {
+test("Review v2.14.8 #8: unpacked release ZIP runs pure-Node npm test cleanly without repo scripts/ or Python on PATH", async (t) => {
   const packScript = path.join(REPO_ROOT, "scripts/pack-release.mjs");
   if (process.env.AGY_CMD_SKIP_PACK_SMOKE === "1" || !fs.existsSync(packScript)) {
     t.skip("pack-and-extract smoke runs from source repository only");
@@ -3640,14 +3640,31 @@ test("Review v2.14.8 #8: unpacked release ZIP runs npm test (JS + Python) cleanl
   const summary = await packRelease({ repoRoot: REPO_ROOT, outDir });
   const zipBuf = fs.readFileSync(summary.zipPath);
   const extracted = await readReleaseArchive(zipBuf);
-  assert.equal(extracted.has("test/run-py-tests.mjs"), true, "ZIP must bundle test/run-py-tests.mjs");
+  assert.equal(extracted.has("test/setup-cli.test.mjs"), true, "ZIP must bundle test/setup-cli.test.mjs");
+  assert.equal(extracted.has("skills/agy-cmd/scripts/setup-auto-router.mjs"), true, "ZIP must bundle pure-Node CLI");
+  assert.equal(extracted.has("skills/agy-cmd/scripts/setup_auto_router.py"), true, "ZIP must keep .py compat shim");
   assert.equal([...extracted.keys()].some((k) => k.startsWith("scripts/")), false, "ZIP must exclude scripts/");
 
   const extractedRoot = path.join(tmp, "extracted", `agy-cmd-v${summary.version}`);
   writeBundleToDir(extractedRoot, extracted);
 
+  // Strip Python from PATH so unpacked ZIP test suite proves zero Python runtime dependency
+  const nodeDir = path.dirname(process.execPath);
+  const safePathDirs = [nodeDir];
+  if (process.platform === "win32") {
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    safePathDirs.push(path.join(sysRoot, "System32"));
+  } else {
+    safePathDirs.push("/bin", "/usr/bin");
+  }
   const childEnv = { ...process.env, AGY_CMD_SKIP_PACK_SMOKE: "1" };
   delete childEnv.NODE_TEST_CONTEXT;
+  delete childEnv.PATH;
+  delete childEnv.Path;
+  const joinedPath = safePathDirs.join(path.delimiter);
+  childEnv.PATH = joinedPath;
+  if (process.platform === "win32") childEnv.Path = joinedPath;
+
   const res =
     process.platform === "win32"
       ? spawnSync(process.env.ComSpec || "cmd.exe", ["/d", "/s", "/c", "npm test"], {
@@ -3666,10 +3683,8 @@ test("Review v2.14.8 #8: unpacked release ZIP runs npm test (JS + Python) cleanl
         });
   const combined = `${res.stdout || ""}\n${res.stderr || ""}`;
   assert.equal(res.status, 0, `Unpacked release ZIP npm test failed:\n${combined}`);
-  assert.match(combined, /pass \d+/, "JS test runner must execute and pass inside unpacked ZIP");
-  assert.match(combined, /fail 0/, "JS test runner must report 0 failures inside unpacked ZIP");
-  assert.match(combined, /Ran \d+ tests in/i, "Python unittest runner must execute inside unpacked ZIP");
-  assert.match(combined, /\bOK\b/, "Python unittest suite must report OK inside unpacked ZIP");
+  assert.match(combined, /pass \d+/, "Node test runner must execute and pass inside unpacked ZIP");
+  assert.match(combined, /fail 0/, "Node test runner must report 0 failures inside unpacked ZIP");
 });
 
 test("createPluginUpdater releaseChanged attaches verified latestRelease (newer version / changed asset) or alreadyCurrent", async (t) => {

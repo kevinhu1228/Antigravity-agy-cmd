@@ -11,10 +11,10 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const BUDGETS = Object.freeze({
-  rulesAgentsBytes: 2250,
+  rulesAgentsBytes: 2180,
   skillFrontmatterBytes: 240,
-  skillMdBytes: 9600,
-  maxSingleInjectBytes: 2100
+  skillMdBytes: 8900,
+  maxSingleInjectBytes: 1900
 });
 
 function utf8Bytes(str) {
@@ -25,9 +25,9 @@ function normalizeLf(str) {
   return str.replace(/\r\n/g, "\n");
 }
 
-function extractPythonRuleBody(pySrc) {
-  const m = pySrc.match(/RULE_BODY\s*=\s*"""([\s\S]*?)"""/);
-  return m ? m[1] : "";
+function extractNodeRuleBody(jsSrc) {
+  const m = jsSrc.match(/export const RULE_BODY = `([\s\S]*?)`;/);
+  return m ? m[1].replace(/\\`/g, "`").replace(/\\\$\{/g, "${") : "";
 }
 
 async function runBudgetCheck() {
@@ -36,7 +36,7 @@ async function runBudgetCheck() {
 
   const rulesPath = path.join(REPO_ROOT, "rules", "AGENTS.md");
   const skillPath = path.join(REPO_ROOT, "skills", "agy-cmd", "SKILL.md");
-  const pyPath = path.join(REPO_ROOT, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
+  const cliPath = path.join(REPO_ROOT, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
 
   const rulesRaw = normalizeLf(fs.readFileSync(rulesPath, "utf8"));
   const rulesBytes = utf8Bytes(rulesRaw);
@@ -45,10 +45,10 @@ async function runBudgetCheck() {
     failures.push(`rules/AGENTS.md (${rulesBytes} B) exceeds budget (${BUDGETS.rulesAgentsBytes} B)`);
   }
 
-  const pySrc = normalizeLf(fs.readFileSync(pyPath, "utf8"));
-  const pyRuleBody = extractPythonRuleBody(pySrc);
-  if (pyRuleBody !== rulesRaw) {
-    failures.push("rules/AGENTS.md does not match RULE_BODY in skills/agy-cmd/scripts/setup_auto_router.py");
+  const cliSrc = normalizeLf(fs.readFileSync(cliPath, "utf8"));
+  const cliRuleBody = extractNodeRuleBody(cliSrc);
+  if (cliRuleBody !== rulesRaw) {
+    failures.push("rules/AGENTS.md does not match RULE_BODY in skills/agy-cmd/scripts/setup-auto-router.mjs");
   }
 
   const skillRaw = normalizeLf(fs.readFileSync(skillPath, "utf8"));

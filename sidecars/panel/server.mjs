@@ -25,6 +25,8 @@ const LOCK_DEAD_PID_GRACE_MS = 200;
 const LOCK_DEFAULT_WAIT_MS = 10_000;
 const LOCK_STEP_MS = 15;
 const TAIL_FILES = new Set([
+  "hooks/bootstrap.mjs",
+  "skills/agy-cmd/scripts/setup-auto-router.mjs",
   "skills/agy-cmd/scripts/setup_auto_router.py",
   "sidecars/panel/server.mjs",
   "plugin.json"
@@ -491,7 +493,7 @@ if (!directRun) {
       process.exit(0);
     }
     console.error(
-      "[agy-cmd panel] fatal startup error (if an update was interrupted, run setup_auto_router.py --install or reinstall):",
+      "[agy-cmd panel] fatal startup error (if an update was interrupted, run node skills/agy-cmd/scripts/setup-auto-router.mjs --install or reinstall):",
       err?.message || err
     );
     process.exit(1);

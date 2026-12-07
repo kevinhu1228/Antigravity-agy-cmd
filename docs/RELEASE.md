@@ -21,18 +21,19 @@
 因 Antigravity `1.5.17+` 对自定义/插件 Agent 计约 4× 配额，独立复核与卡壳换视角已迁回官方内置只读 `research`（1× 原价）。为避免 `<= 2.8.1` 存量用户在侧栏在线自更新时因旧版 `REQUIRED_FILES` 缺文件触发 `UpdateError("incomplete")`，`agents/cmd-verifier.md` 保留了超过 2 个过渡版本后正式移除：
 1. **v2.8.2（第 N 版）**：钩子、Skill 与文档全部改派内置 `research` / `self`；新版 `version-update.mjs` 与 `setup_auto_router.py` 已放宽为 `agents/cmd-verifier.md` 可选存在（存在时仍严检只读安全不变量）；`agents/cmd-verifier.md` 保留兼容 `v2.8.1` 的 frontmatter，仅把 `description` 改为 YAML 安全 `DEPRECATED` 文案（不含 `: ` 与 ` #`）。
 2. **v2.8.3～v2.14.7（过渡缓冲期）**：保留 `agents/cmd-verifier.md` 占位文件，为跳版升级的存量用户留出充分缓冲。
-3. **v2.14.8（已完成删除）**：已删除 `agents/cmd-verifier.md` 与空 `agents/` 目录，并从 `sidecars/panel/bundle-manifest.json` 与 `setup_auto_router.py` 打包目录清单中移除（保留 `isValidVerifierRole` / `validate_verifier` 可选校验，旧安装升级时自动清除残留文件）；发版说明附**跳版直升兜底提示**：「`<= 2.8.1` 用户若跨版在线更新提示 `incomplete`，请改用一键安装脚本或 `python skills/agy-cmd/scripts/setup_auto_router.py --install` 升级」。
+3. **v2.14.8（已完成删除）**：已删除 `agents/cmd-verifier.md` 与空 `agents/` 目录，并从 `sidecars/panel/bundle-manifest.json` 与安装 CLI 打包目录清单中移除（保留 `isValidVerifierRole` / `validateVerifier` 可选校验，旧安装升级时自动清除残留文件）；发版说明附**跳版直升兜底提示**：「`<= 2.8.1` 用户若跨版在线更新提示 `incomplete`，请改用一键安装脚本或 `node skills/agy-cmd/scripts/setup-auto-router.mjs --install`（兼容入口 `python skills/agy-cmd/scripts/setup_auto_router.py --install` 仍可用）升级」。
 
 ---
 
 ## 2. 其他发版兼容性红线
 
-- **保留 `hooks/bootstrap.mjs` 双轨跨工作区引导器（防 ESET 崩溃回归）**：`hooks.json` 的核心解析、安全隔离与 `.update-in-progress` 协同逻辑统一收敛在零插件依赖的 `hooks/bootstrap.mjs` 中；安装（`setup_auto_router.py --install`）与在线自更新（`version-update.mjs`）必须落盘短路径文件启动命令（模式 A，零 `node -e`、零正则），仓库/发布 ZIP 保留无正则精简跨工作区加载器（模式 B，避免旧版 IDE 在外部业务仓库 `cwd` 下找不到插件脚本）。不得回退为 4 KB 级内联正则 polyglot `node -e` 命令，避免 Windows 下触发 ESET `ekrn.exe` / `em048_64.dll` 栈溢出崩溃（Issue #2）。
+- **保留 `hooks/bootstrap.mjs` 双轨跨工作区引导器（防 ESET 崩溃回归）**：`hooks.json` 的核心解析、安全隔离与 `.update-in-progress` 协同逻辑统一收敛在零插件依赖的 `hooks/bootstrap.mjs` 中；安装（`setup-auto-router.mjs --install`，含 `setup_auto_router.py` 转发兼容壳）与在线自更新（`version-update.mjs`）必须落盘短路径文件启动命令（模式 A，零 `node -e`、零正则），仓库/发布 ZIP 保留无正则精简跨工作区加载器（模式 B，避免旧版 IDE 在外部业务仓库 `cwd` 下找不到插件脚本）。不得回退为 4 KB 级内联正则 polyglot `node -e` 命令，避免 Windows 下触发 ESET `ekrn.exe` / `em048_64.dll` 栈溢出崩溃（Issue #2）。
+- **保留 `skills/agy-cmd/scripts/setup_auto_router.py` 薄转发壳（兼容 `v2.14.x` 在线自更新）**：`v2.14.13` 及更早在线更新器的 `REQUIRED_FILES` 校验仍要求该路径存在且非空，因此在过渡版本内保留 ~1.3 KB 纯转发脚本并禁用字节码生成（`sys.dont_write_bytecode = True`），新装与日常运行均不再依赖 Python 运行时。
 - **不将 Sidecar 面板迁移为 MCP Apps**：保持独立 `sidecars/panel` 架构，确保设置页与钩子低延迟互通。
 - **版本号多处同步与静态清单签名**：正式切版时运行 `npm run version:sync` 同步 `package.json`、`plugin.json`（含 `description`）、`sidecars/panel/index.html`（`.ver-pill`）、`skills/agy-cmd/SKILL.md` 标题版本，以及远程首装固定标签引用（`install.ps1`、`install.sh`、`README.md`、`README.zh-CN.md`），并通过 `npm run version:check` 校验一致；发布 `.zip` 后使用 `scripts/sign-manifest.mjs` 更新并签署 `latest.json`（Ed25519 签名 + `assetSha256` 校验）。
-- **单机同步与零漂移**：源码改动后若需在本机立即生效并消除同步漂移，先运行：
+- **单机同步与零漂移**：源码改动后若需在本机立即生效并消除同步漂移，先运行（不再依赖 Python）：
   ```bash
-  python -B skills/agy-cmd/scripts/setup_auto_router.py --install
+  node skills/agy-cmd/scripts/setup-auto-router.mjs --install
   ```
 
 ---
@@ -42,5 +43,5 @@
 在 `e:/work/agy-cmd` 根目录执行，全部通过且无告警方可打 Tag / 发 Release：
 
 ```bash
-npm test && npm run version:check && npm run pack:release && python -B skills/agy-cmd/scripts/setup_auto_router.py --sync-check --json && agy plugin validate --strict --json .
+npm test && npm run version:check && npm run prefix:budget && npm run pack:release && node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check --json && agy plugin validate --strict --json .
 ```

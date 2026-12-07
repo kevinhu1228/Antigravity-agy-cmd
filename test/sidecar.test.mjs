@@ -25,7 +25,7 @@ import { runSessionStart } from "../hooks/session-start.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import crypto from "node:crypto";
 import { clearPanelStatCaches, countTrackedSessions, dispatchPanelApi, RESET_DIAGNOSTICS_ROUTE } from "../sidecars/panel/api-handler.mjs";
-import { createBackendReloadWatcher } from "../sidecars/panel/server-runtime.mjs";
+import { createBackendReloadWatcher, listenOnSafeLoopbackPort, WHATWG_BAD_EPHEMERAL_PORTS } from "../sidecars/panel/server-runtime.mjs";
 import {
   createHostLivenessGuard,
   defaultProbePortFree,
@@ -42,6 +42,10 @@ import { UPDATE_MARKER_NAME } from "../sidecars/panel/version-update.mjs";
 
 function makeTmpDir(prefix = "agy-cmd-v21-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+function listenOnFetchSafePort(server, host = "127.0.0.1") {
+  return listenOnSafeLoopbackPort(server, 0, { host });
 }
 
 function makeEnv(stateDir, extra = {}) {
@@ -541,8 +545,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
   const csrf = "test-csrf-token-123456";
   const server = createStandaloneServer({ stateDir: dir, csrfToken: csrf });
 
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = server.address().port;
+  const port = await listenOnFetchSafePort(server);
   const base = `http://127.0.0.1:${port}`;
 
   try {
@@ -1016,12 +1019,11 @@ test("P1 Batch B · B-2: settings lock timeout aborts writes with 503 preserving
   assert.equal(stateRead.status, 200);
   assert.equal(stateRead.body.settings.autoRetryMax, 4);
 
-  // Release lock and run concurrent JS + Python CLI writes to distinct fields
+  // Release lock and run concurrent settings API + Node CLI writes to distinct fields
   fs.unlinkSync(lockPath);
   process.env.AGY_CMD_SETTINGS_LOCK_WAIT_MS = "2500";
   const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const pyScript = path.join(repoRoot, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
-  const pyBin = process.platform === "win32" ? "python" : "python3";
+  const cliScript = path.join(repoRoot, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
 
   const runSub = (cmd, args) =>
     new Promise((resolve, reject) => {
@@ -1042,7 +1044,7 @@ test("P1 Batch B · B-2: settings lock timeout aborts writes with 503 preserving
   `;
   await Promise.all([
     runSub(process.execPath, ["--input-type=module", "-e", jsWorker, dir]),
-    runSub(pyBin, [pyScript, "--delivery-test-gate", "on", "--plan-fallback", "off", "--state-dir", dir, "--json"])
+    runSub(process.execPath, [cliScript, "--delivery-test-gate", "on", "--plan-fallback", "off", "--state-dir", dir, "--json"])
   ]);
 
   const merged = readSettings(dir);
@@ -1105,9 +1107,11 @@ test("P2 · S2 P2 Standalone HTTP CSP: emits per-request script nonce CSP header
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const csrf = "csp-test-csrf-token";
   const server = createStandaloneServer({ stateDir: dir, csrfToken: csrf });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const port = server.address().port;
+  const port = await listenOnFetchSafePort(server);
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(resolve));
+  });
   const base = `http://127.0.0.1:${port}`;
 
   const r1 = await fetch(`${base}/`);
@@ -1123,6 +1127,7 @@ test("P2 · S2 P2 Standalone HTTP CSP: emits per-request script nonce CSP header
 
   const r2 = await fetch(`${base}/`);
   const csp2 = r2.headers.get("content-security-policy") || "";
+  await r2.text();
   const m2 = /script-src\s+'self'\s+'nonce-([A-Za-z0-9+/=_-]+)'/.exec(csp2);
   assert.ok(m2 && m2[1] !== m1[1], "Each GET / request must receive a fresh random CSP nonce");
 
@@ -2167,9 +2172,12 @@ test("Sidecar UI Macaron palette: default macaron, anti-FOUC init, dual-script C
   // 2. Standalone HTTP server injects matching per-request CSP nonce into BOTH inline scripts
   const csrf = "macaron-csp-csrf";
   const server = createStandaloneServer({ stateDir: dir, csrfToken: csrf });
-  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise((resolve) => server.close(resolve)));
-  const base = `http://127.0.0.1:${server.address().port}`;
+  const port = await listenOnFetchSafePort(server);
+  t.after(() => {
+    server.closeAllConnections?.();
+    return new Promise((resolve) => server.close(resolve));
+  });
+  const base = `http://127.0.0.1:${port}`;
   const resp = await fetch(`${base}/`);
   assert.equal(resp.status, 200);
   const csp = resp.headers.get("content-security-policy") || "";
@@ -3101,9 +3109,11 @@ test("Batch 3 (P1-7 / P3-2): host-liveness v2 isolates PPID vs port signals, dua
         throw new Error("checker must not be invoked when disabled via env");
       }
     });
-    await new Promise((resolve) => srv.listen(0, "127.0.0.1", resolve));
-    t.after(() => new Promise((resolve) => srv.close(resolve)));
-    const { port } = srv.address();
+    const port = await listenOnFetchSafePort(srv);
+    t.after(() => {
+      srv.closeAllConnections?.();
+      return new Promise((resolve) => srv.close(resolve));
+    });
     const res = await fetch(`http://127.0.0.1:${port}/api/version`, {
       method: "POST",
       headers: {
@@ -3375,4 +3385,56 @@ test("Footprint optimization: Sidecar fs.watch reload, lazy updater imports, mti
     assert.equal(starPostCalls, 2, "bypassed poll tick must flush pending /api/star-prompt retry");
     assert.equal(readSettings(dir).starPrompt.state, "dismissed", "retried star state must persist");
   }
+});
+
+test("listenOnSafeLoopbackPort skips WHATWG bad ephemeral ports when port === 0 and honors explicit non-zero port", async () => {
+  assert.equal(WHATWG_BAD_EPHEMERAL_PORTS.has(5060), true);
+  assert.equal(WHATWG_BAD_EPHEMERAL_PORTS.has(6667), true);
+  assert.equal(WHATWG_BAD_EPHEMERAL_PORTS.has(10080), true);
+
+  // 1. Ephemeral port === 0 skips 5060 & 5061 and settles on first safe port (7282)
+  const assigned = [5060, 5061, 7282];
+  let idx = 0;
+  let currentPort = 0;
+  let closeCalls = 0;
+  const fakeAutoServer = {
+    once() {},
+    off() {},
+    listen(p, _host, cb) {
+      assert.equal(p, 0);
+      currentPort = assigned[idx++];
+      cb();
+    },
+    address() {
+      return { port: currentPort };
+    },
+    close(cb) {
+      closeCalls += 1;
+      cb();
+    }
+  };
+  const boundAuto = await listenOnSafeLoopbackPort(fakeAutoServer, 0);
+  assert.equal(boundAuto, 7282);
+  assert.equal(closeCalls, 2, "must close and retry each WHATWG-blocked ephemeral port");
+
+  // 2. Explicit non-zero port (e.g. AGY_CMD_PANEL_PORT=5060) is respected without retrying
+  let explicitCloseCalls = 0;
+  const fakePinnedServer = {
+    once() {},
+    off() {},
+    listen(p, _host, cb) {
+      assert.equal(p, 5060);
+      cb();
+    },
+    address() {
+      return { port: 5060 };
+    },
+    close(cb) {
+      explicitCloseCalls += 1;
+      cb();
+    }
+  };
+  const boundPinned = await listenOnSafeLoopbackPort(fakePinnedServer, 5060);
+  assert.equal(boundPinned, 5060);
+  assert.equal(explicitCloseCalls, 0, "explicit non-zero port must not be rejected or retried");
 });

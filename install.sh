@@ -1,5 +1,5 @@
 #!/usr/bin/env sh
-# Pinned-release, SHA-256-verified POSIX installer for agy-cmd.
+# Pinned-release, SHA-256-verified POSIX installer for agy-cmd (Node.js 20+, zero Python required).
 # Supports:
 #   - Pinned remote release install:
 #       curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14.13/install.sh | sh
@@ -22,26 +22,24 @@ if ! node -e 'process.exit((parseInt(process.versions.node,10)||0)>=20?0:1)' >/d
   exit 1
 fi
 
-PY_BIN=""
-for CAND in python3 python; do
-  if command -v "$CAND" >/dev/null 2>&1; then
-    if "$CAND" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
-      PY_BIN="$CAND"
-      break
+find_legacy_python() {
+  for CAND in python3 python; do
+    if command -v "$CAND" >/dev/null 2>&1; then
+      if "$CAND" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)' >/dev/null 2>&1; then
+        printf '%s' "$CAND"
+        return 0
+      fi
     fi
-  fi
-done
-if [ -z "$PY_BIN" ]; then
-  echo "Error: Python 3.8+ is required to configure agy-cmd." >&2
-  exit 1
-fi
+  done
+  return 1
+}
 
 TARGET_VERSION="${AGY_CMD_VERSION:-}"
 ARCHIVE_PATH=""
 CHECKSUMS_PATH=""
 EXPLICIT_SHA256=""
 
-# Separate installer-specific options while preserving all remaining arguments for setup_auto_router.py
+# Separate installer-specific options while preserving all remaining arguments for setup-auto-router.mjs
 ORIG_COUNT="$#"
 IDX=0
 while [ "$IDX" -lt "$ORIG_COUNT" ]; do
@@ -100,8 +98,17 @@ case "${0:-}" in
     ;;
 esac
 
-if [ -z "$ARCHIVE_PATH" ] && [ -z "$TARGET_VERSION" ] && [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" ]; then
-  exec "$PY_BIN" "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" --install "$@"
+if [ -z "$ARCHIVE_PATH" ] && [ -z "$TARGET_VERSION" ] && [ -n "$SCRIPT_DIR" ]; then
+  if [ -f "$SCRIPT_DIR/skills/agy-cmd/scripts/setup-auto-router.mjs" ]; then
+    exec node "$SCRIPT_DIR/skills/agy-cmd/scripts/setup-auto-router.mjs" --install "$@"
+  elif [ -f "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" ]; then
+    PY_BIN="$(find_legacy_python || true)"
+    if [ -z "$PY_BIN" ]; then
+      echo "Error: Installing legacy agy-cmd archive requires Python 3.8+ (current releases only require Node.js 20+)." >&2
+      exit 1
+    fi
+    exec "$PY_BIN" -B "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" --install "$@"
+  fi
 fi
 
 download_file() {
@@ -137,7 +144,7 @@ if [ -n "$ARCHIVE_PATH" ]; then
   SUMS_FILE="$CHECKSUMS_PATH"
 else
   RAW_VER="${TARGET_VERSION:-$DEFAULT_VERSION}"
-  TAG="$("$PY_BIN" -c 'import re, sys; raw = sys.argv[1].strip(); m = re.match(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$", raw); print(("v" + raw.lstrip("v")) if m else "")' "$RAW_VER")"
+  TAG="$(node -e 'const raw=(process.argv[1]||"").trim();const m=/^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(raw);if(m)process.stdout.write("v"+raw.replace(/^v/,""));' "$RAW_VER")"
   if [ -z "$TAG" ]; then
     echo "Error: Invalid release version '$RAW_VER'. Expected a SemVer release tag such as '$DEFAULT_VERSION' (mutable branches like 'main' are not allowed)." >&2
     exit 1
@@ -152,103 +159,195 @@ fi
 
 UNPACK_DIR="$TMP_DIR/unpacked"
 mkdir -p "$UNPACK_DIR"
+EXTRACT_JS="$TMP_DIR/extract.cjs"
+cat <<'NODE_EXTRACT' >"$EXTRACT_JS"
+// AGY_CMD_INSTALLER_ZIP_START
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const zlib = require("node:zlib");
 
-SETUP_SCRIPT="$("$PY_BIN" - "$ZIP_FILE" "$SUMS_FILE" "$EXPLICIT_SHA256" "$UNPACK_DIR" <<'PY'
-import hashlib, hmac, os, pathlib, re, stat, sys, zipfile
+const rawArgs = process.argv.slice(2);
+const opt = (prefix, idx) => {
+  const hit = rawArgs.find((a) => a.startsWith(prefix));
+  return hit !== undefined ? hit.slice(prefix.length) : (rawArgs[idx] || "");
+};
+const zipPath = opt("--zip=", 0);
+const sumsPath = opt("--sums=", 1);
+const explicitShaRaw = opt("--sha=", 2);
+const outDirRaw = opt("--out=", 3);
+const fail = (msg) => { process.stderr.write(msg + "\n"); process.exit(1); };
+const outDir = path.resolve(outDirRaw || "");
+const assetName = path.basename(zipPath || "");
+const explicitSha = String(explicitShaRaw || "").trim().toLowerCase();
 
-zip_path = pathlib.Path(sys.argv[1])
-sums_path = pathlib.Path(sys.argv[2]) if sys.argv[2] else None
-explicit_sha = sys.argv[3].strip().lower()
-out_dir = pathlib.Path(sys.argv[4]).resolve()
-asset_name = zip_path.name
+let expectedHex = "";
+if (explicitSha) {
+  if (!/^[0-9a-f]{64}$/.test(explicitSha)) fail("Error: Invalid --sha256 digest: expected 64 hex characters.");
+  expectedHex = explicitSha;
+} else {
+  if (!sumsPath || !fs.existsSync(sumsPath) || !fs.statSync(sumsPath).isFile()) {
+    fail("Error: Checksums file not found: " + sumsPath);
+  }
+  const found = new Set();
+  for (const rawLine of fs.readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (m && path.posix.basename(m[2].trim().replace(/\\/g, "/")) === assetName) found.add(m[1].toLowerCase());
+  }
+  if (found.size !== 1) fail("Error: Could not find a unique SHA-256 entry for '" + assetName + "' in " + sumsPath + ".");
+  expectedHex = [...found][0];
+}
 
-if explicit_sha:
-    if not re.match(r"^[0-9a-f]{64}$", explicit_sha):
-        raise SystemExit("Error: Invalid --sha256 digest: expected 64 hex characters.")
-    expected = explicit_sha
-else:
-    if not sums_path or not sums_path.is_file():
-        raise SystemExit(f"Error: Checksums file not found: {sums_path}")
-    found = set()
-    for line in sums_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        trimmed = line.strip()
-        if not trimmed or trimmed.startswith("#"):
-            continue
-        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+)$", trimmed)
-        if m and os.path.basename(m.group(2).strip()) == asset_name:
-            found.add(m.group(1).lower())
-    if len(found) != 1:
-        raise SystemExit(f"Error: Could not find a unique SHA-256 entry for '{asset_name}' in {sums_path}.")
-    expected = next(iter(found))
+const buf = fs.readFileSync(zipPath);
+const actualBuf = crypto.createHash("sha256").update(buf).digest();
+const actualHex = actualBuf.toString("hex");
+const expectedBuf = Buffer.from(expectedHex, "hex");
+if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+  fail("Error: SHA-256 verification failed for " + assetName + "! Expected " + expectedHex + ", got " + actualHex + ". Aborting without unpacking.");
+}
 
-h = hashlib.sha256()
-with open(zip_path, "rb") as fh:
-    while True:
-        chunk = fh.read(65536)
-        if not chunk:
-            break
-        h.update(chunk)
-actual = h.hexdigest().lower()
-if not hmac.compare_digest(actual, expected):
-    raise SystemExit(
-        f"Error: SHA-256 verification failed for {asset_name}! Expected {expected}, got {actual}. Aborting without unpacking."
-    )
-print(f"[agy-cmd] SHA-256 verified ({actual}).", file=sys.stderr)
+const crcTable = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  crcTable[i] = c >>> 0;
+}
+const crc32 = (b) => {
+  let c = 0xffffffff;
+  for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+};
 
-with zipfile.ZipFile(zip_path, "r") as zf:
-    infos = zf.infolist()
-    if len(infos) > 2000:
-        raise SystemExit("Error: Too many entries in archive.")
-    max_uncompressed = 64 * 1024 * 1024
-    declared_total = 0
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or name.startswith("../") or "/../" in name or name == "..":
-            raise SystemExit(f"Error: Unsafe archive path: {info.filename}")
-        mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISSOCK(mode):
-            raise SystemExit(f"Error: Unsafe special entry not allowed: {info.filename}")
-        declared_total += info.file_size
-        if declared_total > max_uncompressed:
-            raise SystemExit("Error: Archive uncompressed size exceeds safety limit.")
-        target = (out_dir / name).resolve()
-        if target != out_dir and out_dir not in target.parents:
-            raise SystemExit(f"Error: Path traversal blocked: {info.filename}")
-    actual_total = 0
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        target = (out_dir / name).resolve()
-        if target != out_dir and out_dir not in target.parents:
-            raise SystemExit(f"Error: Path traversal blocked: {info.filename}")
-        if info.is_dir() or name.endswith("/"):
-            target.mkdir(parents=True, exist_ok=True)
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info, "r") as src, open(target, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                actual_total += len(chunk)
-                if actual_total > max_uncompressed:
-                    raise SystemExit("Error: Archive actual uncompressed size exceeds safety limit.")
-                dst.write(chunk)
-        mode = info.external_attr >> 16
-        if (mode & 0o111) != 0:
-            os.chmod(target, 0o755)
+if (buf.length < 22) fail("Error: Invalid ZIP archive.");
+let eocd = -1;
+for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+  if (buf.readUInt32LE(i) === 0x06054b50 && i + 22 + buf.readUInt16LE(i + 20) === buf.length) { eocd = i; break; }
+}
+if (eocd < 0) fail("Error: Invalid ZIP archive (missing EOCD).");
+const diskNum = buf.readUInt16LE(eocd + 4);
+const cdDisk = buf.readUInt16LE(eocd + 6);
+const diskEntries = buf.readUInt16LE(eocd + 8);
+const totalEntries = buf.readUInt16LE(eocd + 10);
+const cdSize = buf.readUInt32LE(eocd + 12);
+const cdOffset = buf.readUInt32LE(eocd + 16);
+if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries || totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize !== eocd) {
+  fail("Error: Unsupported or corrupted ZIP archive.");
+}
+if (totalEntries > 2000) fail("Error: Too many entries in archive.");
 
-direct = out_dir / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
-if direct.is_file():
-    print(str(direct))
-else:
-    subdirs = [p for p in out_dir.iterdir() if p.is_dir()]
-    if len(subdirs) == 1:
-        nested = subdirs[0] / "skills" / "agy-cmd" / "scripts" / "setup_auto_router.py"
-        if nested.is_file():
-            print(str(nested))
-            sys.exit(0)
-    raise SystemExit("Error: Verified archive did not contain skills/agy-cmd/scripts/setup_auto_router.py.")
-PY
-)"
+const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
+const entries = [];
+let pos = cdOffset;
+let declaredTotal = 0;
+const isInsideOut = (target) => {
+  const rel = path.relative(outDir, target);
+  return rel === "" || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== "..");
+};
 
-"$PY_BIN" "$SETUP_SCRIPT" --install "$@"
+for (let i = 0; i < totalEntries; i++) {
+  if (pos + 46 > eocd || buf.readUInt32LE(pos) !== 0x02014b50) fail("Error: Corrupted ZIP central directory.");
+  const flags = buf.readUInt16LE(pos + 8);
+  const method = buf.readUInt16LE(pos + 10);
+  const expectedCrc = buf.readUInt32LE(pos + 16);
+  const compSize = buf.readUInt32LE(pos + 20);
+  const uncompSize = buf.readUInt32LE(pos + 24);
+  const nameLen = buf.readUInt16LE(pos + 28);
+  const extraLen = buf.readUInt16LE(pos + 30);
+  const commentLen = buf.readUInt16LE(pos + 32);
+  const entryDisk = buf.readUInt16LE(pos + 34);
+  const extAttr = buf.readUInt32LE(pos + 38);
+  const localOff = buf.readUInt32LE(pos + 42);
+  const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+  if (nextPos > eocd || entryDisk !== 0) fail("Error: Corrupted ZIP entry.");
+  if ((flags & 0x0041) !== 0 || (method !== 0 && method !== 8) || compSize === 0xffffffff || uncompSize === 0xffffffff || localOff === 0xffffffff) {
+    fail("Error: Unsupported ZIP entry flags or compression.");
+  }
+  const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+  const norm = rawName.replace(/\\/g, "/");
+  const trimmed = norm.replace(/\/+$/, "");
+  const segs = trimmed ? trimmed.split("/") : [];
+  if (
+    !norm || !trimmed || norm.startsWith("/") || /^[A-Za-z]:/.test(norm) || norm.includes("\0") ||
+    segs.some((seg) => !seg || seg === "." || seg === "..")
+  ) {
+    fail("Error: Unsafe archive path: " + rawName);
+  }
+  const unixMode = (extAttr >>> 16) & 0o170000;
+  if (unixMode === 0o120000 || unixMode === 0o010000 || unixMode === 0o020000 || unixMode === 0o060000 || unixMode === 0o140000) {
+    fail("Error: Unsafe special entry not allowed: " + rawName);
+  }
+  declaredTotal += uncompSize;
+  if (declaredTotal > MAX_UNCOMPRESSED) fail("Error: Archive uncompressed size exceeds safety limit.");
+  const target = path.resolve(outDir, norm);
+  if (!isInsideOut(target)) fail("Error: Path traversal blocked: " + rawName);
+  entries.push({ rawName, norm, target, method, expectedCrc, compSize, uncompSize, extAttr, localOff });
+  pos = nextPos;
+}
+
+let actualTotal = 0;
+for (const e of entries) {
+  const isDirEntry = e.norm.endsWith("/") || (((e.extAttr >>> 16) & 0o170000) === 0o040000);
+  if (isDirEntry) { fs.mkdirSync(e.target, { recursive: true }); continue; }
+  if (e.localOff + 30 > cdOffset || buf.readUInt32LE(e.localOff) !== 0x04034b50) fail("Error: Corrupted ZIP local header.");
+  const lNameLen = buf.readUInt16LE(e.localOff + 26);
+  const lExtraLen = buf.readUInt16LE(e.localOff + 28);
+  const dataStart = e.localOff + 30 + lNameLen + lExtraLen;
+  const dataEnd = dataStart + e.compSize;
+  if (dataEnd > cdOffset) fail("Error: Corrupted ZIP data bounds.");
+  const compSlice = buf.subarray(dataStart, dataEnd);
+  const remaining = MAX_UNCOMPRESSED - actualTotal;
+  if (remaining < 0) fail("Error: Archive actual uncompressed size exceeds safety limit.");
+  let data;
+  try {
+    data = e.method === 0 ? compSlice : zlib.inflateRawSync(compSlice, { maxOutputLength: Math.max(1, remaining) });
+  } catch {
+    fail("Error: Archive actual uncompressed size exceeds safety limit or invalid deflate stream.");
+  }
+  if (data.length > remaining) fail("Error: Archive actual uncompressed size exceeds safety limit.");
+  actualTotal += data.length;
+  if (actualTotal > MAX_UNCOMPRESSED || data.length !== e.uncompSize || crc32(data) !== e.expectedCrc) {
+    fail("Error: Archive integrity or size verification failed for: " + e.rawName);
+  }
+  if (e.target === outDir) fail("Error: Unsafe archive path: " + e.rawName);
+  fs.mkdirSync(path.dirname(e.target), { recursive: true });
+  fs.writeFileSync(e.target, data);
+  if (process.platform !== "win32" && (((e.extAttr >>> 16) & 0o111) !== 0)) {
+    try { fs.chmodSync(e.target, 0o755); } catch {}
+  }
+}
+
+const findSetup = (root) => {
+  const mjs = path.join(root, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
+  if (fs.existsSync(mjs) && fs.statSync(mjs).isFile()) return "mjs\t" + actualHex + "\t" + mjs;
+  const py = path.join(root, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
+  if (fs.existsSync(py) && fs.statSync(py).isFile()) return "py\t" + actualHex + "\t" + py;
+  return "";
+};
+let found = findSetup(outDir);
+if (!found) {
+  const subs = fs.readdirSync(outDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  if (subs.length === 1) found = findSetup(path.join(outDir, subs[0].name));
+}
+if (!found) fail("Error: Verified archive did not contain skills/agy-cmd/scripts/setup-auto-router.mjs or setup_auto_router.py.");
+process.stdout.write(found + "\n");
+// AGY_CMD_INSTALLER_ZIP_END
+NODE_EXTRACT
+
+SETUP_INFO="$(node "$EXTRACT_JS" "--zip=$ZIP_FILE" "--sums=$SUMS_FILE" "--sha=$EXPLICIT_SHA256" "--out=$UNPACK_DIR")"
+SETUP_KIND="$(printf '%s' "$SETUP_INFO" | cut -f1)"
+VERIFIED_SHA="$(printf '%s' "$SETUP_INFO" | cut -f2)"
+SETUP_SCRIPT="$(printf '%s' "$SETUP_INFO" | cut -f3-)"
+echo "[agy-cmd] SHA-256 verified ($VERIFIED_SHA)."
+
+if [ "$SETUP_KIND" = "mjs" ]; then
+  node "$SETUP_SCRIPT" --install "$@"
+else
+  PY_BIN="$(find_legacy_python || true)"
+  if [ -z "$PY_BIN" ]; then
+    echo "Error: Installing legacy agy-cmd archive requires Python 3.8+ (current releases only require Node.js 20+)." >&2
+    exit 1
+  fi
+  "$PY_BIN" -B "$SETUP_SCRIPT" --install "$@"
+fi

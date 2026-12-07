@@ -25,6 +25,7 @@
   ],
   "replaceTailFiles": [
     "hooks/bootstrap.mjs",
+    "skills/agy-cmd/scripts/setup-auto-router.mjs",
     "skills/agy-cmd/scripts/setup_auto_router.py",
     "sidecars/panel/server.mjs",
     "plugin.json"
@@ -33,6 +34,7 @@
     "SKILL.md",
     "references/desktop-commands-matrix.md",
     "references/multi-agent-playbooks.md",
+    "scripts/setup-auto-router.mjs",
     "scripts/setup_auto_router.py"
   ],
   "requiredFiles": [
@@ -73,6 +75,7 @@
     "skills/agy-cmd/SKILL.md",
     "skills/agy-cmd/references/desktop-commands-matrix.md",
     "skills/agy-cmd/references/multi-agent-playbooks.md",
+    "skills/agy-cmd/scripts/setup-auto-router.mjs",
     "skills/agy-cmd/scripts/setup_auto_router.py"
   ]
 }

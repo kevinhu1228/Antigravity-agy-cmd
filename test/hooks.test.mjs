@@ -8,6 +8,18 @@ import { createDefaultState } from "../hooks/lib/state.mjs";
 import { fileURLToPath } from "node:url";
 import { extractStaticRelativeImports, renderPinnedHooksManifest } from "../sidecars/panel/version-update.mjs";
 
+function pickDeadPid() {
+  // 4-aligned (Windows masks low 2 PID bits), above OS PID ceilings, <= INT32_MAX, verified ESRCH.
+  for (const candidate of [2147483644, 1999999996, 99999996]) {
+    try {
+      process.kill(candidate, 0);
+    } catch (err) {
+      if (err?.code === "ESRCH") return candidate;
+    }
+  }
+  throw new Error("Unable to locate an unused PID returning ESRCH");
+}
+
 import {
   detectHostSurface,
   extractActiveSlashCommands,
@@ -3247,7 +3259,7 @@ test("P1-2 & P1-3: surface detection omits sidecar:// in IDE/CLI, GEMINI_HOME re
   );
   const ideMsg = ideOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   assert.doesNotMatch(ideMsg, /sidecar:\/\//);
-  assert.match(ideMsg, /setup_auto_router\.py/);
+  assert.match(ideMsg, /setup-auto-router\.mjs/);
 
   // PreInvocation auto_retry_armed adapts hint for CLI surface
   const cliPre = evaluatePreInvocation(
@@ -3262,7 +3274,7 @@ test("P1-2 & P1-3: surface detection omits sidecar:// in IDE/CLI, GEMINI_HOME re
     { settings: { autoRetryMode: "count", autoRetryMax: 3 } }
   );
   assert.equal(cliPre.reasonCode, "auto_retry_armed");
-  assert.match(cliPre.injectStep.systemMessage.systemMessage, /setup_auto_router\.py/);
+  assert.match(cliPre.injectStep.systemMessage.systemMessage, /setup-auto-router\.mjs/);
 
   // v2.35.1 restart auto-resume before first PLANNER_RESPONSE: same latestUserInputKey must NOT bump userTurnCount / debugTurnStreak
   const turn1 = evaluatePreInvocation(
@@ -5414,10 +5426,9 @@ test("all five launchers run for a dead staging or committed owner and keep acti
   fs.copyFileSync(path.join(PLUGIN_ROOT, "plugin.json"), path.join(root, "plugin.json"));
   const env = makeEnv(stateDir, { AGY_CMD_DEV_ROOT: root });
   const spec = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"))["agy-cmd-router"];
-  // Use a known-exited process rather than assuming an arbitrary PID is unused.
-  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
-  assert.equal(exited.status, 0);
-  fs.writeFileSync(marker, JSON.stringify({ pid: exited.pid, phase: "replacing", startedAt: 100 }));
+  // Use a verified ESRCH high 4-aligned PID so concurrent Windows spawns cannot recycle it mid-test.
+  const deadPid = pickDeadPid();
+  fs.writeFileSync(marker, JSON.stringify({ pid: deadPid, phase: "replacing", startedAt: 100 }));
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => true }), "active");
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 111, staleMs: 10, isPidAlive: () => true }), "interrupted");
   assert.equal(getUpdateMarkerStatus(marker, { now: () => 101, staleMs: 10, isPidAlive: () => false }), "interrupted");
@@ -5442,8 +5453,8 @@ test("all five launchers run for a dead staging or committed owner and keep acti
     }
     const neutral = ["PreToolUse", "Stop"].includes(name) ? { decision: "allow" } : {};
     for (const record of [
-      { pid: exited.pid, phase: "staging" },
-      { pid: exited.pid, phase: "committed" },
+      { pid: deadPid, phase: "staging" },
+      { pid: deadPid, phase: "committed" },
       { pid: process.pid, phase: "committed", startedAt: Date.now() }
     ]) {
       const saved = JSON.stringify(record);
@@ -5455,15 +5466,15 @@ test("all five launchers run for a dead staging or committed owner and keep acti
     for (const record of [
       { pid: process.pid, phase: "staging", startedAt: 1 },
       { pid: process.pid, phase: "replacing", startedAt: Date.now() },
-      { pid: exited.pid, phase: "replacing" },
-      { pid: exited.pid, phase: "recovery" },
-      { pid: exited.pid, phase: "unrecognized" },
+      { pid: deadPid, phase: "replacing" },
+      { pid: deadPid, phase: "recovery" },
+      { pid: deadPid, phase: "unrecognized" },
       { phase: "staging" }
     ]) {
       fs.writeFileSync(marker, JSON.stringify(record));
       assert.deepEqual(invoke(), neutral, name);
     }
-    fs.writeFileSync(marker, JSON.stringify({ pid: exited.pid, phase: "committed" }));
+    fs.writeFileSync(marker, JSON.stringify({ pid: deadPid, phase: "committed" }));
     fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, token: "concurrent-update" }));
     assert.deepEqual(invoke(), neutral, name);
     assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).token, "concurrent-update");
@@ -5820,28 +5831,45 @@ test("P1 Batch C · Stop stratification: separates verificationStatus (passed/no
 });
 
 test("P2 v2.8.1+ · absolute CLI hints (with space quoting) & B4 nested Rust / JS regex masking", async (t) => {
-  // 1. formatRouterCliCommand quotes absolute path and selects platform python binary
-  const winCmd = formatRouterCliCommand("--status", {
+  // 1. formatRouterCliCommand quotes absolute path and uses node for .mjs (preserving python/python3 for explicit .py paths)
+  const nodeWinCmd = formatRouterCliCommand("--status", {
+    platform: "win32",
+    scriptPath: "C:\\Users\\My User\\.gemini\\config\\plugins\\agy-cmd\\skills\\agy-cmd\\scripts\\setup-auto-router.mjs"
+  });
+  assert.equal(
+    nodeWinCmd,
+    'node "C:\\Users\\My User\\.gemini\\config\\plugins\\agy-cmd\\skills\\agy-cmd\\scripts\\setup-auto-router.mjs" --status'
+  );
+  const nodePosixCmd = formatRouterCliCommand("--tier --json", {
+    platform: "linux",
+    scriptPath: "/home/my user/.gemini/config/plugins/agy-cmd/skills/agy-cmd/scripts/setup-auto-router.mjs"
+  });
+  assert.equal(
+    nodePosixCmd,
+    'node "/home/my user/.gemini/config/plugins/agy-cmd/skills/agy-cmd/scripts/setup-auto-router.mjs" --tier --json'
+  );
+  const winPyCmd = formatRouterCliCommand("--status", {
     platform: "win32",
     scriptPath: "C:\\Users\\My User\\.gemini\\config\\plugins\\agy-cmd\\skills\\agy-cmd\\scripts\\setup_auto_router.py"
   });
   assert.equal(
-    winCmd,
+    winPyCmd,
     'python "C:\\Users\\My User\\.gemini\\config\\plugins\\agy-cmd\\skills\\agy-cmd\\scripts\\setup_auto_router.py" --status'
   );
-  const posixCmd = formatRouterCliCommand("--tier --json", {
+  const posixPyCmd = formatRouterCliCommand("--tier --json", {
     platform: "linux",
     scriptPath: "/home/my user/.gemini/config/plugins/agy-cmd/skills/agy-cmd/scripts/setup_auto_router.py"
   });
   assert.equal(
-    posixCmd,
+    posixPyCmd,
     'python3 "/home/my user/.gemini/config/plugins/agy-cmd/skills/agy-cmd/scripts/setup_auto_router.py" --tier --json'
   );
   const resolvedCli = resolveRouterCliScriptPath();
   assert.equal(path.isAbsolute(resolvedCli), true);
+  assert.equal(resolvedCli.endsWith("setup-auto-router.mjs"), true);
   assert.equal(fs.existsSync(resolvedCli), true);
 
-  // IDE SessionStart & CLI PreInvocation emit quoted absolute script path (never bare relative scripts/setup_auto_router.py)
+  // IDE SessionStart & CLI PreInvocation emit quoted absolute script path (never bare relative scripts/setup-auto-router.mjs)
   const dir = makeTmpDir("agy-cmd-p2-cli-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const ideOut = await runSessionStart(
@@ -5854,7 +5882,7 @@ test("P2 v2.8.1+ · absolute CLI hints (with space quoting) & B4 nested Rust / J
   );
   const ideMsg = ideOut.injectSteps?.[0]?.systemMessage?.systemMessage || "";
   assert.equal(ideMsg.includes(`"${resolvedCli}"`), true);
-  assert.doesNotMatch(ideMsg, /`python3? scripts\/setup_auto_router\.py/);
+  assert.doesNotMatch(ideMsg, /`(?:node|python3?) scripts\/setup[-_]auto[-_]router\.(?:mjs|py)/);
 
   const cliPre = evaluatePreInvocation(
     {
@@ -5869,7 +5897,7 @@ test("P2 v2.8.1+ · absolute CLI hints (with space quoting) & B4 nested Rust / J
   );
   const preMsg = cliPre.injectStep?.systemMessage?.systemMessage || "";
   assert.equal(preMsg.includes(`"${resolvedCli}"`), true);
-  assert.doesNotMatch(preMsg, /`python3? scripts\/setup_auto_router\.py/);
+  assert.doesNotMatch(preMsg, /`(?:node|python3?) scripts\/setup[-_]auto[-_]router\.(?:mjs|py)/);
 
   // 2. B4 nested Rust integration test paths
   assert.equal(isTestFilePath("tests/basic.rs"), true);
@@ -12194,11 +12222,10 @@ test("Issue #2: installed Mode A pinned hooks.json runs zero-eval short paths sa
   assert.equal(updLog.at(-1).reason, "update_in_progress");
 
   // 4. Dead staging owner loads via loadHookAfterUpdate under Mode A
-  const exited = spawnSync(process.execPath, ["-e", ""], { windowsHide: true });
-  assert.equal(exited.status, 0);
+  const deadPid = pickDeadPid();
   fs.writeFileSync(
     path.join(trickyInstallRoot, ".update-in-progress"),
-    JSON.stringify({ schemaVersion: 2, pid: exited.pid, phase: "staging" }) + "\n"
+    JSON.stringify({ schemaVersion: 2, pid: deadPid, phase: "staging" }) + "\n"
   );
   fs.writeFileSync(
     path.join(trickyInstallRoot, "hooks", "stop.mjs"),
@@ -12267,17 +12294,23 @@ test("Review v2.14.8 #3: pytest gate rejects unittest zero-test run and legacy p
   assert.equal(initialStop.decision, "continue");
   assert.match(initialStop.reason, /pytest/);
 
-  // Execute real unittest discover in the pytest-only temp project (exits 0 with Ran 0 tests)
-  const pyBin = process.platform === "win32" ? "python" : "python3";
-  const unitRun = spawnSync(pyBin, ["-B", "-m", "unittest", "discover"], {
-    cwd: py.workspace,
-    encoding: "utf8",
-    windowsHide: true
-  });
-  assert.equal(unitRun.status, 0, unitRun.stderr);
-  assert.match(unitRun.stderr + unitRun.stdout, /Ran 0 tests/);
+  // Deterministic unittest zero-test output guarantees routing assertion runs even without Python installed;
+  // when a Python interpreter is available on PATH, also verify against real `unittest discover` output.
+  let unittestOut = "----------------------------------------------------------------------\nRan 0 tests in 0.000s\n\nOK";
+  for (const pyBin of process.platform === "win32" ? ["python", "python3"] : ["python3", "python"]) {
+    const unitRun = spawnSync(pyBin, ["-B", "-m", "unittest", "discover"], {
+      cwd: py.workspace,
+      encoding: "utf8",
+      windowsHide: true
+    });
+    if (!unitRun.error && unitRun.status === 0) {
+      assert.match(unitRun.stderr + unitRun.stdout, /Ran 0 tests/);
+      unittestOut = unitRun.stderr || unitRun.stdout;
+      break;
+    }
+  }
 
-  await py.command(2, "python -m unittest discover", `${unitRun.stderr}\nCommand exited with code 0.`);
+  await py.command(2, "python -m unittest discover", `${unittestOut}\nCommand exited with code 0.`);
   const afterUnittest = await py.stop();
   assert.equal(afterUnittest.decision, "continue", "unittest discover must NOT satisfy pytest gate");
   assert.match(afterUnittest.reason, /pytest/);
@@ -12749,7 +12782,7 @@ test("Footprint optimization: command-intent split, hook fast-paths, transcript 
   fs.writeFileSync(rootOldTmp, "orphan");
   fs.writeFileSync(rootFreshTmp, "fresh");
   fs.writeFileSync(sessOldTmp, "orphan");
-  fs.writeFileSync(deadLock, JSON.stringify({ pid: 999999, token: "dead" }));
+  fs.writeFileSync(deadLock, JSON.stringify({ pid: pickDeadPid(), token: "dead" }));
   fs.writeFileSync(liveLock, JSON.stringify({ pid: process.pid, token: "live" }));
   fs.utimesSync(rootOldTmp, twoHoursAgo, twoHoursAgo);
   fs.utimesSync(rootFreshTmp, freshTime, freshTime);
@@ -12810,7 +12843,7 @@ test("Footprint optimization: command-intent split, hook fast-paths, transcript 
   const shortSessDir = path.join(shortGcDir, "sessions");
   fs.mkdirSync(shortSessDir, { recursive: true });
   const shortDeadLock = path.join(shortSessDir, "short-dead.lock");
-  fs.writeFileSync(shortDeadLock, JSON.stringify({ pid: 999999, token: "dead-short" }));
+  fs.writeFileSync(shortDeadLock, JSON.stringify({ pid: pickDeadPid(), token: "dead-short" }));
   const tenSecAgo = new Date(nowMs - 10_000);
   fs.utimesSync(shortDeadLock, tenSecAgo, tenSecAgo);
   const shortRemoved = maybeGcStaleSessions(shortGcDir, nowMs, 1000);

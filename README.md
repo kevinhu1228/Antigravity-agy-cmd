@@ -35,7 +35,7 @@ Three patch attempts make the same bug worse, yet it keeps guessing in circles.
 
 ## Quick Install
 
-Requires **Google Antigravity Desktop**, **Node.js 20+**, and **Python 3.8+**.
+Requires **Google Antigravity Desktop** and **Node.js 20+** (no Python required).
 
 Run the pinned one-line installer for your OS (downloads the official release ZIP and verifies its `SHA256SUMS.txt` digest before unpacking), then restart or reload your Antigravity window.
 
@@ -60,16 +60,16 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14
 
 ```powershell
 git clone https://github.com/zou172866/Antigravity-agy-cmd "$HOME\.gemini\config\plugins\agy-cmd"
-python "$HOME\.gemini\config\plugins\agy-cmd\skills\agy-cmd\scripts\setup_auto_router.py" --install
+node "$HOME\.gemini\config\plugins\agy-cmd\skills\agy-cmd\scripts\setup-auto-router.mjs" --install
 ```
 
-On Linux / macOS / SSH hosts without a `python` symlink, replace `python` with `python3`. If installed via `agy plugin install` or Marketplace (`installedFrom`), update through Antigravity's plugin manager.
+If installed via `agy plugin install` or Marketplace (`installedFrom`), update through Antigravity's plugin manager.
 
 - **Standalone text rules only** (routing rules without Stop auto-retry or the Sidecar panel):
 
 ```bash
 npx -y skills add zou172866/Antigravity-agy-cmd -g --all
-python ~/.agents/skills/agy-cmd/scripts/setup_auto_router.py --install --standalone
+node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalone
 ```
 
 ## First Two Settings to Check
@@ -129,66 +129,65 @@ Historical design & architecture archive: [Routing research](https://github.com/
 
 ## CLI Management
 
-You can inspect and configure `agy-cmd` from the terminal as well:
+You can inspect and configure `agy-cmd` from the terminal with pure Node.js (`skills/agy-cmd/scripts/setup_auto_router.py` remains as a thin forwarding shim for legacy commands):
 
 ```bash
 # Fast read-only query for plan tier, Boost flag, and configRev (no directory scan)
-python skills/agy-cmd/scripts/setup_auto_router.py --tier --json
+node skills/agy-cmd/scripts/setup-auto-router.mjs --tier --json
 
 # Inspect plugin, panel, hook, and retry status
-python skills/agy-cmd/scripts/setup_auto_router.py --status
+node skills/agy-cmd/scripts/setup-auto-router.mjs --status
 
 # Configure auto-retry limit (off / 1..50 / infinite) and trigger scope (smart / all_failures / goal_only)
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry 5 --retry-scope smart
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-retry infinite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry 5 --retry-scope smart
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-retry infinite
 
 # Switch account tier and toggle post-plan Boost / fallbacks
-python skills/agy-cmd/scripts/setup_auto_router.py --plan-tier free
-python skills/agy-cmd/scripts/setup_auto_router.py --plan-tier paid --boost on
-python skills/agy-cmd/scripts/setup_auto_router.py --boost-after-plan-approval on
-python skills/agy-cmd/scripts/setup_auto_router.py --free-fallback on --plan-fallback on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --plan-tier free
+node skills/agy-cmd/scripts/setup-auto-router.mjs --plan-tier paid --boost on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --boost-after-plan-approval on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --free-fallback on --plan-fallback on
 
 # Reset cumulative auto-retry statistics without altering tier or Boost
-python skills/agy-cmd/scripts/setup_auto_router.py --reset-stats
+node skills/agy-cmd/scripts/setup-auto-router.mjs --reset-stats
 
 # Toggle Delivery Test Gate (off by default) and optionally configure a custom command
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate on
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-cmd "npm run typecheck && npm test"
-python skills/agy-cmd/scripts/setup_auto_router.py --delivery-test-gate off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-cmd "npm run typecheck && npm test"
+node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate off
 
 # Enable pre-code plan cold review (off by default; <=1 round of built-in 1x research before approval or light-exec dispatch)
-python skills/agy-cmd/scripts/setup_auto_router.py --pre-plan-review on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
 
 # Enable one independent blind review (1x built-in research) after an approved plan or light-executor run on any tier (with approved plan-vs-diff clause reconciliation)
-python skills/agy-cmd/scripts/setup_auto_router.py --free-plan-review on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --free-plan-review on
 
 # Configure Plan-High / Execute-Light mode (off / plan_approved / auto) and built-in 1x self tier (flash / flash_lite)
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor plan_approved --light-executor-model flash
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor auto --light-executor-model flash_lite
-python skills/agy-cmd/scripts/setup_auto_router.py --light-executor off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor plan_approved --light-executor-model flash
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model flash_lite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor off
 
 # Toggle background automatic GitHub Releases check (on by default)
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check off
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-check on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-check off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-check on
 
 # Opt in to silent same-major + Ed25519/SHA-256 auto-updates (off by default) and choose update source (auto / official / cn)
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install on
-python skills/agy-cmd/scripts/setup_auto_router.py --auto-update-install off
-python skills/agy-cmd/scripts/setup_auto_router.py --update-source auto
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-install on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --auto-update-install off
+node skills/agy-cmd/scripts/setup-auto-router.mjs --update-source auto
 
 # Verify plugin bundle integrity and local sync
-python skills/agy-cmd/scripts/setup_auto_router.py --sync-check
+node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check
 
 # Disable / remove plugin
-python skills/agy-cmd/scripts/setup_auto_router.py --remove
+node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 ```
 
-Run the full test suite (Node + Python `-B`) and strict plugin validation (works from both a source checkout and an extracted release ZIP root):
+Run the full pure-Node test suite and strict plugin validation (works from both a source checkout and an extracted release ZIP root, with no Python required):
 
 ```bash
 npm test
-python3 -B -m unittest discover -s test -p "test_*.py" -v
 agy plugin validate --strict .
 ```
 
@@ -196,5 +195,6 @@ Source-repository maintainer checks (`scripts/` is intentionally excluded from r
 
 ```bash
 npm run version:check
+npm run prefix:budget
 npm run pack:release
 ```

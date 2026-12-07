@@ -223,20 +223,29 @@ function buildInjectStep({ userMarkdown, systemMessage, uiOnly = false }) {
   };
 }
 
+const ISOLATION_FORBIDDEN_REASONING =
+  "main-session reasoning, self-justifications, summaries, or chat history";
+const CROSS_FILE_CALLER_SEARCH_SUFFIX =
+  "—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs.";
+const HARD_ADJUDICATION_CLAUSE =
+  "Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging.";
+const DEEP_WORKER_REUSE_CLAUSE =
+  "send_message to the SAME worker's conversationId—NEVER spawn a second DeepCoder/DeepInvestigator instance.";
+
 function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}) {
   const nextAction =
     targetStage === "before_light_exec"
-      ? "then proceed directly to dispatching TypeName='self'"
-      : "then proceed directly to normal user plan approval (RequestFeedback: true or inline plan)";
+      ? "then dispatch TypeName='self'"
+      : "then proceed to plan approval (RequestFeedback: true or inline plan)";
   return (
-    "First ensure a concrete draft plan and verifiable codebase/requirement context actually exist (skip if executing an already-approved cross-window plan, pure handoff brief / context sync, or missing context; never invoke 'research' with empty or missing context). Otherwise, " +
-    "call invoke_subagent once (strictly at most 1 round; NEVER loop for a second review round) with TypeName='research' and Workspace='inherit' (1x read-only; NEVER invoke custom/plugin agents). " +
-    "Isolation: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history; send ONLY (1) requirements/constraints, (2) draft plan (paths, edit specs, edge cases, checks), (3) repo-relative paths. " +
-    "Read-only audit: (1) assumptions vs real files/configs, (2) missing requirements/edge cases, (3) boundary/ownership conflicts or regressions. Do NOT limit checks to the file paths listed by the main thread—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs. " +
-    "Reply starts with: Verdict: 通过 | 需修订, Blocking: (plan item + repo-relative path:line 1-based line number or missing requirement, or None), Assumptions & Edge Cases: (list or None). " +
-    "Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging. " +
-    `Revise once for blockers, ${nextAction}. ` +
-    "If unavailable/fails, note skipped and proceed normally without blocking approval or execution. Respect user skip requests."
+    "First ensure a concrete draft plan and verifiable codebase/requirement context actually exist (skip for already-approved cross-window plan, pure handoff brief, or missing context; never invoke 'research' with empty or missing context). " +
+    "Call invoke_subagent once (strictly at most 1 round; NEVER loop for a second review round) with TypeName='research' and Workspace='inherit' (1x read-only; NEVER invoke custom/plugin agents). " +
+    "Isolation: Do NOT pass main-session reasoning, self-justifications, thought traces, summaries, or chat history; send ONLY (1) requirements/constraints, (2) draft plan (paths, edits, edge cases, checks), (3) repo-relative paths. " +
+    "Audit: (1) assumptions vs files/configs, (2) missing requirements/edge cases, (3) boundary/ownership conflicts or regressions. " +
+    `Do NOT limit checks to the file paths listed by the main thread${CROSS_FILE_CALLER_SEARCH_SUFFIX} ` +
+    "Reply: Verdict: 通过 | 需修订, Blocking: (item + repo-relative path:line 1-based line number or missing req, or None), Assumptions & Edge Cases: (list or None). " +
+    `${HARD_ADJUDICATION_CLAUSE} Revise once for blockers, ${nextAction}. ` +
+    "If unavailable/fails, note skipped and proceed normally without blocking approval or execution. Honor user skip."
   );
 }
 
@@ -250,34 +259,36 @@ function buildLightExecutorInjectStep({
 }) {
   const safeModel = model === "flash_lite" ? "flash_lite" : "flash";
   const briefContract = (editContractLabel) =>
-    `Pass a concise self-contained brief (do NOT paste full source files): (1) OWNS / MUST NOT TOUCH (target paths, line ranges/symbols, ${editContractLabel}, non-goals), (2) DONE_WHEN (verification commands & criteria), (3) MAX_RETRIES=2 circuit breaker (stop and return raw output if the same check/assertion fails 2 times in a row), (4) raw receipt (changed repo-relative paths & verbatim terminal command outputs).`;
+    `Brief (do NOT paste full source files): (1) OWNS / MUST NOT TOUCH (paths, ranges/symbols, ${editContractLabel}, non-goals), (2) DONE_WHEN (verify cmds/criteria), (3) MAX_RETRIES=2 (stop & return raw output if same check fails 2 times in a row), (4) raw receipt (changed repo-relative paths & verbatim terminal command outputs).`;
   const gateClause = deliveryTestGateEnabled
     ? deliveryTestCommand
-      ? ` Delivery Test Gate is enabled (${JSON.stringify(deliveryTestCommand)}): run it once on the main thread during acceptance so the Stop hook records an authoritative receipt.`
-      : " Delivery Test Gate is enabled: run the project's final verification command once on the main thread during acceptance so the Stop hook records an authoritative receipt."
+      ? ` Delivery Test Gate is enabled (${JSON.stringify(deliveryTestCommand)}): run once on main thread during acceptance so Stop hook records an authoritative receipt.`
+      : " Delivery Test Gate is enabled: run final verify command once on main thread during acceptance so Stop hook records an authoritative receipt."
     : "";
   const preReviewClause = prePlanReviewEnabled
     ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_light_exec" })}`
     : "";
+  const dispatchCall =
+    `call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (1x built-in; NEVER invoke custom/plugin agents and NEVER pass Model='pro').`;
 
   if (mode === "auto") {
     return buildInjectStep({
       uiOnly,
       userMarkdown: prePlanReviewEnabled
-        ? `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 1 轮内置只读 \`research\` 写前冷审 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`
-        : `> **[agy-cmd → 强规划·轻执行]** 本轮启用全自动「高思考定方案 → 委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行 → 主会话验收」一条龙模式。`,
+        ? `> **[agy-cmd → 强规划·轻执行]** 全自动：定方案 → 1 轮只读 \`research\` 写前冷审 → 派内置 \`self\`（\`${safeModel}\`，1×）→ 主会话验收。`
+        : `> **[agy-cmd → 强规划·轻执行]** 全自动：定方案 → 派内置 \`self\`（\`${safeModel}\`，1×）→ 主会话验收。`,
       systemMessage:
-        `[agy-cmd → 强规划·轻执行] Unattended Plan-High / Execute-Light mode active. Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only first to draft a precise internal plan (paths, edit specs, edge cases, checks). Proceed without pausing for clear tasks—but MUST pause/ask for product ambiguity, destructive changes, contract breaks, or read-only Plan Mode. Skip delegation for trivial (1-2 files and <30 lines), pure read-only, or tightly coupled debugging.${preReviewClause} Otherwise call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (1x built-in; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("planned edit contract")} Review returned diff/evidence on the main thread.${gateClause} If unavailable/errors, finish in main session and note why.`
+        `[agy-cmd → 强规划·轻执行] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft internal plan (paths, edits, edge cases, checks). Proceed without pausing if clear—MUST pause for ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip delegation for trivial (1-2 files and <30 lines), read-only, or tight debugging.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edit contract")} Review diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
     });
   }
 
   return buildInjectStep({
     uiOnly,
     userMarkdown: prePlanReviewEnabled
-      ? `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，将先完成 1 轮内置只读 \`research\` 写前冷审，再委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`
-      : `> **[agy-cmd → 轻模型执行]** 实施计划已获批准，正在委派官方内置 \`self\`（\`${safeModel}\`，1× 原价）落地执行并由主会话验收。`,
+      ? `> **[agy-cmd → 轻模型执行]** 计划获批：先 1 轮只读 \`research\` 写前冷审，再派内置 \`self\`（\`${safeModel}\`，1×）落地并主会话验收。`
+      : `> **[agy-cmd → 轻模型执行]** 计划获批：派内置 \`self\`（\`${safeModel}\`，1×）落地并主会话验收。`,
     systemMessage:
-      `[agy-cmd → 轻模型执行] Approved plan light-executor active. Start line 1 with "[agy-cmd → 轻模型执行]". If in read-only Plan Mode, use the host's approved transition first. For trivial changes (1-2 files and <30 lines), finish directly; otherwise,${preReviewClause} call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (1x built-in; NEVER invoke custom/plugin agents and NEVER pass Model='pro'). ${briefContract("approved edit contract")} Review diff/evidence on main thread.${gateClause} If unavailable/errors, finish in main session and note why.`
+      `[agy-cmd → 轻模型执行] Start line 1 with "[agy-cmd → 轻模型执行]". If in read-only Plan Mode, use approved transition first. For trivial edits (1-2 files and <30 lines), finish directly; else,${preReviewClause} ${dispatchCall} ${briefContract("approved edit contract")} Review diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
   });
 }
 
@@ -1353,9 +1364,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         injectStep: buildInjectStep({
           uiOnly,
           userMarkdown:
-            "> **[agy-cmd → 计划获批，自动 Boost]** 检测到实施计划已获批准，正在尝试直接调度 `DeepCoder` / `DeepInvestigator` 隐藏子智能体执行并验证。",
+            "> **[agy-cmd → 计划获批，自动 Boost]** 计划已获批，调度 `DeepCoder` / `DeepInvestigator` 执行并验证。",
           systemMessage:
-            '[agy-cmd → 计划获批，自动 Boost] Execute the approved plan now. Start line 1 of your reply with "[agy-cmd → 计划获批，自动 Boost]". If in read-only Plan Mode, use the host\'s approved transition first. DeepCoder and DeepInvestigator are hidden from the <subagents> list—do NOT skip them. Call invoke_subagent directly with TypeName=\'DeepCoder\' (or TypeName=\'DeepInvestigator\' for read-only plans) and Workspace=\'inherit\'. Preserve the approved plan path/clauses verbatim with original scope, constraints, and checks—do NOT contaminate the task prompt with unverified main-session guesses. Spot-check the resulting code and rerun verification; if issues remain, iterate via send_message to the SAME worker\'s conversationId—NEVER spawn a second DeepCoder/DeepInvestigator instance. ONLY if invoke_subagent actually returns an error, fall back to available tools/subagents and note why. Do not ask the user to type /boost.'
+            `[agy-cmd → 计划获批，自动 Boost] Start line 1 of your reply with "[agy-cmd → 计划获批，自动 Boost]". If in read-only Plan Mode, use approved transition first. DeepCoder/DeepInvestigator are hidden from the <subagents> list—do NOT skip. Call invoke_subagent with TypeName='DeepCoder' (or 'DeepInvestigator' if read-only) and Workspace='inherit'. Preserve the approved plan path/clauses verbatim (scope, constraints, checks)—do NOT contaminate the task prompt with unverified main-session guesses. Spot-check code & rerun checks; if issues remain, iterate via ${DEEP_WORKER_REUSE_CLAUSE} ONLY if invoke_subagent actually returns an error, fall back & note why; never ask user to type /boost.`
         }),
         shouldResetEvents,
         reasonCode: "approved_plan_boost",
@@ -1434,26 +1445,26 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         ` Also flag these audited test edits for strict assertion-integrity review: ${activeTestWeakening.files.join(", ")} (${formatTestWeakeningDetailZh(activeTestWeakening)}).`;
     }
     const reviewPrefix = plan.lightExecutorDispatched
-      ? "[agy-cmd] Light-executor implementation finished; optional independent blind review enabled. Verify worker diff & run project checks on main thread first (honor user skip). Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'"
-      : "[agy-cmd] Approved implementation optional independent review. Finish planned edits & run project checks first (honor user skip). Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'";
+      ? "[agy-cmd] Light-executor implementation finished; independent blind review enabled. Verify diff & run checks first. Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'"
+      : "[agy-cmd] Approved plan independent review. Finish edits & run checks first. Before delivery, call invoke_subagent once with TypeName='research' and Workspace='inherit'";
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
     const planSpecLabel = plan.planArtifactLabel || "implementation_plan.md";
     const isolatedItem1 = hasApprovedSpec
-      ? `approved plan (${planSpecLabel} / approved plan clauses verbatim) & acceptance criteria`
+      ? `approved plan (${planSpecLabel} / approved plan clauses verbatim) & criteria`
       : "acceptance criteria";
     const dimension1 = hasApprovedSpec
-      ? "(1) plan-to-diff reconciliation (mark each approved clause 已实现 / 遗漏 / 偏离原方案; omissions/unjustified deviations are blockers) & edge-case counterexamples"
-      : "(1) correctness & edge-case counterexamples against acceptance criteria/boundaries";
+      ? "(1) plan-to-diff check (mark each clause 已实现 / 遗漏 / 偏离原方案; omissions/unjustified deviations block) & edge cases"
+      : "(1) correctness & edge cases vs criteria/boundaries";
     const replyFormat = hasApprovedSpec
-      ? "Reply starts with: Verdict: 通过 | 需修复 | 证据不足, Plan Reconciliation: (clause checklist: 已实现 | 遗漏 | 偏离原方案 + path:line), Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (smallest check or None)."
-      : "Reply starts with: Verdict: 通过 | 需修复 | 证据不足, Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (smallest check or None).";
+      ? "Reply: Verdict: 通过 | 需修复 | 证据不足, Plan Reconciliation: (已实现 | 遗漏 | 偏离原方案 + path:line), Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (cmd or None)."
+      : "Reply: Verdict: 通过 | 需修复 | 证据不足, Blocking: (repo-relative path:line 1-based line number, or None), Missing Evidence: (cmd or None).";
     return {
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
       injectStep: buildInjectStep({ systemMessage:
         reviewPrefix +
-        ` (1x read-only; do NOT invoke custom/plugin agents). Require a strictly read-only review without making edits or expanding scope. Context isolation: Do NOT pass main-session reasoning, self-justifications, summaries, or chat history (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) task repo-relative paths & diff excerpts, (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, (4) check commands & raw terminal outputs.` +
+        ` (1x read-only; no custom/plugin agents). Require a strictly read-only review without making edits or expanding scope. Isolation: Do NOT pass ${ISOLATION_FORBIDDEN_REASONING} (nor any subagent/worker reasoning or thought traces). Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) explicit paths of applicable root/nested AGENTS.md or GEMINI.md rule files, (4) check cmds & raw outputs.` +
         auditExtra +
-        ` Audit: ${dimension1}; (2) API/deps vs manifests & no deleted/skipped/weakened existing test assertions; (3) traceable terminal evidence (unverified = 证据不足; note missing /browser for UI). Do NOT rely solely on the file paths or diff excerpts supplied by the main thread—independently search across the repository (grep/symbol search) for all cross-file callers, references, and linked configs. ${replyFormat} Every finding must be explicitly classified either under Blocking or explicitly marked as non-blocking / does not change the verdict (不阻断/不改变结论); NEVER leave ambiguous hedging. Fix blockers & verify yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable/fails, report skipped & finish; never start a second reviewer. Respect user skip requests.` })
+        ` Audit: ${dimension1}; (2) API/deps & no deleted/skipped/weakened existing test assertions; (3) traceable terminal evidence (unverified = 证据不足; note missing /browser for UI). Do NOT rely solely on the file paths or diff excerpts supplied by the main thread${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify yourself. A passing self-test does not refute a reviewer-identified gap—verify whether the test actually checks that boundary. If unavailable/fails, note skipped; max 1 reviewer. Honor user skip.` })
     };
   }
 
@@ -1651,7 +1662,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           injectStep: buildInjectStep({
             uiOnly,
             userMarkdown: `> **[agy-cmd → 自动 Boost]** 检测到${reasonsZh.join("、")}。`,
-            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]". Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' for this single problem (${reasonsEn.join(", ")}). If edits need plan approval or the session is read-only, use DeepInvestigator for read-only investigation and obtain approval before implementation. Honor the user's scope and constraints. Put the user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses, guesses, or architecture speculation; for stuck/oscillation escalations, attach ONLY objective facts in Additional Context (relevant files, failing commands, raw error outputs, summary of attempted edits that failed, and a verification criterion). Hidden roles may be omitted from the available list. If the call fails, continue in the main session and report the fallback. Follow the worker to completion, independently spot-check the code and rerun reproduction/verification commands; if anything is missed or still fails, call send_message to the SAME worker's conversationId with completed items and remaining issues—NEVER spawn a second DeepCoder/DeepInvestigator instance.`
+            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]". Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' for this single problem (${reasonsEn.join(", ")}). If edits need plan approval or the session is read-only, use DeepInvestigator for read-only investigation and obtain approval before implementation. Honor the user's scope and constraints. Put the user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses, guesses, or architecture speculation; for stuck/oscillation escalations, attach ONLY objective facts in Additional Context (relevant files, failing commands, raw error outputs, summary of attempted edits that failed, and a verification criterion). Hidden roles may be omitted from the available list. If the call fails, continue in the main session and report the fallback. Follow the worker to completion, independently spot-check the code and rerun reproduction/verification commands; if anything is missed or still fails, call ${DEEP_WORKER_REUSE_CLAUSE}`
           }),
           shouldResetEvents,
           reasonCode: "auto_boost",
@@ -1946,9 +1957,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       injectStep: buildInjectStep({
         uiOnly,
         userMarkdown:
-          "> **[agy-cmd → 写码前计划冷审]** 已开启写前计划冷审：提交方案审批前，将先调度 1 轮内置只读 `research`（1× 原价）零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾。",
+          "> **[agy-cmd → 写码前计划冷审]** 审批前先派 1 轮内置只读 `research`（1×）零历史盲审，查隐含假设、遗漏与边界矛盾。",
         systemMessage:
-          "[agy-cmd → 写码前计划冷审] Pre-code plan cold review enabled. Inspect read-only and draft plan first; skip if trivial (1-2 low-risk files). BEFORE user plan approval: " +
+          "[agy-cmd → 写码前计划冷审] Inspect read-only & draft plan first; skip if trivial (1-2 low-risk files). Before approval: " +
           buildPrePlanColdReviewContract({ targetStage: "before_approval" })
       }),
       shouldResetEvents,
@@ -2033,7 +2044,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       ? ` Retain the approved implementation plan (${plan.planArtifactLabel || "implementation_plan.md"} / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).`
       : "";
     const verifierSupplement = hasPendingFreePlanReview
-      ? ` For this approved plan's single TypeName='research' (Workspace='inherit') independent review dispatch, also include these newly flagged test edits for strict assertion-integrity review (do NOT start a second reviewer): ${activeTestWeakening.files.join(", ")} (${detail}). Keep context isolation mandatory — pass ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts, (3) applicable root/nested AGENTS.md or GEMINI.md paths, and (4) actual check commands with raw terminal results (do NOT pass main-session reasoning, self-justifications, summaries, or chat history).${planReconcileNote}`
+      ? ` For this approved plan's single TypeName='research' (Workspace='inherit') independent review dispatch, also include these newly flagged test edits for strict assertion-integrity review (do NOT start a second reviewer): ${activeTestWeakening.files.join(", ")} (${detail}). Keep context isolation mandatory — pass ONLY: (1) the acceptance criteria, (2) this task's repo-relative paths and diff excerpts, (3) applicable root/nested AGENTS.md or GEMINI.md paths, and (4) actual check commands with raw terminal results (do NOT pass ${ISOLATION_FORBIDDEN_REASONING}).${planReconcileNote}`
       : "";
     return {
       nextState,

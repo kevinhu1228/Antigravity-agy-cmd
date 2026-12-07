@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-  Pinned-release, SHA-256-verified Windows installer for agy-cmd.
+  Pinned-release, SHA-256-verified Windows installer for agy-cmd (Node.js 20+, zero Python required).
   Supports:
     - Pinned remote release install:
         irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.14.13/install.ps1 | iex
@@ -22,39 +22,32 @@ function Fail-Install([string]$Message, [int]$Code = 1) {
   throw $Message
 }
 
-function Normalize-ReleaseTag([string]$Raw) {
-  if ([string]::IsNullOrWhiteSpace($Raw)) {
-    return $DefaultVersion
+function Find-LegacyPython {
+  foreach ($Cand in @("python", "python3")) {
+    if (Get-Command $Cand -ErrorAction SilentlyContinue) {
+      $PyExit = 1
+      $prevEap = $ErrorActionPreference
+      try {
+        $ErrorActionPreference = "Continue"
+        & $Cand -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" 2>$null
+        $PyExit = $LASTEXITCODE
+      } finally {
+        $ErrorActionPreference = $prevEap
+      }
+      if ($PyExit -eq 0) { return $Cand }
+    }
   }
+  return ""
+}
+
+function Normalize-ReleaseTag([string]$Raw) {
+  if ([string]::IsNullOrWhiteSpace($Raw)) { return $DefaultVersion }
   $trimmed = $Raw.Trim()
   if ($trimmed -notmatch '^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
     Fail-Install "Invalid release version '$Raw'. Expected a SemVer release tag such as '$DefaultVersion' (mutable branches like 'main' are not allowed)."
   }
   if ($trimmed.StartsWith("v")) { return $trimmed }
   return "v$trimmed"
-}
-
-function Resolve-ExpectedSha256([string]$ChecksumsPath, [string]$AssetName) {
-  if (-not (Test-Path -LiteralPath $ChecksumsPath -PathType Leaf)) {
-    Fail-Install "Checksums file not found: $ChecksumsPath"
-  }
-  $foundHashes = @()
-  foreach ($line in (Get-Content -LiteralPath $ChecksumsPath -Encoding UTF8)) {
-    $trimmed = $line.Trim()
-    if (-not $trimmed -or $trimmed.StartsWith("#")) { continue }
-    if ($trimmed -match '^([0-9a-fA-F]{64})\s+\*?(.+)$') {
-      $hash = $Matches[1].ToLowerInvariant()
-      $fname = [System.IO.Path]::GetFileName($Matches[2].Trim())
-      if ($fname -ceq $AssetName) {
-        $foundHashes += $hash
-      }
-    }
-  }
-  $unique = @($foundHashes | Select-Object -Unique)
-  if ($unique.Count -ne 1) {
-    Fail-Install "Could not find a unique SHA-256 entry for '$AssetName' in $ChecksumsPath."
-  }
-  return $unique[0]
 }
 
 function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 60, [long]$MaxBytes = 16777216) {
@@ -73,28 +66,18 @@ function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 6
     try {
       $resp = [System.Net.HttpWebResponse]$req.GetResponse()
     } catch [System.Net.WebException] {
-      if ($_.Exception.Response) {
-        $resp = [System.Net.HttpWebResponse]$_.Exception.Response
-      } else {
-        throw
-      }
+      if ($_.Exception.Response) { $resp = [System.Net.HttpWebResponse]$_.Exception.Response } else { throw }
     }
     try {
       $code = [int]$resp.StatusCode
       if ($code -in 301, 302, 303, 307, 308) {
         $loc = $resp.Headers["Location"]
-        if ([string]::IsNullOrWhiteSpace($loc)) {
-          Fail-Install "Redirect missing Location header for $($currentUri.AbsoluteUri)"
-        }
+        if ([string]::IsNullOrWhiteSpace($loc)) { Fail-Install "Redirect missing Location header for $($currentUri.AbsoluteUri)" }
         $currentUri = New-Object System.Uri($currentUri, $loc)
         continue
       }
-      if ($code -lt 200 -or $code -ge 300) {
-        Fail-Install "Download failed (HTTP $code): $($currentUri.AbsoluteUri)"
-      }
-      if ($resp.ContentLength -gt $MaxBytes) {
-        Fail-Install "Remote file exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)"
-      }
+      if ($code -lt 200 -or $code -ge 300) { Fail-Install "Download failed (HTTP $code): $($currentUri.AbsoluteUri)" }
+      if ($resp.ContentLength -gt $MaxBytes) { Fail-Install "Remote file exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)" }
       $inStream = $resp.GetResponseStream()
       $outStream = [System.IO.File]::Open($OutFile, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
       try {
@@ -102,9 +85,7 @@ function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 6
         [long]$total = 0
         while (($read = $inStream.Read($buf, 0, $buf.Length)) -gt 0) {
           $total += $read
-          if ($total -gt $MaxBytes) {
-            Fail-Install "Downloaded payload exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)"
-          }
+          if ($total -gt $MaxBytes) { Fail-Install "Downloaded payload exceeds safety size limit ($MaxBytes bytes): $($currentUri.AbsoluteUri)" }
           $outStream.Write($buf, 0, $read)
         }
       } finally {
@@ -146,28 +127,6 @@ if ($NodeExit -ne 0 -or $NodeMajor -lt 20) {
   Fail-Install "Node.js >= 20 is required (found: $NodeVerStr). Please upgrade Node.js: https://nodejs.org/"
 }
 
-$PythonBin = ""
-foreach ($Cand in @("python", "python3")) {
-  if (Get-Command $Cand -ErrorAction SilentlyContinue) {
-    $PyExit = 1
-    $prevEap = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      & $Cand -c "import sys; sys.exit(0 if sys.version_info >= (3, 8) else 1)" 2>$null
-      $PyExit = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $prevEap
-    }
-    if ($PyExit -eq 0) {
-      $PythonBin = $Cand
-      break
-    }
-  }
-}
-if (-not $PythonBin) {
-  Fail-Install "Python 3.8+ is required to configure agy-cmd."
-}
-
 $TargetVersion = if ($env:AGY_CMD_VERSION) { $env:AGY_CMD_VERSION } else { "" }
 $ArchivePath = ""
 $ChecksumsPath = ""
@@ -190,32 +149,31 @@ for ($i = 0; $i -lt $args.Count; $i++) {
 }
 
 $ScriptDir = if ($ScriptPath) { Split-Path -Parent $ScriptPath } else { "" }
-$LocalSetup = if ($ScriptDir) { Join-Path $ScriptDir "skills\agy-cmd\scripts\setup_auto_router.py" } else { "" }
+$LocalMjs = if ($ScriptDir) { Join-Path $ScriptDir "skills\agy-cmd\scripts\setup-auto-router.mjs" } else { "" }
+$LocalPy = if ($ScriptDir) { Join-Path $ScriptDir "skills\agy-cmd\scripts\setup_auto_router.py" } else { "" }
+$SetupKind = ""
+$SetupScript = ""
 $TempWorkDir = ""
 
 try {
-  $UseLocalSource = (-not $ArchivePath) -and (-not $TargetVersion) -and $LocalSetup -and (Test-Path -LiteralPath $LocalSetup -PathType Leaf)
-
-  if (-not $UseLocalSource) {
+  if ((-not $ArchivePath) -and (-not $TargetVersion) -and $LocalMjs -and (Test-Path -LiteralPath $LocalMjs -PathType Leaf)) {
+    $SetupKind = "mjs"
+    $SetupScript = $LocalMjs
+  } elseif ((-not $ArchivePath) -and (-not $TargetVersion) -and $LocalPy -and (Test-Path -LiteralPath $LocalPy -PathType Leaf)) {
+    $SetupKind = "py"
+    $SetupScript = $LocalPy
+  } else {
     $TempWorkDir = Join-Path ([System.IO.Path]::GetTempPath()) ("agy-cmd-bootstrap-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $TempWorkDir | Out-Null
 
+    $SumsArg = ""
     if ($ArchivePath) {
-      if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) {
-        Fail-Install "Archive file not found: $ArchivePath"
-      }
-      $ZipFile = (Resolve-Path -LiteralPath $ArchivePath).Path
-      $AssetName = [System.IO.Path]::GetFileName($ZipFile)
-      if ($ExplicitSha256) {
-        if ($ExplicitSha256.Trim() -notmatch '^[0-9a-fA-F]{64}$') {
-          Fail-Install "Invalid --sha256 digest: expected 64 hex characters."
-        }
-        $ExpectedSha256 = $ExplicitSha256.Trim().ToLowerInvariant()
-      } elseif ($ChecksumsPath) {
-        $ExpectedSha256 = Resolve-ExpectedSha256 $ChecksumsPath $AssetName
-      } else {
+      if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { Fail-Install "Archive file not found: $ArchivePath" }
+      if ((-not $ChecksumsPath) -and (-not $ExplicitSha256)) {
         Fail-Install "Offline archive install requires --checksums <SHA256SUMS.txt> or --sha256 <64-hex>."
       }
+      $ZipFile = (Resolve-Path -LiteralPath $ArchivePath).Path
+      $SumsArg = $ChecksumsPath
     } else {
       $Tag = Normalize-ReleaseTag $TargetVersion
       $AssetName = "agy-cmd-$Tag.zip"
@@ -231,87 +189,238 @@ try {
       Write-Host "[agy-cmd] Downloading release $Tag ($AssetName) and SHA256SUMS.txt..."
       Download-HttpsFile -Url $SumsUrl -OutFile $SumsFile -TimeoutSec 30 -MaxBytes 65536
       Download-HttpsFile -Url $ZipUrl -OutFile $ZipFile -TimeoutSec 60 -MaxBytes (16 * 1024 * 1024)
-      $ExpectedSha256 = Resolve-ExpectedSha256 $SumsFile $AssetName
+      $SumsArg = $SumsFile
     }
-
-    $ActualSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ZipFile).Hash.ToLowerInvariant()
-    if ($ActualSha256 -cne $ExpectedSha256) {
-      Fail-Install "SHA-256 verification failed for $AssetName! Expected $ExpectedSha256, got $ActualSha256. Aborting without unpacking."
-    }
-    Write-Host "[agy-cmd] SHA-256 verified ($ActualSha256)."
 
     $UnpackDir = Join-Path $TempWorkDir "unpacked"
     New-Item -ItemType Directory -Force -Path $UnpackDir | Out-Null
 
     $ExtractCode = @'
-import os, pathlib, stat, sys, zipfile
-zip_path, out_dir = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]).resolve()
-with zipfile.ZipFile(zip_path, "r") as zf:
-    infos = zf.infolist()
-    if len(infos) > 2000:
-        raise SystemExit("Too many entries in archive")
-    max_uncompressed = 64 * 1024 * 1024
-    declared_total = 0
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        if name.startswith("/") or name.startswith("../") or "/../" in name or name == "..":
-            raise SystemExit(f"Unsafe archive path: {info.filename}")
-        mode = info.external_attr >> 16
-        if stat.S_ISLNK(mode) or stat.S_ISFIFO(mode) or stat.S_ISCHR(mode) or stat.S_ISBLK(mode) or stat.S_ISSOCK(mode):
-            raise SystemExit(f"Unsafe special entry not allowed: {info.filename}")
-        declared_total += info.file_size
-        if declared_total > max_uncompressed:
-            raise SystemExit("Archive uncompressed size exceeds safety limit")
-        target = (out_dir / name).resolve()
-        if target != out_dir and out_dir not in target.parents:
-            raise SystemExit(f"Path traversal blocked: {info.filename}")
-    actual_total = 0
-    for info in infos:
-        name = info.filename.replace("\\", "/")
-        target = (out_dir / name).resolve()
-        if target != out_dir and out_dir not in target.parents:
-            raise SystemExit(f"Path traversal blocked: {info.filename}")
-        if info.is_dir() or name.endswith("/"):
-            target.mkdir(parents=True, exist_ok=True)
-            continue
-        target.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(info, "r") as src, open(target, "wb") as dst:
-            while True:
-                chunk = src.read(65536)
-                if not chunk:
-                    break
-                actual_total += len(chunk)
-                if actual_total > max_uncompressed:
-                    raise SystemExit("Archive actual uncompressed size exceeds safety limit")
-                dst.write(chunk)
-'@
-    $ExtractScript = Join-Path $TempWorkDir "extract.py"
-    [System.IO.File]::WriteAllText($ExtractScript, $ExtractCode, (New-Object System.Text.UTF8Encoding($false)))
-    & $PythonBin $ExtractScript $ZipFile $UnpackDir
-    if ($LASTEXITCODE -ne 0) {
-      Fail-Install "Failed to safely extract verified archive $AssetName." $LASTEXITCODE
-    }
+// AGY_CMD_INSTALLER_ZIP_START
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const zlib = require("node:zlib");
 
-    $DirectSetup = Join-Path $UnpackDir "skills\agy-cmd\scripts\setup_auto_router.py"
-    if (Test-Path -LiteralPath $DirectSetup -PathType Leaf) {
-      $LocalSetup = $DirectSetup
-    } else {
-      $SubDirs = @(Get-ChildItem -LiteralPath $UnpackDir -Directory)
-      if ($SubDirs.Count -eq 1) {
-        $NestedSetup = Join-Path $SubDirs[0].FullName "skills\agy-cmd\scripts\setup_auto_router.py"
-        if (Test-Path -LiteralPath $NestedSetup -PathType Leaf) {
-          $LocalSetup = $NestedSetup
-        }
-      }
+const rawArgs = process.argv.slice(2);
+const opt = (prefix, idx) => {
+  const hit = rawArgs.find((a) => a.startsWith(prefix));
+  return hit !== undefined ? hit.slice(prefix.length) : (rawArgs[idx] || "");
+};
+const zipPath = opt("--zip=", 0);
+const sumsPath = opt("--sums=", 1);
+const explicitShaRaw = opt("--sha=", 2);
+const outDirRaw = opt("--out=", 3);
+const fail = (msg) => { process.stderr.write(msg + "\n"); process.exit(1); };
+const outDir = path.resolve(outDirRaw || "");
+const assetName = path.basename(zipPath || "");
+const explicitSha = String(explicitShaRaw || "").trim().toLowerCase();
+
+let expectedHex = "";
+if (explicitSha) {
+  if (!/^[0-9a-f]{64}$/.test(explicitSha)) fail("Error: Invalid --sha256 digest: expected 64 hex characters.");
+  expectedHex = explicitSha;
+} else {
+  if (!sumsPath || !fs.existsSync(sumsPath) || !fs.statSync(sumsPath).isFile()) {
+    fail("Error: Checksums file not found: " + sumsPath);
+  }
+  const found = new Set();
+  for (const rawLine of fs.readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    if (m && path.posix.basename(m[2].trim().replace(/\\/g, "/")) === assetName) found.add(m[1].toLowerCase());
+  }
+  if (found.size !== 1) fail("Error: Could not find a unique SHA-256 entry for '" + assetName + "' in " + sumsPath + ".");
+  expectedHex = [...found][0];
+}
+
+const buf = fs.readFileSync(zipPath);
+const actualBuf = crypto.createHash("sha256").update(buf).digest();
+const actualHex = actualBuf.toString("hex");
+const expectedBuf = Buffer.from(expectedHex, "hex");
+if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+  fail("Error: SHA-256 verification failed for " + assetName + "! Expected " + expectedHex + ", got " + actualHex + ". Aborting without unpacking.");
+}
+
+const crcTable = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+  crcTable[i] = c >>> 0;
+}
+const crc32 = (b) => {
+  let c = 0xffffffff;
+  for (let i = 0; i < b.length; i++) c = crcTable[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+};
+
+if (buf.length < 22) fail("Error: Invalid ZIP archive.");
+let eocd = -1;
+for (let i = buf.length - 22; i >= Math.max(0, buf.length - 22 - 65535); i--) {
+  if (buf.readUInt32LE(i) === 0x06054b50 && i + 22 + buf.readUInt16LE(i + 20) === buf.length) { eocd = i; break; }
+}
+if (eocd < 0) fail("Error: Invalid ZIP archive (missing EOCD).");
+const diskNum = buf.readUInt16LE(eocd + 4);
+const cdDisk = buf.readUInt16LE(eocd + 6);
+const diskEntries = buf.readUInt16LE(eocd + 8);
+const totalEntries = buf.readUInt16LE(eocd + 10);
+const cdSize = buf.readUInt32LE(eocd + 12);
+const cdOffset = buf.readUInt32LE(eocd + 16);
+if (diskNum !== 0 || cdDisk !== 0 || diskEntries !== totalEntries || totalEntries === 0xffff || cdSize === 0xffffffff || cdOffset === 0xffffffff || cdOffset + cdSize !== eocd) {
+  fail("Error: Unsupported or corrupted ZIP archive.");
+}
+if (totalEntries > 2000) fail("Error: Too many entries in archive.");
+
+const MAX_UNCOMPRESSED = 64 * 1024 * 1024;
+const entries = [];
+let pos = cdOffset;
+let declaredTotal = 0;
+const isInsideOut = (target) => {
+  const rel = path.relative(outDir, target);
+  return rel === "" || (!path.isAbsolute(rel) && rel.split(path.sep)[0] !== "..");
+};
+
+for (let i = 0; i < totalEntries; i++) {
+  if (pos + 46 > eocd || buf.readUInt32LE(pos) !== 0x02014b50) fail("Error: Corrupted ZIP central directory.");
+  const flags = buf.readUInt16LE(pos + 8);
+  const method = buf.readUInt16LE(pos + 10);
+  const expectedCrc = buf.readUInt32LE(pos + 16);
+  const compSize = buf.readUInt32LE(pos + 20);
+  const uncompSize = buf.readUInt32LE(pos + 24);
+  const nameLen = buf.readUInt16LE(pos + 28);
+  const extraLen = buf.readUInt16LE(pos + 30);
+  const commentLen = buf.readUInt16LE(pos + 32);
+  const entryDisk = buf.readUInt16LE(pos + 34);
+  const extAttr = buf.readUInt32LE(pos + 38);
+  const localOff = buf.readUInt32LE(pos + 42);
+  const nextPos = pos + 46 + nameLen + extraLen + commentLen;
+  if (nextPos > eocd || entryDisk !== 0) fail("Error: Corrupted ZIP entry.");
+  if ((flags & 0x0041) !== 0 || (method !== 0 && method !== 8) || compSize === 0xffffffff || uncompSize === 0xffffffff || localOff === 0xffffffff) {
+    fail("Error: Unsupported ZIP entry flags or compression.");
+  }
+  const rawName = buf.subarray(pos + 46, pos + 46 + nameLen).toString("utf8");
+  const norm = rawName.replace(/\\/g, "/");
+  const trimmed = norm.replace(/\/+$/, "");
+  const segs = trimmed ? trimmed.split("/") : [];
+  if (
+    !norm || !trimmed || norm.startsWith("/") || /^[A-Za-z]:/.test(norm) || norm.includes("\0") ||
+    segs.some((seg) => !seg || seg === "." || seg === "..")
+  ) {
+    fail("Error: Unsafe archive path: " + rawName);
+  }
+  const unixMode = (extAttr >>> 16) & 0o170000;
+  if (unixMode === 0o120000 || unixMode === 0o010000 || unixMode === 0o020000 || unixMode === 0o060000 || unixMode === 0o140000) {
+    fail("Error: Unsafe special entry not allowed: " + rawName);
+  }
+  declaredTotal += uncompSize;
+  if (declaredTotal > MAX_UNCOMPRESSED) fail("Error: Archive uncompressed size exceeds safety limit.");
+  const target = path.resolve(outDir, norm);
+  if (!isInsideOut(target)) fail("Error: Path traversal blocked: " + rawName);
+  entries.push({ rawName, norm, target, method, expectedCrc, compSize, uncompSize, extAttr, localOff });
+  pos = nextPos;
+}
+
+let actualTotal = 0;
+for (const e of entries) {
+  const isDirEntry = e.norm.endsWith("/") || (((e.extAttr >>> 16) & 0o170000) === 0o040000);
+  if (isDirEntry) { fs.mkdirSync(e.target, { recursive: true }); continue; }
+  if (e.localOff + 30 > cdOffset || buf.readUInt32LE(e.localOff) !== 0x04034b50) fail("Error: Corrupted ZIP local header.");
+  const lNameLen = buf.readUInt16LE(e.localOff + 26);
+  const lExtraLen = buf.readUInt16LE(e.localOff + 28);
+  const dataStart = e.localOff + 30 + lNameLen + lExtraLen;
+  const dataEnd = dataStart + e.compSize;
+  if (dataEnd > cdOffset) fail("Error: Corrupted ZIP data bounds.");
+  const compSlice = buf.subarray(dataStart, dataEnd);
+  const remaining = MAX_UNCOMPRESSED - actualTotal;
+  if (remaining < 0) fail("Error: Archive actual uncompressed size exceeds safety limit.");
+  let data;
+  try {
+    data = e.method === 0 ? compSlice : zlib.inflateRawSync(compSlice, { maxOutputLength: Math.max(1, remaining) });
+  } catch {
+    fail("Error: Archive actual uncompressed size exceeds safety limit or invalid deflate stream.");
+  }
+  if (data.length > remaining) fail("Error: Archive actual uncompressed size exceeds safety limit.");
+  actualTotal += data.length;
+  if (actualTotal > MAX_UNCOMPRESSED || data.length !== e.uncompSize || crc32(data) !== e.expectedCrc) {
+    fail("Error: Archive integrity or size verification failed for: " + e.rawName);
+  }
+  if (e.target === outDir) fail("Error: Unsafe archive path: " + e.rawName);
+  fs.mkdirSync(path.dirname(e.target), { recursive: true });
+  fs.writeFileSync(e.target, data);
+  if (process.platform !== "win32" && (((e.extAttr >>> 16) & 0o111) !== 0)) {
+    try { fs.chmodSync(e.target, 0o755); } catch {}
+  }
+}
+
+const findSetup = (root) => {
+  const mjs = path.join(root, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
+  if (fs.existsSync(mjs) && fs.statSync(mjs).isFile()) return "mjs\t" + actualHex + "\t" + mjs;
+  const py = path.join(root, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
+  if (fs.existsSync(py) && fs.statSync(py).isFile()) return "py\t" + actualHex + "\t" + py;
+  return "";
+};
+let found = findSetup(outDir);
+if (!found) {
+  const subs = fs.readdirSync(outDir, { withFileTypes: true }).filter((d) => d.isDirectory());
+  if (subs.length === 1) found = findSetup(path.join(outDir, subs[0].name));
+}
+if (!found) fail("Error: Verified archive did not contain skills/agy-cmd/scripts/setup-auto-router.mjs or setup_auto_router.py.");
+process.stdout.write(found + "\n");
+// AGY_CMD_INSTALLER_ZIP_END
+'@
+    $ExtractScript = Join-Path $TempWorkDir "extract.cjs"
+    [System.IO.File]::WriteAllText($ExtractScript, $ExtractCode, (New-Object System.Text.UTF8Encoding($false)))
+
+    $ExtractOut = ""
+    $ExtractExit = 1
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $ExtractOut = (& node $ExtractScript "--zip=$ZipFile" "--sums=$SumsArg" "--sha=$ExplicitSha256" "--out=$UnpackDir" | Out-String).Trim()
+      $ExtractExit = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
     }
-    if (-not $LocalSetup -or -not (Test-Path -LiteralPath $LocalSetup -PathType Leaf)) {
-      Fail-Install "Verified archive did not contain skills/agy-cmd/scripts/setup_auto_router.py."
+    if ($ExtractExit -ne 0 -or -not $ExtractOut) {
+      Fail-Install "Failed to verify or safely extract archive." $(if ($ExtractExit -ne 0) { $ExtractExit } else { 1 })
     }
+    $Parts = $ExtractOut -split "`t", 3
+    if ($Parts.Count -ne 3 -or -not $Parts[2]) {
+      Fail-Install "Unexpected archive entrypoint output: $ExtractOut"
+    }
+    $SetupKind = $Parts[0].Trim()
+    $VerifiedSha = $Parts[1].Trim()
+    $SetupScript = $Parts[2].Trim()
+    Write-Host "[agy-cmd] SHA-256 verified ($VerifiedSha)."
   }
 
-  & $PythonBin $LocalSetup --install @ForwardArgs
-  if ($LASTEXITCODE -ne 0) {
-    Fail-Install "agy-cmd installer failed with exit code $LASTEXITCODE" $LASTEXITCODE
+  $RunExit = 1
+  if ($SetupKind -eq "mjs") {
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & node $SetupScript --install @ForwardArgs
+      $RunExit = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  } else {
+    $PythonBin = Find-LegacyPython
+    if (-not $PythonBin) {
+      Fail-Install "Installing legacy agy-cmd archive requires Python 3.8+ (current releases only require Node.js 20+)."
+    }
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      & $PythonBin -B $SetupScript --install @ForwardArgs
+      $RunExit = $LASTEXITCODE
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+  }
+  if ($RunExit -ne 0) {
+    Fail-Install "agy-cmd installer failed with exit code $RunExit" $RunExit
   }
 } finally {
   if ($TempWorkDir -and (Test-Path -LiteralPath $TempWorkDir)) {

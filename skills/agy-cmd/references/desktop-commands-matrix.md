@@ -62,8 +62,8 @@
 
 | 远程模式 | 运行环境 | `agy-cmd` / Sidecar 支持 | 适用场景与限制 |
 | --- | --- | --- | --- |
-| **Connect over SSH**（App `v2.33.0+`） | 自有 64 位 Linux 远程主机 | **完整支持**：加载远程 `~/.gemini/` 插件与钩子，Sidecar 面板自动经 SSH 转发至本机 App（关窗后远程续跑） | 需远程 Linux 算力/内网/大仓；Linux 宿主机命令优先 `python3` |
-| **Remote Control**（App / CLI） | 自有本机或服务器（经 `antigravity.google.com` 远控） | **支持宿主侧钩子**；CLI 无头进程（`agy remote-control start`）无 Sidecar，用 `setup_auto_router.py` 调参 | 离桌手机/浏览器接管本机长任务；要求本机保持开机联网 |
+| **Connect over SSH**（App `v2.33.0+`） | 自有 64 位 Linux 远程主机 | **完整支持**：加载远程 `~/.gemini/` 插件与钩子，Sidecar 面板自动经 SSH 转发至本机 App（关窗后远程续跑） | 需远程 Linux 算力/内网/大仓；仅需远程 Node.js 20+（无需 Python） |
+| **Remote Control**（App / CLI） | 自有本机或服务器（经 `antigravity.google.com` 远控） | **支持宿主侧钩子**；CLI 无头进程（`agy remote-control start`）无 Sidecar，用 `node .../setup-auto-router.mjs` 调参 | 离桌手机/浏览器接管本机长任务；要求本机保持开机联网 |
 | **Remote Agents**（Pro / Ultra 个人版） | Google 托管隔离云端（挂 GitHub / Drive / 上传目录） | **不支持本机插件与 Sidecar**；默认 `turbo` 执行，不支持 Plan Mode / 本机 MCP | 移动办公、纯仓库后台任务或本机休眠时持续执行 |
 
 ---

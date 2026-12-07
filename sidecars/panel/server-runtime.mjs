@@ -786,6 +786,39 @@ export function createStandaloneRuntime({
   return { server, scheduler, shutdownCleanly };
 }
 
+// WHATWG Fetch / Chromium unsafe ports >= 1024 that browsers (ERR_UNSAFE_PORT) and Node undici fetch()
+// reject when Windows/OS dynamic TCP ranges include 1024..15000.
+export const WHATWG_BAD_EPHEMERAL_PORTS = Object.freeze(
+  new Set([
+    1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061,
+    6000, 6566, 6665, 6666, 6667, 6668, 6669, 6697, 10080
+  ])
+);
+
+export async function listenOnSafeLoopbackPort(server, port = 0, { host = "127.0.0.1", maxAttempts = 24 } = {}) {
+  const attempts = port === 0 ? Math.max(1, maxAttempts) : 1;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    await new Promise((resolve, reject) => {
+      const onListenError = (err) => reject(err);
+      server.once("error", onListenError);
+      server.listen(port, host, () => {
+        server.off("error", onListenError);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    const boundPort = typeof addr === "object" && addr ? addr.port : port;
+    if (port !== 0 || !WHATWG_BAD_EPHEMERAL_PORTS.has(boundPort)) {
+      return boundPort;
+    }
+    if (attempt + 1 < attempts) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  }
+  const addr = server.address();
+  return typeof addr === "object" && addr ? addr.port : port;
+}
+
 export async function start({ bootRecovery = null } = {}) {
   const stateDir = resolveStateDir(process.env);
   const csrfToken = crypto.randomBytes(24).toString("hex");
@@ -913,22 +946,16 @@ export async function start({ bootRecovery = null } = {}) {
   process.once("SIGINT", () => {
     void shutdownCleanly(0);
   });
-  await new Promise((resolve, reject) => {
-    const onListenError = (err) => {
-      console.error(`[agy-cmd panel] failed to listen on 127.0.0.1:${port}: ${err?.message || err}`);
-      reject(err);
-    };
-    server.once("error", onListenError);
-    server.listen(port, "127.0.0.1", () => {
-      server.off("error", onListenError);
-      server.on("error", (err) => {
-        console.error(`[agy-cmd panel] server error: ${err?.message || err}`);
-      });
-      scheduler.start();
-      const addr = server.address();
-      const boundPort = typeof addr === "object" && addr ? addr.port : port;
-      console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
-      resolve();
-    });
+  let boundPort;
+  try {
+    boundPort = await listenOnSafeLoopbackPort(server, port, { host: "127.0.0.1" });
+  } catch (err) {
+    console.error(`[agy-cmd panel] failed to listen on 127.0.0.1:${port}: ${err?.message || err}`);
+    throw err;
+  }
+  server.on("error", (err) => {
+    console.error(`[agy-cmd panel] server error: ${err?.message || err}`);
   });
+  scheduler.start();
+  console.log(`[agy-cmd panel] listening at http://127.0.0.1:${boundPort}`);
 }

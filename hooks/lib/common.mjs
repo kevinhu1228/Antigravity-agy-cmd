@@ -647,7 +647,7 @@ export function resolvePluginRootDir() {
 
 export function resolveRouterCliScriptPath(pluginRoot = "") {
   const root = nonEmptyString(pluginRoot) || resolvePluginRootDir();
-  return path.join(root, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
+  return path.join(root, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
 }
 
 export function formatRouterCliCommand(
@@ -655,7 +655,7 @@ export function formatRouterCliCommand(
   { platform = process.platform, scriptPath, pluginRoot, configDir, env = process.env } = {}
 ) {
   const resolvedScript = nonEmptyString(scriptPath) || resolveRouterCliScriptPath(pluginRoot);
-  const pyBin = platform === "win32" ? "python" : "python3";
+  const bin = /\.py$/i.test(resolvedScript) ? (platform === "win32" ? "python" : "python3") : "node";
   const quotedScript = `"${resolvedScript.replace(/"/g, '\\"')}"`;
   let suffix = nonEmptyString(subArgs);
   const explicitCfg = nonEmptyString(configDir);
@@ -667,5 +667,5 @@ export function formatRouterCliCommand(
       suffix = suffix ? `${suffix} --config-dir ${quotedCfg}` : `--config-dir ${quotedCfg}`;
     }
   }
-  return suffix ? `${pyBin} ${quotedScript} ${suffix}` : `${pyBin} ${quotedScript}`;
+  return suffix ? `${bin} ${quotedScript} ${suffix}` : `${bin} ${quotedScript}`;
 }

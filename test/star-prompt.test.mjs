@@ -814,26 +814,19 @@ test("star-5: /api/star-prompt security hardening, SidecarApp contract & zero AI
       assert.equal(blob.includes("gh api"), false, "Hooks must emit zero gh CLI context pollution");
     }
 
-    // Also verify Python CLI preserves terminal starPrompt state written by Node
-    let pyCheck = null;
-    for (const pyBin of ["python3", "python"]) {
-      const probe = spawnSync(
-        pyBin,
-        [
-          path.join(ROOT, "skills", "agy-cmd", "scripts", "setup_auto_router.py"),
-          "--auto-retry",
-          "6",
-          "--state-dir",
-          tmpDir
-        ],
-        { encoding: "utf8", windowsHide: true }
-      );
-      if (!probe.error && probe.status === 0) {
-        pyCheck = probe;
-        break;
-      }
-    }
-    assert.ok(pyCheck && pyCheck.status === 0, "Python CLI must execute cleanly and preserve starPrompt");
+    // Also verify Node CLI preserves terminal starPrompt state written by hooks/sidecar
+    const cliCheck = spawnSync(
+      process.execPath,
+      [
+        path.join(ROOT, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs"),
+        "--auto-retry",
+        "6",
+        "--state-dir",
+        tmpDir
+      ],
+      { encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(cliCheck.status, 0, `Node CLI must execute cleanly and preserve starPrompt: ${cliCheck.stderr}`);
     assert.equal(readSettings(tmpDir).starPrompt.state, "clicked");
     assert.equal(readSettings(tmpDir).autoRetryMax, 6);
   } finally {
