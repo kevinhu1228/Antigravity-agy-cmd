@@ -8,9 +8,12 @@
 
 **Guardrail & auto-router plugin for Google Antigravity Desktop / IDE: never stop on failing tests · fresh-perspective recovery · free-tier safe · no skipped approvals**
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
+[![Sponsor](https://img.shields.io/badge/Sponsor-❤_Support-ec4899.svg)](#sponsors--support)
+[![Contact](https://img.shields.io/badge/Custom_MCP_&_Consulting-mr.prj%40qq.com-07c160.svg)](#community--custom-workflows)
 
-[Quick Install](#quick-install) · [Features](#features) · [CLI Management](#cli-management)
+[Quick Install](#quick-install) · [Features](#features) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [CLI Management](#cli-management)
 
 </div>
 
@@ -198,3 +201,46 @@ npm run version:check
 npm run prefix:budget
 npm run pack:release
 ```
+
+---
+
+## Companion Plugin: Pair with `agy-dart`
+
+While `agy-cmd` enforces **task routing, delivery test gates, approval guardrails, and stuck recovery**, its zero-dependency companion plugin [**`agy-dart`**](https://github.com/zou172866/Antigravity-agy-dart) handles **tool-call batching, noisy CLI log trimming, KV-cache hit optimization, and 5-hour background quota-burn protection**. Install both for the complete Antigravity setup.
+
+---
+
+## Sponsors & Support
+
+### Corporate Sponsors (Slots Open)
+
+`agy-cmd` and `agy-dart` reach active **Google Antigravity, Claude Code, and Codex** power users and engineering leads. Monthly logo & link placements are available across both repositories:
+
+| 🥇 Premier Partner (Open) | 🥈 Gold Sponsor (Open) | 🥈 Gold Sponsor (Open) |
+| :---: | :---: | :---: |
+| **[Place Your Brand Logo & Link Here](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>Reach heavy AI coding developers</sub> | **[Slot Available · Inquire](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>Featured in EN & ZH READMEs</sub> | **[Slot Available · Inquire](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>Direct visibility to Agent builders</sub> |
+
+> Sponsorship inquiries: [`mr.prj@qq.com`](mailto:mr.prj@qq.com) or WeChat `zhijianzhizou` (note `Sponsor`).
+
+### Individual Support
+
+`agy-cmd` is independently maintained to keep pace with frequent Antigravity Desktop releases. If it saved you from broken edits or burned quota, feel free to buy the author a coffee:
+
+<details>
+<summary><strong>☕ Tip via WeChat Pay (QR Code)</strong></summary>
+<br/>
+<p align="left">
+  <img src=".github/assets/wechat-tip.png" width="220" alt="WeChat Pay Tip QR Code" />
+</p>
+</details>
+
+---
+
+## Community & Custom Workflows
+
+- **Developer WeChat Group**: Add WeChat **`zhijianzhizou`** (note `Antigravity` or `agy`) to join the **AI Coding Efficiency & Agent Workflow Group** for multi-agent routing tips, quota optimization, and release updates.
+- **Custom MCP / Skills & Team Consulting**: Available for commercial engagements:
+  1. **Team AI Guardrails & Routing**: Custom approval gates, automated test verification hooks, and quota governance for Google Antigravity, Claude Code, and Codex;
+  2. **Custom MCP Servers & Production Skills**: Private internal tool integrations, anti-hallucination knowledge pipelines, and automated delivery workflows;
+  3. **Advisory & Team Workshops**: Practical onboarding for engineering and content teams adopting agentic workflows.
+  - **Business Contact**: [`mr.prj@qq.com`](mailto:mr.prj@qq.com) ｜ WeChat **`zhijianzhizou`** (note `Business`).

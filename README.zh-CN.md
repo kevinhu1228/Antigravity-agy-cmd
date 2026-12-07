@@ -8,9 +8,12 @@
 
 **Google Antigravity 桌面端 / IDE 护航插件：测试没过不许停 · 卡壳换视角排查 · 免费号防报错 · 审批零偷跑**
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
 [![Clones](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/zou172866/repo-traffic-archive/main/badges/Antigravity-agy-cmd.json)](https://github.com/zou172866/Antigravity-agy-cmd)
+[![Sponsor](https://img.shields.io/badge/Sponsor-❤_赞助支持-ec4899.svg)](#赞助与支持)
+[![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
 
-[快速安装](#快速安装) · [核心功能](#核心功能) · [命令行管理](#命令行管理)
+[快速安装](#快速安装) · [核心功能](#核心功能) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [命令行管理](#命令行管理)
 
 </div>
 
@@ -198,3 +201,47 @@ npm run version:check
 npm run prefix:budget
 npm run pack:release
 ```
+
+---
+
+## 黄金搭档：搭配 `agy-dart` 一起使用
+
+`agy-cmd` 负责**自动选轨、测试门禁、防跳过审批与卡壳恢复**；同作者开源的高人气姊妹插件 [**`agy-dart`**](https://github.com/zou172866/Antigravity-agy-dart) 负责**合并零碎工具调用、过滤刷屏终端输出、优化 KV 缓存命中与揪出后台静默偷烧 5 小时额度**。两款插件同样零第三方依赖，推荐同时安装互补护航。
+
+---
+
+## 赞助与支持
+
+### 企业品牌展位（Sponsors · 虚位以待）
+
+`agy-cmd` 与 `agy-dart` 的用户高度集中于高频使用 **Google Antigravity、Claude Code、Codex** 的重度 AI 开发者与技术团队负责人。欢迎大模型 API 平台、算力厂商与开发者工具品牌按月投放品牌 Logo 与直达链接：
+
+| 🥇 首席合作伙伴（虚位以待） | 🥈 金牌赞助位（虚位以待） | 🥈 金牌赞助位（虚位以待） |
+| :---: | :---: | :---: |
+| **[在此展示您的品牌 Logo 与官网](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>精准触达高频 AI 编程重度用户</sub> | **[虚位以待 · 点击洽谈](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>双插件 README 中英文同步曝光</sub> | **[虚位以待 · 点击洽谈](mailto:mr.prj@qq.com?subject=agy-cmd%20Sponsor)**<br/><sub>支持品牌曝光与联合实战测评</sub> |
+
+> 品牌赞助洽谈：邮箱 [`mr.prj@qq.com`](mailto:mr.prj@qq.com) 或添加微信 `zhijianzhizou`（请备注 `Sponsor`）。
+
+### 个人赞赏支持
+
+本项目由独立开发者维护并持续跟进 Antigravity 新版兼容。倘若 `agy-cmd` 替你拦住了残次代码交差、省下了排错精力，欢迎请作者喝杯咖啡：
+
+<details>
+<summary><strong>☕ 点击展开微信赞赏收款码</strong></summary>
+<br/>
+<p align="left">
+  <img src=".github/assets/wechat-tip.png" width="220" alt="微信赞赏收款码" />
+</p>
+<!-- 后续开通爱发电后可在此补充链接：也欢迎通过 [爱发电](https://afdian.com/a/你的主页) 支持持续更新 -->
+</details>
+
+---
+
+## 社群交流与定制合作
+
+- **开发者微信交流群**：添加作者微信 **`zhijianzhizou`**（请备注 `Antigravity` 或 `agy`），拉你进「**AI 编程省流与 Agent 实战交流群**」，第一时间获取多智能体调度实战经验、额度优化技巧与版本动态。
+- **企业工作流定制与技术顾问**：承接以下商业交付与咨询服务：
+  1. **团队级 AI 编码护栏与自动路由落地**：针对 Google Antigravity / Claude Code / Codex 的任务分级门禁、交付测试守卫与配额成本治理；
+  2. **私有 MCP Server & 高阶 Skills 定制开发**：连接企业内部业务系统、防幻觉知识工程及自动化生产管线定制；
+  3. **企业内训与一对一技术顾问**：协助研发或内容团队搭建高确定性的 AI Agent 生产闭环。
+  - **商务联系**：邮箱 [`mr.prj@qq.com`](mailto:mr.prj@qq.com) ｜ 微信 **`zhijianzhizou`**（请备注 `商务合作`）。

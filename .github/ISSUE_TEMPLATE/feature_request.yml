@@ -1,0 +1,36 @@
+name: "Feature Request / 新功能建议"
+description: "Suggest a routing/guardrail improvement or contribute a PR / 提交路由护栏建议或参与共建"
+title: "[Feature]: "
+labels: ["enhancement", "PR welcome"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### 维护节奏与共建说明 / Maintenance Cadence & Collaboration
+        - **发布节奏 / Release Cadence**：本项目由独立开发者维护，日常优先修复崩溃与宿主兼容问题，新功能按**每周固定批次**合并发版。 / Maintained by an independent developer; crash & compatibility fixes come first, and enhancements ship in **weekly batches**.
+        - **欢迎共建 / PRs Welcome**：非常欢迎附带实现思路或直接提交 Pull Request！ / Implementation ideas and Pull Requests are warmly welcomed!
+        - **团队定制与企业支持 / Custom Team Workflows**：若属于团队内部紧迫排期、私有 MCP Server / Skills 定制或企业自动路由顾问需求，欢迎直联微信 `zhijianzhizou`（备注 `商务合作`）或邮箱 `mr.prj@qq.com`。 / For urgent team workflows, custom MCP servers/skills, or enterprise consulting, contact `mr.prj@qq.com` or WeChat `zhijianzhizou`.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: "真实痛点场景 / What problem does this solve?"
+      description: "请描述你在日常编码或多智能体调度中遇到的具体卡点。 / Describe the concrete routing, approval, or retry friction you encountered."
+      placeholder: "When running multi-file edits in Antigravity..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: "期望方案 / Proposed solution"
+      description: "你希望护栏或路由规则如何处理？尽量保持零外部依赖与低上下文占用。 / How should agy-cmd handle this while staying zero-dependency and lightweight?"
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: contribution
+    attributes:
+      label: "共建意愿 / Contribution"
+      options:
+        - label: "我愿意尝试提交 PR 参与实现（需要维护者给几行架构指引） / I'm open to submitting a PR with brief maintainer guidance"
