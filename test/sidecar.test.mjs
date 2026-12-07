@@ -25,7 +25,17 @@ import { runSessionStart } from "../hooks/session-start.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import crypto from "node:crypto";
 import { clearPanelStatCaches, countTrackedSessions, dispatchPanelApi, RESET_DIAGNOSTICS_ROUTE } from "../sidecars/panel/api-handler.mjs";
-import { createBackendReloadWatcher, listenOnSafeLoopbackPort, WHATWG_BAD_EPHEMERAL_PORTS } from "../sidecars/panel/server-runtime.mjs";
+import {
+  createBackendReloadWatcher,
+  createSafeSidecarAgentHandlers,
+  installSafeSidecarAgentRoutes,
+  listenOnSafeLoopbackPort,
+  runSidecarAgentApi,
+  SIDECAR_METADATA_ROUTE,
+  SIDECAR_NEW_CONVERSATION_ROUTE,
+  SIDECAR_SEND_MESSAGE_ROUTE,
+  WHATWG_BAD_EPHEMERAL_PORTS
+} from "../sidecars/panel/server-runtime.mjs";
 import {
   createHostLivenessGuard,
   defaultProbePortFree,
@@ -53,6 +63,7 @@ function makeEnv(stateDir, extra = {}) {
     ...process.env,
     AGY_CMD_STATE_DIR: stateDir,
     ANTIGRAVITY_PARENT_CONVERSATION_ID: "",
+    ANTIGRAVITY_PROJECT_ID: "",
     ANTIGRAVITY_SUBAGENT: "",
     AGY_CMD_UI_ONLY: "",
     ...extra
@@ -3641,4 +3652,479 @@ test("Audit v2.15.3 regressions: /api/resume-normal-session seals canceled-turn 
   );
   assert.equal(readSettings(dir).planTier, "free");
   assert.equal(readSettings(dir).stats.totalAutoRetries, 1);
+});
+
+test("Issue #3: /_sidecar/* overrides sidecar_sdk execFileSync with async windowsHide:true execFile, LRU cache, in-flight dedup & flag-injection defense", async () => {
+  class MockSidecarResponse {
+    constructor(body, { contentType = "text/plain", status = 200, headers } = {}) {
+      this.body = body;
+      this.contentType = contentType;
+      this.status = status;
+      this.headers = headers;
+    }
+  }
+
+  let nowMs = 10_000;
+  const execCalls = [];
+  let releaseSlowCall = null;
+  let shouldFailNext = false;
+
+  const baseEnv = Object.freeze({
+    PATH: process.env.PATH || "",
+    ANTIGRAVITY_AGENTAPI_EXE: "C:\\Program Files\\Antigravity\\resources\\bin\\language_server.exe"
+  });
+
+  const fakeExecFile = (file, args, opts, cb) => {
+    execCalls.push({ file, args: [...args], opts: { ...opts } });
+    if (shouldFailNext) {
+      shouldFailNext = false;
+      queueMicrotask(() => cb(new Error("agentapi temporary failure"), ""));
+      return;
+    }
+    if (args[1] === "get-conversation-metadata" && args[2] === "conv-slow") {
+      releaseSlowCall = () => {
+        cb(
+          null,
+          JSON.stringify({
+            response: {
+              conversationMetadata: {
+                conversationId: "conv-slow",
+                metadata: { projectId: "proj-slow" }
+              }
+            }
+          })
+        );
+      };
+      return;
+    }
+    queueMicrotask(() => {
+      cb(
+        null,
+        JSON.stringify({
+          ok: true,
+          subcommand: args[1],
+          args: args.slice(1),
+          projectId: opts?.env?.ANTIGRAVITY_PROJECT_ID || "",
+          response: {
+            conversationMetadata: {
+              conversationId: args[args.length - 1],
+              metadata: { projectId: `proj-${args[args.length - 1]}` }
+            }
+          }
+        })
+      );
+    });
+  };
+
+  // 1. Direct runSidecarAgentApi fallback when ANTIGRAVITY_AGENTAPI_EXE is unset
+  const fallbackCalls = [];
+  const rawOut = await runSidecarAgentApi(["get-conversation-metadata", "conv-plain"], {
+    env: { PATH: "/usr/bin" },
+    execFileFn: (file, args, opts, cb) => {
+      fallbackCalls.push({ file, args, opts });
+      cb(null, "non-json-stdout\n");
+    }
+  });
+  assert.deepEqual(rawOut, { raw: "non-json-stdout" });
+  assert.equal(fallbackCalls.length, 1);
+  assert.equal(fallbackCalls[0].file, "agentapi");
+  assert.deepEqual(fallbackCalls[0].args, ["get-conversation-metadata", "conv-plain"]);
+  assert.equal(fallbackCalls[0].opts.windowsHide, true);
+
+  // 2. Override handlers on a mock SidecarApp whose built-in run() registers throwing sync handlers
+  const registered = new Map();
+  const mockApp = {
+    api(route, fn, method = "POST") {
+      registered.set(`${method.toUpperCase()}:${route}`, fn);
+    },
+    async run() {
+      this.api(SIDECAR_METADATA_ROUTE, () => {
+        throw new Error("built-in execFileSync metadata must be overridden");
+      });
+      this.api(SIDECAR_SEND_MESSAGE_ROUTE, () => {
+        throw new Error("built-in execFileSync send-message must be overridden");
+      });
+      this.api(SIDECAR_NEW_CONVERSATION_ROUTE, () => {
+        throw new Error("built-in execFileSync new-conversation must be overridden");
+      });
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+
+  const runPromise = mockApp.run();
+  const installed = installSafeSidecarAgentRoutes(mockApp, {
+    execFileFn: fakeExecFile,
+    env: baseEnv,
+    SidecarResponse: MockSidecarResponse,
+    nowFn: () => nowMs,
+    ttlMs: 5_000,
+    maxEntries: 2
+  });
+  await runPromise;
+  installed.reinstall();
+
+  const metaRoute = registered.get(`POST:${SIDECAR_METADATA_ROUTE}`);
+  const sendRoute = registered.get(`POST:${SIDECAR_SEND_MESSAGE_ROUTE}`);
+  const newConvRoute = registered.get(`POST:${SIDECAR_NEW_CONVERSATION_ROUTE}`);
+  assert.equal(typeof metaRoute, "function");
+  assert.equal(typeof sendRoute, "function");
+  assert.equal(typeof newConvRoute, "function");
+
+  // 3. Reject unsafe IDs, flag injection, invalid models, and __proto__ smuggling with HTTP 400 & 0 subprocess spawns
+  const protoSmuggled = Object.assign({}, JSON.parse('{"__proto__":{"conversationId":"conv-1","message":"hi"}}'));
+  for (const badMeta of [
+    ["not-an-object"],
+    protoSmuggled,
+    {},
+    { conversationId: "" },
+    { conversationId: "../escape" },
+    { conversationId: "--help" },
+    { conversationId: "-v" },
+    { conversationId: "__unbound__" }
+  ]) {
+    const res = await metaRoute(badMeta);
+    assert.ok(res instanceof MockSidecarResponse);
+    assert.equal(res.status, 400);
+  }
+  for (const badSend of [
+    protoSmuggled,
+    { conversationId: "--help", message: "hello" },
+    { conversationId: "conv-1", message: "   " },
+    { conversationId: "conv-1", message: "bad\0msg" },
+    { conversationId: "conv-1", message: "hello", title: 123 },
+    { conversationId: "conv-1", message: "hello", projectId: "bad\nproj" }
+  ]) {
+    const res = await sendRoute(badSend);
+    assert.equal(res.status, 400);
+  }
+  for (const badNew of [
+    protoSmuggled,
+    { message: "" },
+    { message: "hello", model: "--as-user" },
+    { message: "hello", model: "bad model space" },
+    { message: "hello", title: ["bad"] }
+  ]) {
+    const res = await newConvRoute(badNew);
+    assert.equal(res.status, 400);
+  }
+  assert.equal(execCalls.length, 0, "Invalid requests must never spawn ANTIGRAVITY_AGENTAPI_EXE");
+
+  // 4. Metadata hit passes windowsHide:true, caches within TTL, coalesces concurrent in-flight requests, and evicts LRU
+  const m1 = await metaRoute({ conversationId: "conv-a" });
+  assert.equal(m1.response.conversationMetadata.metadata.projectId, "proj-conv-a");
+  assert.equal(execCalls.length, 1);
+  assert.equal(execCalls[0].file, baseEnv.ANTIGRAVITY_AGENTAPI_EXE);
+  assert.deepEqual(execCalls[0].args, ["agentapi", "get-conversation-metadata", "conv-a"]);
+  assert.equal(execCalls[0].opts.windowsHide, true);
+
+  const m1Cached = await metaRoute({ conversationId: "conv-a" });
+  assert.equal(m1Cached.response.conversationMetadata.metadata.projectId, "proj-conv-a");
+  assert.equal(execCalls.length, 1, "Second request within TTL must hit cache without spawning language_server.exe");
+
+  // Concurrent in-flight deduplication
+  const pSlow1 = metaRoute({ conversationId: "conv-slow" });
+  const pSlow2 = metaRoute({ conversationId: "conv-slow" });
+  assert.equal(execCalls.length, 2, "Concurrent requests for same conversationId must coalesce");
+  releaseSlowCall();
+  const [slow1, slow2] = await Promise.all([pSlow1, pSlow2]);
+  assert.equal(slow1.response.conversationMetadata.metadata.projectId, "proj-slow");
+  assert.equal(slow2.response.conversationMetadata.metadata.projectId, "proj-slow");
+
+  // Promote conv-a to MRU, then insert conv-c (maxEntries=2 -> evicts conv-slow, keeps conv-a)
+  await metaRoute({ conversationId: "conv-a" });
+  assert.equal(execCalls.length, 2);
+  await metaRoute({ conversationId: "conv-c" });
+  assert.equal(execCalls.length, 3);
+  assert.equal(installed.getMetadataCacheSize(), 2);
+  await metaRoute({ conversationId: "conv-a" });
+  assert.equal(execCalls.length, 3, "MRU conv-a must remain cached");
+
+  // Transient error returns 500 without poisoning cache
+  shouldFailNext = true;
+  const failRes = await metaRoute({ conversationId: "conv-err" });
+  assert.ok(failRes instanceof MockSidecarResponse);
+  assert.equal(failRes.status, 500);
+  assert.match(JSON.parse(failRes.body).error, /temporary failure/);
+  const retryOk = await metaRoute({ conversationId: "conv-err" });
+  assert.equal(retryOk.response.conversationMetadata.metadata.projectId, "proj-conv-err");
+
+  // TTL expiry triggers fresh lookup
+  nowMs += 6_000;
+  const countBeforeExpiry = execCalls.length;
+  await metaRoute({ conversationId: "conv-err" });
+  assert.equal(execCalls.length, countBeforeExpiry + 1);
+
+  // 5. send-message & new-conversation pass windowsHide:true, propagate projectId, and neutralize leading-dash prompts/titles
+  const sent = await sendRoute({
+    conversationId: "conv-target",
+    message: "- leading dash message",
+    title: "--as-user",
+    projectId: "-1870732469773246571"
+  });
+  assert.equal(sent.ok, true);
+  const lastSendCall = execCalls.at(-1);
+  assert.equal(lastSendCall.opts.windowsHide, true);
+  assert.equal(lastSendCall.opts.env.ANTIGRAVITY_PROJECT_ID, "-1870732469773246571");
+  assert.deepEqual(lastSendCall.args, [
+    "agentapi",
+    "send-message",
+    "--title=--as-user",
+    "conv-target",
+    "- leading dash message"
+  ]);
+
+  const created = await newConvRoute({
+    message: "--help me summarize PRs",
+    model: "gemini-3.8-flash-high",
+    title: "- weekly report",
+    projectId: "proj-new-1"
+  });
+  assert.equal(created.ok, true);
+  const lastNewCall = execCalls.at(-1);
+  assert.equal(lastNewCall.opts.windowsHide, true);
+  assert.equal(lastNewCall.opts.env.ANTIGRAVITY_PROJECT_ID, "proj-new-1");
+  assert.deepEqual(lastNewCall.args, [
+    "agentapi",
+    "new-conversation",
+    "--model=gemini-3.8-flash-high",
+    "--title=- weekly report",
+    "--",
+    "--help me summarize PRs"
+  ]);
+  assert.equal(Object.hasOwn(baseEnv, "ANTIGRAVITY_PROJECT_ID"), false);
+});
+
+test("Issue #3 e2e: server.mjs SidecarApp boot overrides built-in /_sidecar/* routes over live loopback HTTP", async () => {
+  const httpMod = await import("node:http");
+  const tmpDir = makeTmpDir("agy-cmd-issue3-e2e-");
+  const cfgDir = path.join(tmpDir, "cfg");
+  const stateDir = path.join(tmpDir, "state");
+  const sdkDir = path.join(cfgDir, "node_modules", "sidecar_sdk");
+  const callsLogPath = path.join(tmpDir, "agentapi-calls.jsonl");
+  fs.mkdirSync(sdkDir, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  // Ensure extensionless `agentapi` script in tmpDir executes as CommonJS when invoked by process.execPath
+  fs.writeFileSync(path.join(tmpDir, "package.json"), JSON.stringify({ type: "commonjs" }) + "\n", "utf8");
+  fs.writeFileSync(
+    path.join(tmpDir, "agentapi"),
+    [
+      'const fs = require("node:fs");',
+      "const args = process.argv.slice(2);",
+      "fs.appendFileSync(process.env.FAKE_AGENTAPI_LOG, JSON.stringify({ args, projectId: process.env.ANTIGRAVITY_PROJECT_ID || '' }) + '\\n', 'utf8');",
+      "const sub = args[0];",
+      "const last = args[args.length - 1] || '';",
+      "process.stdout.write(JSON.stringify({",
+      "  ok: true,",
+      "  sub,",
+      "  args,",
+      "  response: { conversationMetadata: { conversationId: last, metadata: { projectId: 'e2e-proj-' + last } } }",
+      "}));"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  // Minimal faithful replica of Antigravity's sidecar_sdk/index.mjs whose built-in /_sidecar/* routes throw if not overridden
+  fs.writeFileSync(
+    path.join(sdkDir, "index.mjs"),
+    [
+      'import { createServer } from "node:http";',
+      "export class Response {",
+      "  constructor(body, { contentType = 'text/plain', status = 200, headers } = {}) {",
+      "    this.body = body; this.contentType = contentType; this.status = status; this.headers = headers;",
+      "  }",
+      "}",
+      "export class SidecarApp {",
+      "  #token = process.env.ANTIGRAVITY_SIDECAR_UI_TOKEN;",
+      "  #port = parseInt(process.env.ANTIGRAVITY_SIDECAR_WEB_PORT, 10);",
+      "  #server = null;",
+      "  #pages = new Map();",
+      "  #apis = new Map();",
+      "  get config() { return { conversationId: process.env.ANTIGRAVITY_CONVERSATION_ID || '' }; }",
+      "  page(p, fn) { this.#pages.set(p, fn); }",
+      "  api(p, fn, m = 'POST') {",
+      "    if (!this.#apis.has(p)) this.#apis.set(p, new Map());",
+      "    this.#apis.get(p).set(m.toUpperCase(), fn);",
+      "  }",
+      "  run() {",
+      "    const boom = () => { throw new Error('UNPATCHED_EXECFILESYNC_CALLED'); };",
+      "    this.api('/_sidecar/send-message', boom);",
+      "    this.api('/_sidecar/new-conversation', boom);",
+      "    this.api('/_sidecar/get-conversation-metadata', boom);",
+      "    const server = createServer((req, res) => {",
+      "      const url = new URL(req.url, 'http://127.0.0.1');",
+      "      if (req.method !== 'GET' && req.headers['x-sidecar-token'] !== this.#token) {",
+      "        res.writeHead(401, { 'Content-Type': 'application/json' });",
+      "        res.end(JSON.stringify({ error: 'unauthorized' }));",
+      "        return;",
+      "      }",
+      "      const methodMap = this.#apis.get(url.pathname);",
+      "      const handler = methodMap && methodMap.get(req.method);",
+      "      if (!handler) { res.writeHead(404); res.end('Not found'); return; }",
+      "      let body = '';",
+      "      req.on('data', (c) => { body += c; });",
+      "      req.on('end', async () => {",
+      "        try {",
+      "          const data = {};",
+      "          if (body) Object.assign(data, JSON.parse(body));",
+      "          const out = await handler(data);",
+      "          if (out instanceof Response || (out && typeof out === 'object' && out.contentType && out.body !== undefined)) {",
+      "            res.writeHead(out.status || 200, { 'Content-Type': out.contentType, ...out.headers });",
+      "            res.end(out.body);",
+      "            return;",
+      "          }",
+      "          res.writeHead(200, { 'Content-Type': 'application/json' });",
+      "          res.end(JSON.stringify(out));",
+      "        } catch (err) {",
+      "          res.writeHead(500, { 'Content-Type': 'application/json' });",
+      "          res.end(JSON.stringify({ error: err.message }));",
+      "        }",
+      "      });",
+      "    });",
+      "    return new Promise((resolve) => {",
+      "      this.#server = server.listen(this.#port, '127.0.0.1', () => {",
+      "        console.log('[sidecar] listening on 127.0.0.1:' + server.address().port);",
+      "        resolve(server);",
+      "      });",
+      "    });",
+      "  }",
+      "  close() { return new Promise((r) => this.#server ? this.#server.close(() => r()) : r()); }",
+      "}"
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const serverEntry = fileURLToPath(new URL("../sidecars/panel/server.mjs", import.meta.url));
+  const uiToken = "issue3-sidecar-token";
+  const child = spawn(process.execPath, [serverEntry], {
+    cwd: tmpDir,
+    env: makeEnv(stateDir, {
+      ANTIGRAVITY_CONFIG_DIR: cfgDir,
+      ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:65530",
+      ANTIGRAVITY_CSRF_TOKEN: "fake-ls-csrf",
+      ANTIGRAVITY_SIDECAR_WEB_PORT: "0",
+      ANTIGRAVITY_SIDECAR_UI_TOKEN: uiToken,
+      ANTIGRAVITY_CONVERSATION_ID: "conv-boot-1",
+      ANTIGRAVITY_AGENTAPI_EXE: process.execPath,
+      AGY_CMD_DISABLE_LIVENESS_GUARD: "1",
+      AGY_CMD_NO_UPDATE_CHECK: "1",
+      FAKE_AGENTAPI_LOG: callsLogPath
+    }),
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true
+  });
+
+  const postSidecarJson = (port, pathname, payload) =>
+    new Promise((resolve, reject) => {
+      const raw = JSON.stringify(payload);
+      const req = httpMod.request(
+        {
+          hostname: "127.0.0.1",
+          port,
+          path: pathname,
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(raw),
+            "X-Sidecar-Token": uiToken
+          }
+        },
+        (res) => {
+          let buf = "";
+          res.setEncoding("utf8");
+          res.on("data", (d) => {
+            buf += d;
+          });
+          res.on("end", () => {
+            resolve({ status: res.statusCode, json: JSON.parse(buf) });
+          });
+        }
+      );
+      req.on("error", reject);
+      req.end(raw);
+    });
+
+  try {
+    const boundPort = await new Promise((resolve, reject) => {
+      let stdoutBuf = "";
+      let stderrBuf = "";
+      const timer = setTimeout(() => {
+        reject(new Error(`Timed out waiting for sidecar listen; stdout=${stdoutBuf} stderr=${stderrBuf}`));
+      }, 8000);
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        const m = /\[sidecar\] listening on 127\.0\.0\.1:(\d+)/.exec(stdoutBuf);
+        if (m) {
+          clearTimeout(timer);
+          resolve(Number(m[1]));
+        }
+      });
+      child.stderr.on("data", (chunk) => {
+        stderrBuf += chunk.toString("utf8");
+      });
+      child.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(new Error(`Sidecar exited early (${code}): ${stderrBuf}`));
+      });
+    });
+
+    const meta1 = await postSidecarJson(boundPort, SIDECAR_METADATA_ROUTE, { conversationId: "conv-boot-1" });
+    assert.equal(meta1.status, 200);
+    assert.equal(meta1.json.response.conversationMetadata.metadata.projectId, "e2e-proj-conv-boot-1");
+
+    const meta2 = await postSidecarJson(boundPort, SIDECAR_METADATA_ROUTE, { conversationId: "conv-boot-1" });
+    assert.equal(meta2.status, 200);
+    assert.equal(meta2.json.response.conversationMetadata.metadata.projectId, "e2e-proj-conv-boot-1");
+
+    const badMeta = await postSidecarJson(boundPort, SIDECAR_METADATA_ROUTE, { conversationId: "--help" });
+    assert.equal(badMeta.status, 400);
+    assert.equal(badMeta.json.error, "invalid_conversation_id");
+
+    const sendRes = await postSidecarJson(boundPort, SIDECAR_SEND_MESSAGE_ROUTE, {
+      conversationId: "conv-boot-1",
+      message: "ping from sidecar",
+      projectId: "e2e-proj-conv-boot-1"
+    });
+    assert.equal(sendRes.status, 200);
+    assert.equal(sendRes.json.ok, true);
+
+    const newRes = await postSidecarJson(boundPort, SIDECAR_NEW_CONVERSATION_ROUTE, {
+      message: "- start with dash",
+      projectId: "e2e-proj-conv-boot-1"
+    });
+    assert.equal(newRes.status, 200);
+    assert.equal(newRes.json.ok, true);
+
+    const recorded = fs
+      .readFileSync(callsLogPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    // meta2 hit cache, badMeta was rejected at validation -> exactly 3 real subprocess executions
+    assert.equal(recorded.length, 3);
+    assert.deepEqual(recorded[0], { args: ["get-conversation-metadata", "conv-boot-1"], projectId: "" });
+    assert.deepEqual(recorded[1], {
+      args: ["send-message", "conv-boot-1", "ping from sidecar"],
+      projectId: "e2e-proj-conv-boot-1"
+    });
+    assert.deepEqual(recorded[2], {
+      args: ["new-conversation", "--model=flash", "--", "- start with dash"],
+      projectId: "e2e-proj-conv-boot-1"
+    });
+  } finally {
+    child.kill("SIGTERM");
+    await new Promise((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {}
+        resolve();
+      }, 3000);
+      child.once("exit", () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+    });
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

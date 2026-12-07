@@ -4,6 +4,7 @@
  * Loaded dynamically by the zero-dependency bootstrap entry `server.mjs` AFTER
  * any interrupted update transaction has been safely recovered.
  */
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -29,6 +30,13 @@ import { createHostLivenessGuard } from "./host-liveness.mjs";
 import { readLocalVersion, VERSION_ROUTE } from "./version-check.mjs";
 
 const UPDATE_ROUTE = "/api/update";
+export const SIDECAR_METADATA_ROUTE = "/_sidecar/get-conversation-metadata";
+export const SIDECAR_SEND_MESSAGE_ROUTE = "/_sidecar/send-message";
+export const SIDECAR_NEW_CONVERSATION_ROUTE = "/_sidecar/new-conversation";
+const SIDECAR_METADATA_CACHE_MAX_ENTRIES = 64;
+const SIDECAR_METADATA_CACHE_TTL_MS = 60_000;
+const SIDECAR_METADATA_TIMEOUT_MS = 8_000;
+const SIDECAR_AGENT_ACTION_TIMEOUT_MS = 15_000;
 const BACKEND_WATCH_DEBOUNCE_MS = 300;
 const BACKEND_WATCH_FALLBACK_MS = 60_000;
 const BACKEND_WATCH_DEGRADED_FALLBACK_MS = 10_000;
@@ -586,6 +594,315 @@ export function registerSidecarRoutes(
   );
 }
 
+function isPlainSidecarPayload(val) {
+  if (!val || typeof val !== "object" || Array.isArray(val)) return false;
+  const proto = Object.getPrototypeOf(val);
+  return proto === Object.prototype || proto === null;
+}
+
+function isSafeSidecarConversationId(val) {
+  return (
+    typeof val === "string" &&
+    /^[A-Za-z0-9._-]{1,128}$/.test(val) &&
+    !val.startsWith("-") &&
+    val !== "__unbound__"
+  );
+}
+
+function isSafeSidecarModel(val) {
+  return typeof val === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(val) && !val.startsWith("-");
+}
+
+function makeSidecarErrorResponse(SidecarResponse, status, error) {
+  const body = JSON.stringify({ error });
+  const opts = {
+    status,
+    contentType: "application/json; charset=utf-8",
+    headers: NO_STORE_HEADERS
+  };
+  if (typeof SidecarResponse === "function") {
+    return new SidecarResponse(body, opts);
+  }
+  return { body, ...opts, error };
+}
+
+export function runSidecarAgentApi(
+  args,
+  {
+    projectId = "",
+    env = process.env,
+    execFileFn = execFile,
+    timeoutMs = SIDECAR_AGENT_ACTION_TIMEOUT_MS
+  } = {}
+) {
+  const baseEnv = env || process.env;
+  const exe = typeof baseEnv?.ANTIGRAVITY_AGENTAPI_EXE === "string" ? baseEnv.ANTIGRAVITY_AGENTAPI_EXE.trim() : "";
+  const file = exe || "agentapi";
+  const execArgs = exe ? ["agentapi", ...args] : [...args];
+  const childEnv = projectId ? { ...baseEnv, ANTIGRAVITY_PROJECT_ID: projectId } : baseEnv;
+  return new Promise((resolve, reject) => {
+    execFileFn(
+      file,
+      execArgs,
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        windowsHide: true,
+        env: childEnv
+      },
+      (err, stdout) => {
+        if (err) {
+          reject(err);
+          return;
+        }
+        const trimmed = String(stdout ?? "").trim();
+        if (!trimmed) {
+          resolve({});
+          return;
+        }
+        try {
+          resolve(JSON.parse(trimmed));
+        } catch {
+          resolve({ raw: trimmed });
+        }
+      }
+    );
+  });
+}
+
+/**
+ * Non-blocking `windowsHide: true` replacements for `sidecar_sdk`'s built-in
+ * `/_sidecar/get-conversation-metadata`, `/_sidecar/send-message`, and
+ * `/_sidecar/new-conversation` routes.
+ *
+ * Official `sidecar_sdk/index.mjs` invokes `execFileSync(ANTIGRAVITY_AGENTAPI_EXE, ...)`
+ * without `windowsHide: true`, which spawns a visible `conhost.exe` console flash on
+ * Windows whenever `preload.js` resolves conversation metadata on tab/conversation switch,
+ * and blocks the single-threaded sidecar event loop.
+ */
+export function createSafeSidecarAgentHandlers({
+  execFn = null,
+  execFileFn = execFile,
+  env = process.env,
+  SidecarResponse = null,
+  nowFn = Date.now,
+  ttlMs = SIDECAR_METADATA_CACHE_TTL_MS,
+  maxEntries = SIDECAR_METADATA_CACHE_MAX_ENTRIES,
+  metadataTimeoutMs = SIDECAR_METADATA_TIMEOUT_MS,
+  actionTimeoutMs = SIDECAR_AGENT_ACTION_TIMEOUT_MS
+} = {}) {
+  const runAgent =
+    typeof execFn === "function"
+      ? execFn
+      : (args, opts = {}) =>
+          runSidecarAgentApi(args, {
+            ...opts,
+            env,
+            execFileFn
+          });
+
+  const metadataCache = new Map();
+  const metadataInFlight = new Map();
+
+  const readMetadataCache = (convId, nowMs) => {
+    const entry = metadataCache.get(convId);
+    if (!entry) return null;
+    if (entry.expiresAt <= nowMs) {
+      metadataCache.delete(convId);
+      return null;
+    }
+    metadataCache.delete(convId);
+    metadataCache.set(convId, entry);
+    return entry.payload;
+  };
+
+  const writeMetadataCache = (convId, payload, nowMs) => {
+    if (!(ttlMs > 0) || !(maxEntries > 0)) return;
+    if (metadataCache.has(convId)) {
+      metadataCache.delete(convId);
+    } else {
+      while (metadataCache.size >= maxEntries) {
+        const oldest = metadataCache.keys().next().value;
+        if (oldest === undefined) break;
+        metadataCache.delete(oldest);
+      }
+    }
+    metadataCache.set(convId, { payload, expiresAt: nowMs + ttlMs });
+  };
+
+  const parseOptionalShortString = (data, key) => {
+    if (!Object.hasOwn(data, key)) return { ok: true, value: "" };
+    const raw = data[key];
+    if (raw === undefined || raw === null) return { ok: true, value: "" };
+    if (typeof raw !== "string" || /[\0\r\n]/.test(raw) || raw.length > 512) {
+      return { ok: false, error: `invalid_${key}` };
+    }
+    return { ok: true, value: raw };
+  };
+
+  const getConversationMetadata = async (rawData) => {
+    const data = rawData === undefined ? {} : isPlainSidecarPayload(rawData) ? rawData : null;
+    if (!data) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "Request body must be a JSON object");
+    }
+    const rawConv = Object.hasOwn(data, "conversationId") ? data.conversationId : undefined;
+    const conversationId = typeof rawConv === "string" ? rawConv.trim() : "";
+    if (!isSafeSidecarConversationId(conversationId)) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "invalid_conversation_id");
+    }
+
+    const nowMs = nowFn();
+    const cached = readMetadataCache(conversationId, nowMs);
+    if (cached) return cached;
+
+    const existing = metadataInFlight.get(conversationId);
+    if (existing) return existing;
+
+    const task = (async () => {
+      try {
+        const result = await runAgent(["get-conversation-metadata", conversationId], {
+          timeoutMs: metadataTimeoutMs
+        });
+        if (result && typeof result === "object" && !result.error) {
+          writeMetadataCache(conversationId, result, nowFn());
+        }
+        return result && typeof result === "object" ? result : {};
+      } catch (err) {
+        return makeSidecarErrorResponse(
+          SidecarResponse,
+          500,
+          String(err?.message || err || "get_conversation_metadata_failed")
+        );
+      }
+    })().finally(() => {
+      if (metadataInFlight.get(conversationId) === task) {
+        metadataInFlight.delete(conversationId);
+      }
+    });
+
+    metadataInFlight.set(conversationId, task);
+    return task;
+  };
+
+  const sendMessage = async (rawData) => {
+    const data = rawData === undefined ? {} : isPlainSidecarPayload(rawData) ? rawData : null;
+    if (!data) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "Request body must be a JSON object");
+    }
+    const rawConv = Object.hasOwn(data, "conversationId") ? data.conversationId : undefined;
+    const conversationId = typeof rawConv === "string" ? rawConv.trim() : "";
+    if (!isSafeSidecarConversationId(conversationId)) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "invalid_conversation_id");
+    }
+    const rawMessage = Object.hasOwn(data, "message") ? data.message : undefined;
+    if (typeof rawMessage !== "string" || !rawMessage.trim() || rawMessage.includes("\0")) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "invalid_message");
+    }
+    const titleOpt = parseOptionalShortString(data, "title");
+    if (!titleOpt.ok) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, titleOpt.error);
+    }
+    const projectOpt = parseOptionalShortString(data, "projectId");
+    if (!projectOpt.ok) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, projectOpt.error);
+    }
+
+    const args = ["send-message"];
+    if (titleOpt.value) {
+      args.push(`--title=${titleOpt.value}`);
+    }
+    args.push(conversationId, rawMessage);
+
+    try {
+      const result = await runAgent(args, {
+        projectId: projectOpt.value.trim(),
+        timeoutMs: actionTimeoutMs
+      });
+      return result && typeof result === "object" ? result : {};
+    } catch (err) {
+      return makeSidecarErrorResponse(
+        SidecarResponse,
+        500,
+        String(err?.message || err || "send_message_failed")
+      );
+    }
+  };
+
+  const newConversation = async (rawData) => {
+    const data = rawData === undefined ? {} : isPlainSidecarPayload(rawData) ? rawData : null;
+    if (!data) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "Request body must be a JSON object");
+    }
+    const rawMessage = Object.hasOwn(data, "message") ? data.message : undefined;
+    if (typeof rawMessage !== "string" || !rawMessage.trim() || rawMessage.includes("\0")) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "invalid_message");
+    }
+    const rawModel = Object.hasOwn(data, "model") ? data.model : undefined;
+    const model =
+      rawModel === undefined || rawModel === null || rawModel === ""
+        ? "flash"
+        : typeof rawModel === "string"
+          ? rawModel.trim()
+          : "";
+    if (!isSafeSidecarModel(model)) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, "invalid_model");
+    }
+    const titleOpt = parseOptionalShortString(data, "title");
+    if (!titleOpt.ok) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, titleOpt.error);
+    }
+    const projectOpt = parseOptionalShortString(data, "projectId");
+    if (!projectOpt.ok) {
+      return makeSidecarErrorResponse(SidecarResponse, 400, projectOpt.error);
+    }
+
+    const args = ["new-conversation", `--model=${model}`];
+    if (titleOpt.value) {
+      args.push(`--title=${titleOpt.value}`);
+    }
+    args.push("--", rawMessage);
+
+    try {
+      const result = await runAgent(args, {
+        projectId: projectOpt.value.trim(),
+        timeoutMs: actionTimeoutMs
+      });
+      return result && typeof result === "object" ? result : {};
+    } catch (err) {
+      return makeSidecarErrorResponse(
+        SidecarResponse,
+        500,
+        String(err?.message || err || "new_conversation_failed")
+      );
+    }
+  };
+
+  return {
+    getConversationMetadata,
+    sendMessage,
+    newConversation,
+    clearMetadataCache: () => {
+      metadataCache.clear();
+      metadataInFlight.clear();
+    },
+    getMetadataCacheSize: () => metadataCache.size
+  };
+}
+
+export function installSafeSidecarAgentRoutes(app, options = {}) {
+  if (!app || typeof app.api !== "function") return null;
+  const handlers = createSafeSidecarAgentHandlers(options);
+  const reinstall = (targetApp = app) => {
+    if (!targetApp || typeof targetApp.api !== "function") return null;
+    targetApp.api(SIDECAR_METADATA_ROUTE, handlers.getConversationMetadata, "POST");
+    targetApp.api(SIDECAR_SEND_MESSAGE_ROUTE, handlers.sendMessage, "POST");
+    targetApp.api(SIDECAR_NEW_CONVERSATION_ROUTE, handlers.newConversation, "POST");
+    return handlers;
+  };
+  reinstall(app);
+  return { ...handlers, reinstall };
+}
+
 export function createAutoUpdateScheduler({
   stateDir,
   checker = null,
@@ -928,7 +1245,13 @@ export async function start({ bootRecovery = null } = {}) {
       onUpdated: scheduleSidecarRestart,
       onAutoInstallEnabled: () => autoUpdateScheduler.triggerNow()
     });
-    await app.run();
+    const runPromise = app.run();
+    const safeAgentRoutes = installSafeSidecarAgentRoutes(app, {
+      SidecarResponse,
+      env: process.env
+    });
+    await runPromise;
+    safeAgentRoutes?.reinstall?.();
     autoUpdateScheduler.start();
     return;
   }
