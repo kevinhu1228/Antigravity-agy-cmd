@@ -117,6 +117,7 @@ import {
   isPlanRevisionFeedback,
   isTestFilePath,
   normalizeCustomSegment,
+  pathKey,
   pendingPlanChecks,
   planPreferences,
   planToolEvidence,
@@ -127,6 +128,19 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_ROOT = path.resolve(__dirname, "..");
+
+function copyDirSync(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const destPath = path.join(dest, entry.name);
+    if (entry.isDirectory()) {
+      copyDirSync(srcPath, destPath);
+    } else if (entry.isFile()) {
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
 
 function makeTmpDir(prefix = "agy-cmd-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -12094,7 +12108,7 @@ test("Issue #2: installed Mode A pinned hooks.json runs zero-eval short paths sa
   fs.mkdirSync(stateDir, { recursive: true });
   fs.mkdirSync(emptyHome, { recursive: true });
 
-  fs.cpSync(path.join(PLUGIN_ROOT, "hooks"), path.join(trickyInstallRoot, "hooks"), { recursive: true });
+  copyDirSync(path.join(PLUGIN_ROOT, "hooks"), path.join(trickyInstallRoot, "hooks"));
   fs.copyFileSync(path.join(PLUGIN_ROOT, "plugin.json"), path.join(trickyInstallRoot, "plugin.json"));
 
   // Plant poisoned workspace hooks that must NEVER execute
@@ -12363,7 +12377,7 @@ test("Review v2.14.8 #3: pytest gate rejects unittest zero-test run and legacy p
     lastProgressStep: -1,
     consecutiveNoTestNudges: 0,
     scopes: {
-      [scopeDir.toLowerCase()]: {
+      [pathKey(scopeDir)]: {
         dir: scopeDir,
         root: scopeDir,
         declared: "pytest",

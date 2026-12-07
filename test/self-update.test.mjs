@@ -3401,7 +3401,7 @@ test("Issue #2: renderPinnedHooksManifest and self-update emit Mode A pinned hoo
   const updatedHooksRaw = fs.readFileSync(path.join(root, "hooks.json"), "utf8");
   assert.equal(updatedHooksRaw.includes("node -e"), false, "self-updated hooks.json must use pinned Mode A");
   assert.ok(Buffer.byteLength(updatedHooksRaw, "utf8") < 2048);
-  const canonicalBoot = path.join(fs.realpathSync(root), "hooks", "bootstrap.mjs");
+  const canonicalBoot = path.join(await fs.promises.realpath(root), "hooks", "bootstrap.mjs");
   const updatedSpec = JSON.parse(updatedHooksRaw)["agy-cmd-router"];
   assert.ok(
     updatedSpec.Stop[0].command.includes(canonicalBoot),
