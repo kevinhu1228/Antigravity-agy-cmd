@@ -21,42 +21,24 @@
 
 ---
 
-## Why agy-cmd?
-
-Tests are still failing, yet the agent politely announces "all done."
-A free account hits a paid-only slash command and crashes mid-task.
-Read-only Plan Mode blocks writing the plan file, so the agent tries to skip approval and edit code anyway.
-Three patch attempts make the same bug worse, yet it keeps guessing in circles.
-
-**`agy-cmd` puts guardrails around Google Antigravity Desktop / IDE.** Install once and let it watch silently in the background:
-
-- **Scope-aware routing**: small edits run straight through, bigger changes ask for a plan first, and batch or multi-module tasks match native workflows automatically.
-- **Stop-hook auto-retry**: when tests or build checks fail after an edit, the hook blocks early stop and keeps the agent fixing until green or the retry cap hits.
-- **Fresh-perspective recovery**: repeated failures stop blind edits immediately. Free accounts dispatch a read-only investigator; Pro / Ultra accounts can auto-dispatch Boost subagents.
-- **Hard approval guard**: when read-only Plan Mode blocks writing a plan file, the hook forces an inline plan in chat and blocks `exit_plan_mode` until you approve.
-- **Free-tier protection**: paid-only commands stay off by default, and work runs sequentially in the main session to protect weekly quota.
-- **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning standalone main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—avoiding custom-agent quota premiums) only when a built-in 6-dimension ROI gate clears (auto-skips native Orchestrator, trivial micro-edits, and tight debug loops; dispatches multi-file work on price spread, auto single-file edits at XHigh ≥60k / standard ≥100k, and same-tier isolation only at ≥120k).
-- **Live Sidecar panel**: adjust retry caps, test gates, light-executor mode, account tier, and SHA-256 self-updates anytime from the right-hand panel.
-
 ## Quick Install
 
-Requires **Google Antigravity Desktop** and **Node.js 20+** (no Python required).
-
-Run the pinned one-line installer for your OS (downloads the official release ZIP and verifies its `SHA256SUMS.txt` digest before unpacking), then restart or reload your Antigravity window.
-
-**Windows (PowerShell):**
+Requires **Google Antigravity Desktop** and **Node.js 20+** (no Python). Run the pinned one-liner (verifies `SHA256SUMS.txt` before unpacking), then reload Antigravity:
 
 ```powershell
+# Windows (PowerShell)
 irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.15.5/install.ps1 | iex
 ```
 
-**macOS / Linux:**
-
 ```bash
+# macOS / Linux
 curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.15.5/install.sh | sh
 ```
 
-### Other Install Options
+**Active immediately after reload:** **Free-Tier Protection** and **Auto-Retry (3×)** turn on by default—failing tests bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
+
+<details>
+<summary>Other install options (offline SHA-256 ZIP, Git clone, standalone rules, optional MCP stdio)</summary>
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
   - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.15.5.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.15.5.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
@@ -79,12 +61,24 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 - **Optional standalone MCP stdio server** (for external MCP clients or registry inspection; not auto-mounted inside Antigravity Desktop so chat sessions incur zero `<mcp_servers>` prefix overhead): run `node mcp/server.mjs` from a Git clone (add `--sandbox-tmp` for isolated `/tmp` state).
 
+</details>
+
+## Why agy-cmd?
+
+Coding agents still announce "all done" on red tests, skip approval when read-only Plan Mode blocks disk writes, loop blindly on the same bug, or crash free accounts on paid-only commands. **`agy-cmd` runs silently in the background to prevent all four:**
+
+- **Scope-aware routing**: small edits run straight through; ≥3 files or risky changes wait for a plan; batch and multi-module tasks match native workflows.
+- **Stop-hook auto-retry**: failing tests or builds block early stop and keep the agent fixing until green or the retry cap hits.
+- **Fresh-perspective recovery**: repeated failures stop blind edits immediately—switching to read-only diagnosis on free tiers or Boost subagents on Pro / Ultra.
+- **Hard approval & free-tier guards**: forces inline plans and blocks `exit_plan_mode` bypasses in read-only Plan Mode, while keeping paid-only commands off by default.
+- **Plan-High / Execute-Light & Sidecar panel**: optionally delegates implementation to built-in 1× `self` (`flash` / `flash_lite`) behind a 6-dimension ROI gate, with live controls and verified self-updates in the right-hand panel.
+
 ## First Two Settings to Check
 
-Out of the box, `agy-cmd` enables **Free-Tier Protection** and sets **Auto-Retry to 3 attempts**. Open the right-hand **agy-cmd Auto-Router** panel (or click `sidecar://agy-cmd/panel/` in chat) and confirm two settings:
+Open the right-hand **agy-cmd Auto-Router** panel (or click `sidecar://agy-cmd/panel/` in chat) to confirm:
 
-1. **Auto-retry limit**: choose **Off (0)**, **Fixed count (1–50)**, or **Unlimited**.
-2. **Account tier**: Google AI Pro / Ultra subscribers can switch to **Pro / Ultra** to enable automatic Boost dispatch on hard debugging tasks (such as deadlocks, race conditions, or memory leaks) and repeated failures. **Use Boost after plan approval** stays off by default. Turn it on if you also want clicking **Approve** or replying "implement the plan" to show `[agy-cmd → 计划获批，自动 Boost]` and dispatch `DeepCoder` / `DeepInvestigator` once (falling back to regular tools on invocation error, with deduplication across background-task wakeups).
+1. **Auto-retry limit**: **Off (0)**, **Fixed count (1–50, default 3)**, or **Unlimited**.
+2. **Account tier**: Google AI Pro / Ultra subscribers can switch to **Pro / Ultra** to enable automatic Boost dispatch on hard debugging tasks (deadlocks, race conditions, memory leaks) and repeated failures. **Use Boost after plan approval** stays off by default; turning it on shows `[agy-cmd → 计划获批，自动 Boost]` and dispatches `DeepCoder` / `DeepInvestigator` once when you approve a plan (falling back cleanly on invocation error, deduplicated across background wakeups).
 
 ## Features
 
@@ -122,6 +116,7 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 ### 3. Free-tier safety & stuck-loop recovery
 
 - **Plan and quota**: Google restricts `/boost` and `/teamwork` to paid tiers, while `/swarm` and `/run-workflow` are open on all App tiers. In free mode, `agy-cmd` runs sequentially by default to conserve weekly quota; you can still invoke the latter two explicitly in supported App sessions. In the IDE or unknown hosts, routing stays safely in the main session. [Boost and plan comparison](https://antigravity.google/docs/boost/) · [Dynamic Workflows](https://antigravity.google/docs/dynamic-workflows/)
+- **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning standalone main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—avoiding custom-agent quota premiums) only when a built-in 6-dimension ROI gate clears (auto-skips native Orchestrator, trivial micro-edits, and tight debug loops; dispatches multi-file work on price spread, auto single-file edits at XHigh ≥60k / standard ≥100k, and same-tier isolation only at ≥120k).
 - **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 

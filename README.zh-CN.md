@@ -21,42 +21,24 @@
 
 ---
 
-## 为什么装 agy-cmd？
-
-测试还红着，AI 已经客客气气向你汇报“修改完成”。
-免费号刚碰到付费口令，屏幕立刻甩出一串报错。
-只读模式下方案写不进磁盘，它干脆想跳过审批直接改代码。
-同一个 Bug 连改三遍越改越乱，它还在原地打转。
-
-**`agy-cmd` 给 Google Antigravity 桌面版 / IDE 装上护栏。** 装好即用，后台静默值守：
-
-- **按任务自动选轨**：小改动直接出活，大改动先交方案，同类批量或独立模块按条件匹配内置流程。
-- **测试没过继续修**：改完代码若验证还挂着，钩子立刻拦住收工，推着 AI 修到全绿或达到上限。
-- **卡壳自动换视角**：连改两轮还红，立刻叫停盲改。免费版派只读角色查根因，会员版可自动调度 Boost 子智能体。
-- **审批锁死防偷跑**：只读 Plan Mode 写不了方案文件时，强制在聊天正文列出方案等你点头，硬拦截 `exit_plan_mode`。
-- **免费账号零误触**：出厂默认关闭付费口令，单会话顺序落地，保住周配额也保住不报错。
-- **强规划 · 轻执行三档切换**：高思考单模型主会话定细方案，内置 6 维智能成本门控（自动跳过原生 Orchestrator、微调小改与紧耦合排错；有价差时多文件/大任务直派，全自动单文件按 XHigh ≥60k / 常规 ≥100k 放行，同价模型仅 ≥120k 超长窗口才隔离），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价，避开自定义 Agent 历史 4× 溢价风险）落地改码跑测。
-- **侧栏面板随时调**：重试次数、测试门禁、强规划轻执行、会员档位和在线自更新，都在右侧面板点完即生效。
-
 ## 快速安装
 
-环境要求：**Google Antigravity 桌面版**与 **Node.js 20+**（无需 Python）。
-
-打开终端，跑一行对应系统的固定版本安装命令（下载同源 `SHA256SUMS.txt` 并校验正式发行 ZIP 摘要后才解压安装），然后重启或刷新 Antigravity 窗口。
-
-**Windows（PowerShell 一行直装）：**
+环境要求：**Google Antigravity 桌面版**与 **Node.js 20+**（无需 Python）。跑一行固定版本命令（安装前自动校验 `SHA256SUMS.txt` 摘要），重启或刷新 Antigravity 窗口即生效：
 
 ```powershell
+# Windows（PowerShell 一行直装）
 irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.15.5/install.ps1 | iex
 ```
 
-**macOS / Linux（一行直装）：**
-
 ```bash
+# macOS / Linux（一行直装）
 curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.15.5/install.sh | sh
 ```
 
-### 其他安装方式
+**装好即刻生效：** 默认开启**「免费版保护」**与**「自动重试 3 次」**——改完代码测试仍红时，`Stop` 钩子自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
+
+<details>
+<summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
   - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.15.5.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.15.5.zip --checksums ./SHA256SUMS.txt`。
@@ -79,12 +61,24 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 - **可选独立 MCP stdio 服务**（供外部 MCP 客户端或协议扫描按需接入；Antigravity 桌面端默认不挂载 `mcp_config.json`，保持 0 常驻前缀 Token）：在克隆目录运行 `node mcp/server.mjs`（容器或临时沙盒可加 `--sandbox-tmp`）。
 
+</details>
+
+## 为什么装 agy-cmd？
+
+测试还红着 AI 就宣告“修改完成”、只读 Plan Mode 写不了文件就想跳过审批、同一个 Bug 盲改三轮原地打转、免费号误触付费口令直接报错——**`agy-cmd` 后台静默值守，一次装好兜住这四类翻车：**
+
+- **按任务自动选轨**：小改动直出，≥3 文件或高风险改动先交方案，批量与多模块任务自动匹配内置流程。
+- **测试没过不准收工**：改码后验证仍红时，`Stop` 钩子自动拦回排查修复，直到全绿或达到上限。
+- **卡壳自动换视角**：连挂即叫停盲改——免费版转只读查根因，会员版自动调度 Boost 子智能体。
+- **审批锁死 & 免费护航**：只读 Plan Mode 强制正文交方案并硬拦 `exit_plan_mode`，出厂默认关闭付费口令保住周配额。
+- **强规划 · 轻执行 & 侧栏面板**：按 6 维智能门控可选将实现委派给内置 1× `self`（`flash` / `flash_lite`），所有开关与验签自更新均在右侧面板即点即生效。
+
 ## 装好先看这两项
 
-出厂默认设为**「免费版保护」**与**「最多自动重试 3 次」**。打开右侧边栏的「agy-cmd 自动路由」面板（或点击聊天里的 `sidecar://agy-cmd/panel/`），确认两件事：
+打开右侧边栏的「agy-cmd 自动路由」面板（或点击聊天里的 `sidecar://agy-cmd/panel/`），按需确认两项：
 
-1. **自动重试次数**：可选不用重试（0 次）、指定次数（1～50 次）或一直重试。
-2. **账号档位**：开通了 Google AI Pro / Ultra 的用户，切到「Pro / Ultra 会员」即可开启 Boost 自动接入。遇到竞态、死锁等疑难排查，或多次修错未果时，插件会自动调度 `DeepCoder` / `DeepInvestigator`。面板里的「计划获批后自动使用 Boost」默认关闭；手动打开后，你点「批准」或回复“按计划执行”，插件会提示 `[agy-cmd → 计划获批，自动 Boost]` 并单次派工（调用报错再回退常规工具，后台唤醒不重复触发）。
+1. **自动重试次数**：可选不用重试（0 次）、指定次数（1～50 次，默认 3 次）或一直重试。
+2. **账号档位**：开通了 Google AI Pro / Ultra 的用户，切到「Pro / Ultra 会员」即可开启 Boost 自动接入，在竞态、死锁等疑难排查或多次修错未果时自动调度 `DeepCoder` / `DeepInvestigator`。面板里的「计划获批后自动使用 Boost」默认关闭；手动打开后，点「批准」或回复“按计划执行”会提示 `[agy-cmd → 计划获批，自动 Boost]` 并单次派工（调用报错回退常规工具，后台唤醒不重复触发）。
 
 ## 核心功能
 
@@ -122,6 +116,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 ### 3. 免费护航与卡壳换脑
 
 - **套餐与配额**：`/boost` 和 `/teamwork` 属于付费功能，`/swarm` 与 `/run-workflow` 在 App 全套餐开放。免费模式下插件默认顺序执行，帮免费号省下周配额；在支持的 App 会话里你仍可手动点名使用后两项。IDE 或宿主能力未知时，路由稳妥留在主会话。[官方套餐对照](https://antigravity.google/docs/boost/) · [工作流说明](https://antigravity.google/docs/dynamic-workflows/)
+- **强规划 · 轻执行三档切换**：高思考单模型主会话定细方案，内置 6 维智能成本门控（自动跳过原生 Orchestrator、微调小改与紧耦合排错；有价差时多文件/大任务直派，全自动单文件按 XHigh ≥60k / 常规 ≥100k 放行，同价模型仅 ≥120k 超长窗口才隔离），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价，避开自定义 Agent 历史 4× 溢价风险）落地改码跑测。
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
