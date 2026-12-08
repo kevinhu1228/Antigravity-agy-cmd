@@ -58,6 +58,7 @@ import {
   resolvePendingPlanApprovalState,
   shouldTriggerPrePlanColdReview
 } from "../hooks/lib/detector-facts.mjs";
+import { collectTurnIntegrityFacts } from "../hooks/lib/detector-ledger.mjs";
 import { withFileLock, writeFileAtomic } from "../hooks/lib/fs-atomic.mjs";
 import {
   appendEvents,
@@ -16187,6 +16188,43 @@ test("Anti-Shortcut Review-4 Final Regressions: repeated Stop stale_after_edit s
     const stop8 = await runStop({ conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "调整 src/a.mjs 返回值", cwd: repo, workspacePaths: [repo] }, env, 5040);
     assert.equal(stop8.decision, "allow");
     assert.equal(readState(stateDir, conv).strictReview, null);
+  }
+});
+
+test("large apply_edits receipts persist every written path for the turn ledger", async (t) => {
+  const root = makeTmpDir();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, "state");
+  const env = makeEnv(stateDir, { HOME: root, USERPROFILE: root });
+  const paths = Array.from({ length: 32 }, (_, index) => `src/region-${index}.mjs`);
+  const target = "export const enabled = false;";
+  const replacement = "export const enabled = true;";
+  const edits = paths.map(file => ({ path: file, hunks: [{ target, replacement }] }));
+
+  for (const [id, written] of [["complete", paths], ["partial", [paths[0], paths[31]]]]) {
+    const cwd = path.join(root, id);
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    for (const file of paths) {
+      fs.writeFileSync(path.join(cwd, file), written.includes(file) ? replacement : "export const mode = 'manual';");
+    }
+    const applied = written.map(file => `- ${file}: updated (1 match)`).join("\n");
+    const failed = paths.filter(file => !written.includes(file));
+    const toolResponse = failed.length
+      ? `Partial edit applied (${written.length}/${paths.length} file(s) written; ${failed.length} file(s) failed)\nApplied:\n${applied}\nFailed:\n` +
+        failed.map(file => `- ${file}: target not found`).join("\n")
+      : `Applied edits to ${written.length} file(s):\n${applied}`;
+    await runPostToolUse({
+      conversationId: id, stepIdx: 1, cwd, workspacePaths: [cwd],
+      toolCall: { name: "apply_edits", args: { cwd, edits } }, toolResponse
+    }, env);
+
+    const events = readEvents(stateDir, id);
+    const edit = events.find(event => event.kind === "edit");
+    assert.deepEqual(edit?.editPaths, written, `${id} edit paths`);
+    assert.deepEqual(edit.files, written.slice(0, 4));
+    const facts = collectTurnIntegrityFacts(events, 0, -1, cwd);
+    assert.deepEqual(facts.sourceEditedFiles, written);
+    assert.equal(facts.hasUnattributedPartialWrite, false);
   }
 });
 

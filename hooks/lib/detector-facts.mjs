@@ -640,24 +640,23 @@ function isBenignSearchExit1(isBenignCmd, errorText, bodyText) {
 }
 
 function extractEditRawPaths(bareTool, args = {}) {
-  const out = [];
-  const push = (raw) => {
+  const paths = new Set();
+  const addPath = (raw) => {
     if (typeof raw !== "string") return;
     const s = raw.trim().replace(/^(['"])([\s\S]+)\1$/, "$2").trim();
-    if (s && !out.includes(s)) out.push(s);
+    if (s) paths.add(s);
   };
   if (bareTool === "apply_edits") {
     const editsArr = Array.isArray(args.edits) ? args.edits : parseMaybeJson(args.edits);
     if (Array.isArray(editsArr)) {
       for (const e of editsArr) {
-        if (e && e.path) push(e.path);
-        if (out.length >= 16) break;
+        addPath(e?.path);
       }
     }
   } else {
-    push(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath ?? args.absolutePath);
+    addPath(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath ?? args.absolutePath);
   }
-  return out;
+  return [...paths];
 }
 
 const MUTATING_SHELL_RE =
