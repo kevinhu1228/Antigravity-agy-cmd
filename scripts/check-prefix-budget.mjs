@@ -110,6 +110,7 @@ async function runBudgetCheck() {
   // Dynamic PreInvocation injection samples (single & combined worst-case fixtures)
   const { evaluatePreInvocation } = await import("../hooks/lib/detector.mjs");
   const { classifyToolEvents } = await import("../hooks/lib/detector-facts.mjs");
+  const { buildHostGroundTruthBlock, MAX_GROUND_TRUTH_BYTES } = await import("../hooks/lib/integrity-guard.mjs");
 
   const basePlan = {
     key: "plan:budget",
@@ -410,6 +411,47 @@ async function runBudgetCheck() {
         null,
         { nowMs: 1000, settings: { planTier: "free", prePlanReviewEnabled: true } }
       )
+    },
+    {
+      label: "inject:strict_delivery_review",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "strict_delivery_review",
+      mustMatch: [/\[agy-cmd 严格交付盲审\]/, /TypeName='research'/, /首次盲审 1 次，若未通过修完最多复审 2 次/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 4, lastUserInput: "完成以下改动：\n1. 新增超时重试\n2. 补齐状态机校验" },
+        [
+          { ts: 800, kind: "edit", files: ["src/a.mjs"], editPaths: ["src/a.mjs"], applied: true, stepIdx: 2 },
+          { ts: 820, kind: "edit", files: ["src/b.mjs"], editPaths: ["src/b.mjs"], applied: true, stepIdx: 3 }
+        ],
+        { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 500, turnAuditFloorTs: 500, turnAuditFloorStep: 0 },
+        { nowMs: 1000, settings: { strictDeliveryMode: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
+    },
+    {
+      label: "inject:todo_comment_soft_audit",
+      limit: BUDGETS.maxSingleInjectBytes,
+      expectedReason: "todo_comment_soft_audit",
+      mustMatch: [/\[agy-cmd 占位注释提醒\]/, /src\/worker\.mjs/, /TODO/],
+      res: evaluatePreInvocation(
+        { invocationNum: 1, initialNumSteps: 3, lastUserInput: "修复队列超时重试逻辑" },
+        [
+          {
+            ts: 800,
+            kind: "edit",
+            files: ["src/worker.mjs"],
+            editPaths: ["src/worker.mjs"],
+            applied: true,
+            stepIdx: 2,
+            stubAudit: {
+              entries: [
+                { key: "src/worker.mjs", path: "src/worker.mjs", label: "src/worker.mjs", execStubs: [], todoCount: 2 }
+              ]
+            }
+          }
+        ],
+        { userTurnCount: 1, lastUserInputHash: "", lastTurnStartTs: 500, turnAuditFloorTs: 500, turnAuditFloorStep: 0 },
+        { nowMs: 1000, settings: { integrityGuardEnabled: true }, transcriptTail: { latestUserInputKey: "step:0" } }
+      )
     }
   ];
 
@@ -482,6 +524,59 @@ async function runBudgetCheck() {
     if (bytes > item.limit) {
       failures.push(`${item.label} (${bytes} B) exceeds budget (${item.limit} B)`);
     }
+  }
+
+  // Dedicated UTF-8 byte budget for PreToolUse Ground Truth overwrite injection (oversized >6KB prompt)
+  const oversizedReq = Array.from({ length: 80 }, (_, idx) => `${idx + 1}. 需求条款 ${idx + 1}：完整实现校验、回退、状态持久化与边界单测，严禁遗漏尾部条款。`).join("\n");
+  const gtSample = buildHostGroundTruthBlock({
+    originalRequest: oversizedReq,
+    planArtifactLabel: "implementation_plan.md",
+    hasApprovedPlanSpec: true,
+    editedFiles: ["src/a.mjs", "src/b.mjs", "src/c.mjs", "test/a.test.mjs"],
+    verificationSummary: "npm test (failed: 1), pkg-b npm test (passed)",
+    testWeakeningSummary: "test/a.test.mjs (净删减 1 处断言)",
+    stubSummary: "src/c.mjs(throw not-implemented/TODO stub)",
+    todoSummary: "src/b.mjs(2)",
+    maxBytes: MAX_GROUND_TRUTH_BYTES
+  });
+  const gtBytes = utf8Bytes(gtSample.text);
+  rows.push(["overwrite:research_ground_truth", gtBytes, MAX_GROUND_TRUTH_BYTES]);
+  if (gtBytes > MAX_GROUND_TRUTH_BYTES) {
+    failures.push(`overwrite:research_ground_truth (${gtBytes} B) exceeds budget (${MAX_GROUND_TRUTH_BYTES} B)`);
+  }
+  if (!gtSample.truncated || !/(?:已截断|truncated)/i.test(gtSample.text)) {
+    failures.push("overwrite:research_ground_truth must explicitly mark truncation when request exceeds budget");
+  }
+  if (!gtSample.text.includes("implementation_plan.md")) {
+    failures.push("overwrite:research_ground_truth must retain approved plan artifact locator when truncated");
+  }
+
+  // Worst-case deep-path Ground Truth injection: 20 deep module paths + short request must stay <= 3200 B
+  const deepPaths = Array.from(
+    { length: 20 },
+    (_, idx) => `packages/platform-core-services/src/domains/billing/reconciliation/adapters/module-handler-${String(idx + 1).padStart(2, "0")}.service.ts`
+  );
+  const gtDeep = buildHostGroundTruthBlock({
+    originalRequest: "完成对账模块重构并确保测试全绿",
+    planArtifactLabel: "implementation_plan.md",
+    hasApprovedPlanSpec: true,
+    editedFiles: deepPaths,
+    verificationSummary: "packages/platform-core-services npm test (passed), packages/platform-core-services npm run typecheck (passed)",
+    testWeakeningSummary: "",
+    stubSummary: "",
+    todoSummary: "",
+    maxBytes: MAX_GROUND_TRUTH_BYTES
+  });
+  const gtDeepBytes = utf8Bytes(gtDeep.text);
+  rows.push(["overwrite:research_gt_20_deep_paths", gtDeepBytes, MAX_GROUND_TRUTH_BYTES]);
+  if (gtDeepBytes > MAX_GROUND_TRUTH_BYTES) {
+    failures.push(`overwrite:research_gt_20_deep_paths (${gtDeepBytes} B) exceeds budget (${MAX_GROUND_TRUTH_BYTES} B)`);
+  }
+  if (!/Host-Recorded Edited Files \(20\):/.test(gtDeep.text) || !/\(\+\d+ more omitted\)/.test(gtDeep.text)) {
+    failures.push("overwrite:research_gt_20_deep_paths must preserve total file count and explicit omitted count");
+  }
+  if (!gtDeep.text.includes("Verdict: 通过 | 需修复 | 证据不足")) {
+    failures.push("overwrite:research_gt_20_deep_paths must preserve mandatory output format");
   }
 
   for (const [label, actual, limit] of rows) {

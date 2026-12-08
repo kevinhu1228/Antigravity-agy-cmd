@@ -439,7 +439,8 @@ function fallbackDefaults() {
     version: SETTINGS_VERSION, planTier: "free", boostEnabled: false, boostAfterPlanApproval: false,
     prePlanReviewEnabled: false, freePlanReviewEnabled: false, lightExecutorMode: "off", lightExecutorModel: "flash",
     autoRetryMode: "count", autoRetryMax: DEFAULT_RETRY_MAX, autoRetryScope: "smart",
-    deliveryTestGateEnabled: false, deliveryTestCommand: "", freeFallbackEnabled: true, planFallbackEnabled: true,
+    deliveryTestGateEnabled: false, deliveryTestCommand: "", integrityGuardEnabled: true, strictDeliveryMode: false,
+    freeFallbackEnabled: true, planFallbackEnabled: true,
     autoUpdateCheck: true, autoUpdateInstall: false, updateSource: "auto",
     autoUpdateState: { lastAutoUpdatedVersion: "", lastAutoUpdatedFrom: "", lastAutoUpdatedAt: "", lastAutoUpdatedUrl: "", lastAutoUpdatedAssetName: "", lastAutoUpdatedSha256: "", failedVersion: "", failedReason: "", failedAt: "" },
     configuredByUser: false, onboardingShown: false,
@@ -576,6 +577,8 @@ function fallbackReadSettings(stateDir, { strict = false } = {}) {
     autoRetryScope: isLegacyV1Goal ? "smart" : (VALID_RETRY_SCOPES.has(raw.autoRetryScope) ? raw.autoRetryScope : def.autoRetryScope),
     deliveryTestGateEnabled: raw.deliveryTestGateEnabled === true,
     deliveryTestCommand: typeof raw.deliveryTestCommand === "string" ? collapseUnquotedWs(raw.deliveryTestCommand.replace(/[\x00-\x08\x0a-\x1f\x7f]+/g, " ")).slice(0, MAX_DELIVERY_CMD_LEN) : "",
+    integrityGuardEnabled: typeof raw.integrityGuardEnabled === "boolean" ? raw.integrityGuardEnabled : def.integrityGuardEnabled,
+    strictDeliveryMode: raw.strictDeliveryMode === true,
     freeFallbackEnabled: typeof raw.freeFallbackEnabled === "boolean" ? raw.freeFallbackEnabled : def.freeFallbackEnabled,
     planFallbackEnabled: typeof raw.planFallbackEnabled === "boolean" ? raw.planFallbackEnabled : def.planFallbackEnabled,
     autoUpdateCheck: typeof raw.autoUpdateCheck === "boolean" ? raw.autoUpdateCheck : def.autoUpdateCheck,
@@ -611,17 +614,21 @@ export function formatSettingsSummary(s, libs = null) {
   const retry = s.autoRetryMode === "off" ? "不用重试（已关闭）" : s.autoRetryMode === "infinite" ? `一直重试直至全绿（${scope}）` : `最多重试 ${s.autoRetryMax ?? DEFAULT_RETRY_MAX} 次（${scope}）`;
   const tier = s.planTier === "paid" ? (s.boostEnabled ? "Pro/Ultra 会员（已开启 /boost 自动接入）" : "Pro/Ultra 会员（已关闭 /boost 自动接入）") : "免费版默认";
   let gate = "关闭";
-  if (s.deliveryTestGateEnabled === true) {
+  const effectiveGate = s.deliveryTestGateEnabled === true || s.strictDeliveryMode === true;
+  if (effectiveGate) {
+    const srcTag = s.deliveryTestGateEnabled === true ? "开启" : "由严格交付模式启用";
     const cmd = libs?.settingsMod ? libs.settingsMod.sanitizeDeliveryTestCommand(s.deliveryTestCommand, { strict: false }) : String(s.deliveryTestCommand || "").trim();
     if (cmd) {
       const chk = libs?.intentMod ? libs.intentMod.inspectCustomCheckCommand(cmd, { maxLen: MAX_DELIVERY_CMD_LEN }) : fallbackInspectCustomCmd(cmd);
-      gate = chk.ok ? `开启（自定义：${cmd}）` : `开启（自定义命令无效，需修正：${chk.error}）`;
-    } else gate = "开启（自动探测）";
+      gate = chk.ok ? `${srcTag}（自定义：${cmd}）` : `${srcTag}（自定义命令无效，需修正：${chk.error}）`;
+    } else gate = `${srcTag}（自动探测）`;
   }
+  const integrity = s.integrityGuardEnabled !== false ? "开启（0 额度）" : "关闭";
+  const strict = s.strictDeliveryMode === true ? "开启（首次盲审 1 次，最多复审 2 次）" : "关闭";
   const lm = s.lightExecutorModel || "flash";
   const light = s.lightExecutorMode === "auto" ? `全自动一条龙·内置 self(${lm}, 1x)` : s.lightExecutorMode === "plan_approved" ? `获批后派工·内置 self(${lm}, 1x)` : "关闭";
   const src = s.updateSource === "official" ? "官方 GitHub" : s.updateSource === "cn" ? "国内镜像优先" : "自动（按语言）";
-  return `自动重试=${retry} | 交付门禁=${gate} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
+  return `自动重试=${retry} | 交付门禁=${gate} | 防偷懒硬护栏=${integrity} | 严格交付模式=${strict} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
 }
 
 export function parseAutoRetryArg(raw) {
@@ -638,7 +645,8 @@ export function parseAutoRetryArg(raw) {
 const ON_OFF_TO_SETTING = [
   ["boost", "boostEnabled"], ["boostAfterPlanApproval", "boostAfterPlanApproval"],
   ["prePlanReview", "prePlanReviewEnabled"], ["freePlanReview", "freePlanReviewEnabled"],
-  ["deliveryTestGate", "deliveryTestGateEnabled"], ["freeFallback", "freeFallbackEnabled"],
+  ["deliveryTestGate", "deliveryTestGateEnabled"], ["integrityGuard", "integrityGuardEnabled"],
+  ["strictDelivery", "strictDeliveryMode"], ["freeFallback", "freeFallbackEnabled"],
   ["planFallback", "planFallbackEnabled"], ["autoUpdateCheck", "autoUpdateCheck"],
   ["autoUpdateInstall", "autoUpdateInstall"]
 ];
@@ -1332,7 +1340,7 @@ function validateStandaloneSkill(configDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Strict 26-flag CLI parser & main entrypoint
+// Strict 28-flag CLI parser & main entrypoint
 // ---------------------------------------------------------------------------
 
 const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --status | --tier | --sync-check]
@@ -1340,6 +1348,7 @@ const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--boost {on,off}] [--boost-after-plan-approval {on,off}] [--pre-plan-review {on,off}]
   [--free-plan-review {on,off}] [--light-executor {off,plan_approved,auto}]
   [--light-executor-model {flash,flash_lite}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
+  [--integrity-guard {on,off}] [--strict-delivery {on,off}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
   [--standalone] [--config-dir DIR] [--state-dir DIR] [--json]`;
@@ -1355,7 +1364,8 @@ const VAL_MAP = {
   "--boost-after-plan-approval": ["boostAfterPlanApproval", ON_OFF], "--pre-plan-review": ["prePlanReview", ON_OFF],
   "--free-plan-review": ["freePlanReview", ON_OFF], "--light-executor": ["lightExecutor", ["off", "plan_approved", "auto"]],
   "--light-executor-model": ["lightExecutorModel", ["flash", "flash_lite"]], "--delivery-test-gate": ["deliveryTestGate", ON_OFF],
-  "--delivery-test-cmd": ["deliveryTestCmd", null], "--free-fallback": ["freeFallback", ON_OFF],
+  "--delivery-test-cmd": ["deliveryTestCmd", null], "--integrity-guard": ["integrityGuard", ON_OFF],
+  "--strict-delivery": ["strictDelivery", ON_OFF], "--free-fallback": ["freeFallback", ON_OFF],
   "--plan-fallback": ["planFallback", ON_OFF], "--auto-update-check": ["autoUpdateCheck", ON_OFF],
   "--auto-update-install": ["autoUpdateInstall", ON_OFF], "--update-source": ["updateSource", ["auto", "official", "cn"]],
   "--config-dir": ["configDir", null], "--state-dir": ["stateDir", null]

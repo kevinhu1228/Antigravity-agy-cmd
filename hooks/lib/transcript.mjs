@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -15,6 +16,7 @@ import {
   recordConfirmedWorkerIdentity
 } from "./diagnostics.mjs";
 import { isPlanRevisionFeedback } from "./command-intent.mjs";
+import { extractInvokeSubagentResearchTargets, parseResearchVerdict } from "./integrity-guard.mjs";
 
 const HEAD_READ_BYTES = 64 * 1024;
 const TAIL_READ_BYTES = 256 * 1024;
@@ -55,6 +57,118 @@ const HOST_MESSAGE_PREAMBLE = "The following is a <SYSTEM_MESSAGE> not actually 
 
 function messageSender(content) {
   return content.match(MESSAGE_SENDER_RE)?.[1]?.toLowerCase() || "";
+}
+
+function extractMessageBody(content) {
+  if (typeof content !== "string" || !content) return "";
+  let text = content.trim();
+  if (text.startsWith(HOST_MESSAGE_PREAMBLE)) {
+    text = text.slice(HOST_MESSAGE_PREAMBLE.length).trim();
+  }
+  if (text.startsWith("<SYSTEM_MESSAGE>")) {
+    text = text.slice("<SYSTEM_MESSAGE>".length);
+    const endIdx = text.lastIndexOf("</SYSTEM_MESSAGE>");
+    if (endIdx >= 0) text = text.slice(0, endIdx);
+    text = text.trim();
+  }
+  const contentIdx = text.search(/\bcontent=/);
+  if (contentIdx >= 0) {
+    return text.slice(contentIdx + "content=".length).trim();
+  }
+  return text;
+}
+
+function extractResearchSubagentIdsFromGeneric(body, dispatch) {
+  if (typeof body !== "string" || !body.trim() || !dispatch) return [];
+  const trimmed = body.trim();
+  const normalizeId = (raw) => {
+    const s = nonEmptyString(raw).replace(/^["'`(<[]+|["'`>)\],.;:]+$/g, "");
+    return s && s.length >= 4 && s.length <= 128 && !/\s/.test(s) ? s : "";
+  };
+  const targetIdxSet = Array.isArray(dispatch.targetIndices) ? new Set(dispatch.targetIndices) : null;
+
+  // 1. Structured JSON result (single object, array, or { subagents / results: [...] })
+  const jsonStart = trimmed.search(/[\[{]/);
+  if (jsonStart >= 0) {
+    try {
+      const parsed = JSON.parse(trimmed.slice(jsonStart));
+      if (parsed && typeof parsed === "object") {
+        const list = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed.subagents)
+            ? parsed.subagents
+            : Array.isArray(parsed.results)
+              ? parsed.results
+              : Array.isArray(parsed.agents)
+                ? parsed.agents
+                : null;
+        if (list) {
+          const ids = [];
+          for (let i = 0; i < list.length; i++) {
+            const item = list[i];
+            if (!item || typeof item !== "object") continue;
+            const itemType = nonEmptyString(item.TypeName ?? item.typeName ?? item.type_name ?? item.type).toLowerCase();
+            const isTarget =
+              itemType === "research" ||
+              (!itemType && dispatch.kind === "batch" && targetIdxSet?.has(i)) ||
+              (!itemType && dispatch.kind === "flat" && i === 0);
+            if (!isTarget) continue;
+            const id = normalizeId(item.conversationId ?? item.conversation_id ?? item.subagentId ?? item.id);
+            if (id && !ids.includes(id)) ids.push(id);
+          }
+          if (ids.length > 0) return ids;
+        } else if (dispatch.kind === "flat") {
+          const id = normalizeId(parsed.conversationId ?? parsed.conversation_id ?? parsed.subagentId ?? parsed.id);
+          if (id) return [id];
+        }
+      }
+    } catch {}
+  }
+
+  // 2. Multi-line text output with labeled lines (e.g. `research: conversationId=...` or indexed list)
+  const idTokenRe = /(?:conversation[_ ]?id|subagent[_ ]?id|id)\s*[:=]\s*["'`]?([A-Za-z0-9._:/-]{4,128})/gi;
+  if (dispatch.kind === "batch") {
+    const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    const labeledIds = [];
+    for (const line of lines) {
+      if (!/\bresearch\b/i.test(line)) continue;
+      idTokenRe.lastIndex = 0;
+      const m = idTokenRe.exec(line);
+      if (m) {
+        const id = normalizeId(m[1]);
+        if (id && !labeledIds.includes(id)) labeledIds.push(id);
+      }
+    }
+    if (labeledIds.length > 0) return labeledIds;
+
+    // Positional fallback ONLY when the number of extracted IDs matches the exact batch length
+    const allIds = [];
+    idTokenRe.lastIndex = 0;
+    let m;
+    while ((m = idTokenRe.exec(trimmed)) !== null) {
+      const id = normalizeId(m[1]);
+      if (id && !allIds.includes(id)) allIds.push(id);
+    }
+    if (dispatch.totalBatchItems > 0 && allIds.length === dispatch.totalBatchItems && targetIdxSet) {
+      return dispatch.targetIndices.map((idx) => allIds[idx]).filter(Boolean);
+    }
+    // Single-target batch with single ID
+    if (dispatch.totalBatchItems === 1 && allIds.length === 1) {
+      return allIds;
+    }
+    return [];
+  }
+
+  // 3. Flat single research dispatch
+  idTokenRe.lastIndex = 0;
+  const m = idTokenRe.exec(trimmed);
+  if (m) {
+    const id = normalizeId(m[1]);
+    if (id) return [id];
+  }
+  const uuidMatch = /\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/i.exec(trimmed);
+  if (uuidMatch) return [uuidMatch[1]];
+  return [];
 }
 
 function isHostIdleNotice(step) {
@@ -485,6 +599,19 @@ function parseNonNegStepIdx(rawIdx) {
   return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
 }
 
+function parseStepCreatedAtMs(step) {
+  if (!step || typeof step !== "object") return 0;
+  const raw = step.created_at ?? step.createdAt ?? step.timestamp;
+  if (typeof raw === "number" && Number.isFinite(raw) && raw > 0) return raw;
+  if (typeof raw === "string" && raw.trim()) {
+    const asNum = Number(raw);
+    if (Number.isFinite(asNum) && asNum > 0) return asNum;
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return 0;
+}
+
 function readTranscriptTailRaw(transcriptPath, maxBytes = TAIL_READ_BYTES) {
   const empty = { entries: [], truncated: false, fileSize: 0, malformedLines: 0, readStatus: "missing" };
   if (!transcriptPath) return empty;
@@ -854,8 +981,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestPlanModeDenial: null,
     latestUserInput: "",
     latestUserInputKey: "",
+    latestUserInputRef: null,
+    userInputsByKey: {},
     latestPlanPromptKey: "",
     planRequest: "",
+    planRequestStepKey: "",
+    planRequestRef: null,
     planCheckText: "",
     planArtifactLabel: "",
     hasPlanSpec: false,
@@ -863,11 +994,15 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     researchInvokeCountSinceUserInput: 0,
     latestResearchInvokeStep: null,
     latestResearchInvokeKey: "",
+    researchDispatchesSinceUserInput: [],
+    latestResearchReply: null,
+    latestPlannerText: "",
     awaitingPlanReply: false,
     latestInputFollowsPlan: false,
     hasPlannerResponseSinceUserInput: false,
     hasBgTaskCompletionSinceUserInput: false,
     invokedSelfSubagentSinceUserInput: false,
+    invokedNonResearchSubagentSinceUserInput: false,
     hasSubagentReplySinceUserInput: false,
     trailingHostIdleWakeupOnly: false,
     lastFlushedStepIndex: null,
@@ -928,8 +1063,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let latestPlanModeDenial = null;
   let latestUserInput = "";
   let latestUserInputKey = "";
+  let latestUserInputRef = null;
+  const userInputsByKey = new Map();
   let latestPlanPromptKey = "";
   let planRequest = "";
+  let planRequestStepKey = "";
+  let planRequestRef = null;
   let planCheckText = "";
   let planArtifactLabel = "";
   let hasPlanSpec = false;
@@ -937,6 +1076,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let researchInvokeCountSinceUserInput = 0;
   let latestResearchInvokeStep = null;
   let latestResearchInvokeKey = "";
+  let researchDispatchesSinceUserInput = [];
+  let pendingDispatchQueue = [];
+  const dispatchesByToolCallId = new Map();
+  const researchSubagentIdMap = new Map();
+  let latestResearchReply = null;
+  let latestPlannerText = "";
   let invokedResearchBeforePlan = false;
   let wrotePlanArtifactInTurn = false;
   let isPlanRevisionTurn = false;
@@ -950,6 +1095,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let hasPlannerResponseSinceUserInput = false;
   let hasBgTaskCompletionSinceUserInput = false;
   let invokedSelfSubagentSinceUserInput = false;
+  let invokedNonResearchSubagentSinceUserInput = false;
   let hasSubagentReplySinceUserInput = false;
   let swarmLifecycle = "none";
   let latestSwarmActivityKey = "";
@@ -1030,13 +1176,28 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       hasPlannerResponseSinceUserInput = false;
       hasBgTaskCompletionSinceUserInput = false;
       invokedSelfSubagentSinceUserInput = false;
+      invokedNonResearchSubagentSinceUserInput = false;
       hasSubagentReplySinceUserInput = false;
       sawResearchSinceUserInput = false;
       researchInvokeCountSinceUserInput = 0;
       latestResearchInvokeStep = null;
       latestResearchInvokeKey = "";
+      researchDispatchesSinceUserInput = [];
+      pendingDispatchQueue = [];
+      dispatchesByToolCallId.clear();
+      researchSubagentIdMap.clear();
+      latestResearchReply = null;
+      latestPlannerText = "";
       if (typeof step.content === "string" && step.content.trim()) {
         latestUserInput = step.content;
+        latestUserInputRef = { stepKey: latestUserInputKey, stepIdx: idx, byteOffset };
+        if (latestUserInputKey) {
+          userInputsByKey.set(latestUserInputKey, step.content);
+          if (userInputsByKey.size > 16) {
+            const oldestKey = userInputsByKey.keys().next().value;
+            userInputsByKey.delete(oldestKey);
+          }
+        }
         const settingsModel = extractModelFromSettingsChange(step.content);
         if (settingsModel) {
           latestSettingsModel = settingsModel;
@@ -1139,6 +1300,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       }
       pendingSwarmTeardownCheck = false;
       const pContent = typeof step.content === "string" ? step.content : "";
+      if (pContent.trim()) {
+        latestPlannerText = pContent.slice(-2000);
+      }
       const goalEndReason = extractGoalEndReason(pContent);
       if (goalEndReason) {
         goalLifecycle = "ended";
@@ -1155,6 +1319,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       let sawSwarmCall = false;
       let sawTeardownProbeCall = false;
       let calledAskQuestion = false;
+      // Positional GENERIC pairing only applies to the immediately preceding PLANNER_RESPONSE
+      pendingDispatchQueue = [];
       for (const c of pCalls) {
         const name = nonEmptyString(c?.name);
         if (name === "ask_question") {
@@ -1164,16 +1330,71 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         }
         if (name === "invoke_subagent") {
           const cArgs = parseToolCallArgs(c?.args);
-          const subType = nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase();
-          if (subType === "self") {
-            invokedSelfSubagentSinceUserInput = true;
-            hasSubagentReplySinceUserInput = false;
-          } else if (subType === "research") {
+          const researchTarget = extractInvokeSubagentResearchTargets(cArgs);
+          const batchList = Array.isArray(cArgs.Subagents)
+            ? cArgs.Subagents
+            : Array.isArray(cArgs.subagents)
+              ? cArgs.subagents
+              : null;
+          if (batchList) {
+            let batchHasSelf = false;
+            let batchHasNonResearch = false;
+            for (const item of batchList) {
+              const st = nonEmptyString(item?.TypeName ?? item?.typeName ?? item?.type_name).toLowerCase();
+              if (st === "self") batchHasSelf = true;
+              if (st && st !== "research") batchHasNonResearch = true;
+            }
+            if (batchHasSelf) {
+              invokedSelfSubagentSinceUserInput = true;
+              hasSubagentReplySinceUserInput = false;
+            }
+            if (batchHasNonResearch) {
+              invokedNonResearchSubagentSinceUserInput = true;
+            }
+          } else {
+            const subType = nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase();
+            if (subType === "self") {
+              invokedSelfSubagentSinceUserInput = true;
+              hasSubagentReplySinceUserInput = false;
+              invokedNonResearchSubagentSinceUserInput = true;
+            } else if (subType && subType !== "research") {
+              invokedNonResearchSubagentSinceUserInput = true;
+            }
+          }
+          const callId = nonEmptyString(c?.id);
+          if (researchTarget.kind !== "none") {
             sawResearchSinceUserInput = true;
             researchInvokeCountSinceUserInput += 1;
             latestResearchInvokeKey = stepKey;
             if (idx !== null) {
               latestResearchInvokeStep = idx;
+            }
+            const dispatchRec = {
+              stepKey,
+              stepIdx: idx,
+              createdAtMs: parseStepCreatedAtMs(step),
+              toolCallId: callId,
+              kind: researchTarget.kind,
+              targetIndices: researchTarget.kind === "batch" ? researchTarget.targetIndices : [0],
+              totalBatchItems: researchTarget.kind === "batch" ? researchTarget.items.length : 1,
+              subagentIds: [],
+              resolvedGeneric: false,
+              failed: false,
+              replyStepKey: "",
+              replyStepIdx: null,
+              replySubagentId: "",
+              verdict: null
+            };
+            researchDispatchesSinceUserInput.push(dispatchRec);
+            pendingDispatchQueue.push({ toolCallId: callId, dispatchRec });
+            if (callId) {
+              dispatchesByToolCallId.set(callId, dispatchRec);
+            }
+          } else {
+            // Track non-research invoke_subagent by toolCallId & queue so concurrent GENERIC receipts never mis-pair
+            pendingDispatchQueue.push({ toolCallId: callId, dispatchRec: null });
+            if (callId) {
+              dispatchesByToolCallId.set(callId, null);
             }
           }
           continue;
@@ -1225,6 +1446,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           latestPlanPromptKey = stepKey;
           if (!isPlanRevisionTurn || !planRequest) {
             planRequest = latestUserInput;
+            planRequestStepKey = latestUserInputKey;
+            planRequestRef = latestUserInputRef;
           }
           invokedResearchBeforePlan = isPlanRevisionTurn
             ? Boolean(invokedResearchBeforePlan || sawResearchSinceUserInput)
@@ -1299,8 +1522,26 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         }
       }
       const sender = messageSender(content);
-      if (invokedSelfSubagentSinceUserInput && sender && sender !== "system" && !BG_TASK_SENDER_RE.test(content)) {
-        hasSubagentReplySinceUserInput = true;
+      if (sender && sender !== "system" && !BG_TASK_SENDER_RE.test(content)) {
+        const matchedDispatch = researchSubagentIdMap.get(sender);
+        if (matchedDispatch && (matchedDispatch.stepIdx === null || idx === null || idx > matchedDispatch.stepIdx)) {
+          const replyBody = extractMessageBody(content);
+          const verdict = parseResearchVerdict(replyBody);
+          matchedDispatch.replyStepKey = stepKey;
+          matchedDispatch.replyStepIdx = idx;
+          matchedDispatch.replySubagentId = sender;
+          matchedDispatch.verdict = verdict;
+          latestResearchReply = {
+            dispatchStepKey: matchedDispatch.stepKey,
+            dispatchStepIdx: matchedDispatch.stepIdx,
+            subagentId: sender,
+            replyStepKey: stepKey,
+            replyStepIdx: idx,
+            verdict
+          };
+        } else if (invokedSelfSubagentSinceUserInput) {
+          hasSubagentReplySinceUserInput = true;
+        }
       }
       continue;
     }
@@ -1313,6 +1554,48 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       const rawContent = typeof step.content === "string" ? step.content : "";
       const body = stripTranscriptStepHeaders(rawContent);
       const errText = nonEmptyString(step.error);
+
+      if ((pendingDispatchQueue.length > 0 || dispatchesByToolCallId.size > 0) && step.status !== "RUNNING") {
+        const genericToolCallId = nonEmptyString(step.tool_call_id ?? step.toolCallId ?? step.metadata?.toolCallId);
+        let dispatchRec = null;
+        let matched = false;
+        if (genericToolCallId) {
+          // Receipt carries a toolCallId: strictly match ONLY by that ID, never fall back positionally.
+          if (dispatchesByToolCallId.has(genericToolCallId)) {
+            dispatchRec = dispatchesByToolCallId.get(genericToolCallId);
+            dispatchesByToolCallId.delete(genericToolCallId);
+            const qIdx = pendingDispatchQueue.findIndex((entry) => entry?.toolCallId === genericToolCallId);
+            if (qIdx >= 0) pendingDispatchQueue.splice(qIdx, 1);
+            matched = Boolean(dispatchRec);
+          }
+        } else if (pendingDispatchQueue.length === 1) {
+          // Receipt lacks a toolCallId: only pair positionally when the pending candidate is unique.
+          const looksLikeSubagentResult =
+            step.status === "ERROR" ||
+            Boolean(errText) ||
+            /(?:conversation[_ ]?id|subagent|research|invoked|launched)/i.test(body);
+          if (looksLikeSubagentResult) {
+            const entry = pendingDispatchQueue.shift();
+            if (entry?.toolCallId) {
+              dispatchesByToolCallId.delete(entry.toolCallId);
+            }
+            dispatchRec = entry?.dispatchRec || null;
+            matched = Boolean(dispatchRec);
+          }
+        }
+        if (matched && dispatchRec) {
+          dispatchRec.resolvedGeneric = true;
+          if (step.status === "ERROR" || Boolean(errText)) {
+            dispatchRec.failed = true;
+          } else {
+            const ids = extractResearchSubagentIdsFromGeneric(body, dispatchRec);
+            dispatchRec.subagentIds = ids;
+            for (const sid of ids) {
+              researchSubagentIdMap.set(sid.toLowerCase(), dispatchRec);
+            }
+          }
+        }
+      }
 
       if (pendingSwarmTeardownCheck && step.status !== "ERROR" && !errText) {
         if (isSwarmTeardownToolOutput(body)) {
@@ -1402,8 +1685,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestPlanModeDenial,
     latestUserInput,
     latestUserInputKey,
+    latestUserInputRef,
+    userInputsByKey: Object.fromEntries(userInputsByKey),
     latestPlanPromptKey,
     planRequest,
+    planRequestStepKey,
+    planRequestRef,
     planCheckText,
     planArtifactLabel,
     hasPlanSpec,
@@ -1411,11 +1698,15 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     researchInvokeCountSinceUserInput,
     latestResearchInvokeStep,
     latestResearchInvokeKey,
+    researchDispatchesSinceUserInput,
+    latestResearchReply,
+    latestPlannerText,
     awaitingPlanReply: waitingForPlanReply,
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,
     hasBgTaskCompletionSinceUserInput,
     invokedSelfSubagentSinceUserInput,
+    invokedNonResearchSubagentSinceUserInput,
     hasSubagentReplySinceUserInput,
     trailingHostIdleWakeupOnly: cleanIdleTail && sawTrailingIdleNotice && pendingIdleIds !== null,
     pendingIdleIds,
@@ -1480,4 +1771,94 @@ export function findTranscriptStep(transcriptPath, stepIdx, { preloadedTailRaw =
     }
   }
   return null;
+}
+
+function hashUserText24(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return "";
+  return crypto.createHash("sha256").update(rawText.trim()).digest("hex").slice(0, 24);
+}
+
+/**
+ * Bounded O(1) recovery of a historical USER_INPUT step that has rolled out of the
+ * 256 KB transcript tail (e.g. long >380 KB sessions). Reads first by exact byteOffset,
+ * then falls back to the 64 KB transcript head, and verifies against expectedHash when set.
+ */
+export function readTranscriptUserInputByRef(transcriptPath, ref = null, expectedHash = "") {
+  if (!transcriptPath || typeof transcriptPath !== "string") return "";
+  const wantHash = typeof expectedHash === "string" ? expectedHash.trim() : "";
+  const checkContent = (rawContent) => {
+    if (typeof rawContent !== "string" || !rawContent.trim()) return "";
+    const unwrapped = unwrapUserRequestText(rawContent);
+    if (!unwrapped) return "";
+    if (!wantHash) return unwrapped;
+    if (hashUserText24(unwrapped) === wantHash || hashUserText24(rawContent) === wantHash) {
+      return unwrapped;
+    }
+    return "";
+  };
+
+  // 1. O(1) bounded pread at the recorded byteOffset (handles rolled-over transcripts at any offset)
+  const offset = Number(ref?.byteOffset);
+  const wantStepIdx = parseNonNegStepIdx(ref?.stepIdx);
+  if (Number.isSafeInteger(offset) && offset >= 0) {
+    let fd = null;
+    try {
+      const st = fs.statSync(transcriptPath);
+      if (st.isFile() && offset < st.size) {
+        const readLen = Math.min(64 * 1024, st.size - offset);
+        const buf = Buffer.allocUnsafe(readLen);
+        fd = fs.openSync(transcriptPath, "r");
+        const bytesRead = fs.readSync(fd, buf, 0, readLen, offset);
+        const slice = buf.subarray(0, bytesRead);
+        const nl = slice.indexOf(0x0a);
+        const line = (nl >= 0 ? slice.subarray(0, nl) : slice).toString("utf8").replace(/\r$/, "").trim();
+        if (line) {
+          const parsed = JSON.parse(line);
+          if (parsed && parsed.type === "USER_INPUT") {
+            const pIdx = parseNonNegStepIdx(parsed.step_index);
+            if (wantStepIdx === null || pIdx === null || pIdx === wantStepIdx) {
+              const hit = checkContent(parsed.content);
+              if (hit) return hit;
+            }
+          }
+        }
+      }
+    } catch {
+      // Fall through to bounded head scan
+    } finally {
+      if (fd !== null) {
+        try {
+          fs.closeSync(fd);
+        } catch {}
+      }
+    }
+  }
+
+  // 2. Bounded head scan (64 KB): covers step:0 and early user turns when byteOffset was omitted or shifted
+  const wantStepKey = nonEmptyString(ref?.stepKey);
+  const head = readTranscriptHeadRaw(transcriptPath, HEAD_READ_BYTES);
+  if (Array.isArray(head.entries) && head.entries.length > 0) {
+    // First pass: exact stepIdx / stepKey match
+    if (wantStepIdx !== null || wantStepKey) {
+      for (const { step, byteOffset } of head.entries) {
+        if (!step || step.type !== "USER_INPUT") continue;
+        const pIdx = parseNonNegStepIdx(step.step_index);
+        const pKey = pIdx !== null ? `step:${pIdx}` : `byte:${byteOffset}`;
+        const stepMatches =
+          (wantStepIdx !== null && pIdx === wantStepIdx) || (wantStepKey && pKey === wantStepKey);
+        if (!stepMatches) continue;
+        const hit = checkContent(step.content);
+        if (hit) return hit;
+      }
+    }
+    // Second pass: hash match anywhere in the head when ref shifted
+    if (wantHash) {
+      for (const { step } of head.entries) {
+        if (!step || step.type !== "USER_INPUT") continue;
+        const hit = checkContent(step.content);
+        if (hit) return hit;
+      }
+    }
+  }
+  return "";
 }

@@ -1835,3 +1835,46 @@ test("Audit Regression Suite 14: symlink/junction hook checks, standalone fallba
   assert.equal(rDashDash.status, 0, rDashDash.stderr);
   assert.equal(JSON.parse(rDashDash.stdout).settings.deliveryTestCommand, "npm test -- --watch");
 });
+
+test("Anti-Shortcut CLI flags: --integrity-guard & --strict-delivery validation, legacy settings backfill, and independent gate restoration", (t) => {
+  const tmp = makeTmpDir(t, "agy-cmd-cli-integrity-");
+  const st = path.join(tmp, "state");
+  fs.mkdirSync(st, { recursive: true });
+
+  // Invalid choices exit 2
+  for (const bad of [
+    ["--integrity-guard", "yes"],
+    ["--strict-delivery", "always"]
+  ]) {
+    const r = runCli(["--state-dir", st, ...bad]);
+    assert.equal(r.status, 2, `${bad.join(" ")} must exit 2`);
+  }
+
+  // Legacy settings.json defaults backfill cleanly
+  fs.writeFileSync(
+    path.join(st, "settings.json"),
+    JSON.stringify({ version: 3, planTier: "free", deliveryTestGateEnabled: false }, null, 2) + "\n",
+    "utf8"
+  );
+  const rOn = runCli(["--state-dir", st, "--strict-delivery", "on", "--json"]);
+  assert.equal(rOn.status, 0, rOn.stderr);
+  const sOn = JSON.parse(rOn.stdout).settings;
+  assert.equal(sOn.integrityGuardEnabled, true);
+  assert.equal(sOn.strictDeliveryMode, true);
+  assert.equal(sOn.deliveryTestGateEnabled, false);
+
+  // Human-readable output reflects unified effective gate and bounded re-review quota copy
+  const rHuman = runCli(["--state-dir", st, "--integrity-guard", "off"]);
+  assert.equal(rHuman.status, 0, rHuman.stderr);
+  assert.match(rHuman.stdout, /交付门禁=由严格交付模式启用/);
+  assert.match(rHuman.stdout, /防偷懒硬护栏=关闭/);
+  assert.match(rHuman.stdout, /严格交付模式=开启（首次盲审 1 次，最多复审 2 次）/);
+
+  // Turning off strictDeliveryMode restores deliveryTestGateEnabled=false
+  const rOff = runCli(["--state-dir", st, "--strict-delivery", "off", "--integrity-guard", "on", "--json"]);
+  assert.equal(rOff.status, 0, rOff.stderr);
+  const sOff = JSON.parse(rOff.stdout).settings;
+  assert.equal(sOff.strictDeliveryMode, false);
+  assert.equal(sOff.deliveryTestGateEnabled, false);
+  assert.equal(sOff.integrityGuardEnabled, true);
+});

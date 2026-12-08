@@ -335,11 +335,16 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
 
     const cfgFreeCall = await client.request("tools/call", {
       name: "cmd_configure",
-      arguments: { planTier: "free" }
+      arguments: { planTier: "free", strictDeliveryMode: true, integrityGuardEnabled: false }
     });
     const cfgFreePayload = assertStructuredSuccess(cfgFreeCall, "cmd_configure");
     assert.equal(cfgFreePayload.settings?.planTier, "free");
     assert.equal(cfgFreePayload.settings?.boostEnabled, false);
+    assert.equal(cfgFreePayload.settings?.strictDeliveryMode, true);
+    assert.equal(cfgFreePayload.settings?.integrityGuardEnabled, false);
+    assert.equal(cfgFreePayload.settings?.deliveryTestGateEnabled, true);
+    assert.match(cfgFreePayload.strictDeliveryStatusZh || "", /首次盲审 1 次，未通过最多复审 2 次/);
+    assert.equal(cfgFreePayload.integrityGuardStatusZh, "防偷懒硬护栏：关闭");
 
     const cfgBadKey = await client.request("tools/call", {
       name: "cmd_configure",

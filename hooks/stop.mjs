@@ -103,6 +103,11 @@ export async function runStop(rawInput, env = process.env, nowMs = Date.now()) {
         verdict.reasonCode !== "approved_plan_missing_verification" &&
         verdict.reasonCode !== "delivery_gate_missing_verification" &&
         verdict.reasonCode !== "approved_plan_missing_review" &&
+        verdict.reasonCode !== "strict_review_missing" &&
+        verdict.reasonCode !== "review_stale_after_edit" &&
+        verdict.reasonCode !== "review_verdict_rejected" &&
+        verdict.reasonCode !== "stub_placeholder_detected" &&
+        verdict.reasonCode !== "zero_edit_false_completion" &&
         verdict.reasonCode !== "dangling_grill_me_missing_ask_question"
       ) {
         recordAutoRetryStat(stateDir, convId, new Date(nowMs).toISOString());

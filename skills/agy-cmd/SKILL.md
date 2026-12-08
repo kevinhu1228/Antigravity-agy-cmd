@@ -18,7 +18,7 @@ description: Antigravity 自动路由与斜杠指令参谋：调自动重试/门
 
 ### 模式 A：面板调参、门禁与自检
 
-App（含 SSH 转发）在 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 调节；IDE/CLI 用纯 Node CLI [scripts/setup-auto-router.mjs](scripts/setup-auto-router.mjs)（外目录传绝对路径，旧 `setup_auto_router.py` 转发壳兼容）：`--tier --json`（查档与 `configRev`）、`--status`、`--install`，完整 26 项参数与门禁见 [cli-config.md](references/cli-config.md)。
+App（含 SSH 转发）在 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 调节；IDE/CLI 用纯 Node CLI [scripts/setup-auto-router.mjs](scripts/setup-auto-router.mjs)（外目录传绝对路径，旧 `setup_auto_router.py` 转发壳兼容）：`--tier --json`（查档与 `configRev`）、`--status`、`--install`，完整 28 项参数与门禁见 [cli-config.md](references/cli-config.md)。
 
 > **面板链接边界**：仅引导、调参或要求开面板时附 `[agy-cmd 自动路由](sidecar://agy-cmd/panel/)`（App `v2.35.1+` 自动弹开）；**纯查指令对比勿附**。
 
@@ -45,4 +45,4 @@ App（含 SSH 转发）在 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 
 ### 模式 C：指令选型参谋（按需直达单卡）
 
 - **口诀**：日常主会话（Orchestrator：Neon 规划、Hydrogen 执行）；旁支 Subagent；单点疑难 `/boost`；独立 Lane/跨模审 Diff `/swarm`；同质批处理 `/run-workflow`；跨天里程碑 `/teamwork`；模糊 `/grill-me`，多文件 `/plan`；长对话 `/compact`（App/CLI）。套模板须换真实路径/命令/指标；生成付费或并发命令前过准入，查用法直给条件与示例。
-- **直达单卡**：[cli-config.md](references/cli-config.md)（26 项 CLI 参数）· [desktop-commands-matrix.md](references/desktop-commands-matrix.md)（指令对比/SSH/CLI 边界）· [swarm-playbook.md](references/swarm-playbook.md)（假边/选模/协议/Swarm 6 模板/Team Harness/自检）· [workflow-playbook.md](references/workflow-playbook.md)（菱形/猎错 Workflow 与顺序分批）· [goal-teamwork-playbook.md](references/goal-teamwork-playbook.md)（Goal 治理/Teamwork/Subagent/Boost/`@` 连招）。
+- **直达单卡**：[cli-config.md](references/cli-config.md)（28 项 CLI 参数）· [desktop-commands-matrix.md](references/desktop-commands-matrix.md)（指令对比/SSH/CLI 边界）· [swarm-playbook.md](references/swarm-playbook.md)（假边/选模/协议/Swarm 6 模板/Team Harness/自检）· [workflow-playbook.md](references/workflow-playbook.md)（菱形/猎错 Workflow 与顺序分批）· [goal-teamwork-playbook.md](references/goal-teamwork-playbook.md)（Goal 治理/Teamwork/Subagent/Boost/`@` 连招）。

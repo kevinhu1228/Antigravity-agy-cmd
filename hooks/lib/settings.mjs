@@ -67,6 +67,8 @@ export function createDefaultSettings() {
     autoRetryScope: "smart",
     deliveryTestGateEnabled: false,
     deliveryTestCommand: "",
+    integrityGuardEnabled: true,
+    strictDeliveryMode: false,
     freeFallbackEnabled: true,
     planFallbackEnabled: true,
     autoUpdateCheck: true,
@@ -289,6 +291,9 @@ export function normalizeSettings(raw = {}) {
     typeof src.freeFallbackEnabled === "boolean" ? src.freeFallbackEnabled : def.freeFallbackEnabled;
   const planFallbackEnabled =
     typeof src.planFallbackEnabled === "boolean" ? src.planFallbackEnabled : def.planFallbackEnabled;
+  const integrityGuardEnabled =
+    typeof src.integrityGuardEnabled === "boolean" ? src.integrityGuardEnabled : def.integrityGuardEnabled;
+  const strictDeliveryMode = src.strictDeliveryMode === true;
   const lightExecutorMode = VALID_LIGHT_EXECUTOR_MODES.has(src.lightExecutorMode)
     ? src.lightExecutorMode
     : def.lightExecutorMode;
@@ -339,6 +344,8 @@ export function normalizeSettings(raw = {}) {
     autoRetryScope,
     deliveryTestGateEnabled: src.deliveryTestGateEnabled === true,
     deliveryTestCommand: sanitizeDeliveryTestCommand(src.deliveryTestCommand, { strict: false }),
+    integrityGuardEnabled,
+    strictDeliveryMode,
     freeFallbackEnabled,
     planFallbackEnabled,
     autoUpdateCheck,
@@ -529,6 +536,24 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
 
     if (Object.hasOwn(patch, "deliveryTestCommand")) {
       next.deliveryTestCommand = sanitizeDeliveryTestCommand(patch.deliveryTestCommand, { strict: true });
+    }
+
+    if (Object.hasOwn(patch, "integrityGuardEnabled")) {
+      if (typeof patch.integrityGuardEnabled !== "boolean") {
+        const err = new Error("integrityGuardEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.integrityGuardEnabled = patch.integrityGuardEnabled;
+    }
+
+    if (Object.hasOwn(patch, "strictDeliveryMode")) {
+      if (typeof patch.strictDeliveryMode !== "boolean") {
+        const err = new Error("strictDeliveryMode must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.strictDeliveryMode = patch.strictDeliveryMode;
     }
 
     if (Object.hasOwn(patch, "boostAfterPlanApproval")) {
@@ -870,19 +895,42 @@ export function formatRetrySummaryZh(settings = {}) {
   return `自动重试：最多 ${s.autoRetryMax} 次（${scopeLabel}）`;
 }
 
+export function isEffectiveDeliveryGateEnabled(settings = {}) {
+  const s = normalizeSettings(settings);
+  return Boolean(s.deliveryTestGateEnabled || s.strictDeliveryMode);
+}
+
 export function formatDeliveryGateSummaryZh(settings = {}) {
   const s = normalizeSettings(settings);
-  if (!s.deliveryTestGateEnabled) {
+  const effective = isEffectiveDeliveryGateEnabled(s);
+  if (!effective) {
     return "交付前测试：关闭";
   }
+  const sourceLabel = s.deliveryTestGateEnabled ? "已开启" : "由严格交付模式启用";
   if (s.deliveryTestCommand) {
     const err = getDeliveryCommandValidationError(s);
     if (err) {
-      return `交付前测试：已开启 · 自定义命令无效（需修正：${err}）`;
+      return `交付前测试：${sourceLabel} · 自定义命令无效（需修正：${err}）`;
     }
-    return `交付前测试：已开启 · 命令：${s.deliveryTestCommand}`;
+    return `交付前测试：${sourceLabel} · 命令：${s.deliveryTestCommand}`;
   }
-  return "交付前测试：已开启 · 自动探测项目测试";
+  return `交付前测试：${sourceLabel} · 自动探测项目测试`;
+}
+
+export function formatIntegrityGuardSummaryZh(settings = {}) {
+  const s = normalizeSettings(settings);
+  if (s.integrityGuardEnabled) {
+    return "防偷懒硬护栏：已开启（0 额度）";
+  }
+  return "防偷懒硬护栏：关闭";
+}
+
+export function formatStrictDeliverySummaryZh(settings = {}) {
+  const s = normalizeSettings(settings);
+  if (s.strictDeliveryMode) {
+    return "严格交付模式：已开启（首次盲审 1 次，未通过最多复审 2 次）";
+  }
+  return "严格交付模式：关闭";
 }
 
 export function formatLightExecutorSummaryZh(settings = {}) {

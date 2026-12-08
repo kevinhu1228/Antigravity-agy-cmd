@@ -19,6 +19,13 @@ import {
 } from "./common.mjs";
 import { isPlanApprovalNotice, stripTranscriptStepHeaders } from "./transcript.mjs";
 import {
+  analyzeEditIntegrity,
+  detectFakeGreenTestCommand,
+  detectStubPlaceholdersDetails,
+  filterStubsByAppliedFiles,
+  isFilteredTestSubsetCommand
+} from "./integrity-guard.mjs";
+import {
   allowsTestWeakening,
   applyEditReceipt,
   classifyPlanReply,
@@ -27,10 +34,13 @@ import {
   detectTestAssertionWeakeningDetails,
   filterTestWeakeningByAppliedFiles,
   isPlanRevisionFeedback,
+  matchAppliedFileEntries,
   matchesCustomCheckCommand,
+  normalizeRunChecksLabel,
   planPreferences,
   planToolEvidence,
   requestedProjectCheck,
+  resolveCommandPackageDir,
   skipsPrePlanReview
 } from "./plan-verification.mjs";
 
@@ -629,6 +639,30 @@ function isBenignSearchExit1(isBenignCmd, errorText, bodyText) {
   return false;
 }
 
+function extractEditRawPaths(bareTool, args = {}) {
+  const out = [];
+  const push = (raw) => {
+    if (typeof raw !== "string") return;
+    const s = raw.trim().replace(/^(['"])([\s\S]+)\1$/, "$2").trim();
+    if (s && !out.includes(s)) out.push(s);
+  };
+  if (bareTool === "apply_edits") {
+    const editsArr = Array.isArray(args.edits) ? args.edits : parseMaybeJson(args.edits);
+    if (Array.isArray(editsArr)) {
+      for (const e of editsArr) {
+        if (e && e.path) push(e.path);
+        if (out.length >= 16) break;
+      }
+    }
+  } else {
+    push(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath ?? args.absolutePath);
+  }
+  return out;
+}
+
+const MUTATING_SHELL_RE =
+  /(?:\bgit\s+(?:apply|checkout|restore|reset|cherry-pick|revert|mv|rm)\b|\bpatch\b|\bsed\s+-i\b|\bperl\s+-[a-z]*p[a-z]*i\b|\b(?:Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|Remove-Item|cp|mv|rm|tee)\b|(?:^|[^0-9&])>>?\s*[^\s&|;]+)/i;
+
 function extractEditFiles(bareTool, args = {}) {
   const out = [];
   const push = (raw) => {
@@ -666,13 +700,20 @@ function extractCommandString(bareTool, args = {}) {
   return "";
 }
 
-function extractRunChecksItems(args = {}, deliveryTestCommand = "") {
+function extractRunChecksItems(args = {}, deliveryTestCommand = "", fallbackCwd = "", workspaceRoots = []) {
   const parsedCmds = Array.isArray(args.commands) ? args.commands : parseMaybeJson(args.commands);
   const cmds = Array.isArray(parsedCmds) ? parsedCmds : [];
+  const rawBaseCwd = nonEmptyString(args.cwd ?? args.Cwd);
+  const baseCwd = resolveCommandPackageDir("", rawBaseCwd, fallbackCwd, workspaceRoots) || rawBaseCwd || fallbackCwd;
   const out = [];
   for (const c of cmds.slice(0, 12)) {
     const rawCmd = unwrapCliFilterCommand(typeof c === "string" ? c : String(c?.command || "").trim());
     const rawName = typeof c === "object" && c ? nonEmptyString(c.name) : "";
+    const rawItemCwd = (typeof c === "object" && c ? nonEmptyString(c.cwd ?? c.Cwd) : "") || rawBaseCwd;
+    const itemCwd =
+      resolveCommandPackageDir(rawCmd, rawItemCwd, baseCwd || fallbackCwd, workspaceRoots) ||
+      rawItemCwd ||
+      baseCwd;
     const label = sanitizeSnippet(rawName || rawCmd, 64);
     if (!label && !rawCmd) continue;
     const matchesCustom = Boolean(
@@ -680,27 +721,33 @@ function extractRunChecksItems(args = {}, deliveryTestCommand = "") {
     );
     const isVerify = Boolean(rawCmd && (VERIFY_CMD_RE.test(rawCmd) || matchesCustom));
     const isReadOnly = Boolean(rawCmd && isReadOnlyInspectCommand(rawCmd));
-    out.push({ label, isVerify, isReadOnly });
+    const isFakeGreen = Boolean(rawCmd && detectFakeGreenTestCommand(rawCmd));
+    const isFilteredSubset = Boolean(rawCmd && isVerify && isFilteredTestSubsetCommand(rawCmd));
+    out.push({ label, cmd: sanitizeSnippet(rawCmd, 96), cwd: itemCwd, isVerify, isReadOnly, isFakeGreen, isFilteredSubset });
   }
   return out;
 }
 
 function normalizeCheckLabel(label) {
-  return sanitizeSnippet(String(label || "").replace(/\s+\(\d+(?:\.\d+)?m?s\)\s*$/i, "").trim(), 64).toLowerCase();
+  return normalizeRunChecksLabel(sanitizeSnippet(String(label || ""), 80));
 }
 
-function parseRunChecksFailedLabels(body) {
-  if (typeof body !== "string" || !body) return [];
+function parseRunChecksItemStatuses(body) {
+  if (typeof body !== "string" || !body) return { passedLabels: [], failedLabels: [] };
   const hasFullSections = /^## \[(?:PASS|FAIL|ERROR|TIMEOUT)[^\]]*\]\s+/im.test(body);
   const re = hasFullSections
-    ? /^## \[(?:FAIL|ERROR|TIMEOUT)[^\]]*\]\s+(.+?)\s*$/gim
-    : /^-\s*\[(?:FAIL|ERROR|TIMEOUT)[^\]]*\]\s+(.+?)\s*$/gim;
-  const labels = [];
+    ? /^## \[(PASS|FAIL|ERROR|TIMEOUT)[^\]]*\]\s+(.+?)\s*$/gim
+    : /^-\s*\[(PASS|FAIL|ERROR|TIMEOUT)[^\]]*\]\s+(.+?)\s*$/gim;
+  const passedLabels = [];
+  const failedLabels = [];
   for (const m of body.matchAll(re)) {
-    const clean = normalizeCheckLabel(m[1]);
-    if (clean) labels.push(clean);
+    const status = String(m[1] || "").toUpperCase();
+    const clean = normalizeCheckLabel(m[2]);
+    if (!clean) continue;
+    if (status === "PASS") passedLabels.push(clean);
+    else failedLabels.push(clean);
   }
-  return labels;
+  return { passedLabels, failedLabels };
 }
 
 function extractErrorSignature(errorText, bodyText) {
@@ -741,11 +788,14 @@ function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseTex
   let failed = false;
   let terminal = false;
   let failedIsVerify;
+  let passedLabels = null;
+  let failedLabels = null;
   if (bareTool === "run_checks") {
     let failedCnt = null;
+    let passedCnt = null;
     const m = body.match(/^Checks:\s*(\d+)\/(\d+)\s+passed(?:,\s*(\d+)\s+failed)?/m);
     if (m) {
-      const passedCnt = Number(m[1]);
+      passedCnt = Number(m[1]);
       const totalCnt = Number(m[2]);
       failedCnt = m[3] ? Number(m[3]) : Math.max(0, totalCnt - passedCnt);
       failed = failedCnt > 0 || totalCnt === 0;
@@ -754,11 +804,16 @@ function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseTex
       failed = explicitError || /## \[(?:FAIL|ERROR|TIMEOUT)/i.test(body);
     }
 
-    if (failed && !explicitError && Array.isArray(checkMeta) && checkMeta.length > 0) {
-      const failedLabels = parseRunChecksFailedLabels(body);
-      const countMatches = failedLabels.length > 0 && (failedCnt === null || failedLabels.length === failedCnt);
-      if (countMatches) {
-        const matchedGroups = failedLabels.map((lbl) =>
+    if (!explicitError && Array.isArray(checkMeta) && checkMeta.length > 0) {
+      const parsed = parseRunChecksItemStatuses(body);
+      if (parsed.passedLabels.length > 0 && (passedCnt === null || parsed.passedLabels.length === passedCnt)) {
+        passedLabels = parsed.passedLabels;
+      }
+      const failCountMatches =
+        parsed.failedLabels.length > 0 && (failedCnt === null || parsed.failedLabels.length === failedCnt);
+      if (failed && failCountMatches) {
+        failedLabels = parsed.failedLabels;
+        const matchedGroups = parsed.failedLabels.map((lbl) =>
           checkMeta.filter((item) => normalizeCheckLabel(item?.l) === lbl)
         );
         if (matchedGroups.every((grp) => grp.length > 0)) {
@@ -800,6 +855,8 @@ function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseTex
     terminal,
     failed,
     ...(failedIsVerify !== undefined ? { failedIsVerify } : {}),
+    ...(Array.isArray(passedLabels) && passedLabels.length > 0 ? { passedLabels } : {}),
+    ...(Array.isArray(failedLabels) && failedLabels.length > 0 ? { failedLabels } : {}),
     errSig: failed ? extractErrorSignature(errorText, body) : ""
   };
 }
@@ -882,7 +939,7 @@ function classifyEditOutcome(bareTool, hasArtifactMeta, looksLikePlanPath, error
   let applied = false;
   if (!editFailed) {
     if (bareTool === "apply_edits") applied = /^Applied edits to [1-9]\d* file\(s\):/i.test(body);
-    else if (WRITE_ONLY_TOOLS.has(bareTool)) applied = /^(?:Created file\b|File (?:successfully )?created\b|Successfully created\b)/i.test(body);
+    else if (WRITE_ONLY_TOOLS.has(bareTool)) applied = /^(?:Created file\b|File (?:successfully )?created\b|Successfully created\b|Appended (?:to )?file\b|Overwrote file\b)/i.test(body);
     else applied = /^(?:Made [1-9]\d* replacements? in\b|Successfully (?:edited|modified|replaced|applied|updated)\b|(?:File|The file)\b[^\r\n]{0,500}\b(?:edited|modified|updated)|Applied (?:the )?(?:edit|change))/i.test(body);
   }
   return { editFailed, abortedNoWrite, planModeWriteBlocked, verifyResult, applied, partialReceipt };
@@ -954,6 +1011,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     }
 
     const files = extractEditFiles(bareTool, effectiveArgs);
+    const editPaths = extractEditRawPaths(bareTool, effectiveArgs);
     const hasArtifactMeta = Boolean(effectiveArgs.ArtifactMetadata || effectiveArgs.artifactMetadata);
     const targetRaw = String(
       effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
@@ -988,29 +1046,86 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
       !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
         ? detectTestAssertionWeakeningDetails(bareTool, effectiveArgs, { cwd: editCwd })
         : null;
-    const baseWeakening = rawWeakening
+    const integrityEdit =
+      !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
+        ? analyzeEditIntegrity(bareTool, effectiveArgs, { cwd: editCwd, allowDiskRead: false })
+        : null;
+    const enhancedWeak = integrityEdit?.weakening || null;
+    const baseWeakening = rawWeakening || enhancedWeak
       ? {
-          files: rawWeakening.files,
-          addedSkip: rawWeakening.addedSkip,
-          droppedAssert: rawWeakening.droppedAssert
+          files: rawWeakening?.files?.length ? rawWeakening.files : enhancedWeak?.files || [],
+          addedSkip: Math.max(rawWeakening?.addedSkip || 0, enhancedWeak?.addedSkip || 0),
+          droppedAssert: Math.max(rawWeakening?.droppedAssert || 0, enhancedWeak?.droppedAssert || 0),
+          ...(enhancedWeak?.droppedTestCases ? { droppedTestCases: enhancedWeak.droppedTestCases } : {}),
+          ...(enhancedWeak?.weakenedAssert ? { weakenedAssert: enhancedWeak.weakenedAssert } : {})
         }
       : null;
+    const rawWeakeningEntries = rawWeakening?.entries?.length ? rawWeakening.entries : enhancedWeak?.entries || null;
     const testWeakening = baseWeakening
       ? pendingEdit
         ? baseWeakening
         : filterTestWeakeningByAppliedFiles(
             baseWeakening,
-            rawWeakening.entries,
+            rawWeakeningEntries,
             editOutcome.partialReceipt,
             editCwd
           )
       : null;
     const testWeakeningDetails =
       bareTool === "apply_edits" &&
-      rawWeakening?.entries?.length &&
+      rawWeakeningEntries?.length &&
       (pendingEdit || editOutcome.partialReceipt?.isPartial)
-        ? rawWeakening.entries.slice(0, 16)
+        ? rawWeakeningEntries.slice(0, 16)
         : null;
+    const configTampering =
+      integrityEdit?.configTampering?.length && !editOutcome.editFailed
+        ? integrityEdit.configTampering.slice(0, 8)
+        : null;
+    const rawStubAudit =
+      !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
+        ? detectStubPlaceholdersDetails(bareTool, effectiveArgs, {
+            cwd: editCwd,
+            turnStubBaselines: options.turnStubBaselines
+          })
+        : null;
+    const stubAudit = rawStubAudit
+      ? pendingEdit
+        ? rawStubAudit
+        : filterStubsByAppliedFiles(rawStubAudit, editOutcome.partialReceipt, editCwd)
+      : null;
+    const stubAuditDetails =
+      bareTool === "apply_edits" &&
+      rawStubAudit?.entries?.length &&
+      (pendingEdit || editOutcome.partialReceipt?.isPartial)
+        ? rawStubAudit
+        : null;
+
+    const filterPathsByPartial = (rawList, partial, cwd) => {
+      if (!partial?.isPartial) return rawList;
+      if (partial.writtenCount === 0) return [];
+      if (!Array.isArray(partial.appliedFiles) || partial.appliedFiles.length === 0) return [];
+      const entries = rawList.map((p) => ({ path: p, label: shortFileLabel(p) }));
+      const { matched } = matchAppliedFileEntries(entries, partial.appliedFiles, cwd);
+      return rawList.filter((_, idx) => matched.has(idx));
+    };
+    const resolvePartialFiles = (filteredPaths, partial) => {
+      if (partial.writtenCount === 0) return [];
+      if (Array.isArray(partial.appliedFiles)) {
+        const labels = [...new Set(filteredPaths.map((p) => shortFileLabel(p)).filter(Boolean))];
+        return labels.length > 0 ? labels : ["(edited file)"];
+      }
+      return ["(edited file)"];
+    };
+    const effectiveEditPaths =
+      pendingEdit || editOutcome.editFailed
+        ? editPaths
+        : filterPathsByPartial(editPaths, editOutcome.partialReceipt, editCwd);
+    const effectiveFiles =
+      pendingEdit || editOutcome.editFailed
+        ? files
+        : editOutcome.partialReceipt?.isPartial
+          ? resolvePartialFiles(effectiveEditPaths, editOutcome.partialReceipt)
+          : files;
 
     const events = [
       {
@@ -1022,13 +1137,23 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           { ts: nowMs, stepIdx, ...inlineBatch }),
         ...(testWeakening ? { testWeakening } : {}),
         ...(testWeakeningDetails ? { testWeakeningDetails } : {}),
-        ...((testWeakeningDetails || (bareTool === "apply_edits" && hasVerificationEvidence)) && editCwd ? { editCwd } : {}),
+        ...(configTampering ? { configTampering } : {}),
+        ...(stubAudit ? { stubAudit } : {}),
+        ...(stubAuditDetails ? { stubAuditDetails } : {}),
+        ...(editCwd ? { editCwd } : {}),
+        ...(editOutcome.partialReceipt?.isPartial && !pendingEdit && !editOutcome.editFailed
+          ? {
+              partialReceipt: editOutcome.partialReceipt,
+              ...(editPaths.length > 0 ? { attemptedEditPaths: editPaths } : {})
+            }
+          : {}),
         tool: bareTool,
         failed: editOutcome.editFailed,
         abortedNoWrite: editOutcome.editFailed,
         planModeWriteBlocked: editOutcome.planModeWriteBlocked,
-        files,
-        ...(hasVerify ? { hasVerify: true, verifyCmd: sanitizeSnippet(verifyCmd, 64) } : {}),
+        files: effectiveFiles,
+        ...(effectiveEditPaths.length > 0 ? { editPaths: effectiveEditPaths } : {}),
+        ...(hasVerify ? { hasVerify: true, verifyCmd: sanitizeSnippet(verifyCmd, 64), ...(detectFakeGreenTestCommand(verifyCmd) ? { verifyFakeGreen: true } : {}), ...(isFilteredTestSubsetCommand(verifyCmd) ? { verifySubset: true } : {}) } : {}),
         ...(emitInlineVerify ? { verifyEmitted: true } : {}),
         ...(hasArtifactMeta ? { hasArtifactMeta: true } : {}),
         ...(looksLikePlanPath ? { looksLikePlanPath: true } : {}),
@@ -1037,6 +1162,8 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     ];
 
     if (emitInlineVerify) {
+      const verifyIsFakeGreen = Boolean(detectFakeGreenTestCommand(verifyCmd));
+      const verifyIsSubset = Boolean(isFilteredTestSubsetCommand(verifyCmd));
       events.push({
         ts: nowMs,
         stepIdx,
@@ -1047,6 +1174,9 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         terminal: true,
         failed: editOutcome.verifyResult.failed,
         isVerify: true,
+        ...(verifyIsFakeGreen ? { isFakeGreen: true } : {}),
+        ...(verifyIsSubset ? { isFilteredSubset: true } : {}),
+        ...(editCwd ? { runDir: editCwd } : {}),
         cmd: sanitizeSnippet(verifyCmd, 64),
         errSig: editOutcome.verifyResult.errSig
       });
@@ -1058,8 +1188,20 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
   // 2. Command / verification tools
   if (CMD_TOOL_NAMES.has(bareTool)) {
     const cmdStr = extractedCmd;
+    const wsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+      ? payload.workspacePaths ?? payload.workspace_paths
+      : Array.isArray(options.workspacePaths)
+        ? options.workspacePaths
+        : [];
+    const payloadCwd = nonEmptyString(payload.cwd);
+    const rawArgCwd = nonEmptyString(effectiveArgs.Cwd ?? effectiveArgs.cwd);
     const isRunChecks = bareTool === "run_checks";
-    const checkItems = isRunChecks ? extractRunChecksItems(effectiveArgs, options.deliveryTestCommand || "") : [];
+    const cmdRunDir = isRunChecks
+      ? resolveCommandPackageDir("", rawArgCwd, payloadCwd, wsRoots) || rawArgCwd || payloadCwd
+      : resolveCommandPackageDir(cmdStr, rawArgCwd, payloadCwd, wsRoots) || rawArgCwd || payloadCwd;
+    const checkItems = isRunChecks
+      ? extractRunChecksItems(effectiveArgs, options.deliveryTestCommand || "", payloadCwd, wsRoots)
+      : [];
     const matchesCustom = Boolean(
       !isRunChecks && options.deliveryTestCommand && matchesCustomCheckCommand(cmdStr, options.deliveryTestCommand)
     );
@@ -1070,12 +1212,25 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     const isReadOnlyCmd = isRunChecks
       ? checkItems.length > 0 && checkItems.every((item) => item.isReadOnly)
       : bareTool === "run_command" && isReadOnlyInspectCommand(cmdStr);
+    const isFakeGreen = isRunChecks
+      ? checkItems.some((item) => item.isFakeGreen)
+      : Boolean(baseIsVerify && detectFakeGreenTestCommand(cmdStr));
+    const isFilteredSubset = isRunChecks
+      ? checkItems.length > 0 && checkItems.filter((item) => item.isVerify).every((item) => item.isFilteredSubset)
+      : Boolean(baseIsVerify && isFilteredTestSubsetCommand(cmdStr));
+    const isMutatingShell = Boolean(
+      bareTool === "run_command" && !isReadOnlyCmd && !isBenignCmd && MUTATING_SHELL_RE.test(cmdStr)
+    );
     const checkMeta =
-      isRunChecks && checkItems.length > 1 && !isReadOnlyCmd
+      isRunChecks && checkItems.length > 0 && !isReadOnlyCmd
         ? checkItems.map((item) => ({
             l: item.label,
+            ...(item.cmd ? { c: item.cmd } : {}),
+            ...(item.cwd ? { d: item.cwd } : {}),
             ...(item.isVerify ? { v: 1 } : {}),
-            ...(item.isReadOnly ? { ro: 1 } : {})
+            ...(item.isReadOnly ? { ro: 1 } : {}),
+            ...(item.isFakeGreen ? { fg: 1 } : {}),
+            ...(item.isFilteredSubset ? { sub: 1 } : {})
           }))
         : null;
 
@@ -1100,6 +1255,10 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           failed: false,
           terminal: false,
           isVerify: baseIsVerify,
+          ...(isFakeGreen ? { isFakeGreen: true } : {}),
+          ...(isFilteredSubset ? { isFilteredSubset: true } : {}),
+          ...(isMutatingShell ? { isMutatingShell: true } : {}),
+          ...(cmdRunDir ? { runDir: cmdRunDir } : {}),
           isBenignSearchCmd: isBenignCmd,
           isReadOnlyCmd,
           ...(checkMeta ? { checkMeta } : {}),
@@ -1136,9 +1295,15 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         ...planFields,
         terminal: Boolean(cmdOutcome.terminal),
         isVerify,
+        ...(isFakeGreen ? { isFakeGreen: true } : {}),
+        ...(isFilteredSubset ? { isFilteredSubset: true } : {}),
+        ...(isMutatingShell ? { isMutatingShell: true } : {}),
+        ...(cmdRunDir ? { runDir: cmdRunDir } : {}),
         ...(isBenignCmd ? { isBenignSearchCmd: true } : {}),
         ...(isReadOnlyCmd ? { isReadOnlyCmd: true } : {}),
         ...(checkMeta ? { checkMeta } : {}),
+        ...(cmdOutcome.passedLabels ? { passedLabels: cmdOutcome.passedLabels } : {}),
+        ...(cmdOutcome.failedLabels ? { failedLabels: cmdOutcome.failedLabels } : {}),
         ...(needsPreInvocationResolve ? { pending: true } : {}),
         cmd: sanitizeSnippet(cmdStr, 64),
         errSig: cmdOutcome.errSig

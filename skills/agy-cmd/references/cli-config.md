@@ -16,6 +16,9 @@ node scripts/setup-auto-router.mjs --free-fallback on --plan-fallback on --reset
 # 交付测试门禁（默认关；"" 清空自定义命令回退自动探测；单轮「这次跳过测试」豁免）
 node scripts/setup-auto-router.mjs --delivery-test-gate on --delivery-test-cmd "npm run typecheck && npm test"
 
+# 防偷懒硬护栏（默认开，0 额外额度：拦伪绿/弱化断言/红灯改测/可执行空壳）与严格交付模式（默认关：联动测试门禁 + 首次盲审 1 次、最多复审 2 次）
+node scripts/setup-auto-router.mjs --integrity-guard on --strict-delivery off
+
 # 写前计划冷审 / 完工独立盲审（默认关；各 <=1 轮内置只读 1x research，强制全局查引用方；盲审 Stop 核验）
 node scripts/setup-auto-router.mjs --pre-plan-review on --free-plan-review on
 
@@ -40,9 +43,11 @@ node scripts/setup-auto-router.mjs --remove
 node scripts/setup-auto-router.mjs --install --standalone --config-dir <DIR> --state-dir <DIR> --json
 node scripts/setup-auto-router.mjs --sync-check --standalone --config-dir <DIR> --state-dir <DIR> --json
 
-# 查看完整 26 项参数说明
+# 查看完整 28 项参数说明
 node scripts/setup-auto-router.mjs -h
 node scripts/setup-auto-router.mjs --help
 ```
 
 > **参数约束**：`--install`、`--remove`、`--status`、`--tier`、`--sync-check` 五项生命周期动作互斥；`--json` 可与生命周期及写参命令组合；`--config-dir` / `--state-dir` 仅覆盖当次运行目录，不影响全局默认路径。
+>
+> **状态隐私迁移**：`sessions/*.state.json` 仅保存请求哈希与步骤定位引用，不落盘原始用户正文；升级前遗留的旧状态文件在 `readState()` 时立即于内存脱敏并补齐哈希，磁盘明文在下一次 `writeState()` 写入时自动清盘。

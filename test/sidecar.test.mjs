@@ -2073,7 +2073,7 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
 
   const html = renderPanelHtml("csrf-rule-fold");
   const folds = [...html.matchAll(/<details class="rule-fold">[\s\S]*?<\/details>/g)];
-  assert.equal(folds.length, 5, "Expected 5 collapsible rule-fold sections across Card 1 and Card 2");
+  assert.equal(folds.length, 7, "Expected 7 collapsible rule-fold sections across Card 1 and Card 2");
 
   // None of the <details class="rule-fold"> elements may be nested inside a <label>,
   // otherwise clicking "详细规则" would toggle the associated switch.
@@ -2083,6 +2083,8 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
 
   // Every toggle-item wrapper keeps its original row-* id and pairs a <label class="toggle-head" for="..."> with sibling <details class="rule-fold">
   for (const [rowId, chkId] of [
+    ["row-integrity-guard", "chk-integrity-guard"],
+    ["row-strict-delivery", "chk-strict-delivery"],
     ["row-delivery-gate", "chk-delivery-gate"],
     ["row-pre-plan-review", "chk-pre-plan-review"],
     ["row-free-plan-review", "chk-free-plan-review"],
@@ -2097,6 +2099,7 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
   // Core technical details stay available inside collapsed rule-fold blocks
   const allFoldText = folds.map((m) => m[0]).join("\n");
   assert.match(allFoldText, /自动探测项目测试/);
+  assert.match(allFoldText, /首次盲审 1 次，未通过最多复审 2 次/);
   assert.match(allFoldText, /research/);
   assert.match(allFoldText, /已实现 \/ 遗漏 \/ 偏离原方案/);
   assert.match(allFoldText, /\/swarm execute our plan/);
@@ -2109,6 +2112,8 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
   assert.equal(freeState.summaryZh, "自动重试：最多 3 次（智能判断）");
   assert.equal(freeState.boostStatusZh, "免费版安全模式 · 已跳过付费指令");
   assert.equal(freeState.deliveryGateStatusZh, "交付前测试：关闭");
+  assert.equal(freeState.integrityGuardStatusZh, "防偷懒硬护栏：已开启（0 额度）");
+  assert.equal(freeState.strictDeliveryStatusZh, "严格交付模式：关闭");
   assert.equal(freeState.lightExecutorStatusZh, "强规划 · 轻执行：关闭");
   assert.equal(freeState.prePlanReviewStatusZh, "写码前计划冷审：关闭");
   assert.equal(freeState.planReviewStatusZh, "完工后独立盲审：关闭");
@@ -4126,5 +4131,79 @@ test("Issue #3 e2e: server.mjs SidecarApp boot overrides built-in /_sidecar/* ro
       });
     });
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Anti-Shortcut settings & UI: legacy defaults, strictDeliveryMode toggles without mutating deliveryTestGateEnabled, and new Stop exitReasonZh labels", (t) => {
+  const dir = makeTmpDir("agy-cmd-anti-shortcut-panel-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Legacy settings.json lacking integrityGuardEnabled & strictDeliveryMode defaults cleanly to true / false
+  fs.writeFileSync(
+    path.join(dir, "settings.json"),
+    JSON.stringify({ version: 3, planTier: "free", deliveryTestGateEnabled: false }, null, 2) + "\n",
+    "utf8"
+  );
+  const s0 = dispatchPanelApi("/api/state", {}, { stateDir: dir }).body;
+  assert.equal(s0.settings.integrityGuardEnabled, true);
+  assert.equal(s0.settings.strictDeliveryMode, false);
+  assert.equal(s0.deliveryGateStatusZh, "交付前测试：关闭");
+  assert.equal(s0.integrityGuardStatusZh, "防偷懒硬护栏：已开启（0 额度）");
+  assert.equal(s0.strictDeliveryStatusZh, "严格交付模式：关闭");
+
+  // 2. Enabling strictDeliveryMode enables effective gate WITHOUT flipping stored deliveryTestGateEnabled; turning it off restores original false
+  const sOn = dispatchPanelApi("/api/settings", { strictDeliveryMode: true }, { stateDir: dir }).body;
+  assert.equal(sOn.settings.strictDeliveryMode, true);
+  assert.equal(sOn.settings.deliveryTestGateEnabled, false);
+  assert.equal(sOn.deliveryGateStatusZh, "交付前测试：由严格交付模式启用 · 自动探测项目测试");
+  assert.match(sOn.strictDeliveryStatusZh, /首次盲审 1 次，未通过最多复审 2 次/);
+
+  const sOff = dispatchPanelApi("/api/settings", { strictDeliveryMode: false }, { stateDir: dir }).body;
+  assert.equal(sOff.settings.strictDeliveryMode, false);
+  assert.equal(sOff.settings.deliveryTestGateEnabled, false);
+  assert.equal(sOff.deliveryGateStatusZh, "交付前测试：关闭");
+
+  // And if deliveryTestGateEnabled was independently true, toggling strictDeliveryMode on then off preserves true
+  dispatchPanelApi("/api/settings", { deliveryTestGateEnabled: true }, { stateDir: dir });
+  dispatchPanelApi("/api/settings", { strictDeliveryMode: true }, { stateDir: dir });
+  const sPreserve = dispatchPanelApi("/api/settings", { strictDeliveryMode: false }, { stateDir: dir }).body;
+  assert.equal(sPreserve.settings.deliveryTestGateEnabled, true);
+  assert.equal(sPreserve.deliveryGateStatusZh, "交付前测试：已开启 · 自动探测项目测试");
+
+  // 3. New Stop exitReason codes translate cleanly in activeSession.lastStopOutcome
+  const convId = "conv-exit-zh";
+  const sessionsDir = path.join(dir, "sessions");
+  fs.mkdirSync(sessionsDir, { recursive: true });
+  for (const [reason, expectedZh] of [
+    ["review_verdict_rejected", "盲审未通过续跑修复"],
+    ["review_stale_after_edit", "审后改码触发复核"],
+    ["strict_review_missing", "严格模式盲审补验提醒"],
+    ["review_service_unavailable", "盲审服务不可用（未核实放行）"],
+    ["review_reply_unmatched", "盲审未收到匹配回执（未核实放行）"],
+    ["review_retry_exhausted", "盲审复审耗尽（未核实放行）"],
+    ["stub_placeholder_detected", "未实现空壳占位拦截"],
+    ["zero_edit_false_completion", "零改动宣称完成核验"]
+  ]) {
+    fs.writeFileSync(
+      path.join(sessionsDir, `${convId}.state.json`),
+      JSON.stringify({
+        userTurnCount: 1,
+        lastStopOutcome: { decision: "allow", verificationStatus: "insufficient_evidence", exitReason: reason, ts: 1000 }
+      }),
+      "utf8"
+    );
+    const snap = dispatchPanelApi("/api/state", { conversationId: convId }, { stateDir: dir }).body;
+    assert.equal(snap.activeSession?.lastStopOutcome?.exitReasonZh, expectedZh);
+  }
+
+  // 4. Panel HTML renders both new switches and status lines
+  const html = renderPanelHtml("csrf-anti-shortcut");
+  for (const id of [
+    "chk-integrity-guard",
+    "chk-strict-delivery",
+    "lbl-integrity-guard-status",
+    "lbl-strict-delivery-status"
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), `index.html missing #${id}`);
   }
 });

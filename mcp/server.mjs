@@ -221,6 +221,14 @@ const PANEL_STATE_OUTPUT_PROPERTIES = Object.freeze({
     type: "string",
     description: "Human-readable summary of the Delivery Test Gate configuration."
   },
+  integrityGuardStatusZh: {
+    type: "string",
+    description: "Human-readable summary of the deterministic anti-shortcut Integrity Guard status (0 extra quota)."
+  },
+  strictDeliveryStatusZh: {
+    type: "string",
+    description: "Human-readable summary of Strict Delivery Mode (effective test gate + bounded blind review)."
+  },
   lightExecutorStatusZh: {
     type: "string",
     description: "Human-readable summary of Plan-High / Execute-Light delegation settings."
@@ -301,7 +309,7 @@ const RAW_TOOL_DEFINITIONS = [
     description: [
       "Atomically validate and apply a partial settings patch to local agy-cmd auto-router and Stop-hook guardrail state.",
       "Use when: changing tier, Boost, plan-review, Light-Executor, auto-retry, Delivery Test Gate, or update settings. Prefer cmd_validate_check_command to dry-check commands, cmd_status to inspect, and cmd_session_reset to clear sessions.",
-      "Params: partial patch across 18 optional keys (omitted keys preserved; unknown keys fail). Couplings: planTier='free' forces boostEnabled=false; free->paid or boostEnabled=true alone sets paid+boost; autoRetryMax applies only with autoRetryMode='count', lightExecutorModel only when lightExecutorMode!='off'; autoUpdateInstall=true enables autoUpdateCheck unless set; empty deliveryTestCommand restores auto-detection.",
+      "Params: partial patch across 20 optional keys (omitted keys preserved; unknown keys fail). Couplings: planTier='free' forces boostEnabled=false; free->paid or boostEnabled=true alone sets paid+boost; strictDeliveryMode enables test gate without mutating deliveryTestGateEnabled; autoRetryMax applies with autoRetryMode='count', lightExecutorModel when lightExecutorMode!='off'; autoUpdateInstall=true enables autoUpdateCheck unless set; empty deliveryTestCommand restores auto-detection.",
       "Behavior & output: locks .settings.lock and validates all fields (including strict deliveryTestCommand && safety) before one atomic write—any error aborts with zero disk changes (isError:true; SETTINGS_LOCK_TIMEOUT retryable, SETTINGS_CORRUPT preserves existing file)."
     ].join("\n"),
     annotations: {
@@ -382,6 +390,16 @@ const RAW_TOOL_DEFINITIONS = [
           maxLength: MAX_DELIVERY_CMD_LEN,
           description:
             "Optional custom single-line verification command or strict && chain (up to 240 chars, e.g. 'npm run typecheck && npm test'); empty string reverts to auto-detected tests."
+        },
+        integrityGuardEnabled: {
+          type: "boolean",
+          description:
+            "Whether deterministic anti-shortcut guards (default true, 0 extra quota) block fake-green commands, prompt on test/config tampering and red-phase test edits, and catch executable stubs."
+        },
+        strictDeliveryMode: {
+          type: "boolean",
+          description:
+            "Whether Strict Delivery Mode (default false) activates the effective delivery test gate and blind review (1 initial research pass, up to 2 re-reviews) without altering saved deliveryTestGateEnabled."
         },
         freeFallbackEnabled: {
           type: "boolean",
@@ -545,7 +563,7 @@ const RAW_TOOL_DEFINITIONS = [
             "goal-teamwork-playbook"
           ],
           description:
-            "Bundled reference card to inspect: 'overview' (routing rules), 'commands-matrix' (slash commands & free-tier parity), 'cli-config' (26 CLI flags), 'swarm-playbook', 'workflow-playbook', or 'goal-teamwork-playbook'."
+            "Bundled reference card to inspect: 'overview' (routing rules), 'commands-matrix' (slash commands & free-tier parity), 'cli-config' (28 CLI flags), 'swarm-playbook', 'workflow-playbook', or 'goal-teamwork-playbook'."
         },
         query: {
           type: "string",

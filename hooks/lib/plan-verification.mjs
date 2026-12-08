@@ -18,6 +18,10 @@ import {
   stripTrailingStderrRedirect
 } from "./command-intent.mjs";
 import {
+  detectFakeGreenTestCommand,
+  detectHardFakeGreenCommand
+} from "./integrity-guard.mjs";
+import {
   allowsTestWeakening,
   canonicalTestFileKey,
   decoded,
@@ -49,19 +53,22 @@ export {
   normalizeCustomSegment,
   parseCustomCheckSpec,
   pathKey,
+  SOURCE,
   splitChainedCommands
 };
 
 // Only project-wide commands with unambiguous scope are recognized. Shell chains,
-// file filters, --prefix, workspaces and free-form command output are not evidence.
+// file filters, workspaces and free-form command output are not evidence.
+// Single-package directory flags (`npm --prefix`, `pnpm --dir/-C`, `yarn/bun --cwd`)
+// resolve into that package's `runDir` inside `resolveExecutedSegments`.
 const NODE_TEST = /^(?:npm(?:\.cmd|\.exe)? (?:t|test|run test)|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)? (?:run )?test)$/i;
 const PROJECT_CHECK = /^(?:go test \.\/\.\.\.|cargo test|(?:python3?|py) -m (?:pytest|unittest discover)|pytest|node --test)$/i;
-const STATIC_PROJECT_CHECK = /^(?:(?:npx(?:\.cmd|\.exe)?\s+)?tsc(?:\.cmd|\.exe)?\s+--noEmit|go(?:\.exe)?\s+vet\s+\.\/\.\.\.|cargo(?:\.exe)?\s+(?:check|clippy)|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+run\s+(?:typecheck|lint|build|check|verify)|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:typecheck|lint|build|check|verify))$/i;
+const STATIC_PROJECT_CHECK = /^(?:(?:npx(?:\.cmd|\.exe)?\s+)?tsc(?:\.cmd|\.exe)?\s+--noEmit|go(?:\.exe)?\s+vet\s+\.\/\.\.\.|cargo(?:\.exe)?\s+(?:check|clippy)|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+run\s+(?:(?:typecheck|lint|build|check|verify)(?:[:_-][A-Za-z0-9_-]+)?|test[:_-][A-Za-z0-9_-]+)|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:(?:typecheck|lint|build|check|verify)(?:[:_-][A-Za-z0-9_-]+)?|test[:_-][A-Za-z0-9_-]+))$/i;
 const PYTHON_PYTEST_TEST = /^(?:(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest)|(?:uv\s+run\s+pytest)|pytest(?:\.exe)?)(?:\s+(?:-q|--quiet|-v|-vv|--verbose|--tb=(?:short|line|no)|-r[a-zA-Z]+))*$/i;
 const PYTHON_UNITTEST_TEST = /^(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest(?:\s+discover)?(?:\s+(?:-q|--quiet|-v|-vv|--verbose|-b|--buffer|-c|--catch|-f|--failfast))*$/i;
 const GO_FULL_TEST = /^go(?:\.exe)?\s+test(?:\s+(?:-v|-race|-count=1|-short))*\s+\.\/\.\.\.(?:\s+(?:-v|-race|-count=1|-short))*$/i;
 const RUST_FULL_TEST = /^cargo(?:\.exe)?\s+test(?:\s+(?:--workspace|--all-targets|--all-features|--quiet|-q|--verbose|-v))*$/i;
-const RUNTIME_CONFIG = /(?:^|[\\/])(?:package\.json|tsconfig(?:\.[\w-]+)?\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/i;
+export const RUNTIME_CONFIG = /(?:^|[\\/])(?:package\.json|tsconfig(?:\.[\w-]+)?\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/i;
 const SKIP_CHECK = /(?:跳过|不用|不要|别|不必|无需|免)(?:再|运行|跑|执行|做|进行|补跑|补)?(?:任何|相关|这些|自动)?(?:测试|验证|检查)|(?:skip|without|do not run|don.t run|no)\s+(?:(?:the|any|running|automated)\s+)*(?:tests?|verification|checks?)\b/i;
 const SKIP_REVIEW = /(?:跳过|不用|不要|别|不必|无需)(?:再|调用|安排|启动|做|进行)?(?:独立|额外|子智能体|只读)?(?:复核|审查|审阅|盲审|子智能体)|(?:skip|without|no)\s+(?:(?:the|independent|extra|blind)\s+)*(?:review|subagents?)\b/i;
 const SKIP_PRE_PLAN_REVIEW =
@@ -322,7 +329,7 @@ function normalizeSingleCheckCommand(cmd) {
   if (/^go(?:\.exe)?\s+vet\s+\.\/\.\.\.$/i.test(normalized)) return "go vet ./...";
   const cargoMatch = /^cargo(?:\.exe)?\s+(check|clippy)$/i.exec(normalized);
   if (cargoMatch) return `cargo ${cargoMatch[1].toLowerCase()}`;
-  const scriptMatch = /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?(typecheck|lint|build|check|verify)$/i.exec(normalized);
+  const scriptMatch = /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?((?:typecheck|lint|build|check|verify)(?:[:_-][A-Za-z0-9_-]+)?|test[:_-][A-Za-z0-9_-]+)$/i.exec(normalized);
   if (scriptMatch) return `npm run ${scriptMatch[1].toLowerCase()}`;
   return "";
 }
@@ -350,8 +357,8 @@ function checkCommand(cmd) {
 // re-inject arbitrary text from the plan.
 export function requestedProjectCheck(text, roots) {
   if (!Array.isArray(roots) || roots.length !== 1 || !location(roots[0])) return null;
-  const matches = String(text || "").matchAll(/(?:`([^\r\n`]{1,64})`|(?:验证|测试命令|验收命令|运行|run|verify with|validation)\s*[:：]?\s*([^\n。，；;`]{1,64}))/gi);
-  const cmds = [...new Set([...matches].map(m => (m[1] ?? m[2]).trim().replace(/[.!]$/, "").replace(/[ \t]+/g, " ")).filter(checkCommand))];
+  const matches = String(text || "").matchAll(/(?:`([^\r\n`]{1,64})`|(?:验证|测试命令|验收命令|运行|run|verify with|validation)\s*[:：]?\s*([^\n。，；;`]{1,64})|\b((?:npm|pnpm|yarn|bun)\s+run\s+(?:(?:typecheck|lint|build|check|verify)(?:[:_-][A-Za-z0-9_-]+)?|test[:_-][A-Za-z0-9_-]+))\b)/gi);
+  const cmds = [...new Set([...matches].map(m => (m[1] ?? m[2] ?? m[3]).trim().replace(/[.!]$/, "").replace(/[ \t]+/g, " ")).filter(checkCommand))];
   return cmds.length === 1 ? { scope: location(roots[0]), command: cmds[0] } : null;
 }
 
@@ -410,6 +417,17 @@ export function resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd =
   return { workspace, cwd, findRoot, cwdAmbiguous };
 }
 
+export function normalizeRunChecksLabel(raw) {
+  return String(raw || "")
+    .replace(/\s+\(\d+(?:\.\d+)?m?s\)\s*$/i, "")
+    .replace(/\s+(?:\(|\[)?exit(?:\s+code)?\s*=?\s*\d+(?:\)|\])?\s*$/i, "")
+    .replace(/\s*[—–-]\s*(?:exit\s+\d+|ok|passed|failed)\s*$/i, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 64)
+    .toLowerCase();
+}
+
 function extractToolCommandEntries(tool, args, command, cwd) {
   const rawEntries = [];
   if (tool === "run_command" && command) {
@@ -420,8 +438,10 @@ function extractToolCommandEntries(tool, args, command, cwd) {
     for (const item of items) {
       const itemCmd = typeof item === "string" ? item : item?.command;
       if (!itemCmd) continue;
-      const itemDir = item?.cwd ? location(item.cwd, cwd) : cwd;
-      rawEntries.push({ raw: itemCmd, runDir: itemDir });
+      const itemDir = item?.cwd || item?.Cwd ? location(item.cwd ?? item.Cwd, cwd) : cwd;
+      const rawName = typeof item === "object" && item && typeof item.name === "string" ? item.name.trim() : "";
+      const checkLabel = normalizeRunChecksLabel(rawName || itemCmd);
+      rawEntries.push({ raw: itemCmd, runDir: itemDir, checkLabel, fromRunChecks: true });
     }
   }
   if (tool === "apply_edits" && args.verify) {
@@ -432,6 +452,62 @@ function extractToolCommandEntries(tool, args, command, cwd) {
     }
   }
   return rawEntries;
+}
+
+function extractCommandDirFlag(rawCmd) {
+  const s = String(rawCmd || "").trim();
+  if (!s) return "";
+  const pkgFlag = s.match(
+    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:[^&|;]*?\s)?(?:--prefix|--dir|--cwd|-C)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s&|;]+))/i
+  );
+  if (pkgFlag) {
+    return pkgFlag[1] || pkgFlag[2] || pkgFlag[3] || "";
+  }
+  const cargoManifest = s.match(
+    /^cargo(?:\.exe)?\s+(?:[^&|;]*?\s)?--manifest-path(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s&|;]+))/i
+  );
+  if (cargoManifest) {
+    const mp = cargoManifest[1] || cargoManifest[2] || cargoManifest[3] || "";
+    return mp ? path.dirname(mp) : "";
+  }
+  return "";
+}
+
+export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", workspaceRoots = []) {
+  const roots = Array.isArray(workspaceRoots)
+    ? workspaceRoots.map((r) => location(r)).filter(Boolean)
+    : [];
+  const baseCwd = location(fallbackCwd) || roots[0] || "";
+  let absDir = location(rawDir, baseCwd) || baseCwd;
+  let effectiveSegRaw = rawCmd;
+  if (rawCmd && absDir) {
+    const segs = resolveExecutedSegments(rawCmd, absDir);
+    if (segs.length === 1 && segs[0]?.runDir) {
+      absDir = segs[0].runDir;
+      effectiveSegRaw = segs[0].raw;
+    } else if (segs.length > 1) {
+      const dirs = new Set(segs.map((s) => pathKey(s.runDir || "")).filter(Boolean));
+      if (dirs.size === 1 && segs[0]?.runDir) {
+        absDir = segs[0].runDir;
+      }
+    }
+  }
+  if (effectiveSegRaw && absDir) {
+    const flagDir = extractCommandDirFlag(effectiveSegRaw);
+    if (flagDir) {
+      const resolvedFlagDir = location(flagDir, absDir);
+      if (resolvedFlagDir) absDir = resolvedFlagDir;
+    }
+  }
+  if (absDir) {
+    const findRoot = (f) => roots.filter((r) => inside(r, f)).sort((a, b) => b.length - a.length)[0];
+    const root = findRoot(absDir) || (baseCwd && inside(baseCwd, absDir) ? baseCwd : "");
+    if (root) {
+      const pkg = detectDeliveryProject(absDir, root);
+      if (pkg?.scope) return pkg.scope;
+    }
+  }
+  return absDir || rawDir || "";
 }
 
 // Bind scope at dispatch time (background checks may finish after later edits).
@@ -466,7 +542,7 @@ export function planToolEvidence(plan, tool, args, payload, command) {
   const multiEntry = rawEntries.length > 1;
   if (rawEntries.length === 1) {
     const singleEntry = rawEntries[0];
-    const check = checkCommand(singleEntry.raw);
+    const check = !detectFakeGreenTestCommand(singleEntry.raw) ? checkCommand(singleEntry.raw) : "";
     const checkRoot = check && singleEntry.runDir && findRoot(singleEntry.runDir);
     const pkg = checkRoot && (projectFor(singleEntry.runDir, checkRoot, packages) ??
       (singleEntry.runDir === plan.requested?.scope ? plan.requested : null));
@@ -481,6 +557,7 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     if (!resolvedSegs.length) continue;
     const isChain = multiEntry || resolvedSegs.length > 1;
     for (const seg of resolvedSegs) {
+      if (detectFakeGreenTestCommand(seg.raw)) continue;
       const norm = normalizeSingleCheckCommand(seg.raw);
       if (!norm || !seg.runDir) continue;
       const checkRoot = findRoot(seg.runDir);
@@ -542,7 +619,7 @@ export function advancePlan(plan, events) {
         }
       }
     }
-    if (ev.kind === "cmd" && ev.terminal) {
+    if (ev.kind === "cmd" && ev.terminal && !ev.isFakeGreen) {
       if (data.checked) {
         const { scope: dir, command } = data.checked;
         recordPlanCheck(dir, command, step, ev.failed);
@@ -609,9 +686,26 @@ function hasGoTestFiles(dir) {
   }
 }
 
+function unwrapSegmentPackageDirFlag(cleanSeg, curDir) {
+  const m = cleanSeg.match(
+    /^((?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?)\s+(?:--prefix|--dir|--cwd|-C)(?:=|\s+)(?:"([^"]+)"|'([^']+)'|([^\s&|;]+))\s+(.+)$/i
+  );
+  if (!m) return { raw: cleanSeg, runDir: curDir };
+  const bin = m[1];
+  const flagDir = m[2] || m[3] || m[4] || "";
+  const rest = m[5].trim();
+  if (!flagDir || !rest || /(?:^|\s)(?:--workspaces?|-ws?|--filter)(?:=|\s|$)/i.test(rest)) {
+    return { raw: cleanSeg, runDir: curDir };
+  }
+  const targetDir = location(flagDir, curDir);
+  if (!targetDir) return { raw: cleanSeg, runDir: curDir };
+  return { raw: `${bin} ${rest}`, runDir: targetDir };
+}
+
 /**
  * Walk `&&` (and cd `;`) segments sequentially, resolving `cd`/`pushd`/`Set-Location`
- * into each executable segment's true `runDir` so neither leading nor mid-chain `cd`
+ * and single-package directory flags (`--prefix`/`--dir`/`--cwd`/`-C`) into each
+ * executable segment's true `runDir` so neither leading nor mid-chain targeting
  * can misattribute a check to the wrong package.
  */
 function resolveExecutedSegments(rawCmd, initialDir) {
@@ -630,7 +724,7 @@ function resolveExecutedSegments(rawCmd, initialDir) {
     }
     const cleanSeg = stripTrailingStderrRedirect(part);
     if (!cleanSeg) continue;
-    resolved.push({ raw: cleanSeg, runDir: curDir });
+    resolved.push(unwrapSegmentPackageDirFlag(cleanSeg, curDir));
     if (resolved.length > MAX_AUTO_CHAIN_SEGMENTS) return [];
   }
   return resolved;
@@ -719,6 +813,7 @@ function inspectManifestsInDir(current, fileDir, root) {
   const pkgPath = path.join(current, "package.json");
   if (fs.existsSync(pkgPath)) {
     let command = "";
+    let directNodeTest = false;
     try {
       const text = readSmallText(pkgPath);
       if (text) {
@@ -726,10 +821,13 @@ function inspectManifestsInDir(current, fileDir, root) {
         const script = json.scripts?.test;
         if (typeof script === "string" && script.trim() && !/^(?:echo\b|exit\b|true\b)/i.test(script.trim())) {
           command = `${detectNodePackageManager(current, json)} test`;
+          if (/^node(?:\.exe)?\s+--test$/i.test(script.trim())) {
+            directNodeTest = true;
+          }
         }
       }
     } catch {}
-    candidates.push({ scope: current, root, command, family: "node" });
+    candidates.push({ scope: current, root, command, family: "node", ...(directNodeTest ? { directNodeTest: true } : {}) });
   }
 
   const pytestIni = path.join(current, "pytest.ini");
@@ -833,7 +931,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
   for (const entry of rawEntries) {
     const resolvedSegs = resolveExecutedSegments(entry.raw, entry.runDir);
     if (!resolvedSegs.length) continue;
-    const isChain = multiEntry || resolvedSegs.length > 1;
+    const isChain = entry.fromRunChecks ? resolvedSegs.length > 1 : multiEntry || resolvedSegs.length > 1;
     // Group segments by resolved runDir (handles `cd pkg-a && npm test` and mid-chain `cd`)
     const byDir = new Map();
     for (const seg of resolvedSegs) {
@@ -847,13 +945,18 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
     }
     for (const group of byDir.values()) {
       const pkg = detectDeliveryProject(group.runDir, group.root, packages);
+      const rawSegsFiltered = group.rawSegs.filter((segRaw) => !detectFakeGreenTestCommand(segRaw));
+      if (!rawSegsFiltered.length) continue;
       let autoKeys = [];
       if (pathKey(pkg.scope) === pathKey(group.runDir)) {
-        autoKeys = [...new Set(group.rawSegs.map(autoCheckCanonicalKey).filter(Boolean))];
+        autoKeys = [...new Set(rawSegsFiltered.map(autoCheckCanonicalKey).filter(Boolean))];
+        if (pkg.directNodeTest && autoKeys.includes("node:--test") && !autoKeys.includes("node:test")) {
+          autoKeys.push("node:test");
+        }
       }
       const autoKey = autoKeys.length === 1 ? autoKeys[0] : "";
       const segments = trackCustomSegments
-        ? group.rawSegs.map(normalizeCustomSegment).filter(Boolean)
+        ? rawSegsFiltered.map(normalizeCustomSegment).filter(Boolean)
         : [];
       if (!autoKeys.length && !segments.length) continue;
       checked.push({
@@ -862,6 +965,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
         autoKey,
         ...(autoKeys.length > 0 ? { autoKeys } : {}),
         ...(isChain ? { isChain: true } : {}),
+        ...(entry.checkLabel ? { checkLabel: entry.checkLabel } : {}),
         segments
       });
     }
@@ -961,7 +1065,15 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
       }
     }
 
-    if (ev.kind === "cmd" && ev.terminal && Array.isArray(data.checked)) {
+    if (ev.kind === "cmd" && ev.terminal && !ev.isFakeGreen && Array.isArray(data.checked)) {
+      const passedLabelSet =
+        ev.tool === "run_checks" && Array.isArray(ev.passedLabels) && ev.passedLabels.length > 0
+          ? new Set(ev.passedLabels.map((s) => normalizeRunChecksLabel(s)))
+          : null;
+      const failedLabelSet =
+        ev.tool === "run_checks" && Array.isArray(ev.failedLabels) && ev.failedLabels.length > 0
+          ? new Set(ev.failedLabels.map((s) => normalizeRunChecksLabel(s)))
+          : null;
       for (const entry of data.checked) {
         if (!entry?.runDir) continue;
         const dKey = pathKey(entry.runDir);
@@ -971,16 +1083,32 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
             : entry.autoKey
               ? [entry.autoKey]
               : [];
+        let entryPassed = !ev.failed;
+        let entryDecidable = !entry.isChain || !ev.failed;
+        if (ev.tool === "run_checks" && ev.failed && entry.checkLabel) {
+          const lbl = normalizeRunChecksLabel(entry.checkLabel);
+          const inPassed = Boolean(passedLabelSet?.has(lbl));
+          const inFailed = Boolean(failedLabelSet?.has(lbl));
+          if (inPassed && !inFailed) {
+            entryPassed = true;
+            entryDecidable = true;
+          } else if (inFailed && !inPassed) {
+            entryPassed = false;
+            entryDecidable = !entry.isChain;
+          } else if (passedLabelSet || failedLabelSet) {
+            entryDecidable = false;
+          }
+        }
         if (autoKeys.length > 0) {
           progress = addEditBoundary(progress, order);
           // Multi-segment chains only credit individual segments on trusted terminal success;
-          // failure short-circuit cannot prove which segment passed and must not pollute untouched scopes.
-          if (!entry.isChain || !ev.failed) {
+          // independent run_checks items settle each item by its own PASS/FAIL receipt.
+          if (entryDecidable) {
             const prevScope = next.scopes[dKey] || {};
             const autoChecks = { ...(prevScope.autoChecks || {}) };
             for (const ak of autoKeys) {
               if (!ak) continue;
-              autoChecks[ak] = mergeReceipt(autoChecks[ak], { order, passed: !ev.failed });
+              autoChecks[ak] = mergeReceipt(autoChecks[ak], { order, passed: entryPassed });
             }
             next.scopes[dKey] = { ...prevScope, dir: prevScope.dir || entry.runDir, autoChecks };
           }
@@ -989,14 +1117,14 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
           for (const segKey of entry.segments) {
             if (!segKey) continue;
             if (customKeySet?.has(segKey)) progress = addEditBoundary(progress, order);
-            if (entry.isChain && ev.failed) continue;
+            if (!entryDecidable) continue;
             const rKey = `${dKey}\0${segKey}`;
             next.customReceipts[rKey] = mergeReceipt(next.customReceipts[rKey], {
               runDir: entry.runDir,
               root: entry.root || "",
               segKey,
               order,
-              passed: !ev.failed
+              passed: entryPassed
             });
           }
         }
@@ -1352,17 +1480,17 @@ export function carryDeliveryGateAcrossCompact(advancedBeforeCompact, customComm
         matchingOrigEdits = deliveryEditOrders(scopeVal);
         matchingCarriedEdits = deliveryEditOrders(nextScope);
       }
-      if (
-        matchingOrigEdits &&
-        matchingOrigEdits.length > 0 &&
-        receiptStatus(receipt, matchingOrigEdits) === "passed"
-      ) {
+      const statusForCarry =
+        matchingOrigEdits && matchingOrigEdits.length > 0
+          ? receiptStatus(receipt, matchingOrigEdits)
+          : "";
+      if (statusForCarry === "passed" || statusForCarry === "failed") {
         const minPassTs = maxTsOf(matchingCarriedEdits) + 1;
-        const origPassTs = bestPassingTs(receipt, matchingOrigEdits);
-        const passTs = Math.min(passCapTs, Math.max(minPassTs, origPassTs || passCapTs));
+        const origTs = statusForCarry === "passed" ? bestPassingTs(receipt, matchingOrigEdits) : passCapTs;
+        const carriedTs = Math.min(passCapTs, Math.max(minPassTs, origTs || passCapTs));
         nextAutoChecks[cmdKey] = {
-          order: { stepIdx: null, ts: passTs, sub: 0 },
-          passed: true
+          order: { stepIdx: null, ts: carriedTs, sub: 0 },
+          passed: statusForCarry === "passed"
         };
       }
     }

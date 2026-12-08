@@ -35,6 +35,17 @@ export function hashLegacyUserInput(rawText) {
   return crypto.createHash("sha256").update(rawText.trim()).digest("hex").slice(0, 24);
 }
 
+function sanitizeReviewLedgerForPersistence(ledger) {
+  if (!ledger || typeof ledger !== "object" || Array.isArray(ledger)) return ledger;
+  if (!Object.prototype.hasOwnProperty.call(ledger, "originalRequest")) return ledger;
+  const copy = { ...ledger };
+  if (!copy.requestHash && typeof copy.originalRequest === "string" && copy.originalRequest.trim()) {
+    copy.requestHash = hashLegacyUserInput(copy.originalRequest);
+  }
+  delete copy.originalRequest;
+  return copy;
+}
+
 export function createDefaultState() {
   return {
     version: 1,
@@ -70,6 +81,7 @@ export function createDefaultState() {
     lastOrchestratorDetected: false,
     lastContextTokens: 0,
     freePlan: null,
+    strictReview: null,
     deliveryGate: null,
     swarmActive: false,
     swarmLastActivityKey: "",
@@ -93,7 +105,13 @@ export function createDefaultState() {
     turnBaseExecutionNum: null,
     lastContinueEventSig: "",
     testAuditNoticedSig: "",
+    todoAuditNoticedSig: "",
     turnAllowTestWeakening: false,
+    turnAllowStubPlaceholder: false,
+    turnStubBaselines: {},
+    stubNudgeCount: 0,
+    zeroEditNudged: false,
+    preToolInjectedCallIds: [],
     turnAuditFloorTs: 0,
     turnAuditFloorStep: -1,
     lastStopOutcome: null,
@@ -282,6 +300,13 @@ export function clearEvents(stateDir, convId) {
   });
 }
 
+/**
+ * Read per-conversation hook state.
+ * Privacy migration note: legacy `.state.json` files that persisted raw `lastUserInput` or
+ * `strictReview.originalRequest` / `freePlan.originalRequest` are immediately scrubbed in
+ * memory on read (backfilling 24-hex SHA-256 hashes) without mutating disk on read-only
+ * paths; the on-disk plaintext is scrubbed automatically on the next `writeState()` call.
+ */
 export function readState(stateDir, convId) {
   const def = createDefaultState();
   const statePath = getStateFilePath(stateDir, convId);
@@ -301,6 +326,12 @@ export function readState(stateDir, convId) {
         merged.lastUserInputHash = hashLegacyUserInput(parsed.lastUserInput);
       }
       delete merged.lastUserInput;
+      if (merged.strictReview) {
+        merged.strictReview = sanitizeReviewLedgerForPersistence(merged.strictReview);
+      }
+      if (merged.freePlan) {
+        merged.freePlan = sanitizeReviewLedgerForPersistence(merged.freePlan);
+      }
       merged.manualResumePending = merged.manualResumePending === true;
       const rawRev = Number(merged.rev);
       merged.rev = Number.isFinite(rawRev) && rawRev >= 0 ? Math.floor(rawRev) : 0;
@@ -324,6 +355,12 @@ export function writeState(stateDir, convId, state) {
   withSessionLock(stateDir, convId, () => {
     const clean = { ...(state && typeof state === "object" ? state : createDefaultState()) };
     delete clean.lastUserInput;
+    if (clean.strictReview) {
+      clean.strictReview = sanitizeReviewLedgerForPersistence(clean.strictReview);
+    }
+    if (clean.freePlan) {
+      clean.freePlan = sanitizeReviewLedgerForPersistence(clean.freePlan);
+    }
     const prevRev = Number(clean.rev);
     clean.rev = (Number.isFinite(prevRev) && prevRev >= 0 ? Math.floor(prevRev) : 0) + 1;
     writeFileAtomic(statePath, JSON.stringify(clean) + "\n");

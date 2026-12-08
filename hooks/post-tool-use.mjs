@@ -76,7 +76,8 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
   }
   const settings = settingsMod.readSettings(stateDir);
   const state = stateMod.readState(stateDir, convId);
-  const deliveryGate = settings.deliveryTestGateEnabled
+  const effectiveDeliveryGate = settingsMod.isEffectiveDeliveryGateEnabled(settings);
+  const deliveryGate = effectiveDeliveryGate
     ? state.deliveryGate || { key: `turn:${state.userTurnCount || 0}`, requested: null }
     : null;
   const events = facts.classifyToolEvents(payload, nowMs, {
@@ -84,7 +85,8 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
     hasTranscriptPath: Boolean(transcriptPath),
     plan: state.freePlan,
     deliveryGate,
-    deliveryTestCommand: settings.deliveryTestCommand
+    deliveryTestCommand: settings.deliveryTestCommand,
+    turnStubBaselines: state.turnStubBaselines
   });
   if (events.length === 0) {
     return {};

@@ -40,10 +40,10 @@ const TEST_FILE_RE =
   /(?:\.(?:test|spec)\.[cm]?[jt]sx?$|(?:^|[\\/])test_[^\\/]+\.py$|_test\.py$|_test\.go$|(?:^|[\\/])tests[\\/](?:[^\\/]+[\\/])*[^\\/]+\.rs$|(?:Test|Tests|Spec)\.(?:java|kt|cs|dart|swift)$|_(?:test|spec)\.(?:rb|dart|ex|exs)$)/i;
 const DUNDER_TESTS_DIR_RE = /(?:^|[\\/])__tests__[\\/]/i;
 
-const TEST_SKIP_MARKER_RE =
+export const TEST_SKIP_MARKER_RE =
   /(?:\b(?:it|test|describe|suite|context|specify)(?:\s*\.\s*(?:concurrent|sequential|serial|failing|only))*\s*\.\s*(?:(?:skip|todo|fixme)\s*(?:\(|\.\s*(?:each|for)\b)|skipIf\s*\(\s*(?!false\s*\)))|\b(?:xit|xtest|xdescribe|xcontext|xspecify)\s*\(|\b(?:test|it|describe|suite)(?:\s*\.\s*(?:only|concurrent|sequential|serial))?\s*\(\s*(?:[^;{}()]{0,240}?,\s*)?\{[^;{}]{0,240}?\bskip\s*:\s*true\b|@\s*pytest\.mark\.(?:skip|skipif|xfail)\b|@\s*unittest\.skip(?:If|Unless)?\b|\bpytest\.skip\s*\(|\bself\.skipTest\s*\(|\b[tb]\.[sS]kip(?:f|Now)?\s*\(|#\[\s*ignore\b|@(?:Disabled|Ignore)\b|\[\s*(?:Ignore\b|Fact\s*\(\s*Skip\s*=))/g;
 
-const TEST_ASSERTION_RE =
+export const TEST_ASSERTION_RE =
   /(?:\bassert(?:\.[A-Za-z_$][\w$]*)?\s*\(|(?:^|[;:])\s*assert\s+(?![=])|\bexpect\s*\(|\bassert(?:_[a-z_]+)?!\s*\(|\bassert_[a-z_]+\s*\(|\bself\.assert[A-Z]\w*\s*\(|\b[tb]\.(?:Error|Fatal|Fail)(?:f|Now)?\s*\(|\b(?:require|assert)\.[A-Z]\w*\s*\(|\bAssert\.[A-Z]\w*\s*\()/gm;
 
 const TEST_ARTIFACT_NOUN_ZH_STR =
@@ -81,8 +81,8 @@ const JS_REGEX_PREFIX_KEYWORDS = new Set([
 ]);
 const JS_REGEX_PREFIX_PUNCT_RE = /^[([,=:;!&|?{}+~^%<>-]$/;
 
-const SKIP_OPT_FALSE_RE = /(?:^|[{,\s])skip\s*:\s*false\b/gm;
-const SKIP_OPT_TRUE_RE = /(?:^|[{,\s])skip\s*:\s*true\b/gm;
+export const SKIP_OPT_FALSE_RE = /(?:^|[{,\s])skip\s*:\s*false\b/gm;
+export const SKIP_OPT_TRUE_RE = /(?:^|[{,\s])skip\s*:\s*true\b/gm;
 
 export function isTestFilePath(filePath) {
   if (typeof filePath !== "string" || !filePath.trim()) return false;
@@ -181,7 +181,7 @@ function assignDisambiguatedLabels(perFileEntries, cwd = "") {
  * JS/TS regex literals (preserving newlines and JS/TS template `${...}` expressions)
  * so hunk regexes ignore strings/patterns like `"test.skip("` or `/a'b/` with zero file I/O.
  */
-function maskCodeForAudit(text, filePath = "") {
+export function maskCodeForAudit(text, filePath = "") {
   if (typeof text !== "string" || !text) return "";
   const ext = path.extname(stripAuditQuotes(filePath)).toLowerCase();
   const hashComment = ext === ".py" || ext === ".rb" || ext === ".ex" || ext === ".exs";
@@ -503,7 +503,7 @@ function maskCodeForAudit(text, filePath = "") {
   return out.join("");
 }
 
-function countPatternMatchesInText(maskedText, re) {
+export function countPatternMatchesInText(maskedText, re) {
   if (!maskedText) return 0;
   re.lastIndex = 0;
   const matches = maskedText.match(re);
@@ -689,17 +689,27 @@ export function filterTestWeakeningByAppliedFiles(weakening, details, partialRec
 
   let addedSkip = 0;
   let droppedAssert = 0;
+  let droppedTestCases = 0;
+  let weakenedAssert = 0;
   const files = [];
   for (let i = 0; i < details.length; i++) {
     if (!matched.has(i)) continue;
     const d = details[i];
     addedSkip += Number(d.addedSkip) || 0;
     droppedAssert += Number(d.droppedAssert) || 0;
+    droppedTestCases += Number(d.droppedTestCases) || 0;
+    weakenedAssert += Number(d.weakenedAssert) || 0;
     if (d.label && files.length < 5) files.push(d.label);
   }
 
-  if (addedSkip === 0 && droppedAssert === 0) return null;
-  return { files, addedSkip, droppedAssert };
+  if (addedSkip === 0 && droppedAssert === 0 && droppedTestCases === 0 && weakenedAssert === 0) return null;
+  return {
+    files,
+    addedSkip,
+    droppedAssert,
+    ...(droppedTestCases > 0 ? { droppedTestCases } : {}),
+    ...(weakenedAssert > 0 ? { weakenedAssert } : {})
+  };
 }
 
 export function allowsTestWeakening(text) {

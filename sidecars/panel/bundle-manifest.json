@@ -71,6 +71,7 @@
     "hooks/lib/detector-facts.mjs",
     "hooks/lib/detector-ledger.mjs",
     "hooks/lib/diagnostics.mjs",
+    "hooks/lib/integrity-guard.mjs",
     "hooks/lib/plan-verification.mjs",
     "hooks/lib/test-audit.mjs",
     "hooks/lib/settings.mjs",

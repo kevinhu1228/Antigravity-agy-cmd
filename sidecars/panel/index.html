@@ -1187,6 +1187,38 @@
       </div>
 
       <div class="gate-section">
+        <div class="toggle-item" id="row-integrity-guard">
+          <label class="toggle-head" for="chk-integrity-guard">
+            <div class="row-text">
+              <b id="integrity-guard-label">防偷懒硬护栏（默认开启 · 0 额度）</b>
+              <small id="integrity-guard-help">拦截弱化/删减断言、伪绿命令、篡改测试配置、红灯改测试与未实现空壳。</small>
+            </div>
+            <input id="chk-integrity-guard" type="checkbox" role="switch" checked aria-labelledby="integrity-guard-label" aria-describedby="integrity-guard-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>纯本地确定性检查，不消耗额外模型额度：硬拒绝 <code>|| true</code> / <code>; exit 0</code> / <code>--passWithNoTests</code> 等伪绿命令；弱化断言、删减用例、篡改 <code>package.json</code> / <code>tsconfig</code> 或测试红灯期改已有测试会弹窗确认；Stop 阶段复核磁盘仍残留的新增可执行空壳并拦回补全。</p>
+            </div>
+          </details>
+        </div>
+
+        <div class="toggle-item" id="row-strict-delivery">
+          <label class="toggle-head" for="chk-strict-delivery">
+            <div class="row-text">
+              <b id="strict-delivery-label">严格交付模式</b>
+              <small id="strict-delivery-help">一键启用必跑测试 + 实质改码独立盲审（首次盲审 1 次，未通过最多复审 2 次）。</small>
+            </div>
+            <input id="chk-strict-delivery" type="checkbox" role="switch" aria-labelledby="strict-delivery-label" aria-describedby="strict-delivery-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>默认关闭。开启后自动生效「交付前必跑测试」（不会改写下方独立开关，关闭本模式即恢复原设置），并对改 ≥2 个源码文件、多条需求或无现成测试目录的改动派发只读 <code>research</code> 盲审并由宿主直注真值清单（首次盲审 1 次，未通过最多复审 2 次；单文件微改且测试全绿自动豁免）。</p>
+            </div>
+          </details>
+        </div>
+
         <div class="toggle-item" id="row-delivery-gate">
           <label class="toggle-head" for="chk-delivery-gate">
             <div class="row-text">
@@ -1393,6 +1425,12 @@
           <span class="status-muted" id="lbl-gate-status">—</span>
         </div>
         <div class="status-line">
+          <span class="status-muted" id="lbl-integrity-guard-status">—</span>
+        </div>
+        <div class="status-line">
+          <span class="status-muted" id="lbl-strict-delivery-status">—</span>
+        </div>
+        <div class="status-line">
           <span class="status-muted" id="lbl-light-exec-status">—</span>
         </div>
         <div class="status-line">
@@ -1586,6 +1624,8 @@
       const chkPlanFb = $("chk-plan-fb");
       const chkAutoUpdateCheck = $("chk-auto-update-check");
       const autoUpdateInstallBtn = $("auto-update-install-btn");
+      const chkIntegrityGuard = $("chk-integrity-guard");
+      const chkStrictDelivery = $("chk-strict-delivery");
       const chkDeliveryGate = $("chk-delivery-gate");
       const deliveryGateBox = $("delivery-gate-box");
       const inpDeliveryCmd = $("inp-delivery-cmd");
@@ -1596,6 +1636,8 @@
       const lblSummary = $("lbl-summary");
       const lblBoostStatus = $("lbl-boost-status");
       const lblGateStatus = $("lbl-gate-status");
+      const lblIntegrityGuardStatus = $("lbl-integrity-guard-status");
+      const lblStrictDeliveryStatus = $("lbl-strict-delivery-status");
       const lblLightExecStatus = $("lbl-light-exec-status");
       const lblPrePlanReviewStatus = $("lbl-pre-plan-review-status");
       const lblPlanReviewStatus = $("lbl-plan-review-status");
@@ -2492,9 +2534,15 @@
           renderVersionUpdateUi();
         }
 
+        const integrityOn = s.integrityGuardEnabled !== false;
+        const strictOn = s.strictDeliveryMode === true;
+        if (chkIntegrityGuard) chkIntegrityGuard.checked = integrityOn;
+        if (chkStrictDelivery) chkStrictDelivery.checked = strictOn;
+
         const gateOn = s.deliveryTestGateEnabled === true;
+        const effectiveGateOn = gateOn || strictOn;
         if (chkDeliveryGate) chkDeliveryGate.checked = gateOn;
-        setElementHidden(deliveryGateBox, !gateOn);
+        setElementHidden(deliveryGateBox, !effectiveGateOn);
         const savedCmd = typeof s.deliveryTestCommand === "string" ? s.deliveryTestCommand : "";
         lastSavedDeliveryCmd = savedCmd;
         if (inpDeliveryCmd && !deliveryCmdDirty && document.activeElement !== inpDeliveryCmd) {
@@ -2509,7 +2557,7 @@
             : "";
           setElementHidden(deliveryCmdError, !cmdErr);
         }
-        setElementHidden(deliveryOffWarn, !(gateOn && s.autoRetryMode === "off"));
+        setElementHidden(deliveryOffWarn, !(effectiveGateOn && s.autoRetryMode === "off"));
         const activeSwarm = Boolean(data.activeSession && data.activeSession.swarmActive === true);
         const activeGoal = Boolean(data.activeSession && data.activeSession.goalActive === true);
         if (lblActiveModeExempt) {
@@ -2540,6 +2588,8 @@
         lblSummary.textContent = data.summaryZh || "";
         lblBoostStatus.textContent = data.boostStatusZh || "";
         if (lblGateStatus) lblGateStatus.textContent = data.deliveryGateStatusZh || "";
+        if (lblIntegrityGuardStatus) lblIntegrityGuardStatus.textContent = data.integrityGuardStatusZh || "";
+        if (lblStrictDeliveryStatus) lblStrictDeliveryStatus.textContent = data.strictDeliveryStatusZh || "";
         if (lblLightExecStatus) lblLightExecStatus.textContent = data.lightExecutorStatusZh || "";
         if (lblPrePlanReviewStatus) lblPrePlanReviewStatus.textContent = data.prePlanReviewStatusZh || "";
         if (lblPlanReviewStatus) lblPlanReviewStatus.textContent = data.planReviewStatusZh || "";
@@ -2720,6 +2770,26 @@
                 ? "已开启自动静默更新（仅同主版本 + SHA-256）"
                 : "已关闭自动静默更新（改回手动点击更新）";
             }
+          );
+        });
+      }
+
+      if (chkIntegrityGuard) {
+        chkIntegrityGuard.addEventListener("change", () => {
+          const on = chkIntegrityGuard.checked;
+          return savePatch(
+            { integrityGuardEnabled: on },
+            on ? "已开启防偷懒硬护栏（0 额度）" : "已关闭防偷懒硬护栏"
+          );
+        });
+      }
+
+      if (chkStrictDelivery) {
+        chkStrictDelivery.addEventListener("change", () => {
+          const on = chkStrictDelivery.checked;
+          return savePatch(
+            { strictDeliveryMode: on },
+            on ? "已开启严格交付模式（首次盲审 1 次，最多复审 2 次）" : "已关闭严格交付模式（已恢复原测试门禁设置）"
           );
         });
       }

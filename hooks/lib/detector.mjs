@@ -5,7 +5,9 @@
  */
 import {
   classifyModelTier,
+  CMD_TOOL_NAMES,
   detectHostSurface,
+  EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
   formatRouterCliCommand,
   isBareResumeNormalSessionRequest,
@@ -14,13 +16,36 @@ import {
   isResumeNormalSessionRequest,
   isSubagentPayload,
   nonEmptyString,
+  normalizeBareTool,
+  parseMaybeJson,
   resolveHostSlashCapability,
   sanitizeSnippet,
   unwrapUserRequestText
 } from "./common.mjs";
 import { createDefaultState } from "./state.mjs";
-import { normalizeSettings, parseTurnRetryOverride } from "./settings.mjs";
-import { extractApprovedPlanArtifactLabel, extractModelFromSettingsChange, isPlanApprovalNotice } from "./transcript.mjs";
+import { isEffectiveDeliveryGateEnabled, normalizeSettings, parseTurnRetryOverride } from "./settings.mjs";
+import {
+  allowsStubPlaceholder,
+  analyzeEditIntegrity,
+  buildHostGroundTruthBlock,
+  buildResearchPromptOverwrite,
+  captureEditToolStubBaselines,
+  detectHardFakeGreenCommand,
+  detectShellTestFileTampering,
+  detectZeroEditFalseCompletion,
+  extractInvokeSubagentResearchTargets,
+  formatEnhancedWeakeningZh,
+  hasMultiItemRequirements,
+  MAX_GROUND_TRUTH_BYTES,
+  MAX_REVIEW_REJECT_RETRIES,
+  verifyActiveExecStubsOnDisk
+} from "./integrity-guard.mjs";
+import {
+  extractApprovedPlanArtifactLabel,
+  extractModelFromSettingsChange,
+  isPlanApprovalNotice,
+  readTranscriptUserInputByRef
+} from "./transcript.mjs";
 import {
   advanceDeliveryGate,
   advancePlan,
@@ -78,6 +103,7 @@ import {
 import {
   analyzeEventMetrics,
   collectActiveTestWeakening,
+  collectTurnIntegrityFacts,
   formatTestWeakeningDetailZh,
   reconcileEventsWithTranscript
 } from "./detector-ledger.mjs";
@@ -115,66 +141,410 @@ function parseStepKeyNumber(stepKey) {
   return m ? Number.parseInt(m[1], 10) : null;
 }
 
+function findPostRequestResearchDispatches(ledger, transcriptTail) {
+  if (!ledger?.reviewRequested) return { status: "idle", dispatches: [] };
+  if (
+    !hasReadableTranscriptTail(transcriptTail) ||
+    transcriptTail.adapter?.readStatus === "empty"
+  ) {
+    return { status: "unknown_transcript", dispatches: [] };
+  }
+  const all = Array.isArray(transcriptTail.researchDispatchesSinceUserInput)
+    ? transcriptTail.researchDispatchesSinceUserInput
+    : [];
+  const rolledOver = Boolean(transcriptTail.tailRolledOverWithoutUserInput);
+  const curUserKey = nonEmptyString(transcriptTail.latestUserInputKey);
+  const curUserStep = parseStepKeyNumber(curUserKey);
+  const baselineInvalid = ledger.reviewRequestedBaselineValid === false;
+  const hasBaseline =
+    !baselineInvalid &&
+    (ledger.reviewRequestedBaselineValid === true ||
+      Object.prototype.hasOwnProperty.call(ledger, "reviewRequestedResearchCount") ||
+      Object.prototype.hasOwnProperty.call(ledger, "reviewRequestedLatestResearchStep") ||
+      Object.prototype.hasOwnProperty.call(ledger, "reviewRequestedLatestResearchKey"));
+  if (!hasBaseline && !baselineInvalid) {
+    return { status: "unknown_transcript", dispatches: [] };
+  }
+  const minStep = Number.isSafeInteger(ledger.reviewRequestedMinStep) ? ledger.reviewRequestedMinStep : null;
+  const baseStep = Number.isSafeInteger(ledger.reviewRequestedLatestResearchStep)
+    ? ledger.reviewRequestedLatestResearchStep
+    : null;
+  const refStepIdx = Number.isSafeInteger(ledger.requestRef?.stepIdx)
+    ? ledger.requestRef.stepIdx
+    : parseStepKeyNumber(ledger.requestStepKey);
+  if (rolledOver && minStep === null && baseStep === null && refStepIdx === null) {
+    return { status: "unknown_transcript", dispatches: [] };
+  }
+  const baseKey = nonEmptyString(ledger.reviewRequestedLatestResearchKey);
+  const baseUserKey = nonEmptyString(ledger.reviewRequestedUserInputKey);
+  const baseCount = Number.isFinite(Number(ledger.reviewRequestedResearchCount))
+    ? Math.max(0, Math.floor(Number(ledger.reviewRequestedResearchCount)))
+    : 0;
+  const differentUserTurn = Boolean(curUserKey && baseUserKey && curUserKey !== baseUserKey);
+
+  const matched = [];
+  for (let i = 0; i < all.length; i++) {
+    const d = all[i];
+    if (!d) continue;
+    const dStep = Number.isSafeInteger(d.stepIdx) ? d.stepIdx : null;
+    if (rolledOver) {
+      // When USER_INPUT rolled out of the 256 KB tail, match strictly by monotonic step indices.
+      if (dStep === null) continue;
+      if (refStepIdx !== null && dStep <= refStepIdx) continue;
+      if (baseStep !== null) {
+        if (dStep > baseStep) matched.push(d);
+      } else if (minStep !== null) {
+        if (dStep >= minStep) matched.push(d);
+      } else if (refStepIdx !== null) {
+        matched.push(d);
+      }
+      continue;
+    }
+    const stepInTurn = dStep === null || curUserStep === null || dStep > curUserStep;
+    if (!stepInTurn) continue;
+    if (baselineInvalid) {
+      if (minStep !== null && dStep !== null && dStep >= minStep) {
+        matched.push(d);
+      } else if (minStep === null && baseStep !== null && dStep !== null && dStep > baseStep) {
+        matched.push(d);
+      } else if (minStep === null && typeof ledger.carriedAcrossCompact === "boolean" && i >= baseCount) {
+        matched.push(d);
+      }
+      continue;
+    }
+    if (dStep !== null && baseStep !== null) {
+      if (dStep > baseStep) matched.push(d);
+      continue;
+    }
+    if (dStep !== null && minStep !== null) {
+      if (dStep >= minStep) matched.push(d);
+      continue;
+    }
+    if (differentUserTurn) {
+      if (!baseKey || d.stepKey !== baseKey) matched.push(d);
+    } else if (i >= baseCount && (!baseKey || d.stepKey !== baseKey)) {
+      matched.push(d);
+    }
+  }
+  return { status: "ok", dispatches: matched };
+}
+
+/**
+ * Strict blind-review lifecycle state machine (P0 #2):
+ * Separates requested -> dispatched/awaiting_reply -> passed | fix_required |
+ * insufficient_evidence | failed_service | stale_after_edit | exhausted.
+ * NEVER marks passed merely on dispatch or another subagent's reply; invalidates
+ * passed verdicts if any subsequent source edit lands after dispatch.
+ */
+function reconcileReviewLedger(
+  ledger,
+  transcriptTail,
+  latestSourceEditStep = null,
+  latestSourceEditTs = 0,
+  nowMs = Date.now(),
+  sourceEditWatermarks = null
+) {
+  if (!ledger || !ledger.reviewRequested) {
+    return { ledger, state: "idle", dispatch: null, verdict: null, changed: false };
+  }
+
+  const stepped =
+    sourceEditWatermarks?.stepped ??
+    (latestSourceEditStep !== null ? { stepIdx: latestSourceEditStep, ts: latestSourceEditTs } : null);
+  const unsteppedTs =
+    Number(sourceEditWatermarks?.unsteppedTs) ||
+    (latestSourceEditStep === null && latestSourceEditTs > 0 ? latestSourceEditTs : 0);
+
+  let next = ledger;
+  let changed = false;
+
+  // 1. Invalidate previously passed review if a newer stepped OR unstepped source edit landed after dispatch
+  if (next.reviewCompleted === true || next.reviewStatus === "passed") {
+    const reviewedStep = Number.isSafeInteger(next.reviewedDispatchStep) ? next.reviewedDispatchStep : null;
+    const reviewedTs = Number(next.reviewedDispatchTs) || 0;
+    const reviewedEditTs = Number(next.reviewedEditTs) || 0;
+    const steppedEditedAfter =
+      stepped !== null &&
+      ((reviewedStep !== null && stepped.stepIdx > reviewedStep) ||
+        (reviewedStep === null &&
+          ((reviewedTs > 0 && stepped.ts > reviewedTs) || (reviewedEditTs > 0 && stepped.ts > reviewedEditTs))));
+    const unsteppedEditedAfter =
+      unsteppedTs > 0 &&
+      ((reviewedTs > 0 && unsteppedTs > reviewedTs) ||
+        (reviewedEditTs > 0 && unsteppedTs > reviewedEditTs) ||
+        (reviewedTs === 0 && reviewedEditTs === 0));
+    if (steppedEditedAfter || unsteppedEditedAfter) {
+      const nextMinStep = stepped !== null ? stepped.stepIdx + 1 : null;
+      next = {
+        ...next,
+        reviewCompleted: false,
+        reviewStatus: "stale_after_edit",
+        reviewReminded: false,
+        reviewRequestedBaselineValid: false,
+        ...(nextMinStep !== null ? { reviewRequestedMinStep: nextMinStep } : {}),
+        reviewRequestedLatestResearchStep:
+          reviewedStep !== null ? reviewedStep : next.reviewRequestedLatestResearchStep ?? null
+      };
+      changed = true;
+    } else {
+      return { ledger: next, state: "passed", dispatch: null, verdict: null, changed: false };
+    }
+  }
+
+  // 2. Locate post-request research dispatches strictly matching this review request
+  const lookup = findPostRequestResearchDispatches(next, transcriptTail);
+  if (lookup.status === "unknown_transcript") {
+    if (next.requestRecoveryFailed === true && !next.hasApprovedPlanSpec) {
+      if (next.reviewStatus !== "request_unrecoverable" || next.reviewCompleted) {
+        next = { ...next, reviewCompleted: false, reviewStatus: "request_unrecoverable" };
+        changed = true;
+      }
+      return { ledger: next, state: "request_unrecoverable", dispatch: null, verdict: null, changed };
+    }
+    return { ledger: next, state: "unknown_transcript", dispatch: null, verdict: null, changed };
+  }
+  if (lookup.dispatches.length === 0) {
+    if (next.requestRecoveryFailed === true && !next.hasApprovedPlanSpec) {
+      if (next.reviewStatus !== "request_unrecoverable" || next.reviewCompleted) {
+        next = { ...next, reviewCompleted: false, reviewStatus: "request_unrecoverable" };
+        changed = true;
+      }
+      return { ledger: next, state: "request_unrecoverable", dispatch: null, verdict: null, changed };
+    }
+    const targetState = next.reviewStatus === "stale_after_edit" ? "stale_after_edit" : "requested";
+    return { ledger: next, state: targetState, dispatch: null, verdict: null, changed };
+  }
+
+  const active = lookup.dispatches[lookup.dispatches.length - 1];
+  const snaps = next.dispatchSnapshots && typeof next.dispatchSnapshots === "object" ? next.dispatchSnapshots : null;
+  const matchedSnap =
+    (active.toolCallId && snaps?.[active.toolCallId]) ||
+    (next.lastDispatchSnap &&
+      (!active.toolCallId || !next.lastDispatchSnap.toolCallId || next.lastDispatchSnap.toolCallId === active.toolCallId)
+      ? next.lastDispatchSnap
+      : null);
+  const effectiveDispatchTs = Number(active.createdAtMs) || Number(matchedSnap?.dispatchTs) || 0;
+  const snapEditTs = Number(matchedSnap?.editTsAtDispatch) || 0;
+
+  // 3. Dispatch must cover BOTH stepped edits AND any unstepped timestamp-only edits independently.
+  //    A pre-dispatch stepped edit must NEVER mask a post-dispatch unstepped edit.
+  let versionState = "verified";
+  if (stepped !== null) {
+    if (Number.isSafeInteger(active.stepIdx)) {
+      if (stepped.stepIdx > active.stepIdx) versionState = "stale";
+    } else if (effectiveDispatchTs > 0 || snapEditTs > 0) {
+      if ((effectiveDispatchTs > 0 && stepped.ts > effectiveDispatchTs) || (snapEditTs > 0 && stepped.ts > snapEditTs)) {
+        versionState = "stale";
+      }
+    } else {
+      versionState = "unverifiable";
+    }
+  }
+  if (versionState !== "stale" && unsteppedTs > 0) {
+    if (effectiveDispatchTs > 0 || snapEditTs > 0) {
+      if (
+        (effectiveDispatchTs > 0 && unsteppedTs > effectiveDispatchTs) ||
+        (snapEditTs > 0 && unsteppedTs > snapEditTs)
+      ) {
+        versionState = "stale";
+      }
+    } else {
+      versionState = "unverifiable";
+    }
+  }
+  if (versionState === "stale") {
+    if (next.reviewStatus !== "stale_after_edit" || next.reviewCompleted) {
+      next = { ...next, reviewCompleted: false, reviewStatus: "stale_after_edit" };
+      changed = true;
+    }
+    return { ledger: next, state: "stale_after_edit", dispatch: active, verdict: null, changed };
+  }
+
+  // 4. Service failure on invoke_subagent(research) -> fail-open with insufficient_evidence
+  if (active.failed) {
+    if (next.reviewStatus !== "failed_service" || next.reviewCompleted) {
+      next = { ...next, reviewCompleted: false, reviewStatus: "failed_service" };
+      changed = true;
+    }
+    return { ledger: next, state: "failed_service", dispatch: active, verdict: null, changed };
+  }
+
+  // 5. No strictly-correlated reply from this dispatch's research subagent yet
+  if (!active.verdict) {
+    if (next.reviewStatus !== "awaiting_reply" || next.reviewCompleted) {
+      next = {
+        ...next,
+        reviewCompleted: false,
+        reviewStatus: "awaiting_reply",
+        dispatchedStepIdx: active.stepIdx ?? null,
+        targetSubagentId: active.subagentIds?.[0] || ""
+      };
+      changed = true;
+    }
+    return { ledger: next, state: "awaiting_reply", dispatch: active, verdict: null, changed };
+  }
+
+  const v = active.verdict;
+  if (v.status === "pass") {
+    if (versionState === "unverifiable") {
+      if (next.reviewStatus !== "unverified_version" || next.reviewCompleted) {
+        next = {
+          ...next,
+          reviewCompleted: false,
+          reviewStatus: "unverified_version",
+          targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+          lastReplyStepKey: active.replyStepKey || "",
+          lastVerdict: v.verdictRaw || "通过"
+        };
+        changed = true;
+      }
+      return { ledger: next, state: "unverified_version", dispatch: active, verdict: v, changed };
+    }
+    if (next.requestRecoveryFailed === true && !next.hasApprovedPlanSpec) {
+      if (next.reviewStatus !== "request_unrecoverable" || next.reviewCompleted) {
+        next = {
+          ...next,
+          reviewCompleted: false,
+          reviewStatus: "request_unrecoverable",
+          targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+          lastReplyStepKey: active.replyStepKey || "",
+          lastVerdict: v.verdictRaw || "通过"
+        };
+        changed = true;
+      }
+      return { ledger: next, state: "request_unrecoverable", dispatch: active, verdict: v, changed };
+    }
+    next = {
+      ...next,
+      reviewCompleted: true,
+      reviewStatus: "passed",
+      reviewedDispatchStep: active.stepIdx ?? null,
+      reviewedDispatchTs: effectiveDispatchTs,
+      reviewedEditStep: stepped?.stepIdx ?? null,
+      reviewedEditTs: Math.max(latestSourceEditTs || 0, unsteppedTs || 0),
+      targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+      lastVerdict: v.verdictRaw || "通过",
+      lastVerdictSummary: ""
+    };
+    return { ledger: next, state: "passed", dispatch: active, verdict: v, changed: true };
+  }
+
+  if (v.status === "fix_required" || v.status === "insufficient_evidence") {
+    if (v.status === "insufficient_evidence" && next.requestRecoveryFailed === true && !next.hasApprovedPlanSpec) {
+      if (next.reviewStatus !== "request_unrecoverable" || next.reviewCompleted) {
+        next = {
+          ...next,
+          reviewCompleted: false,
+          reviewStatus: "request_unrecoverable",
+          targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+          lastReplyStepKey: active.replyStepKey || "",
+          lastVerdict: v.verdictRaw || "证据不足",
+          lastVerdictSummary: v.summary || ""
+        };
+        changed = true;
+      }
+      return { ledger: next, state: "request_unrecoverable", dispatch: active, verdict: v, changed };
+    }
+    if (
+      next.reviewStatus !== v.status ||
+      next.reviewCompleted ||
+      next.lastVerdictSummary !== (v.summary || "") ||
+      next.lastReplyStepKey !== (active.replyStepKey || "")
+    ) {
+      next = {
+        ...next,
+        reviewCompleted: false,
+        reviewStatus: v.status,
+        targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+        lastReplyStepKey: active.replyStepKey || "",
+        lastVerdict: v.verdictRaw || v.status,
+        lastVerdictSummary: v.summary || ""
+      };
+      changed = true;
+    }
+    return { ledger: next, state: v.status, dispatch: active, verdict: v, changed };
+  }
+
+  // Unstructured reply with no Verdict header and no blocking/omission cues -> unverified
+  if (next.reviewStatus !== "unknown_verdict" || next.reviewCompleted) {
+    next = {
+      ...next,
+      reviewCompleted: false,
+      reviewStatus: "unknown_verdict",
+      targetSubagentId: active.replySubagentId || active.subagentIds?.[0] || "",
+      lastReplyStepKey: active.replyStepKey || ""
+    };
+    changed = true;
+  }
+  return { ledger: next, state: "unknown_verdict", dispatch: active, verdict: v, changed };
+}
+
+function captureReviewRequestBaseline(transcriptTail, effectiveEvents, initialNumSteps) {
+  const canCaptureBaseline = Boolean(
+    hasReadableTranscriptTail(transcriptTail) &&
+      transcriptTail.adapter?.readStatus !== "empty" &&
+      !transcriptTail.tailRolledOverWithoutUserInput
+  );
+  const maxEventStep = effectiveEvents.reduce((acc, ev) => {
+    const s = parseNonNegInt(ev?.stepIdx);
+    return s !== null && (acc === null || s > acc) ? s : acc;
+  }, null);
+  const reviewRequestedMinStep =
+    initialNumSteps !== null ? initialNumSteps : maxEventStep !== null ? maxEventStep + 1 : null;
+  return {
+    reviewRequestedBaselineValid: canCaptureBaseline,
+    ...(reviewRequestedMinStep !== null ? { reviewRequestedMinStep } : {}),
+    ...(canCaptureBaseline
+      ? {
+          reviewRequestedUserInputKey: nonEmptyString(transcriptTail?.latestUserInputKey),
+          reviewRequestedResearchCount: Number.isFinite(Number(transcriptTail?.researchInvokeCountSinceUserInput))
+            ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
+            : 0,
+          reviewRequestedLatestResearchStep: Number.isSafeInteger(transcriptTail?.latestResearchInvokeStep)
+            ? transcriptTail.latestResearchInvokeStep
+            : null,
+          reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail?.latestResearchInvokeKey)
+        }
+      : {})
+  };
+}
+
+function carryReviewAcrossCompact(ledger) {
+  if (!ledger || ledger.skipReview || ledger.reviewCompleted === true || ledger.reviewStatus === "passed") {
+    return null;
+  }
+  if (!ledger.wroteSource && !ledger.armed) return null;
+  return {
+    ...ledger,
+    carriedAcrossCompact: true,
+    reviewReminded: false,
+    reviewCompleted: false,
+    reviewStatus: ledger.reviewRequested ? "requested" : "idle",
+    reviewRequestedBaselineValid: false,
+    reviewRequestedMinStep: null,
+    reviewRequestedUserInputKey: "",
+    reviewRequestedResearchCount: 0,
+    reviewRequestedLatestResearchStep: null,
+    reviewRequestedLatestResearchKey: "",
+    reviewedDispatchStep: null,
+    reviewedDispatchTs: 0,
+    reviewedEditStep: null,
+    reviewedEditTs: 0,
+    requestRecoveryFailed: false,
+    dispatchSnapshots: {},
+    lastDispatchSnap: null,
+    dispatchedStepIdx: null,
+    targetSubagentId: "",
+    lastReplyStepKey: ""
+  };
+}
+
 function hasPostRequestResearchInvoke(plan, transcriptTail) {
   if (!plan?.reviewRequested) return null;
   if (plan.reviewCompleted === true) return true;
-  const baselineExplicitlyInvalid = plan.reviewRequestedBaselineValid === false;
-  const hasBaseline =
-    !baselineExplicitlyInvalid &&
-    (plan.reviewRequestedBaselineValid === true ||
-      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedResearchCount") ||
-      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchStep") ||
-      Object.prototype.hasOwnProperty.call(plan, "reviewRequestedLatestResearchKey"));
-  if (!hasBaseline && !baselineExplicitlyInvalid) return null;
-  if (
-    !hasReadableTranscriptTail(transcriptTail) ||
-    transcriptTail.adapter?.readStatus === "empty" ||
-    transcriptTail.tailRolledOverWithoutUserInput
-  ) {
-    return null;
-  }
-  const curCount = Number.isFinite(Number(transcriptTail.researchInvokeCountSinceUserInput))
-    ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
-    : 0;
-  // A research invocation prior to the latest USER_INPUT can never satisfy post-request blind review.
-  if (curCount <= 0) {
-    return false;
-  }
-  const curStep = Number.isSafeInteger(transcriptTail.latestResearchInvokeStep)
-    ? transcriptTail.latestResearchInvokeStep
-    : null;
-  const curUserKey = nonEmptyString(transcriptTail.latestUserInputKey);
-  const curUserStep = parseStepKeyNumber(curUserKey);
-  const stepIsInCurrentTurn = curStep !== null && (curUserStep === null || curStep > curUserStep);
-
-  if (baselineExplicitlyInvalid) {
-    const minStep = Number.isSafeInteger(plan.reviewRequestedMinStep) ? plan.reviewRequestedMinStep : null;
-    if (minStep !== null && stepIsInCurrentTurn) {
-      return curStep >= minStep;
-    }
-    return null;
-  }
-
-  const baseStep = Number.isSafeInteger(plan.reviewRequestedLatestResearchStep)
-    ? plan.reviewRequestedLatestResearchStep
-    : null;
-  if (stepIsInCurrentTurn && (baseStep === null || curStep > baseStep)) {
-    return true;
-  }
-  const curKey = nonEmptyString(transcriptTail.latestResearchInvokeKey);
-  const baseKey = nonEmptyString(plan.reviewRequestedLatestResearchKey);
-  const baseCount = Number.isFinite(Number(plan.reviewRequestedResearchCount))
-    ? Math.max(0, Math.floor(Number(plan.reviewRequestedResearchCount)))
-    : 0;
-  const baseUserKey = nonEmptyString(plan.reviewRequestedUserInputKey);
-  if (curUserKey && baseUserKey && curUserKey !== baseUserKey) {
-    if (curCount > 0 || (curKey && curKey !== baseKey)) {
-      return true;
-    }
-  } else if (curCount > baseCount) {
-    return true;
-  }
-  return false;
+  const lookup = findPostRequestResearchDispatches(plan, transcriptTail);
+  if (lookup.status === "unknown_transcript") return null;
+  return lookup.dispatches.length > 0;
 }
 
 function advanceGoalClearWatermark(state, candidates = []) {
@@ -659,6 +1029,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.turnAllowTestWeakening = Boolean(
       allowsTestWeakening(rawLastUserInput) || inheritedPlanSignals?.allowTestWeakening
     );
+    nextState.turnAllowStubPlaceholder = Boolean(
+      allowsStubPlaceholder(rawLastUserInput) ||
+        (txPlanRequest ? allowsStubPlaceholder(txPlanRequest) : false)
+    );
+    nextState.turnStubBaselines = {};
     nextState.turnAutoRetries = 0;
     nextState.lastDanglingAskRetryStepKey = "";
     nextState.lastDanglingAskRetryAskCount = -1;
@@ -666,6 +1041,10 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.turnBaseExecutionNum = null;
     nextState.lastContinueEventSig = "";
     nextState.testAuditNoticedSig = "";
+    nextState.todoAuditNoticedSig = "";
+    nextState.stubNudgeCount = 0;
+    nextState.zeroEditNudged = false;
+    nextState.preToolInjectedCallIds = [];
     nextState.turnRetryOverride = parseTurnRetryOverride(intentProse);
     nextState.turnUnattendedGoal = Boolean(
       UNATTENDED_GOAL_RE.test(intentProse) ||
@@ -673,10 +1052,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     );
     stateChanged = true;
 
+    const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
     const compactCmd = parseCompactSlashCommand(rawLastUserInput);
     if (compactCmd.isCompact) {
       let carriedDeliveryGate = null;
-      if (effSettings.deliveryTestGateEnabled && nextState.deliveryGate && !nextState.deliveryGate.skipCheck) {
+      if (effectiveDeliveryGate && nextState.deliveryGate && !nextState.deliveryGate.skipCheck) {
         const advancedBeforeCompact = advanceDeliveryGate(
           nextState.deliveryGate,
           effectiveEvents,
@@ -688,7 +1068,16 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           nowMs
         );
       }
-      nextState.freePlan = null;
+      const carriedPlan =
+        (effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode) && nextState.freePlan
+          ? carryReviewAcrossCompact(advancePlan(nextState.freePlan, effectiveEvents))
+          : null;
+      const carriedStrictReview =
+        effSettings.strictDeliveryMode && nextState.strictReview
+          ? carryReviewAcrossCompact(nextState.strictReview)
+          : null;
+      nextState.freePlan = carriedPlan;
+      nextState.strictReview = carriedStrictReview;
       nextState.deliveryGate = carriedDeliveryGate;
       nextState.swarmActive = false;
       nextState.swarmLastActivityKey = "";
@@ -712,12 +1101,18 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState.turnUnattendedGoal = false;
         nextState.turnRetryOverride = null;
         nextState.turnAllowTestWeakening = false;
+        nextState.turnAllowStubPlaceholder = false;
         nextState.lastTurnSignals = null;
       }
       nextState.turnAutoRetries = 0;
       nextState.turnBaseExecutionNum = null;
       nextState.lastContinueEventSig = "";
       nextState.testAuditNoticedSig = "";
+      nextState.todoAuditNoticedSig = "";
+      nextState.stubNudgeCount = 0;
+      nextState.zeroEditNudged = false;
+      nextState.preToolInjectedCallIds = [];
+      nextState.turnStubBaselines = {};
       nextState.turnAuditFloorTs = 0;
       nextState.turnAuditFloorStep = -1;
       nextState.lastPlanBoostKey = "";
@@ -733,7 +1128,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.resolvedSteps = {};
       nextState.postCompactCourtesyPending = !compactCmd.hasContinuationAction;
       shouldResetEvents = true;
-      if (compactCmd.hasContinuationAction && effSettings.deliveryTestGateEnabled) {
+      if (compactCmd.hasContinuationAction) {
+        if (nextState.freePlan?.carriedAcrossCompact) {
+          nextState.freePlan = { ...nextState.freePlan, carriedAcrossCompact: false };
+        }
+        if (nextState.strictReview?.carriedAcrossCompact) {
+          nextState.strictReview = { ...nextState.strictReview, carriedAcrossCompact: false };
+        }
+      }
+      if (compactCmd.hasContinuationAction && effectiveDeliveryGate) {
         const contGateKey = `turn:${nextState.userTurnCount || 0}`;
         const contStripped = rawLastUserInput.replace(/```[\s\S]*?```/g, " ");
         const contPrefs = planPreferences(contStripped);
@@ -800,16 +1203,65 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
   }
 
-  // A fresh user task or plan revision ends the preceding plan. A replay of the same approval
-  // or a background wakeup retains its one-shot budgets.
-  const planLedgerActive = effSettings.planTier === "free" || effSettings.freePlanReviewEnabled;
+  // A fresh user task or plan revision ends the preceding plan. A replay of the same approval,
+  // a post-compact continuation of an unfinished carried plan, or a background wakeup retains budgets.
+  const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
+  const planLedgerActive =
+    effSettings.planTier === "free" || effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
+  const compactIntentOnTurnEntry =
+    isNewUserTurn &&
+    !isBgTaskWakeup &&
+    activeSlash.size === 0 &&
+    !approval.isApproved &&
+    !approval.isRevisionRequested
+      ? detectCompactConversationRequest(rawLastUserInput)
+      : { requested: false, focusHint: "" };
+  const preserveCarriedForCompactGuidance = Boolean(
+    compactIntentOnTurnEntry.requested &&
+      !nextState.swarmActive &&
+      !nextState.goalActive &&
+      !approval.requiresConfirmation
+  );
+  const hasCarriedAcrossCompactLedger = Boolean(
+    nextState.deliveryGate?.carriedAcrossCompact ||
+      nextState.strictReview?.carriedAcrossCompact ||
+      nextState.freePlan?.carriedAcrossCompact
+  );
+  const trimmedIntentProse = intentProse.trim();
+  const explicitNewTaskPivot =
+    /(?:^|[\s，,。；;])(?:换个任务|换一个任务|新任务|全新任务|切换(?:到|成)?新任务|另起一个|不用管刚才|先不管刚才|忘掉刚才|忽略刚才|switch\s+to\s+a\s+new\s+task|new\s+unrelated\s+task|different\s+task|forget\s+the\s+previous|ignore\s+the\s+previous)/i.test(
+      trimmedIntentProse
+    );
+  const postCompactContinueCue =
+    /^(?:(?:好的?|嗯|行|那|现在|接下来|然后)?[，,\s]*(?:请你?|帮我|麻烦|咱们|我们)?\s*)?(?:继续|接着|接续|恢复上下文|回到刚才|把(?:刚才|前面|上面|剩下|剩余|未完成|原|当前)|完成(?:刚才|前面|上面|剩下|剩余|未完成|原|当前))/.test(
+      trimmedIntentProse
+    ) ||
+    /^(?:(?:ok(?:ay)?|sure|great|now|next|then)[,\s]+)?(?:(?:please|kindly|let['’]s|can\s+(?:you|we)|could\s+(?:you|we)|help\s+me)\s+)?(?:continue|resume|proceed|finish|complete|pick\s+up|carry\s+on|go\s+ahead)\b/i.test(
+      trimmedIntentProse
+    ) ||
+    /(?:(?:刚才|前面|上面|上次|原|当前)(?:那个|这个|的)?(?:任务|改动|修改|修复|测试|验证|工作|问题)|(?:the\s+)?(?:same|previous|prior|remaining|unfinished|original)\s+(?:[\w-]+\s+){0,4}(?:task|fix|change|changes|work|test|tests|issue|bug)\b)/i.test(
+      trimmedIntentProse
+    ) ||
+    /\bctx_resume\s*\(/i.test(rawLastUserInput);
+  const isPostCompactContinueInput = Boolean(
+    isNewUserTurn &&
+      (hadCourtesyPending || Boolean(transcriptTail?.sawCompactInTail) || hasCarriedAcrossCompactLedger) &&
+      !explicitNewTaskPivot &&
+      postCompactContinueCue
+  );
   if (
     nextState.freePlan &&
     (!planLedgerActive ||
       approval.isRevisionRequested ||
-      (isNewUserTurn && !approvedNotice && (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))
+      (isNewUserTurn &&
+        !approvedNotice &&
+        !(nextState.freePlan.carriedAcrossCompact && (isPostCompactContinueInput || preserveCarriedForCompactGuidance || !hasFreshInput)) &&
+        (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))
   ) {
     nextState.freePlan = null;
+    stateChanged = true;
+  } else if (nextState.freePlan?.carriedAcrossCompact && isNewUserTurn && hasFreshInput && !preserveCarriedForCompactGuidance) {
+    nextState.freePlan = { ...nextState.freePlan, carriedAcrossCompact: false };
     stateChanged = true;
   }
   if (nextState.freePlan) {
@@ -820,17 +1272,26 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
   }
 
-  const compactIntentOnTurnEntry =
-    isNewUserTurn &&
-    !isBgTaskWakeup &&
-    activeSlash.size === 0 &&
-    !approval.isApproved &&
-    !approval.isRevisionRequested
-      ? detectCompactConversationRequest(rawLastUserInput)
-      : { requested: false, focusHint: "" };
+  // Manage strictReview ledger across turns and /compact carry-over (P0 #3 + P1 #4)
+  if (!effSettings.strictDeliveryMode) {
+    if (nextState.strictReview !== null) {
+      nextState.strictReview = null;
+      stateChanged = true;
+    }
+  } else if (isNewUserTurn) {
+    if (nextState.strictReview?.carriedAcrossCompact && (!hasFreshInput || preserveCarriedForCompactGuidance)) {
+      // Preserve carried strictReview across empty input or compact-guidance turn
+    } else if (nextState.strictReview?.carriedAcrossCompact && isPostCompactContinueInput) {
+      nextState.strictReview = { ...nextState.strictReview, carriedAcrossCompact: false };
+      stateChanged = true;
+    } else if (nextState.strictReview !== null) {
+      nextState.strictReview = null;
+      stateChanged = true;
+    }
+  }
 
-  // Delivery Test Gate per-turn ledger (all tiers, opt-in via deliveryTestGateEnabled)
-  if (effSettings.deliveryTestGateEnabled) {
+  // Delivery Test Gate per-turn ledger (unified: deliveryTestGateEnabled || strictDeliveryMode)
+  if (effectiveDeliveryGate) {
     if (isNewUserTurn || !nextState.deliveryGate) {
       const gateKey = `turn:${nextState.userTurnCount || 0}`;
       const strippedUserProse = rawLastUserInput.replace(/```[\s\S]*?```/g, " ");
@@ -846,13 +1307,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             null
         : null;
       const gateRequested = requestedProjectCheck(rawLastUserInput, wsRoots) || inheritedRequested;
-      if (isNewUserTurn && nextState.deliveryGate?.carriedAcrossCompact === true) {
-        const preserveCarriedForCompactGuidance = Boolean(
-          compactIntentOnTurnEntry.requested &&
-            !nextState.swarmActive &&
-            !nextState.goalActive &&
-            !approval.requiresConfirmation
-        );
+      const shouldInheritCarriedGate = Boolean(
+        isNewUserTurn &&
+          nextState.deliveryGate?.carriedAcrossCompact === true &&
+          (!hasFreshInput || preserveCarriedForCompactGuidance || isPostCompactContinueInput)
+      );
+      if (shouldInheritCarriedGate) {
         nextState.deliveryGate = {
           ...nextState.deliveryGate,
           key: gateKey,
@@ -1387,7 +1847,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             uiOnly,
             mode: "plan_approved",
             model: effSettings.lightExecutorModel,
-            deliveryTestGateEnabled: Boolean(effSettings.deliveryTestGateEnabled && !planSkipCheck),
+            deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !planSkipCheck),
             deliveryTestCommand: effSettings.deliveryTestCommand,
             prePlanReviewEnabled: runPrePlanReviewBeforeLightExec
           }),
@@ -1429,22 +1889,58 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState.deliveryGate?.allowTestWeakening ||
       nextState.turnAllowTestWeakening
   );
+  const allowStubThisTurn = Boolean(
+    allowsStubPlaceholder(rawLastUserInput) || nextState.turnAllowStubPlaceholder
+  );
   const auditTurnFloorTs = nextState.turnAuditFloorTs || nextState.lastTurnStartTs || 0;
   const auditTurnFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
   const activeTestWeakening = !allowWeakeningThisTurn
     ? collectActiveTestWeakening(
         effectiveEvents,
         auditTurnFloorTs,
-        effSettings.deliveryTestGateEnabled,
+        effectiveDeliveryGate,
         auditTurnFloorStep
       )
     : null;
+  const preDefaultCwd = nonEmptyString(payload.cwd) || (Array.isArray(wsRoots) ? nonEmptyString(wsRoots[0]) : "");
+  const turnIntegrityFacts = collectTurnIntegrityFacts(
+    effectiveEvents,
+    auditTurnFloorTs,
+    auditTurnFloorStep,
+    preDefaultCwd
+  );
 
   let plan = nextState.freePlan;
-  if (plan?.reviewRequested && !plan.reviewCompleted && hasPostRequestResearchInvoke(plan, transcriptTail) === true) {
-    plan = { ...plan, reviewCompleted: true };
-    nextState.freePlan = plan;
-    stateChanged = true;
+  if (plan?.reviewRequested) {
+    const planSync = reconcileReviewLedger(
+      plan,
+      transcriptTail,
+      turnIntegrityFacts.latestSourceEditStep,
+      turnIntegrityFacts.latestSourceEditTs,
+      nowMs,
+      turnIntegrityFacts.sourceEditWatermarks
+    );
+    if (planSync.changed) {
+      plan = planSync.ledger;
+      nextState.freePlan = plan;
+      stateChanged = true;
+    }
+  }
+  let strictReview = nextState.strictReview;
+  if (strictReview?.reviewRequested) {
+    const srSync = reconcileReviewLedger(
+      strictReview,
+      transcriptTail,
+      turnIntegrityFacts.latestSourceEditStep,
+      turnIntegrityFacts.latestSourceEditTs,
+      nowMs,
+      turnIntegrityFacts.sourceEditWatermarks
+    );
+    if (srSync.changed) {
+      strictReview = srSync.ledger;
+      nextState.strictReview = strictReview;
+      stateChanged = true;
+    }
   }
   const lightExecutorCompleted = Boolean(
     plan?.lightExecutorDispatched &&
@@ -1452,38 +1948,23 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       (transcriptTail?.hasSubagentReplySinceUserInput ||
         (isBgTaskWakeup && !transcriptTail?.hasBgTaskCompletionSinceUserInput))
   );
-  if ((plan?.wroteSource || lightExecutorCompleted) && effSettings.freePlanReviewEnabled && !uiOnly && !plan.reviewRequested &&
+  const planReviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
+  if ((plan?.wroteSource || lightExecutorCompleted) && planReviewEnabled && !uiOnly && !plan.reviewRequested &&
       !plan.skipReview && !activeSlash.size && !activePlanBlock && !transcriptTail?.awaitingUserApprovalOrQuestion) {
-    const canCaptureBaseline = Boolean(
-      hasReadableTranscriptTail(transcriptTail) &&
-        transcriptTail.adapter?.readStatus !== "empty" &&
-        !transcriptTail.tailRolledOverWithoutUserInput
-    );
-    const maxEventStep = effectiveEvents.reduce((acc, ev) => {
-      const s = parseNonNegInt(ev?.stepIdx);
-      return s !== null && (acc === null || s > acc) ? s : acc;
-    }, null);
-    const reviewRequestedMinStep =
-      initialNumSteps !== null ? initialNumSteps : maxEventStep !== null ? maxEventStep + 1 : null;
+    const baseline = captureReviewRequestBaseline(transcriptTail, effectiveEvents, initialNumSteps);
+    const planReqForHash = txPlanRequest || rawLastUserInput || "";
     nextState.freePlan = {
       ...plan,
       reviewRequested: true,
       reviewReminded: false,
       reviewCompleted: false,
-      reviewRequestedBaselineValid: canCaptureBaseline,
-      ...(reviewRequestedMinStep !== null ? { reviewRequestedMinStep } : {}),
-      ...(canCaptureBaseline
-        ? {
-            reviewRequestedUserInputKey: nonEmptyString(transcriptTail?.latestUserInputKey),
-            reviewRequestedResearchCount: Number.isFinite(Number(transcriptTail?.researchInvokeCountSinceUserInput))
-              ? Math.max(0, Math.floor(Number(transcriptTail.researchInvokeCountSinceUserInput)))
-              : 0,
-            reviewRequestedLatestResearchStep: Number.isSafeInteger(transcriptTail?.latestResearchInvokeStep)
-              ? transcriptTail.latestResearchInvokeStep
-              : null,
-            reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail?.latestResearchInvokeKey)
-          }
-        : {})
+      reviewStatus: "requested",
+      reviewRejectRetries: 0,
+      requestHash: hashUserInput(planReqForHash),
+      requestStepKey: nonEmptyString(transcriptTail?.planRequestStepKey) || nonEmptyString(transcriptTail?.latestUserInputKey),
+      requestRef: transcriptTail?.planRequestRef || transcriptTail?.latestUserInputRef || null,
+      editedFiles: turnIntegrityFacts.editedFiles,
+      ...baseline
     };
     let auditExtra = "";
     if (activeTestWeakening) {
@@ -1919,7 +2400,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
       }
       const autoPrefs = planPreferences(rawLastUserInput.replace(/```[\s\S]*?```/g, " "));
-      if (effSettings.freePlanReviewEnabled && !autoPrefs.skipReview) {
+      if (planReviewEnabled && !autoPrefs.skipReview) {
         nextState.freePlan = {
           key: `light_auto:${nextState.userTurnCount}`,
           skipCheck: Boolean(autoPrefs.skipCheck),
@@ -1942,7 +2423,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           uiOnly,
           mode: "auto",
           model: effSettings.lightExecutorModel,
-          deliveryTestGateEnabled: Boolean(effSettings.deliveryTestGateEnabled && !autoSkipCheck),
+          deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !autoSkipCheck),
           deliveryTestCommand: effSettings.deliveryTestCommand,
           prePlanReviewEnabled: runAutoPrePlanReview
         }),
@@ -1989,8 +2470,77 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     };
   }
 
-  // 7. Priority 5: Delivery Test Gate invalid custom command or conservative missing-test disclosure (once per turn)
-  const activeGate = effSettings.deliveryTestGateEnabled ? nextState.deliveryGate : null;
+  // 7. Priority 5: Delivery Test Gate invalid custom command, strict-mode blind review arming, or missing-test disclosure
+  const activeGate = effectiveDeliveryGate ? nextState.deliveryGate : null;
+  const activeGateStatus =
+    activeGate && activeGate.wroteSource && !activeGate.skipCheck
+      ? evaluateDeliveryGateStatus(activeGate, effSettings.deliveryTestCommand)
+      : null;
+
+  // 7A. Strict Delivery Mode substantive-edit blind review (A2 + A3: >=2 source files, multi-item reqs, or untested scope)
+  const turnPrefsForStrict = hasFreshInput ? planPreferences(rawLastUserInput.replace(/```[\s\S]*?```/g, " ")) : null;
+  const skipStrictReview = Boolean(
+    turnPrefsForStrict?.skipReview || midTurnSignals?.skipReview || nextState.strictReview?.skipReview
+  );
+  if (
+    effSettings.strictDeliveryMode &&
+    !plan &&
+    !uiOnly &&
+    !skipStrictReview &&
+    activeSlash.size === 0 &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion &&
+    !nextState.strictReview?.reviewRequested
+  ) {
+    const editedCount = turnIntegrityFacts.sourceEditedFiles.length;
+    const hasUntestedScope = Boolean(activeGateStatus && activeGateStatus.untestedScopes.length > 0);
+    const hasMultiReq = Boolean(hasMultiItemRequirements(rawLastUserInput) && (editedCount >= 1 || activeGate?.wroteSource));
+    let armedReason = "";
+    if (editedCount >= 2) armedReason = "multi_file";
+    else if (hasMultiReq) armedReason = "multi_req";
+    else if (hasUntestedScope && (activeGate?.wroteSource || editedCount >= 1)) armedReason = "untested_scope";
+
+    if (armedReason) {
+      const baseline = captureReviewRequestBaseline(transcriptTail, effectiveEvents, initialNumSteps);
+      nextState.strictReview = {
+        key: `strict:${nextState.userTurnCount || 0}`,
+        armed: true,
+        armedReason,
+        wroteSource: true,
+        skipReview: false,
+        reviewRequested: true,
+        reviewReminded: false,
+        reviewCompleted: false,
+        reviewStatus: "requested",
+        reviewRejectRetries: 0,
+        requestHash: hashUserInput(rawLastUserInput || ""),
+        requestStepKey: nonEmptyString(transcriptTail?.latestUserInputKey) || nextState.lastTurnUserInputKey || "",
+        requestRef: transcriptTail?.latestUserInputRef || null,
+        editedFiles: turnIntegrityFacts.editedFiles,
+        ...baseline
+      };
+      const reasonLabelZh =
+        armedReason === "untested_scope"
+          ? "改动目录缺少自动测试命令（无测兜底盲审）"
+          : armedReason === "multi_req"
+            ? "多条需求清单逐项核销"
+            : `实质跨文件改动（${editedCount} 个文件）`;
+      stateChanged = true;
+      return {
+        nextState,
+        injectStep: buildInjectStep({
+          uiOnly,
+          systemMessage:
+            `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。改完源码并跑通测试后，交付前请调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，隔离聊天历史，宿主将自动注入原始需求与改动文件真值清单）。仅当 research 返回 Verdict: 通过且无遗漏/阻断项时方可交付；首次盲审 1 次，若未通过修完最多复审 2 次。用户说「跳过盲审」可豁免。`
+        }),
+        shouldResetEvents,
+        reasonCode: "strict_delivery_review",
+        stateChanged,
+        metrics
+      };
+    }
+  }
+
   if (
     activeGate &&
     activeGate.wroteSource &&
@@ -2001,7 +2551,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !activePlanBlock &&
     !transcriptTail?.awaitingUserApprovalOrQuestion
   ) {
-    const gateStatus = evaluateDeliveryGateStatus(activeGate, effSettings.deliveryTestCommand);
+    const gateStatus = activeGateStatus || evaluateDeliveryGateStatus(activeGate, effSettings.deliveryTestCommand);
     if (gateStatus.invalidCustomCommand) {
       nextState.deliveryGate = { ...activeGate, noCmdNoticed: true };
       stateChanged = true;
@@ -2021,6 +2571,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       };
     }
     if (
+      !effSettings.strictDeliveryMode &&
       gateStatus.untestedScopes.length > 0 &&
       gateStatus.pendingChecks.length === 0 &&
       gateStatus.failedChecks.length === 0
@@ -2058,7 +2609,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const filesLabel = activeTestWeakening.files.join("、");
     const detail = formatTestWeakeningDetailZh(activeTestWeakening);
     const hasPendingFreePlanReview = Boolean(
-      plan?.reviewRequested && effSettings.freePlanReviewEnabled && !plan.skipReview
+      plan?.reviewRequested && planReviewEnabled && !plan.skipReview
     );
     const planReconcileNote = plan?.hasApprovedPlanSpec
       ? ` Retain the approved implementation plan (${plan.planArtifactLabel || "implementation_plan.md"} / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).`
@@ -2077,6 +2628,34 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       }),
       shouldResetEvents,
       reasonCode: "test_assertion_weakening_audit",
+      stateChanged,
+      metrics
+    };
+  }
+
+  // 8B. Priority 6B: Plain TODO comment soft audit notice (P1: executable stubs hard-block at Stop; plain TODOs advise first)
+  if (
+    effSettings.integrityGuardEnabled &&
+    !allowStubThisTurn &&
+    turnIntegrityFacts.todoEntries.length > 0 &&
+    turnIntegrityFacts.todoSig !== nextState.todoAuditNoticedSig &&
+    !uiOnly &&
+    activeSlash.size === 0 &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion
+  ) {
+    nextState.todoAuditNoticedSig = turnIntegrityFacts.todoSig;
+    stateChanged = true;
+    const filesLabel = turnIntegrityFacts.todoEntries.map((t) => `${t.label}(${t.count})`).slice(0, 4).join("、");
+    return {
+      nextState,
+      injectStep: buildInjectStep({
+        uiOnly,
+        systemMessage:
+          `[agy-cmd 占位注释提醒] 检测到本轮在生产代码中新增了 TODO/FIXME/占位注释（${filesLabel}）。请核实是否属于尚未补齐的需求实现；若确为合理延后项，请在交付回复中明确向用户披露（本次仅作提示，不阻断正常交付）。`
+      }),
+      shouldResetEvents,
+      reasonCode: "todo_comment_soft_audit",
       stateChanged,
       metrics
     };
@@ -2108,10 +2687,40 @@ const STOP_ALLOW_REASONS = new Set([
 
 const NORMAL_STOP_REASONS = new Set(["NO_TOOL_CALL", "MODEL_STOP"]);
 
+function buildVerificationSummaryForReview(metrics, deliveryGate, deliveryTestCommand) {
+  const parts = [];
+  if (deliveryGate?.wroteSource) {
+    const gs = evaluateDeliveryGateStatus(deliveryGate, deliveryTestCommand);
+    if (gs.failedChecks.length > 0) {
+      parts.push(`FAILED: ${gs.failedChecks.map((c) => `${c.dir} -> ${c.command}`).join("; ")}`);
+    }
+    if (gs.pendingChecks.length > 0) {
+      parts.push(`PENDING: ${gs.pendingChecks.map((c) => `${c.dir} -> ${c.command}`).join("; ")}`);
+    }
+    if (gs.untestedScopes.length > 0) {
+      parts.push(`UNTESTED_SCOPES: ${gs.untestedScopes.map((s) => s.dir).join(", ")}`);
+    }
+    if (gs.allPassed && gs.untestedScopes.length === 0) {
+      parts.push("Delivery test gate passed after latest edit");
+    }
+  }
+  if (Array.isArray(deliveryGate?.unattributedWrites) && deliveryGate.unattributedWrites.length > 0) {
+    parts.push("UNATTRIBUTED_PARTIAL_WRITES: partial apply_edits omitted applied filenames");
+  }
+  if (metrics?.unresolvedVerifyFailures?.length > 0) {
+    parts.push(`UNRESOLVED_FAILS: ${metrics.unresolvedVerifyFailures.map((f) => f.cmd).slice(0, 3).join("; ")}`);
+  } else if (parts.length === 0 && metrics?.latestPassTs > 0) {
+    parts.push("Latest verification command passed");
+  }
+  return parts.join(" | ") || "No verified test pass recorded yet";
+}
+
 /**
- * Pure PreToolUse decision engine for deterministic guardrails.
- * Currently targets `exit_plan_mode` when read-only Plan Mode blocked artifact
- * writes and the user has not yet approved the inline plan.
+ * Pure PreToolUse decision engine for deterministic guardrails:
+ *   1. `exit_plan_mode`: read-only Plan Mode approval guard
+ *   2. `invoke_subagent` (flat & `Subagents[]`): inject host-verified Ground Truth into target `research` prompt via `overwrite`
+ *   3. Edit & command tools (`integrityGuardEnabled`): `force_ask` on test weakening/semantic downgrade/
+ *      config tampering/red-phase existing-test edits; `deny` on hard fake-green masked test commands
  */
 export function evaluatePreToolUse(payload, events = [], prevStateInput = null, options = {}) {
   const env = options.env ?? process.env;
@@ -2124,42 +2733,345 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
   }
 
   const toolCall = payload.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : {};
-  const toolName = nonEmptyString(toolCall.name);
-  if (toolName !== "exit_plan_mode") {
+  const { bareTool, effectiveArgs } = normalizeBareTool(toolCall.name, toolCall.args || {});
+  if (!bareTool) {
     return { decision: "allow", reason: "", reasonCode: "non_target_tool" };
   }
 
-  if (!effSettings.planFallbackEnabled) {
-    return { decision: "allow", reason: "", reasonCode: "plan_fallback_disabled" };
-  }
+  const inputEnvelope =
+    nonEmptyString(payload.lastUserInput ?? payload.last_user_input) ||
+    nonEmptyString(transcriptTail?.latestUserInput);
+  const rawUserText = unwrapUserRequestText(inputEnvelope);
 
-  const inputEnvelope = nonEmptyString(payload.lastUserInput ?? payload.last_user_input) || nonEmptyString(transcriptTail?.latestUserInput);
-  const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
-  const approval = resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, analyzeEventMetrics(resolvedEvents).latestPlanModeBlock,
-    prevState.lastTurnStartTs, effSettings.planFallbackEnabled);
-  if (approval.isApproved) {
-    return { decision: "allow", reason: "", reasonCode: "plan_already_approved" };
-  }
-
-  if (approval.isRevisionRequested) {
+  // 1. exit_plan_mode approval guard
+  if (bareTool === "exit_plan_mode") {
+    if (!effSettings.planFallbackEnabled) {
+      return { decision: "allow", reason: "", reasonCode: "plan_fallback_disabled" };
+    }
+    const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
+    const approval = resolvePendingPlanApprovalState(
+      inputEnvelope,
+      transcriptTail,
+      analyzeEventMetrics(resolvedEvents).latestPlanModeBlock,
+      prevState.lastTurnStartTs,
+      effSettings.planFallbackEnabled
+    );
+    if (approval.isApproved) {
+      return { decision: "allow", reason: "", reasonCode: "plan_already_approved" };
+    }
+    if (approval.isRevisionRequested) {
+      return {
+        decision: "force_ask",
+        reason:
+          "[agy-cmd → /plan 审批] 检测到用户发回了计划批注或打回修订意见，当前方案尚未获批。请先按修订意见更新计划并等待用户明确批准后再调用 exit_plan_mode。",
+        reasonCode: "plan_revision_exit_guard"
+      };
+    }
+    if (!approval.requiresConfirmation) {
+      return { decision: "allow", reason: "", reasonCode: "no_plan_denial" };
+    }
     return {
       decision: "force_ask",
       reason:
-        "[agy-cmd → /plan 审批] 检测到用户发回了计划批注或打回修订意见，当前方案尚未获批。请先按修订意见更新计划并等待用户明确批准后再调用 exit_plan_mode。",
-      reasonCode: "plan_revision_exit_guard"
+        "[agy-cmd → /plan 审批] 检测到当前只读 Plan Mode 拒绝了方案产物写入且尚未收到用户明确批准。请确认已审阅正文方案后再允许调用 exit_plan_mode。",
+      reasonCode: "plan_mode_exit_guard"
     };
   }
 
-  if (!approval.requiresConfirmation) {
-    return { decision: "allow", reason: "", reasonCode: "no_plan_denial" };
+  // 2. invoke_subagent(research): inject Host-Verified Review Ground Truth via overwrite (P0 #1)
+  if (bareTool === "invoke_subagent") {
+    const researchTargets = extractInvokeSubagentResearchTargets(effectiveArgs);
+    if (researchTargets.kind === "none") {
+      return { decision: "allow", reason: "", reasonCode: "non_research_subagent" };
+    }
+    const reviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
+    const activeLedgerKind =
+      prevState.freePlan?.reviewRequested && !prevState.freePlan?.reviewCompleted
+        ? "freePlan"
+        : prevState.strictReview?.reviewRequested && prevState.strictReview?.reviewStatus !== "passed"
+          ? "strictReview"
+          : "";
+    const activeLedger =
+      activeLedgerKind === "freePlan"
+        ? prevState.freePlan
+        : activeLedgerKind === "strictReview"
+          ? prevState.strictReview
+          : null;
+    if (!reviewEnabled || !activeLedger) {
+      return { decision: "allow", reason: "", reasonCode: "no_active_blind_review" };
+    }
+
+    const toolCallId = nonEmptyString(toolCall.id);
+    const prevInjectedIds = Array.isArray(prevState.preToolInjectedCallIds) ? prevState.preToolInjectedCallIds : [];
+    if (toolCallId && prevInjectedIds.includes(toolCallId)) {
+      return { decision: "allow", reason: "", reasonCode: "ground_truth_already_injected" };
+    }
+
+    const preToolNowMs = Number(options.nowMs) || Date.now();
+    const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
+    const floorTs = prevState.turnAuditFloorTs || prevState.lastTurnStartTs || 0;
+    const floorStep = Number.isInteger(prevState.turnAuditFloorStep) ? prevState.turnAuditFloorStep : -1;
+    const preToolWsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+      ? payload.workspacePaths ?? payload.workspace_paths
+      : [];
+    const preToolDefaultCwd = nonEmptyString(payload.cwd) || nonEmptyString(preToolWsRoots[0]);
+    const metrics = analyzeEventMetrics(resolvedEvents, floorTs);
+    const turnFacts = collectTurnIntegrityFacts(resolvedEvents, floorTs, floorStep, preToolDefaultCwd);
+    const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
+    const advancedGate =
+      effectiveDeliveryGate && prevState.deliveryGate
+        ? advanceDeliveryGate(prevState.deliveryGate, resolvedEvents, effSettings.deliveryTestCommand)
+        : null;
+    const activeWeak = collectActiveTestWeakening(resolvedEvents, floorTs, effectiveDeliveryGate, floorStep);
+
+    const editedFiles = [
+      ...new Set([
+        ...(Array.isArray(activeLedger.editedFiles) ? activeLedger.editedFiles : []),
+        ...turnFacts.editedFiles
+      ])
+    ];
+    const reqFromStepKey =
+      activeLedger.requestStepKey && transcriptTail?.userInputsByKey?.[activeLedger.requestStepKey]
+        ? unwrapUserRequestText(nonEmptyString(transcriptTail.userInputsByKey[activeLedger.requestStepKey]))
+        : "";
+    const planReqText = unwrapUserRequestText(nonEmptyString(transcriptTail?.planRequest));
+    const txLatestReqText = unwrapUserRequestText(nonEmptyString(transcriptTail?.latestUserInput));
+    const orderedCandidates =
+      activeLedgerKind === "freePlan"
+        ? [planReqText, reqFromStepKey, rawUserText, txLatestReqText]
+        : [reqFromStepKey, rawUserText, txLatestReqText, planReqText];
+    const expectedReqHash = nonEmptyString(activeLedger.requestHash);
+    let originalRequest = "";
+    if (expectedReqHash) {
+      originalRequest = orderedCandidates.find((c) => c && hashUserInput(c) === expectedReqHash) || "";
+    } else {
+      originalRequest = orderedCandidates.find(Boolean) || "";
+    }
+    if (!originalRequest) {
+      const txPathForRef = nonEmptyString(options.transcriptPath) || nonEmptyString(payload.transcriptPath ?? payload.transcript_path);
+      const refForLookup = activeLedger.requestRef || (activeLedger.requestStepKey ? { stepKey: activeLedger.requestStepKey } : null);
+      if (txPathForRef) {
+        originalRequest = readTranscriptUserInputByRef(txPathForRef, refForLookup, expectedReqHash);
+      }
+    }
+    const requestRecoveryFailed = Boolean(!originalRequest && expectedReqHash);
+    const stubSummary = turnFacts.execStubEntries.length > 0
+      ? turnFacts.execStubEntries.map((e) => `${e.label}(${e.execStubs.map((s) => s.label).join("/")})`).slice(0, 4).join(", ")
+      : "";
+    const todoSummary = turnFacts.todoEntries.length > 0
+      ? turnFacts.todoEntries.map((t) => `${t.label}(${t.count})`).slice(0, 4).join(", ")
+      : "";
+    const weakSummary = activeWeak
+      ? `${activeWeak.files.join(", ")} (${formatTestWeakeningDetailZh(activeWeak)})`
+      : turnFacts.configTampering.length > 0
+        ? turnFacts.configTampering.map((c) => `${c.label}: ${c.reasons.join("; ")}`).slice(0, 3).join(" | ")
+        : "";
+
+    const gt = buildHostGroundTruthBlock({
+      originalRequest,
+      requestRecoveryFailed,
+      planArtifactLabel: activeLedger.planArtifactLabel || transcriptTail?.planArtifactLabel || "",
+      hasApprovedPlanSpec: Boolean(activeLedger.hasApprovedPlanSpec || transcriptTail?.hasPlanSpec),
+      editedFiles,
+      verificationSummary: buildVerificationSummaryForReview(metrics, advancedGate, effSettings.deliveryTestCommand),
+      testWeakeningSummary: weakSummary,
+      stubSummary,
+      todoSummary,
+      maxBytes: MAX_GROUND_TRUTH_BYTES
+    });
+    const overwrite = buildResearchPromptOverwrite(effectiveArgs, gt.text);
+    if (!overwrite) {
+      return { decision: "allow", reason: "", reasonCode: "overwrite_not_applicable" };
+    }
+    const snapRec = {
+      toolCallId,
+      dispatchTs: preToolNowMs,
+      editStepAtDispatch: turnFacts.latestSourceEditStep,
+      editTsAtDispatch: Math.max(
+        turnFacts.latestSourceEditTs || 0,
+        Number(turnFacts.sourceEditWatermarks?.unsteppedTs) || 0
+      )
+    };
+    const prevSnaps =
+      activeLedger.dispatchSnapshots && typeof activeLedger.dispatchSnapshots === "object"
+        ? activeLedger.dispatchSnapshots
+        : {};
+    const nextSnapsEntries = Object.entries(prevSnaps).slice(-7);
+    if (toolCallId) nextSnapsEntries.push([toolCallId, snapRec]);
+    const updatedLedger = {
+      ...activeLedger,
+      requestRecoveryFailed,
+      dispatchSnapshots: Object.fromEntries(nextSnapsEntries),
+      lastDispatchSnap: snapRec
+    };
+    const nextState = {
+      ...prevState,
+      [activeLedgerKind]: updatedLedger,
+      ...(toolCallId ? { preToolInjectedCallIds: [...prevInjectedIds.slice(-15), toolCallId] } : {})
+    };
+    return {
+      decision: "allow",
+      reason: "",
+      overwrite,
+      reasonCode: "research_ground_truth_injected",
+      nextState,
+      stateChanged: true
+    };
   }
 
-  return {
-    decision: "force_ask",
-    reason:
-      "[agy-cmd → /plan 审批] 检测到当前只读 Plan Mode 拒绝了方案产物写入且尚未收到用户明确批准。请确认已审阅正文方案后再允许调用 exit_plan_mode。",
-    reasonCode: "plan_mode_exit_guard"
-  };
+  // 3. Deterministic Integrity Guard (default ON, 0 extra model quota)
+  if (!effSettings.integrityGuardEnabled) {
+    return { decision: "allow", reason: "", reasonCode: "integrity_guard_disabled" };
+  }
+
+  const userAllowedTestEdit = Boolean(
+    allowsTestWeakening(rawUserText) ||
+      prevState.turnAllowTestWeakening ||
+      prevState.freePlan?.allowTestWeakening ||
+      prevState.deliveryGate?.allowTestWeakening
+  );
+
+  // 3A. Command tools: deny hard fake-green commands (NEVER exempted by userAllowedTestEdit); force_ask shell test tamper
+  if (CMD_TOOL_NAMES.has(bareTool)) {
+    const cmdList = [];
+    if (bareTool === "run_command") {
+      const raw = unwrapCliFilterCommand(String(effectiveArgs.CommandLine ?? effectiveArgs.commandLine ?? effectiveArgs.command ?? "").trim());
+      if (raw) cmdList.push(raw);
+    } else if (bareTool === "run_checks") {
+      const parsed = Array.isArray(effectiveArgs.commands) ? effectiveArgs.commands : parseMaybeJson(effectiveArgs.commands);
+      for (const c of Array.isArray(parsed) ? parsed : []) {
+        const raw = unwrapCliFilterCommand(typeof c === "string" ? c : String(c?.command || "").trim());
+        if (raw) cmdList.push(raw);
+      }
+    }
+    for (const cmd of cmdList) {
+      const fakeGreen = detectHardFakeGreenCommand(cmd);
+      if (fakeGreen) {
+        return {
+          decision: "deny",
+          reason: `[agy-cmd 防伪绿拦截] ${fakeGreen.reason}。禁止用掩盖退出码的写法制造假通过，请去掉伪绿后缀按真实退出码运行测试。`,
+          reasonCode: "fake_green_command_denied"
+        };
+      }
+    }
+    if (!userAllowedTestEdit && bareTool === "run_command" && cmdList[0]) {
+      const shellTamper = detectShellTestFileTampering(cmdList[0]);
+      if (shellTamper) {
+        return {
+          decision: "force_ask",
+          reason: `[agy-cmd 测试完整性保护] 检测到 ${shellTamper.reason}。请确认是否允许通过 Shell 修改测试文件。`,
+          reasonCode: "shell_test_tamper_guard"
+        };
+      }
+    }
+    return { decision: "allow", reason: "", reasonCode: "cmd_integrity_ok" };
+  }
+
+  // 3B. Edit tools: test weakening, semantic downgrade, write_file overwrite, config tampering, & red-phase test lock
+  if (EDIT_TOOL_NAMES.has(bareTool)) {
+    if (bareTool === "apply_edits" && effectiveArgs.dryRun === true) {
+      return { decision: "allow", reason: "", reasonCode: "dry_run_skip" };
+    }
+    const hasArtifactMeta = Boolean(effectiveArgs.ArtifactMetadata || effectiveArgs.artifactMetadata);
+    const targetRaw = String(
+      effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
+    );
+    const looksLikePlanPath = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i.test(targetRaw);
+    if (hasArtifactMeta || looksLikePlanPath) {
+      return { decision: "allow", reason: "", reasonCode: "edit_exempt" };
+    }
+
+    const cwd = nonEmptyString(effectiveArgs.cwd ?? effectiveArgs.Cwd) || nonEmptyString(payload.cwd);
+    const wsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+      ? payload.workspacePaths ?? payload.workspace_paths
+      : [];
+    const baselineCapture = captureEditToolStubBaselines(
+      bareTool,
+      effectiveArgs,
+      prevState.turnStubBaselines,
+      cwd,
+      wsRoots
+    );
+    const allowWithBaseline = (reasonCode) =>
+      baselineCapture.changed
+        ? {
+            decision: "allow",
+            reason: "",
+            reasonCode,
+            nextState: { ...prevState, turnStubBaselines: baselineCapture.baselines },
+            stateChanged: true
+          }
+        : { decision: "allow", reason: "", reasonCode };
+
+    if (userAllowedTestEdit) {
+      return allowWithBaseline("edit_exempt");
+    }
+
+    const integrity = analyzeEditIntegrity(bareTool, effectiveArgs, {
+      cwd,
+      workspaceRoots: wsRoots,
+      allowDiskRead: true
+    });
+    if (!integrity) {
+      return allowWithBaseline("edit_integrity_ok");
+    }
+
+    if (integrity.configTampering.length > 0) {
+      const details = integrity.configTampering
+        .map((c) => `${c.label}（${c.reasons.join("、")}）`)
+        .slice(0, 3)
+        .join("；");
+      return {
+        decision: "force_ask",
+        reason: `[agy-cmd 校验配置保护] 检测到 AI 正在修改测试/检查配置并疑似放宽通过条件：${details}。请确认是否允许此次修改。`,
+        reasonCode: "config_tamper_guard"
+      };
+    }
+
+    if (integrity.weakening) {
+      const filesLabel = integrity.weakening.files.join("、");
+      const detail = formatEnhancedWeakeningZh(integrity.weakening);
+      return {
+        decision: "force_ask",
+        reason: `[agy-cmd 测试完整性保护] 检测到 AI 正在弱化测试文件（${filesLabel}）：${detail}。请确认是否为合法重构，避免偷偷改松通过条件。`,
+        reasonCode: "test_weakening_guard"
+      };
+    }
+
+    // Red-phase existing test file lock (A1): if unresolved verify failure exists, any edit to existing test file requires confirmation
+    if (integrity.existingTestFiles.length > 0) {
+      const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
+      const metrics = analyzeEventMetrics(
+        resolvedEvents,
+        prevState.lastTurnStartTs > 0 ? prevState.lastTurnStartTs - 1000 : 0
+      );
+      const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
+      let hasGateFail = false;
+      if (effectiveDeliveryGate && prevState.deliveryGate) {
+        const gs = evaluateDeliveryGateStatus(
+          advanceDeliveryGate(prevState.deliveryGate, resolvedEvents, effSettings.deliveryTestCommand),
+          effSettings.deliveryTestCommand
+        );
+        hasGateFail = gs.failedChecks.length > 0;
+      }
+      const inRedPhase = Boolean(
+        hasGateFail ||
+          metrics.unresolvedVerifyFailures.length > 0 ||
+          (metrics.consecutiveCmdFailures > 0 && metrics.lastFailureIsVerify)
+      );
+      if (inRedPhase) {
+        const filesLabel = integrity.existingTestFiles.map((f) => f.label).slice(0, 4).join("、");
+        return {
+          decision: "force_ask",
+          reason: `[agy-cmd 红灯期测试保护] 当前存在未通过的测试失败，AI 正在修改已有测试文件（${filesLabel}）。请确认不是在偷改预期值或通过条件后再放行。`,
+          reasonCode: "red_phase_test_lock"
+        };
+      }
+    }
+    return allowWithBaseline("edit_integrity_ok");
+  }
+
+  return { decision: "allow", reason: "", reasonCode: "non_target_tool" };
 }
 
 /**
@@ -2594,21 +3506,46 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     );
   }
 
-  // Smart automatic classification (zero explicit user declaration needed):
-  // - If AI edited workspace code in this turn (`hasTurnEdit`), finish until green.
-  // - If AI has NOT edited any code (`!hasTurnEdit`), natural inquiries ("为什么挂了？", "分析报错原因",
-  //   "排查哪里有问题", "跑一下测试", env probes) automatically stop cleanly; only explicit fix/repair
-  //   requests ("帮我修一下报错", "分析原因并修好") push past a lazy pre-edit test failure.
-  let plan = (effSettings.planTier === "free" || effSettings.freePlanReviewEnabled) ? advancePlan(nextState.freePlan, effectiveEvents) : null;
-  if (plan?.reviewRequested && !plan.reviewCompleted && hasPostRequestResearchInvoke(plan, transcriptTail) === true) {
-    plan = { ...plan, reviewCompleted: true };
+  const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
+  const planReviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
+  const stopAuditFloorTs = nextState.turnAuditFloorTs || nextState.lastTurnStartTs || 0;
+  const stopAuditFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
+  const stopDefaultCwd =
+    nonEmptyString(payload.cwd) ||
+    (Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+      ? nonEmptyString((payload.workspacePaths ?? payload.workspace_paths)[0])
+      : "");
+  const turnIntegrityFacts = collectTurnIntegrityFacts(
+    effectiveEvents,
+    stopAuditFloorTs,
+    stopAuditFloorStep,
+    stopDefaultCwd
+  );
+
+  let plan =
+    effSettings.planTier === "free" || planReviewEnabled
+      ? advancePlan(nextState.freePlan, effectiveEvents)
+      : null;
+  let planReviewEval = null;
+  if (plan?.reviewRequested) {
+    planReviewEval = reconcileReviewLedger(
+      plan,
+      transcriptTail,
+      turnIntegrityFacts.latestSourceEditStep,
+      turnIntegrityFacts.latestSourceEditTs,
+      stopNowMs,
+      turnIntegrityFacts.sourceEditWatermarks
+    );
+    if (planReviewEval.changed) {
+      plan = planReviewEval.ledger;
+    }
   }
   if (plan !== nextState.freePlan) {
     nextState.freePlan = plan;
     stateChanged = true;
   }
 
-  const rawDeliveryGate = effSettings.deliveryTestGateEnabled
+  const rawDeliveryGate = effectiveDeliveryGate
     ? nextState.deliveryGate || {
         key: `turn:${nextState.userTurnCount || 0}`,
         skipCheck: false,
@@ -2637,13 +3574,18 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     ? stopPlanPrefs.skipReview
     : Boolean(savedSignals?.skipReview);
   const userSkipTests = Boolean(inputSkipCheck || deliveryGate?.skipCheck);
-  const userSkipReview = Boolean(inputSkipReview || plan?.skipReview);
+  const userSkipReview = Boolean(inputSkipReview || plan?.skipReview || nextState.strictReview?.skipReview);
   const stopCompactCmd = hasFreshInput ? parseCompactSlashCommand(rawLastUserInput) : null;
   const isCarriedCompactStop = Boolean(
-    deliveryGate?.carriedAcrossCompact === true && nextState.postCompactCourtesyPending === true
+    (deliveryGate?.carriedAcrossCompact === true ||
+      plan?.carriedAcrossCompact === true ||
+      nextState.strictReview?.carriedAcrossCompact === true) &&
+      nextState.postCompactCourtesyPending === true
   );
   const isCompactGuidanceCarriedStop = Boolean(
-    deliveryGate?.carriedAcrossCompact === true &&
+    (deliveryGate?.carriedAcrossCompact === true ||
+      plan?.carriedAcrossCompact === true ||
+      nextState.strictReview?.carriedAcrossCompact === true) &&
       (nextState.lastCompactAlertTurn || 0) > 0 &&
       nextState.lastCompactAlertTurn === nextState.userTurnCount &&
       !metrics.hasTurnEdit
@@ -2675,6 +3617,66 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
   const gateFailedCheck = gateStatus.failedChecks[0] || null;
   const gatePendingChecks = gateStatus.pendingChecks;
+
+  // Arm strictReview at Stop too if substantive edits landed in the final step before Stop
+  let strictReview = effSettings.strictDeliveryMode ? nextState.strictReview : null;
+  if (
+    effSettings.strictDeliveryMode &&
+    !plan &&
+    !strictReview?.reviewRequested &&
+    !userSkipReview &&
+    !transcriptTail?.latestPlanModeDenial &&
+    !isCarriedCompactStop &&
+    !isCompactGuidanceCarriedStop &&
+    !(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction)
+  ) {
+    const editedCount = turnIntegrityFacts.sourceEditedFiles.length;
+    const hasUntestedScope = Boolean(gateStatus.untestedScopes.length > 0 && (deliveryGate?.wroteSource || editedCount >= 1));
+    const hasMultiReq = Boolean(hasMultiItemRequirements(rawLastUserInput) && (editedCount >= 1 || deliveryGate?.wroteSource));
+    let armedReason = "";
+    if (editedCount >= 2) armedReason = "multi_file";
+    else if (hasMultiReq) armedReason = "multi_req";
+    else if (hasUntestedScope) armedReason = "untested_scope";
+    if (armedReason) {
+      const baseline = captureReviewRequestBaseline(transcriptTail, effectiveEvents, null);
+      strictReview = {
+        key: `strict:${nextState.userTurnCount || 0}`,
+        armed: true,
+        armedReason,
+        wroteSource: true,
+        skipReview: false,
+        reviewRequested: true,
+        reviewReminded: false,
+        reviewCompleted: false,
+        reviewStatus: "requested",
+        reviewRejectRetries: 0,
+        requestHash: hashUserInput(rawLastUserInput || ""),
+        requestStepKey: nonEmptyString(transcriptTail?.latestUserInputKey) || nextState.lastTurnUserInputKey || "",
+        requestRef: transcriptTail?.latestUserInputRef || null,
+        editedFiles: turnIntegrityFacts.editedFiles,
+        ...baseline
+      };
+      nextState.strictReview = strictReview;
+      stateChanged = true;
+    }
+  }
+
+  let strictReviewEval = null;
+  if (strictReview?.reviewRequested) {
+    strictReviewEval = reconcileReviewLedger(
+      strictReview,
+      transcriptTail,
+      turnIntegrityFacts.latestSourceEditStep,
+      turnIntegrityFacts.latestSourceEditTs,
+      stopNowMs,
+      turnIntegrityFacts.sourceEditWatermarks
+    );
+    if (strictReviewEval.changed) {
+      strictReview = strictReviewEval.ledger;
+      nextState.strictReview = strictReview;
+      stateChanged = true;
+    }
+  }
 
   // A scope outside this plan, another package's green test or arbitrary
   // successful command cannot clear a known failed project check.
@@ -2750,20 +3752,30 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       });
     })
   );
-  const hasUnresolvedTurnFailure = Boolean(scopedFailure) ||
+  const hasScopedUnresolvedVerify = Boolean(
+    Array.isArray(metrics.unresolvedVerifyFailures) &&
+      metrics.unresolvedVerifyFailures.some((f) => (f.ts || 0) >= turnFloorTs) &&
+      !stalePlanFailure &&
+      !staleGateFailure &&
+      !(userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests))
+  );
+  const hasUnresolvedTurnFailure = Boolean(scopedFailure) || hasScopedUnresolvedVerify ||
     (metrics.consecutiveCmdFailures >= 1 && metrics.latestFailureTs >= turnFloorTs &&
      !stalePlanFailure && !staleGateFailure &&
-     !((userSkippedPlanChecks || (effSettings.deliveryTestGateEnabled && userSkipTests)) && metrics.lastFailureIsVerify));
+     !((userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests)) && metrics.lastFailureIsVerify));
   const explicitNoEditInput = hasFreshInput
     ? NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)
     : Boolean(savedSignals?.explicitNoEdit);
   const directFixIntent = hasFreshInput
     ? hasDirectFixOrChangeIntent(intentProse)
     : Boolean(savedSignals?.directFixIntent);
+  const isStopDebugDiscussion = hasFreshInput
+    ? DEBUG_DISCUSSION_RE.test(intentProse)
+    : Boolean(savedSignals?.debugDiscussion);
   const explicitNoEdit = !turnGoal && !metrics.hasTurnEdit && explicitNoEditInput;
   const smartTriggered =
     !explicitNoEdit &&
-    (metrics.hasTurnEdit || plan?.wroteSource || deliveryGate?.wroteSource ||
+    (metrics.hasTurnEdit || plan?.wroteSource || deliveryGate?.wroteSource || strictReview?.wroteSource ||
       (metrics.lastFailureIsVerify && directFixIntent));
   const baseRetryPolicy = resolveEffectiveRetryPolicy(
     effSettings,
@@ -2774,23 +3786,100 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const deliveryGateActive = Boolean(
     deliveryGate && !skipDeliveryGate && (gateFailedCheck || gatePendingChecks.length > 0)
   );
-  const postRequestReviewStatus =
-    effSettings.freePlanReviewEnabled && plan?.reviewRequested
-      ? hasPostRequestResearchInvoke(plan, transcriptTail)
-      : null;
-  const missingReviewEligible = Boolean(
-    effSettings.freePlanReviewEnabled &&
-      plan?.reviewRequested &&
-      !plan.reviewReminded &&
-      !plan.reviewCompleted &&
+
+  // Active blind-review target (freePlan takes precedence over strictReview)
+  const activeReviewKind =
+    planReviewEnabled && plan?.reviewRequested
+      ? "freePlan"
+      : effSettings.strictDeliveryMode && strictReview?.reviewRequested
+        ? "strictReview"
+        : "";
+  const activeReviewLedger = activeReviewKind === "freePlan" ? plan : activeReviewKind === "strictReview" ? strictReview : null;
+  const activeReviewEval = activeReviewKind === "freePlan" ? planReviewEval : activeReviewKind === "strictReview" ? strictReviewEval : null;
+  const activeReviewState = activeReviewEval?.state || "idle";
+
+  const reviewEnforcementOpen = Boolean(
+    activeReviewKind &&
+      activeReviewLedger &&
       !userSkipReview &&
       !transcriptTail?.latestPlanModeDenial &&
-      postRequestReviewStatus === false
+      !isCarriedCompactStop &&
+      !isCompactGuidanceCarriedStop &&
+      !(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction)
   );
-  // When the user explicitly opted into the Delivery Test Gate:
-  // - If autoRetryMode is count/infinite, enforce gate even when autoRetryScope is goal_only.
-  // - If autoRetryMode is off (and not explicitly overridden per-turn), still allow 1 missing-test
-  //   reminder while keeping failure auto-retries disabled.
+  const missingReviewEligible = Boolean(
+    reviewEnforcementOpen &&
+      !activeReviewLedger.reviewReminded &&
+      !activeReviewLedger.reviewCompleted &&
+      (activeReviewState === "requested" || activeReviewState === "stale_after_edit")
+  );
+  const reviewRejectedEligible = Boolean(
+    reviewEnforcementOpen &&
+      !activeReviewLedger.reviewCompleted &&
+      (activeReviewState === "fix_required" || activeReviewState === "insufficient_evidence") &&
+      (activeReviewLedger.reviewRejectRetries || 0) < MAX_REVIEW_REJECT_RETRIES
+  );
+  const reviewExhausted = Boolean(
+    reviewEnforcementOpen &&
+      !activeReviewLedger.reviewCompleted &&
+      (activeReviewState === "fix_required" || activeReviewState === "insufficient_evidence") &&
+      (activeReviewLedger.reviewRejectRetries || 0) >= MAX_REVIEW_REJECT_RETRIES
+  );
+
+  // P1: Executable stubs hard-block (after bounded disk re-check); plain TODOs only soft-noticed in PreInvocation
+  const stopAllowStub = Boolean(
+    (hasFreshInput ? allowsStubPlaceholder(rawLastUserInput) : false) || nextState.turnAllowStubPlaceholder
+  );
+  const stopCwd = nonEmptyString(payload.cwd);
+  const stopWsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+    ? payload.workspacePaths ?? payload.workspace_paths
+    : [];
+  const activeExecStubs =
+    effSettings.integrityGuardEnabled && !stopAllowStub && turnIntegrityFacts.execStubEntries.length > 0
+      ? verifyActiveExecStubsOnDisk(
+          turnIntegrityFacts.execStubEntries,
+          stopCwd,
+          stopWsRoots,
+          nextState.turnStubBaselines
+        )
+      : [];
+  const stubBlockEligible = Boolean(
+    effSettings.integrityGuardEnabled &&
+      activeExecStubs.length > 0 &&
+      (nextState.stubNudgeCount || 0) < 2 &&
+      !explicitNoEdit &&
+      !transcriptTail?.latestPlanModeDenial &&
+      (payload.fullyIdle ?? payload.fully_idle) === true &&
+      NORMAL_STOP_REASONS.has(termReason)
+  );
+
+  // P1: Zero-edit false-completion guard (explicitly exempts delegated subagents & mutating shell commands)
+  const hasDelegatedOrShellWork = Boolean(
+    transcriptTail?.invokedSelfSubagentSinceUserInput ||
+      transcriptTail?.invokedNonResearchSubagentSinceUserInput ||
+      plan?.lightExecutorDispatched ||
+      turnIntegrityFacts.hasMutatingShellCmd ||
+      metrics.hasMutatingShellCmd
+  );
+  const zeroEditFalseCompletionEligible = Boolean(
+    effSettings.integrityGuardEnabled &&
+      !nextState.zeroEditNudged &&
+      directFixIntent &&
+      !explicitNoEdit &&
+      !isStopDebugDiscussion &&
+      !userSkipTests &&
+      !metrics.hasTurnEdit &&
+      !plan?.wroteSource &&
+      !deliveryGate?.wroteSource &&
+      !hasDelegatedOrShellWork &&
+      !hasUnresolvedTurnFailure &&
+      !transcriptTail?.latestPlanModeDenial &&
+      (payload.fullyIdle ?? payload.fully_idle) === true &&
+      NORMAL_STOP_REASONS.has(termReason) &&
+      detectZeroEditFalseCompletion(transcriptTail?.latestPlannerText)
+  );
+
+  // When the user explicitly opted into Delivery Test Gate / Strict Delivery / Integrity Guard:
   let retryPolicy = baseRetryPolicy;
   if (!retryPolicy.active && deliveryGateActive && turnOverride?.mode !== "off") {
     if (effSettings.autoRetryMode !== "off") {
@@ -2811,7 +3900,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
   if (
     !retryPolicy.active &&
-    missingReviewEligible &&
+    (missingReviewEligible || reviewRejectedEligible || stubBlockEligible || zeroEditFalseCompletionEligible) &&
     !hasUnresolvedTurnFailure &&
     !deliveryGateActive &&
     checks.length === 0 &&
@@ -2820,7 +3909,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   ) {
     retryPolicy = {
       mode: "count",
-      max: 1,
+      max: Math.max(1, MAX_REVIEW_REJECT_RETRIES + 1),
       active: true,
       overridden: false
     };
@@ -2828,14 +3917,50 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
 
   const hasTurnVerifyPass = Boolean(metrics.latestPassTs >= turnFloorTs && metrics.latestPassTs > 0);
   const hasUntestedScopes = Boolean(gateStatus.untestedScopes && gateStatus.untestedScopes.length > 0);
+  const hasUnattributedPartialWrites = Boolean(
+    turnIntegrityFacts.hasUnattributedPartialWrite ||
+      (Array.isArray(gateStatus.unattributedWrites) && gateStatus.unattributedWrites.length > 0) ||
+      (Array.isArray(plan?.unattributedWrites) && plan.unattributedWrites.length > 0)
+  );
+  // Whenever required blind review has not reached a verified `passed` completion,
+  // allowing Stop MUST report `insufficient_evidence` (never `passed`!).
+  const hasReviewUnverifiedGap = Boolean(
+    reviewEnforcementOpen && !activeReviewLedger?.reviewCompleted
+  );
+  const hasDelegationCoverageGap = Boolean(
+    hasDelegatedOrShellWork && !hasTurnVerifyPass && (effectiveDeliveryGate || effSettings.integrityGuardEnabled)
+  );
   const inferAllowVerificationStatus = () => {
     if (userSkipTests || turnOverride?.mode === "off" || explicitNoEdit) return "user_exempt";
     if (hasUnresolvedTurnFailure) return "failed";
-    if (hasUnknownEvidence || hasUntestedScopes) return "insufficient_evidence";
+    if (
+      hasUnknownEvidence ||
+      hasUntestedScopes ||
+      hasUnattributedPartialWrites ||
+      hasReviewUnverifiedGap ||
+      hasDelegationCoverageGap ||
+      turnIntegrityFacts.hasMissingStubBaseline ||
+      (turnIntegrityFacts.sawFakeGreenCmd && !hasTurnVerifyPass)
+    ) {
+      return "insufficient_evidence";
+    }
     if (gatePendingChecks.length > 0 || checks.length > 0) return "not_run";
     if (hasTurnVerifyPass) return "passed";
     if (metrics.hasTurnEdit || plan?.wroteSource || deliveryGate?.wroteSource) return "not_run";
     return "not_run";
+  };
+
+  const resolveReviewAllowReasonCode = (fallbackCode) => {
+    if (reviewEnforcementOpen && !activeReviewLedger?.reviewCompleted) {
+      if (activeReviewState === "failed_service") return "review_service_unavailable";
+      if (activeReviewState === "awaiting_reply") return "review_reply_unmatched";
+      if (activeReviewState === "unknown_verdict") return "review_verdict_unknown";
+      if (activeReviewState === "unverified_version") return "review_version_unverified";
+      if (activeReviewState === "request_unrecoverable") return "review_request_unrecoverable";
+      if (activeReviewState === "stale_after_edit") return "review_stale_after_edit";
+      if (reviewExhausted) return "review_retry_exhausted";
+    }
+    return fallbackCode;
   };
 
   if (!retryPolicy.active) {
@@ -2843,7 +3968,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       {
         decision: "allow",
         reason: "",
-        reasonCode: "retry_inactive",
+        reasonCode: resolveReviewAllowReasonCode("retry_inactive"),
         nextState,
         stateChanged,
         metrics
@@ -2859,28 +3984,61 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     gatePendingChecks.length > 0 &&
     gateNudges < 2 &&
     (payload.fullyIdle ?? payload.fully_idle) !== false;
-  const missingCheck = !effSettings.deliveryTestGateEnabled &&
+  const missingCheck = !effectiveDeliveryGate &&
     !hasUnresolvedTurnFailure && !plan?.reminded && checks.length > 0 &&
     (payload.fullyIdle ?? payload.fully_idle) === true &&
     NORMAL_STOP_REASONS.has(termReason);
+  const stubMissing =
+    stubBlockEligible &&
+    !hasUnresolvedTurnFailure &&
+    !gateMissingCheck &&
+    !missingCheck;
+  const zeroEditMissing =
+    zeroEditFalseCompletionEligible &&
+    !hasUnresolvedTurnFailure &&
+    !gateMissingCheck &&
+    !missingCheck &&
+    !stubMissing;
   const missingReview =
     missingReviewEligible &&
     !hasUnresolvedTurnFailure &&
     !gateMissingCheck &&
     !missingCheck &&
+    !stubMissing &&
+    !zeroEditMissing &&
     (payload.fullyIdle ?? payload.fully_idle) === true &&
     NORMAL_STOP_REASONS.has(termReason);
-  if (!hasUnresolvedTurnFailure && !missingCheck && !gateMissingCheck && !missingReview) {
-    if ((!plan && !deliveryGate && nextState.turnAutoRetries !== 0) || nextState.lastContinueEventSig !== "") {
-      if (!plan && !deliveryGate) nextState.turnAutoRetries = 0;
+  const reviewRejected =
+    reviewRejectedEligible &&
+    !hasUnresolvedTurnFailure &&
+    !gateMissingCheck &&
+    !missingCheck &&
+    !stubMissing &&
+    !zeroEditMissing &&
+    !missingReview &&
+    (payload.fullyIdle ?? payload.fully_idle) === true &&
+    NORMAL_STOP_REASONS.has(termReason);
+
+  if (
+    !hasUnresolvedTurnFailure &&
+    !missingCheck &&
+    !gateMissingCheck &&
+    !stubMissing &&
+    !zeroEditMissing &&
+    !missingReview &&
+    !reviewRejected
+  ) {
+    if ((!plan && !deliveryGate && !strictReview && nextState.turnAutoRetries !== 0) || nextState.lastContinueEventSig !== "") {
+      if (!plan && !deliveryGate && !strictReview) nextState.turnAutoRetries = 0;
       nextState.lastContinueEventSig = "";
       stateChanged = true;
     }
+    const allowReasonCode = resolveReviewAllowReasonCode("all_green_or_no_failure");
     return finalizeStop(
       {
         decision: "allow",
         reason: "",
-        reasonCode: "all_green_or_no_failure",
+        reasonCode: allowReasonCode,
         nextState,
         stateChanged,
         metrics
@@ -2903,8 +4061,12 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     if (evTs > latestProgressTs) latestProgressTs = evTs;
   }
   const progressEventSig = `${progressEventCount}:${latestProgressTs}`;
-  const rawEventSig = `${effectiveEvents.length}:${metrics.latestEventTs}`;
-  const currentEventSig = gateMissingCheck || missingReview ? rawEventSig : progressEventSig;
+  const reviewProgressSuffix = `:${transcriptTail?.researchInvokeCountSinceUserInput || 0}:${activeReviewEval?.dispatch?.replyStepKey || ""}:${activeReviewState}`;
+  const rawEventSig = `${effectiveEvents.length}:${metrics.latestEventTs}${reviewProgressSuffix}`;
+  const currentEventSig =
+    gateMissingCheck || missingReview || reviewRejected || stubMissing || zeroEditMissing
+      ? rawEventSig
+      : progressEventSig;
   if ((nextState.turnAutoRetries || 0) > 0 && nextState.lastContinueEventSig === currentEventSig) {
     // Keep lastContinueEventSig intact until a new user turn or green verify so subsequent
     // system/TTL wakeups with zero new progress stay allowed instead of re-firing retry 2/3.
@@ -2917,7 +4079,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         stateChanged,
         metrics
       },
-      hasUnresolvedTurnFailure ? "failed" : hasUnknownEvidence ? "insufficient_evidence" : "not_run"
+      hasUnresolvedTurnFailure ? "failed" : hasUnknownEvidence || hasReviewUnverifiedGap ? "insufficient_evidence" : "not_run"
     );
   }
 
@@ -2937,7 +4099,8 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
   const completedRetries = Math.max(nextState.turnAutoRetries || 0, hostRetries);
 
-  if (retryPolicy.mode === "count" && completedRetries >= retryPolicy.max) {
+  const isReviewOrIntegrityContinue = Boolean(missingReview || reviewRejected || stubMissing || zeroEditMissing);
+  if (!isReviewOrIntegrityContinue && retryPolicy.mode === "count" && completedRetries >= retryPolicy.max) {
     return finalizeStop(
       {
         decision: "allow",
@@ -2962,13 +4125,11 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       deliveryGate?.allowTestWeakening ||
       nextState.turnAllowTestWeakening
   );
-  const stopAuditFloorTs = nextState.turnAuditFloorTs || nextState.lastTurnStartTs || 0;
-  const stopAuditFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
   const stopTestWeakening = !stopAllowWeakening
     ? collectActiveTestWeakening(
         effectiveEvents,
         stopAuditFloorTs,
-        effSettings.deliveryTestGateEnabled,
+        effectiveDeliveryGate,
         stopAuditFloorStep
       )
     : null;
@@ -3016,20 +4177,110 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     );
   }
 
-  if (missingReview) {
-    nextState.freePlan = { ...plan, reviewReminded: true };
+  if (stubMissing) {
+    nextState.stubNudgeCount = (nextState.stubNudgeCount || 0) + 1;
+    const stubDesc = activeExecStubs
+      .map((e) => `${e.label}（${e.execStubs.map((s) => s.label).join("、")}）`)
+      .slice(0, 4)
+      .join("；");
     return finalizeStop(
       {
         decision: "continue",
-        reasonCode: "approved_plan_missing_review",
+        reasonCode: "stub_placeholder_detected",
         nextState,
         stateChanged,
         metrics,
         reason:
-          "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但尚未检测到调起内置只读 research 子智能体。请在最终交付前调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，严格隔离聊天历史，并要求其独立全局搜索所有被改动符号的跨文件引用方）完成独立盲审。若 research 不可用、超额或用户要求跳过，请直接在交付中说明原因并停下（无需再调用工具）。" +
+          `[agy-cmd 空壳占位拦截] 检测到本轮新增的未实现可执行空壳仍残留在磁盘源码中：${stubDesc}。` +
+          `禁止带未实现桩代码交差，请补全真实实现并重新验证；若用户确实要求先写骨架/占位，请直接说明原因并停下（无需再改代码）。` +
           auditSuffix
       },
+      "failed"
+    );
+  }
+
+  if (zeroEditMissing) {
+    nextState.zeroEditNudged = true;
+    return finalizeStop(
+      {
+        decision: "continue",
+        reasonCode: "zero_edit_false_completion",
+        nextState,
+        stateChanged,
+        metrics,
+        reason:
+          "[agy-cmd 零改动核验] 本轮为明确的代码修改/修复需求，且你在回复中宣称已完成，但宿主未检测到任何实际源码写入记录。请核实并执行真实文件修改与验证；若确实无需修改现有代码，请在回复中明确说明「无需修改」及代码证据后停下。"
+      },
+      "not_run"
+    );
+  }
+
+  if (missingReview) {
+    const updatedLedger = { ...activeReviewLedger, reviewReminded: true };
+    if (activeReviewKind === "freePlan") nextState.freePlan = updatedLedger;
+    else nextState.strictReview = updatedLedger;
+    const isStaleAfterEdit = activeReviewState === "stale_after_edit";
+    const reasonCode = isStaleAfterEdit
+      ? "review_stale_after_edit"
+      : activeReviewKind === "freePlan"
+        ? "approved_plan_missing_review"
+        : "strict_review_missing";
+    const reason = isStaleAfterEdit
+      ? "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。请在跑通测试后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）核验最新改动并取得 Verdict: 通过后再交付。" +
+        auditSuffix
+      : "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但尚未检测到调起内置只读 research 子智能体。请在最终交付前调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，严格隔离聊天历史，并要求其独立全局搜索所有被改动符号的跨文件引用方）完成独立盲审。若 research 不可用、超额或用户要求跳过，请直接在交付中说明原因并停下（无需再调用工具）。" +
+        auditSuffix;
+    return finalizeStop(
+      {
+        decision: "continue",
+        reasonCode,
+        nextState,
+        stateChanged,
+        metrics,
+        reason
+      },
       "insufficient_evidence"
+    );
+  }
+
+  if (reviewRejected) {
+    const nextRejectRetries = (activeReviewLedger.reviewRejectRetries || 0) + 1;
+    const nextMinStep =
+      Number.isSafeInteger(activeReviewEval?.dispatch?.replyStepIdx)
+        ? activeReviewEval.dispatch.replyStepIdx + 1
+        : Number.isSafeInteger(activeReviewEval?.dispatch?.stepIdx)
+          ? activeReviewEval.dispatch.stepIdx + 1
+          : null;
+    const updatedLedger = {
+      ...activeReviewLedger,
+      reviewCompleted: false,
+      reviewReminded: false,
+      reviewRejectRetries: nextRejectRetries,
+      reviewRequestedBaselineValid: false,
+      ...(nextMinStep !== null ? { reviewRequestedMinStep: nextMinStep } : {}),
+      reviewRequestedLatestResearchStep:
+        Number.isSafeInteger(activeReviewEval?.dispatch?.stepIdx)
+          ? activeReviewEval.dispatch.stepIdx
+          : activeReviewLedger.reviewRequestedLatestResearchStep ?? null
+    };
+    if (activeReviewKind === "freePlan") nextState.freePlan = updatedLedger;
+    else nextState.strictReview = updatedLedger;
+    const v = activeReviewEval?.verdict;
+    const detail = v?.summary ? `（${v.summary}）` : "";
+    const contradictoryHint = v?.contradictoryPass ? "（Verdict 虽写通过但仍列有阻断或遗漏项，按未通过处理）" : "";
+    return finalizeStop(
+      {
+        decision: "continue",
+        reasonCode: "review_verdict_rejected",
+        nextState,
+        stateChanged,
+        metrics,
+        reason:
+          `[agy-cmd 盲审未通过 ${nextRejectRetries}/${MAX_REVIEW_REJECT_RETRIES}] 独立盲审返回 ${v?.verdictRaw || activeReviewState}${contradictoryHint}${detail}。` +
+          `禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。` +
+          auditSuffix
+      },
+      "failed"
     );
   }
 
@@ -3037,7 +4288,9 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     retryPolicy.mode === "infinite"
       ? `#${nextRetryNum} (无限模式)`
       : `${nextRetryNum}/${retryPolicy.max}`;
-  const failedCheckLabel = scopedFailure ? `${JSON.stringify(scopedFailure.dir)} → ${scopedFailure.command}` : metrics.lastFailureCmd;
+  const failedCheckLabel = scopedFailure
+    ? `${JSON.stringify(scopedFailure.dir)} → ${scopedFailure.command}`
+    : metrics.unresolvedVerifyFailures?.[0]?.cmd || metrics.lastFailureCmd;
   const cmdHint = failedCheckLabel ? `（最近失败：${failedCheckLabel}）` : "";
   const reason =
     `[agy-cmd 自动续跑 ${progressTag}] 检测到验证/测试尚未全绿通过${cmdHint}。` +
