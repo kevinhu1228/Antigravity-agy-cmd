@@ -15,7 +15,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ_Group-1131633447-12B7F5.svg)](#community--custom-workflows)
 [![Contact](https://img.shields.io/badge/Custom_MCP_&_Consulting-mr.prj%40qq.com-07c160.svg)](#community--custom-workflows)
 
-[Quick Install](#quick-install) · [Features](#features) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [CLI Management](#cli-management)
+[Quick Install](#quick-install) · [How to Update](#how-to-update) · [Features](#features) · [Recent Updates](#recent-updates) · [Sponsors](#sponsors--support) · [Community & Consulting](#community--custom-workflows) · [Pair with agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [CLI Management](#cli-management)
 
 </div>
 
@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.1/inst
 curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.1/install.sh | sh
 ```
 
-**Active immediately after reload:** **Free-Tier Protection** and **Auto-Retry (3×)** turn on by default—failing tests bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
+**Active immediately after reload:** **Free-Tier Protection**, **Auto-Retry (3×)**, and the zero-quota **Anti-Shortcut Integrity Guard** turn on by default—failing tests, fake-green masking (`|| true`), or unimplemented stubs bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
 
 <details>
 <summary>Other install options (offline SHA-256 ZIP, Git clone, standalone rules, optional MCP stdio)</summary>
@@ -63,12 +63,25 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 </details>
 
+## How to Update
+
+Already using `agy-cmd`? Upgrade in place with either option below — **no need to uninstall first; your retry caps, tier, gates, and custom check commands are preserved automatically**:
+
+- **Option 1: One-click update in the side panel (Recommended)**: Open the right-hand **agy-cmd Auto-Router** panel, click **Check Update**, and click **Update Now** when a newer version appears. Switch **Auto / Official / CN Mirror** if downloads are slow; background update checks are on by default, and **Silent Auto-Update** (same-major only) can be enabled on demand. Every manifest is verified with Ed25519 and every ZIP with SHA-256, with automatic rollback on failure.
+- **Option 2: Re-run the one-line install command**: Run the pinned PowerShell or Shell one-liner from [Quick Install](#quick-install) again to upgrade in place, then reload Antigravity.
+- **Special setups & fallbacks**:
+  - **Manual `git clone` install**: When `.git` exists in `plugins/agy-cmd`, in-panel self-update disables itself to protect your checkout. Run `git pull` followed by `node skills/agy-cmd/scripts/setup-auto-router.mjs --install`.
+  - **`agy plugin install` / Marketplace**: Update through Antigravity's built-in plugin manager.
+  - **Offline update**: Download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) and run the `--archive` / `--checksums` installer command in the collapsible install block above.
+  - **Upgrading from `<= v2.8.1`**: If an older in-panel updater reports `incomplete` when jumping across major changes, run Option 2's one-line installer once to catch up cleanly.
+
 ## Why agy-cmd?
 
-Coding agents still announce "all done" on red tests, skip approval when read-only Plan Mode blocks disk writes, loop blindly on the same bug, or crash free accounts on paid-only commands. **`agy-cmd` runs silently in the background to prevent all four:**
+Coding agents still announce "all done" on red tests, mask failures with `|| true` or weakened assertions, skip approval when read-only Plan Mode blocks disk writes, loop blindly on the same bug, or crash free accounts on paid-only commands. **`agy-cmd` runs silently in the background to prevent all of these:**
 
 - **Scope-aware routing**: small edits run straight through; ≥3 files or risky changes wait for a plan; batch and multi-module tasks match native workflows.
 - **Stop-hook auto-retry**: failing tests or builds block early stop and keep the agent fixing until green or the retry cap hits.
+- **Anti-shortcut Integrity Guard & Strict Delivery**: blocks fake-green test masking, weakened assertions, executable stubs, and zero-edit false completions at zero extra quota; opt-in **Strict Delivery Mode** combines test gates with bounded independent blind review.
 - **Fresh-perspective recovery**: repeated failures stop blind edits immediately—switching to read-only diagnosis on free tiers or Boost subagents on Pro / Ultra.
 - **Hard approval & free-tier guards**: forces inline plans and blocks `exit_plan_mode` bypasses in read-only Plan Mode, while keeping paid-only commands off by default.
 - **Plan-High / Execute-Light & Sidecar panel**: optionally delegates implementation to built-in 1× `self` (`flash` / `flash_lite`) behind a 6-dimension ROI gate, with live controls and verified self-updates in the right-hand panel.
@@ -113,7 +126,18 @@ The hook lets the agent stop right away when:
 
 To override the retry budget for a single turn, include `这次最多重试 5 次`, `这次一直重试`, or `这次不用重试` in your prompt.
 
-### 3. Free-tier safety & stuck-loop recovery
+### 3. Anti-Shortcut Integrity Guard & Strict Delivery
+
+- **Anti-Shortcut Integrity Guard (on by default, 0 extra quota)**: Deterministic local hooks catch four common agent shortcuts without spending extra tokens (toggle in the panel or via `--integrity-guard off`):
+  - **Blocks fake-green test commands**: Hard-blocks shell/PowerShell exit-code masking around test runs (`|| true`, `; exit 0`, `; $LASTEXITCODE = 0`, `| cat`, etc.).
+  - **Guards tests & configs from quiet tampering**: Prompts for confirmation if the agent tries to weaken assertions, relax failing tests, edit test files indirectly via shell, or tamper with test/lint configs (`package.json`, Jest/Vitest/ESLint/Pytest).
+  - **Blocks unimplemented stubs**: Catches newly added `NotImplementedError`, `unimplemented!()`, or `panic("not implemented")` placeholders before delivery (exempting legitimate abstract interfaces, comments, or explicit scaffolding requests).
+  - **Catches zero-edit false completions**: Blocks direct-fix turns that claim completion without editing any files or running mutating work, and keeps monorepo package scopes and filtered test subsets strictly separated from full passes.
+- **Strict Delivery Mode (off by default, available on all tiers)**: Turn on **Strict Delivery Mode** in the panel (or run `--strict-delivery on`) for unified end-to-end verification:
+  - **Unified delivery test gate**: Automatically enforces test verification before delivery without overwriting your saved gate settings or custom command.
+  - **Bounded independent blind review**: Automatically arms built-in read-only `research` (1× standard quota; 1 initial pass + up to 2 fix-and-re-review cycles) when a turn modifies `>= 2` source files, covers multiple items, or leaves untested scopes. Hooks inject host-verified ground truth (original request, confirmed edited files, and verification summary) to prevent drift or forged claims; any follow-up edit invalidates earlier passes until re-verified. Say `跳过盲审` to exempt a single turn.
+
+### 4. Free-tier safety & stuck-loop recovery
 
 - **Plan and quota**: Google restricts `/boost` and `/teamwork` to paid tiers, while `/swarm` and `/run-workflow` are open on all App tiers. In free mode, `agy-cmd` runs sequentially by default to conserve weekly quota; you can still invoke the latter two explicitly in supported App sessions. In the IDE or unknown hosts, routing stays safely in the main session. [Boost and plan comparison](https://antigravity.google/docs/boost/) · [Dynamic Workflows](https://antigravity.google/docs/dynamic-workflows/)
 - **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning standalone main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—avoiding custom-agent quota premiums) only when a built-in 6-dimension ROI gate clears (auto-skips native Orchestrator, trivial micro-edits, and tight debug loops; dispatches multi-file work on price spread, auto single-file edits at XHigh ≥60k / standard ≥100k, and same-tier isolation only at ≥120k).
@@ -122,10 +146,10 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 
 Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.1/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.1/docs/proposals/free-tier-v2.3.md)
 
-### 4. Sidecar panel & verified self-updates
+### 5. Sidecar panel & verified self-updates
 
-- **Instant controls**: change retry caps, trigger scope, test gates, update source, and plan tier in the right-hand **agy-cmd** panel with immediate effect.
-- **Ed25519 + SHA-256 self-updates**: click **Check Update** in the panel header anytime for a live fresh check against Ed25519-signed `latest.json` metadata (supporting `auto` / `official` / `cn` mirror sources with strict redirect allowlisting, in-place refresh if a newer release lands before install, and automatic rollback on failure). Background auto-check is on by default and can be disabled in the panel, via `--auto-update-check off`, or via `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1`. Silent auto-install is **off by default**; when turned on, it only installs same-major releases with verified Ed25519 signatures and SHA-256 digests and trips a per-version circuit breaker on failure.
+- **Instant controls**: change retry caps, trigger scope, test gates, Integrity Guard, Strict Delivery Mode, update source, and plan tier in the right-hand **agy-cmd** panel with immediate effect.
+- **One-click verified updates**: click **Check Update** in the panel header anytime for a live check and one-click upgrade (with CN mirror switching and automatic rollback; see [How to Update](#how-to-update)). Background auto-check is on by default (`--auto-update-check off` or `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` to disable); silent same-major auto-install is off by default.
 - **Restrained Star prompt**: click `★ Star` in the header anytime. After 3 successful auto-retry saves, a single dismissible reminder appears once and never returns once resolved.
 - **Chat commands**: ask directly in chat to set auto-retry to 5, enable Boost, or compare built-in Antigravity desktop slash commands.
 
@@ -158,6 +182,11 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --reset-stats
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-cmd "npm run typecheck && npm test"
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate off
+
+# Toggle Anti-Shortcut Integrity Guard (default on, 0 extra quota) & Strict Delivery Mode (default off)
+node skills/agy-cmd/scripts/setup-auto-router.mjs --integrity-guard on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --strict-delivery on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --strict-delivery off
 
 # Enable pre-code plan cold review (off by default; <=1 round of built-in 1x research before approval or light-exec dispatch)
 node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
@@ -200,6 +229,34 @@ npm run version:check
 npm run prefix:budget
 npm run pack:release
 ```
+
+---
+
+## Recent Updates
+
+See [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases) for full release history and verified packages.
+
+### v2.16.1
+
+- **No more missed files when batch-editing >16 files**: Delivery audits now record every single file written by large `apply_edits` batches instead of capping at 16; on partial failures, only files confirmed in the receipt count as modified.
+
+### v2.16.0
+
+- **New default-ON Anti-Shortcut Integrity Guard (0 extra quota)**: Automatically blocks fake-green test masking (`|| true`, `; exit 0`, etc.), quiet test/config tampering, newly inserted `NotImplementedError` stubs, and direct-fix turns claiming completion without modifying anything.
+- **New opt-in Strict Delivery Mode**: One switch in the panel or CLI combines the delivery test gate with bounded independent `research` blind review on multi-file or multi-item edits (injecting host-verified intent, edited files, and test summaries, and invalidating stale passes if code changes afterward).
+
+<details>
+<summary>Technical details</summary>
+
+- Added `integrityGuardEnabled` (`--integrity-guard`) and `strictDeliveryMode` (`--strict-delivery`) across hooks, Sidecar panel, and CLI; hardened scoped verification ledgers across package dirs, test families, and filtered subsets, with `/compact` continuity and zero raw user prompt persistence in `.state.json`.
+- Hardened optional standalone MCP server TDQS `outputSchema` / `structuredContent` contracts and added GitHub Actions CI, CodeQL, and cross-platform path fixes.
+
+</details>
+
+### v2.15.5
+
+- **Eliminated Windows console-window flashes when switching chats (#3)**: Switching tabs or refreshing conversation metadata on Windows no longer flashes `conhost.exe` black windows and avoids Sidecar UI stalls.
+- **Optional standalone MCP stdio server & container packaging**: Available for external MCP clients and registries while keeping **0 background MCP processes** and **0 always-on prefix tokens** inside Antigravity Desktop.
 
 ---
 

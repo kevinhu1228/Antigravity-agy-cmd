@@ -15,7 +15,7 @@
 [![QQ 群](https://img.shields.io/badge/QQ交流群-1131633447-12B7F5.svg)](#社群交流与定制合作)
 [![WeChat](https://img.shields.io/badge/微信交流_&_定制-zhijianzhizou-07c160.svg)](#社群交流与定制合作)
 
-[快速安装](#快速安装) · [核心功能](#核心功能) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [命令行管理](#命令行管理)
+[快速安装](#快速安装) · [怎么更新](#怎么更新) · [核心功能](#核心功能) · [近期更新](#近期更新) · [赞助支持](#赞助与支持) · [交流群与定制](#社群交流与定制合作) · [搭配 agy-dart](https://github.com/zou172866/Antigravity-agy-dart) · [命令行管理](#命令行管理)
 
 </div>
 
@@ -35,7 +35,7 @@ irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.1/inst
 curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.1/install.sh | sh
 ```
 
-**装好即刻生效：** 默认开启**「免费版保护」**与**「自动重试 3 次」**——改完代码测试仍红时，`Stop` 钩子自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
+**装好即刻生效：** 默认开启**「免费版保护」**、**「自动重试 3 次」**与**「防偷懒/防伪绿守卫（0 额外额度）」**——改完代码测试仍红、试图写 `|| true` 造假通过或留下未实现假桩时自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
 
 <details>
 <summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
@@ -63,12 +63,25 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 </details>
 
+## 怎么更新
+
+已经装过 `agy-cmd` 的老用户，推荐直接用前两种方式原地升级，**不用先卸载，重试次数、档位、门禁与自定义测试命令都会自动保留**：
+
+- **方式一：右侧面板一键更新（最省事，推荐）**：打开右侧 **agy-cmd 自动路由**面板，点右上角 **「检查更新」**，检测到新版后点 **「立即更新」** 即可。下载慢时可在面板切换 **「自动 / 官方 / 国内镜像」**；后台定期检查默认开启，想自动装好同主版新发布可按需打开 **「自动静默更新」**（默认关闭）。全程核验作者 Ed25519 签名与 `.zip` SHA-256 摘要，失败自动回滚。
+- **方式二：终端重跑一行安装命令**：直接重新执行上方 [快速安装](#快速安装) 里的最新版 PowerShell / Shell 命令即可原地升级，随后刷新或重启 Antigravity 窗口。
+- **特殊安装方式与兜底**：
+  - **手动 `git clone` 装的**：插件目录带 `.git` 时面板自更新会自动关闭以防覆盖源码；请执行 `git pull`，再跑 `node skills/agy-cmd/scripts/setup-auto-router.mjs --install`。
+  - **通过 `agy plugin install` 或官方 Marketplace 装的**：直接在 Antigravity 插件管理器里更新。
+  - **离线更新**：到 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 `.zip` 与 `SHA256SUMS.txt`，按上方折叠区里的 `--archive` / `--checksums` 命令验签安装。
+  - **旧版跨版兜底（`<= v2.8.1`）**：从 `v2.8.1` 及更早版本直接跨版点面板更新若提示 `incomplete`，改跑一次方式二的一行安装命令即可一步升齐。
+
 ## 为什么装 agy-cmd？
 
-测试还红着 AI 就宣告“修改完成”、只读 Plan Mode 写不了文件就想跳过审批、同一个 Bug 盲改三轮原地打转、免费号误触付费口令直接报错——**`agy-cmd` 后台静默值守，一次装好兜住这四类翻车：**
+测试还红着 AI 就宣告“修改完成”、用 `|| true` 或改弱断言造假绿灯、只读 Plan Mode 写不了文件就想跳过审批、同一个 Bug 盲改三轮原地打转、免费号误触付费口令直接报错——**`agy-cmd` 后台静默值守，一次装好兜住这些翻车：**
 
 - **按任务自动选轨**：小改动直出，≥3 文件或高风险改动先交方案，批量与多模块任务自动匹配内置流程。
 - **测试没过不准收工**：改码后验证仍红时，`Stop` 钩子自动拦回排查修复，直到全绿或达到上限。
+- **防偷懒 / 防伪绿 & 严格交付**：默认零额外额度拦下假通过命令、改弱测试断言、未实现假桩和零改动谎报完工；按需一键开启「严格交付模式」还能自动联动测试门禁与独立盲审。
 - **卡壳自动换视角**：连挂即叫停盲改——免费版转只读查根因，会员版自动调度 Boost 子智能体。
 - **审批锁死 & 免费护航**：只读 Plan Mode 强制正文交方案并硬拦 `exit_plan_mode`，出厂默认关闭付费口令保住周配额。
 - **强规划 · 轻执行 & 侧栏面板**：按 6 维智能门控可选将实现委派给内置 1× `self`（`flash` / `flash_lite`），所有开关与验签自更新均在右侧面板即点即生效。
@@ -113,7 +126,18 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 单轮想临时改额度，直接说 `这次最多重试 5 次`、`这次一直重试` 或 `这次不用重试`，仅对当次生效。
 
-### 3. 免费护航与卡壳换脑
+### 3. 防偷懒 / 防伪绿守卫与严格交付
+
+- **防偷懒 / 防伪绿守卫（默认开启，0 额外额度）**：纯本地确定性规则，不额外调用模型，直接挡住 4 类常见“敷衍交差”行为（可在面板或通过 `--integrity-guard off` 关闭）：
+  - **硬拦伪绿测试命令**：AI 在测试命令后偷偷拼 `|| true`、`; exit 0`、`; $LASTEXITCODE = 0`、`| cat` 等掩盖失败退出码的写法时，直接拒绝执行。
+  - **拦住改弱测试与篡改配置**：试图删减/放宽已有测试断言、绕道用 shell 偷改测试文件，或动测试/Lint 配置（`package.json`、Jest/Vitest/ESLint/Pytest 等）时，强制弹出确认。
+  - **拦住假实现占位桩**：新写入 `NotImplementedError`、`unimplemented!()`、`panic("not implemented")` 等未实现假桩时，交卷阶段自动拦回补全（合法抽象接口、注释或你明确要搭脚手架的除外）。
+  - **拦住零改动谎报完工**：你让它直接修代码，它一个文件没改、也没派子任务就宣称“已修好”时，自动拦回核实；同时精确区分多包目录、测试套与单测子集，避免跑错子集充全量通过。
+- **严格交付模式（默认关闭，全套餐可按需开启）**：在面板打开「严格交付模式」或跑 `--strict-delivery on`，一键开启两道联防：
+  - **自动生效测试门禁**：无需反复改写你原来的门禁开关和自定义命令，交付前自动强制跑通验证。
+  - **多文件 / 多需求自动盲审**：当次修改 ≥2 个源码文件、包含多项需求或仍有未测范围时，自动派官方内置只读 `research`（1× 原价，最多 1 次初审 + 2 轮修后复审）核对交付质量；钩子会自动把宿主核验过的**原始需求、实际改动文件清单和测试结论**注入给盲审助手，防编造、防跑偏。若审查后又改了源码，旧通过记录自动作废，必须重新验收；单轮想跳过直接说 `跳过盲审`。
+
+### 4. 免费护航与卡壳换脑
 
 - **套餐与配额**：`/boost` 和 `/teamwork` 属于付费功能，`/swarm` 与 `/run-workflow` 在 App 全套餐开放。免费模式下插件默认顺序执行，帮免费号省下周配额；在支持的 App 会话里你仍可手动点名使用后两项。IDE 或宿主能力未知时，路由稳妥留在主会话。[官方套餐对照](https://antigravity.google/docs/boost/) · [工作流说明](https://antigravity.google/docs/dynamic-workflows/)
 - **强规划 · 轻执行三档切换**：高思考单模型主会话定细方案，内置 6 维智能成本门控（自动跳过原生 Orchestrator、微调小改与紧耦合排错；有价差时多文件/大任务直派，全自动单文件按 XHigh ≥60k / 常规 ≥100k 放行，同价模型仅 ≥120k 超长窗口才隔离），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价，避开自定义 Agent 历史 4× 溢价风险）落地改码跑测。
@@ -122,10 +146,10 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.1/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.1/docs/proposals/free-tier-v2.3.md)
 
-### 4. 右侧面板与一键自更新
+### 5. 右侧面板与一键自更新
 
-- **即点即生效**：重试次数、触发范围、测试门禁、更新下载源和账号档位，全在右侧「agy-cmd 自动路由」面板可视化开关。
-- **Ed25519 验签 + SHA-256 在线自更新**：点面板右上角「检查更新」即可实时拉取经离线私钥签名的 `latest.json` 清单（支持 `auto` / `official` / `cn` 多源镜像与严格重定向白名单，遇线上新版可原地刷新一步确认安装）并一键升级。先验证清单 Ed25519 签名、再核验 `.zip` 的 SHA-256 摘要，出错自动回滚。后台定期检查默认开启，可通过面板开关、`--auto-update-check off` 或环境变量 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭。面板另设「自动静默更新」开关（默认关闭），开启后仅自动升级同主版本且通过 Ed25519 验签与 SHA-256 校验的 Release，单版本失败自动熔断。
+- **即点即生效**：重试次数、触发范围、测试门禁、防伪绿守卫、严格交付模式、更新下载源和账号档位，全在右侧「agy-cmd 自动路由」面板可视化开关。
+- **一键查新与验签自更新**：点面板右上角「检查更新」即可实时查新并一键升级（支持国内镜像切换与失败自动回滚，详细步骤见上方 [怎么更新](#怎么更新)）；后台定期检查默认开启，可通过面板开关、`--auto-update-check off` 或 `AGY_CMD_DISABLE_AUTO_UPDATE_CHECK=1` 关闭；「自动静默更新」默认关闭，按需开启。
 - **克制的 Star 提醒**：面板右上角可随时点 `★ Star` 关注更新。累计替你自动续跑救场满 3 次后轻提示一次，点过或关闭就永久收起。
 - **聊天直调**：直接在对话里说“把自动重试改成 5 次”“开启 Boost 接入”或“列出 Antigravity 内置斜杠指令的区别”，AI 会直接改好或给出对照。
 
@@ -158,6 +182,11 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --reset-stats
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-cmd "npm run typecheck && npm test"
 node skills/agy-cmd/scripts/setup-auto-router.mjs --delivery-test-gate off
+
+# 开关防偷懒/防伪绿守卫（默认开启，0 额外额度）与严格交付模式（默认关闭，联动测试门禁 + 有界独立盲审）
+node skills/agy-cmd/scripts/setup-auto-router.mjs --integrity-guard on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --strict-delivery on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --strict-delivery off
 
 # 全套餐开启写码前计划冷审（默认关，审批或轻执行前最多 1 轮内置只读 1x research）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
@@ -200,6 +229,34 @@ npm run version:check
 npm run prefix:budget
 npm run pack:release
 ```
+
+---
+
+## 近期更新
+
+完整历史版本与安装包见 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases)。
+
+### v2.16.1
+
+- **批量改超过 16 个文件时不再漏记核对清单**：用 `apply_edits` 一次改几十个文件时，交付审查现在会完整记录每一个真正写入的文件，不会只记前 16 个；如果中途只有部分文件写入成功，也只按实际写入的文件记账，避免误拦或漏检。
+
+### v2.16.0
+
+- **新增默认开启的「防偷懒 / 防伪绿守卫」（0 额外额度）**：自动拦截测试命令里的假绿灯写法（`|| true`、`; exit 0` 等）、试图改弱测试断言或动测试配置的行为、新写进代码的 `NotImplementedError` 假桩，以及一字未改就谎报修好的情况。
+- **新增可选的「严格交付模式」**：在面板或命令行一键开启后，自动联动交付测试门禁，并在多文件/多需求改完后派内置只读 `research` 做有界独立盲审（钩子自动核验并注入真实需求、改动文件与测试结果，防跑偏；盲审后若再改码会自动要求复验，单轮说「跳过盲审」可豁免）。
+
+<details>
+<summary>技术细节</summary>
+
+- 面板与 CLI 同步新增 `integrityGuardEnabled`（`--integrity-guard`）与 `strictDeliveryMode`（`--strict-delivery`）；加固分目录/分测试族/全量与子集校验账本隔离，支持 `/compact` 续跑保留任务上下文且不把用户原始提示明文落盘 `.state.json`。
+- 同步加固独立 MCP stdio 服务的 `outputSchema` / `structuredContent` 契约，补齐 GitHub Actions CI、CodeQL 与跨平台路径兼容修复。
+
+</details>
+
+### v2.15.5
+
+- **彻底修好 Windows 切换对话时偶发闪黑窗的问题（#3）**：在 Windows 下切标签或查会话信息时，后台不再弹出闪烁的命令行黑框，同时避免了偶发面板卡顿。
+- **新增可选的独立 MCP 服务与容器支持**：方便外部 MCP 客户端或目录扫描接入（Antigravity 桌面端默认不挂载，依然保持 0 常驻前缀 Token 与 0 额外进程）。
 
 ---
 
