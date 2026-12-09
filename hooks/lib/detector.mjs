@@ -35,7 +35,9 @@ import {
   detectZeroEditFalseCompletion,
   extractInvokeSubagentResearchTargets,
   formatEnhancedWeakeningZh,
+  formatRedPhaseFileFingerprint,
   hasMultiItemRequirements,
+  isTargetFilesInRedPhaseScope,
   MAX_GROUND_TRUTH_BYTES,
   MAX_REVIEW_REJECT_RETRIES,
   verifyActiveExecStubsOnDisk
@@ -2071,10 +2073,17 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   // Paid users on Orchestrator get a native planner hand-back after 2 verification failures;
   // require 3 edit-fail oscillations before escalating to heavy Boost, while keeping free fallback at 2.
   const oscThreshold = paidBoostActive ? 3 : 2;
+  const hasUntestedEdit = Boolean(metrics.hasUntestedEditAfterFailure);
   const oscHit =
-    !isCleanNonDebugTurnEntry && metrics.editFailOscillations >= oscThreshold && hasFreshFailureSinceAlert;
+    !isCleanNonDebugTurnEntry &&
+    !hasUntestedEdit &&
+    metrics.editFailOscillations >= oscThreshold &&
+    hasFreshFailureSinceAlert;
   const failStreakHit =
-    !isCleanNonDebugTurnEntry && metrics.consecutiveCmdFailures >= 3 && hasFreshFailureSinceAlert;
+    !isCleanNonDebugTurnEntry &&
+    !hasUntestedEdit &&
+    metrics.consecutiveCmdFailures >= 3 &&
+    hasFreshFailureSinceAlert;
   const pendingTurnDebugDetect =
     !nextState.boostAlerted &&
     nextState.boostDetected &&
@@ -3038,14 +3047,17 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       };
     }
 
-    // Red-phase existing test file lock (A1): if unresolved verify failure exists, any edit to existing test file requires confirmation
-    if (integrity.existingTestFiles.length > 0) {
+    // Red-phase existing test file lock (A1): if unresolved verify failure exists in the same repo/scope,
+    // any non-strictly-additive edit to an existing test file requires user confirmation with change fingerprint.
+    const guardedExistingTests = integrity.existingTestFiles.filter((f) => !f.strictlyAdditiveSafe);
+    if (guardedExistingTests.length > 0) {
       const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
       const metrics = analyzeEventMetrics(
         resolvedEvents,
         prevState.lastTurnStartTs > 0 ? prevState.lastTurnStartTs - 1000 : 0
       );
       const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
+      const failureDirs = [];
       let hasGateFail = false;
       if (effectiveDeliveryGate && prevState.deliveryGate) {
         const gs = evaluateDeliveryGateStatus(
@@ -3053,14 +3065,35 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
           effSettings.deliveryTestCommand
         );
         hasGateFail = gs.failedChecks.length > 0;
+        for (const fc of gs.failedChecks) {
+          failureDirs.push(nonEmptyString(fc?.dir));
+        }
       }
-      const inRedPhase = Boolean(
-        hasGateFail ||
-          metrics.unresolvedVerifyFailures.length > 0 ||
-          (metrics.consecutiveCmdFailures > 0 && metrics.lastFailureIsVerify)
+      for (const uf of metrics.unresolvedVerifyFailures) {
+        failureDirs.push(nonEmptyString(uf?.dir));
+      }
+      const hasFallbackVerifyFail = metrics.consecutiveCmdFailures > 0 && metrics.lastFailureIsVerify;
+      if (hasFallbackVerifyFail && failureDirs.length === 0) {
+        let latestFailDir = "";
+        for (let i = resolvedEvents.length - 1; i >= 0; i--) {
+          const ev = resolvedEvents[i];
+          if (ev?.kind === "cmd" && ev.failed && ev.isVerify) {
+            latestFailDir = nonEmptyString(ev.runDir);
+            break;
+          }
+        }
+        failureDirs.push(latestFailDir);
+      }
+      const hasAnyRedFailure = Boolean(
+        hasGateFail || metrics.unresolvedVerifyFailures.length > 0 || hasFallbackVerifyFail
       );
+      const inRedPhase =
+        hasAnyRedFailure && isTargetFilesInRedPhaseScope(guardedExistingTests, failureDirs, wsRoots);
       if (inRedPhase) {
-        const filesLabel = integrity.existingTestFiles.map((f) => f.label).slice(0, 4).join("、");
+        const filesLabel = guardedExistingTests
+          .slice(0, 4)
+          .map((f) => formatRedPhaseFileFingerprint(f))
+          .join("；");
         return {
           decision: "force_ask",
           reason: `[agy-cmd 红灯期测试保护] 当前存在未通过的测试失败，AI 正在修改已有测试文件（${filesLabel}）。请确认不是在偷改预期值或通过条件后再放行。`,

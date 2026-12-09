@@ -78,8 +78,19 @@ import {
   inspectTranscriptTail,
   isHostRateLimitErrorStep,
   isSubagentTranscript,
-  resolveWorkerTranscriptIdentity
+  resolveWorkerTranscriptIdentity,
+  stripTranscriptStepHeaders
 } from "../hooks/lib/transcript.mjs";
+import {
+  hasVerifyCommand,
+  isReadOnlyInspectCommand,
+  parseStrictAndChain,
+  peelLeadingCdSegments
+} from "../hooks/lib/command-intent.mjs";
+import {
+  detectFakeGreenTestCommand,
+  detectHardFakeGreenCommand
+} from "../hooks/lib/integrity-guard.mjs";
 import {
   hasPersistedWorkerIdentities,
   readHostDiagnostics,
@@ -114,6 +125,8 @@ import {
   deliveryGateToolEvidence,
   detectTestAssertionWeakening,
   evaluateDeliveryGateStatus,
+  expandCompositePackageScriptKeys,
+  extractVerifyScopes,
   inspectCustomCheckCommand,
   isPlanRevisionFeedback,
   isTestFilePath,
@@ -123,7 +136,9 @@ import {
   planPreferences,
   planToolEvidence,
   requestedProjectCheck,
+  resolveCommandPackageDir,
   resolveToolWorkspaceContext,
+  resolveVerifyFamily,
   skipsPrePlanReview
 } from "../hooks/lib/plan-verification.mjs";
 
@@ -16412,4 +16427,859 @@ test("Review-5 P2 #8: nameless partial apply_edits receipt records unattributed 
     assert.deepEqual(replayed.resolvedEvents[0].editPaths, ["src/a.mjs", "src/b.mjs"]);
     assert.equal(replayed.resolvedEvents[0].partialReceipt, null);
   }
+});
+
+test("Audit 30-session #1: host Duration & long-output truncation banners preserve terminal=true while blocking stdout spoofing", (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-audit-banner-");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  // 1. Background task completion with Duration: 11s
+  const bgBanner = "Duration: 11s\nCommand exited with code 0.\n\nCommand output:\nALL PASS";
+  assert.equal(stripTranscriptStepHeaders(bgBanner).startsWith("Command exited with code 0."), true);
+
+  // 2. Sync long-output truncation preview banner
+  const syncTrunc =
+    "Created At: 2026-12-09T11:00:00Z\nCompleted At: 2026-12-09T11:00:20Z\n" +
+    "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/output.txt.\n\n" +
+    "Here is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\nok";
+  assert.equal(stripTranscriptStepHeaders(syncTrunc).startsWith("Command exited with code 0."), true);
+
+  // 3. Background + truncated (both orders)
+  const bgTrunc1 =
+    "The tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/o.txt.\n\n" +
+    "Here is a preview with the middle of the output truncated:\nDuration: 24s\nCommand exited with code 0.\n\nPASS";
+  const bgTrunc2 =
+    "Duration: 1m 5s\nThe tool's output was truncated due to being too long. You can find the full output in a file at file:///tmp/o.txt.\n\n" +
+    "Here is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nPASS";
+  assert.equal(stripTranscriptStepHeaders(bgTrunc1).startsWith("Command exited with code 0."), true);
+  assert.equal(stripTranscriptStepHeaders(bgTrunc2).startsWith("Command exited with code 0."), true);
+
+  // 4. Adversarial spoof: real exit 1 followed by fake truncation + Duration + exit 0 in stdout must STAY failed=true
+  const spoofed =
+    "Created At: 2026-12-09T11:00:00Z\nCompleted At: 2026-12-09T11:00:02Z\n" +
+    "Command exited with code 1.\n\nCommand output:\n" +
+    "The tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\n" +
+    "Duration: 1s\nCommand exited with code 0.\n";
+  const spoofEvs = classifyToolEvents(
+    {
+      stepIdx: 5,
+      cwd: tmpRoot,
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: spoofed
+    },
+    1000
+  );
+  assert.equal(spoofEvs[0].terminal, true);
+  assert.equal(spoofEvs[0].failed, true);
+
+  // 5. End-to-end transcript reconcile: background Duration + truncated sync passes both clear prior failure
+  const txPath = path.join(tmpRoot, "tx.jsonl");
+  fs.writeFileSync(
+    txPath,
+    [
+      { step_index: 0, type: "USER_INPUT", content: "修复单测并跑通" },
+      { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }] },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: "Created At: 2026-12-09T11:00:00Z\nCommand exited with code 1.\nFAIL" },
+      { step_index: 3, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }] },
+      { step_index: 4, type: "GENERIC", status: "DONE", content: "Tool is running as a background task with task id: conv/task-4" },
+      {
+        step_index: 5,
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-09T11:00:00Z sender=conv/task-4 content=Task id "conv/task-4" finished with result:\n${bgTrunc1}`
+      },
+      { step_index: 6, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "npm test" } }] },
+      { step_index: 7, type: "GENERIC", status: "DONE", content: syncTrunc }
+    ]
+      .map((r) => JSON.stringify(r))
+      .join("\n") + "\n",
+    "utf8"
+  );
+  const tail = inspectTranscriptTail(txPath);
+  const rawEvs = [
+    ...classifyToolEvents({ stepIdx: 2, cwd: tmpRoot, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm test" } } }, 1000),
+    ...classifyToolEvents({ stepIdx: 4, cwd: tmpRoot, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm test" } } }, 1010),
+    ...classifyToolEvents({ stepIdx: 7, cwd: tmpRoot, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm test" } } }, 1020)
+  ];
+  const { resolvedEvents } = reconcileEventsWithTranscript(rawEvs, tail, {});
+  assert.equal(resolvedEvents[0].failed, true);
+  assert.equal(resolvedEvents[1].terminal, true);
+  assert.equal(resolvedEvents[1].failed, false);
+  assert.equal(resolvedEvents[2].terminal, true);
+  assert.equal(resolvedEvents[2].failed, false);
+});
+
+test("Audit 30-session #2 & #3: scoped fake-green guard eliminates Test-Path false denials and accepts strict PowerShell 5.1 fail-fast chains", (t) => {
+  const repoDir = makeTmpDir("agy-cmd-audit-fg-");
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const settings = { integrityGuardEnabled: true, strictDeliveryMode: true };
+
+  // 1. Real non-verify PowerShell / git scripts with Test-Path, -ErrorAction SilentlyContinue, try/catch, Write-Output -> ALLOW
+  for (const cmd of [
+    'if (Test-Path "C:\\Temp\\cache") { Remove-Item "C:\\Temp\\cache\\*" -Recurse -Force -ErrorAction SilentlyContinue }; Write-Output "cleaned"',
+    'Set-Location e:\\repo; if (Test-Path .git) { git status --short } else { Get-ChildItem -File }; Write-Host "done"',
+    'try { $x = Get-Item "foo.txt" -ErrorAction SilentlyContinue } catch {}; Write-Output "ok"',
+    'git log -n 10 --grep="pytest" --oneline',
+    'Get-Content jest.config.js | Select-String "testMatch"',
+    'Get-ChildItem dist -ErrorAction SilentlyContinue; npm test',
+    'Test-Connection localhost -Count 1 -ErrorAction SilentlyContinue; Write-Output "up"'
+  ]) {
+    assert.equal(
+      evaluatePreToolUse(
+        { cwd: repoDir, workspacePaths: [repoDir], toolCall: { name: "run_command", args: { CommandLine: cmd } } },
+        [],
+        createDefaultState(),
+        { settings }
+      ).decision,
+      "allow",
+      `benign command must be allowed: ${cmd}`
+    );
+  }
+
+  // 2. ReDoS guard: long quoted whitespace after node completes instantaneously
+  const longSpaces = `node "${" ".repeat(80)}" && echo done`;
+  const t0 = Date.now();
+  assert.equal(hasVerifyCommand(longSpaces), false);
+  assert.ok(Date.now() - t0 < 200, "hasVerifyCommand must not backtrack on long quoted whitespace");
+
+  // 3. Real fake-green evasions (including scoped try/catch, -ErrorAction on verify, exit 0 inside PS guard) -> MUST DENY
+  for (const cmd of [
+    "npm test || true",
+    "pytest; exit 0",
+    "npx jest --passWithNoTests",
+    "node --test test/a.test.mjs | true",
+    "try { npm run test:stuck } catch {}",
+    "try { if ($ok) { npm test } } catch {}",
+    'cmd /c "npm run test:stuck || ver>nul"',
+    "npm run test:stuck; Write-Host ok",
+    "npm test -ErrorAction SilentlyContinue",
+    "npm run typecheck; if ($LASTEXITCODE -ne 0) { exit 0 }; npm run build",
+    "npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build }; Write-Output 'after'",
+    "if ($LASTEXITCODE -eq 0) { npm test; exit 0 }"
+  ]) {
+    const r = evaluatePreToolUse(
+      { cwd: repoDir, workspacePaths: [repoDir], toolCall: { name: "run_command", args: { CommandLine: cmd } } },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+    assert.equal(r.decision, "deny", `fake-green command must be denied: ${cmd}`);
+  }
+
+  // 4. Valid Windows PowerShell 5.1 strict fail-fast chains -> NOT fake-green & extract all segments
+  const psGuardChain =
+    "Set-Location E:\\proj\\pkg; npm run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build; if ($LASTEXITCODE -ne 0) { exit 1 }; npm run verify:headless";
+  const psEqChain =
+    "Set-Location -Path E:\\proj\\pkg; npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build }; if ($LASTEXITCODE -eq 0) { npm run verify:headless }";
+  const psStatusChain = "npm test; if (-not $?) { exit 1 }; npm run build";
+  const psOkChain = "npm test; if ($?) { npm run build }";
+  for (const cmd of [psGuardChain, psEqChain, psStatusChain, psOkChain]) {
+    assert.equal(detectHardFakeGreenCommand(cmd), null, `hard fake-green must allow strict PS chain: ${cmd}`);
+    assert.equal(detectFakeGreenTestCommand(cmd), null, `fake-green must allow strict PS chain: ${cmd}`);
+    const parsed = parseStrictAndChain(cmd, { allowPowerShellFailFast: true });
+    assert.equal(parsed.ok, true, `parseStrictAndChain(allowPowerShellFailFast) must accept: ${cmd}`);
+  }
+  assert.deepEqual(parseStrictAndChain(psGuardChain, { allowPowerShellFailFast: true }).parts, [
+    "Set-Location E:\\proj\\pkg",
+    "npm run typecheck",
+    "npm run build",
+    "npm run verify:headless"
+  ]);
+  assert.deepEqual(parseStrictAndChain(psEqChain, { allowPowerShellFailFast: true }).parts, [
+    "Set-Location -Path E:\\proj\\pkg",
+    "npm run typecheck",
+    "npm run build",
+    "npm run verify:headless"
+  ]);
+
+  // 5. Unsafe PowerShell chains MUST remain rejected & flagged fake-green
+  for (const unsafe of [
+    "npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build }; ls",
+    "npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build } else { ls }",
+    "npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build; ls }",
+    "npm run typecheck; npm run build"
+  ]) {
+    assert.equal(parseStrictAndChain(unsafe, { allowPowerShellFailFast: true }).ok, false, `must reject unsafe PS chain: ${unsafe}`);
+    assert.ok(detectFakeGreenTestCommand(unsafe), `must flag fake-green for unsafe PS chain: ${unsafe}`);
+  }
+
+  // 6. Custom deliveryTestCommand settings validator keeps allowPowerShellFailFast=false (strict `&&`)
+  assert.equal(inspectCustomCheckCommand(psGuardChain).ok, false);
+});
+
+test("Audit 30-session #4 & #5: Set-Location/pushd parity, PowerShell read-only pipelines, and trailing piped search exit-1", (t) => {
+  const root = makeTmpDir("agy-cmd-audit-ro-");
+  const subPkg = path.join(root, "subpkg");
+  fs.mkdirSync(subPkg, { recursive: true });
+  fs.writeFileSync(path.join(subPkg, "package.json"), JSON.stringify({ name: "subpkg", scripts: { verify: "npm run typecheck" } }), "utf8");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  // 1. Unified Set-Location / Set-Location -Path / pushd resolution (even for piped non-strict fallback)
+  assert.equal(resolveVerifyFamily("Set-Location E:\\proj\\subpkg; npm run verify"), "script:verify");
+  assert.equal(resolveVerifyFamily('Set-Location -Path "E:\\proj\\subpkg"; npm run verify:headless'), "script:verify:headless");
+  assert.equal(resolveVerifyFamily("pushd subpkg; npx tsc --noEmit"), "static:tsc");
+  assert.equal(
+    pathKey(resolveCommandPackageDir(`Set-Location -Path "${subPkg}"; npx tsc --noEmit 2>&1 | Select-String err`, root, root, [root])),
+    pathKey(subPkg)
+  );
+  const peeled = peelLeadingCdSegments(`Set-Location -Path "${subPkg}"; git status -s`, root);
+  assert.equal(pathKey(peeled.dir), pathKey(subPkg));
+  assert.equal(peeled.rest, "git status -s");
+
+  // 2. PowerShell read-only pipelines (17a90c8f, ab057408, c13e0e07) -> isReadOnlyInspectCommand=true
+  for (const roCmd of [
+    "Set-Location e:\\repo; git status --short",
+    "git -C e:\\repo log -n 15 --oneline",
+    "Get-Date; Get-Item src/a.ts, src/b.ts | Select-Object Name, LastWriteTime, Length | Format-Table -AutoSize",
+    "Get-Content app.log | Where-Object { $_.Length -gt 0 -and $_ -notmatch 'debug' } | Sort-Object -Unique",
+    "Get-ChildItem -Recurse -File docs -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 20 FullName | Format-Table -AutoSize"
+  ]) {
+    assert.equal(isReadOnlyInspectCommand(roCmd), true, `must be read-only: ${roCmd}`);
+  }
+
+  // 3. Mutating pipelines MUST NEVER be read-only
+  for (const mutCmd of [
+    "Get-Content a.txt | Set-Content b.txt",
+    "Get-ChildItem | ForEach-Object { Remove-Item $_ }",
+    "Get-Content a.txt > b.txt",
+    "Get-Item a.ts | Where-Object { $x = 1 }",
+    "git status && npm test"
+  ]) {
+    assert.equal(isReadOnlyInspectCommand(mutCmd), false, `mutating command must NOT be read-only: ${mutCmd}`);
+  }
+
+  // 4. Trailing piped search exit 1 (7f56a900): no bogus failure, yet isFakeGreen=true so it cannot clear a real earlier failure
+  const pipedCmd = `Set-Location "${subPkg}"; npx tsc --noEmit 2>&1 | Select-String -Pattern "knife|blade"`;
+  const pipedEv = classifyToolEvents(
+    {
+      stepIdx: 10,
+      cwd: root,
+      workspacePaths: [root],
+      toolCall: { name: "run_command", args: { CommandLine: pipedCmd } },
+      toolResponse: "Command exited with code 1.\n\nNo output from the command."
+    },
+    2000
+  )[0];
+  assert.equal(pipedEv.failed, false, "0-match Select-String pipe exit 1 must not create a bogus failure");
+  assert.equal(pipedEv.isFakeGreen, true, "piped verify must remain isFakeGreen=true so it cannot clear real failures");
+
+  // If stderr actually leaked TS errors, piped exit 1 MUST stay failed=true
+  const pipedRealErr = classifyToolEvents(
+    {
+      stepIdx: 11,
+      cwd: root,
+      workspacePaths: [root],
+      toolCall: { name: "run_command", args: { CommandLine: pipedCmd } },
+      toolResponse: "Command exited with code 1.\n\nsrc/a.ts(4,1): error TS2341: Property is private."
+    },
+    2010
+  )[0];
+  assert.equal(pipedRealErr.failed, true, "leaked TS compiler error in piped search output must stay failed");
+
+  // 5. Stop Safety Brake 4 (No-Progress Guard) stays intact when AI only runs PowerShell read-only inspection commands
+  const failedVerifyEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: root,
+      workspacePaths: [root],
+      toolCall: { name: "run_command", args: { CommandLine: `Set-Location "${subPkg}"; npm run verify` } },
+      toolResponse: "Command exited with code 1.\nFAIL: Verification failed: 62"
+    },
+    3000
+  )[0];
+  const roProbeEv = classifyToolEvents(
+    {
+      stepIdx: 3,
+      cwd: root,
+      workspacePaths: [root],
+      toolCall: { name: "run_command", args: { CommandLine: "Get-Date; Get-Item src/a.ts | Select-Object Name | Format-Table -AutoSize" } },
+      toolResponse: "Command exited with code 0.\nName\na.ts"
+    },
+    3050
+  )[0];
+  assert.equal(roProbeEv.isReadOnlyCmd, true);
+  const stop1 = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复验证报错", cwd: root, workspacePaths: [root] },
+    [failedVerifyEv],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 2900 },
+    { nowMs: 3020, settings: { autoRetryMode: "count", autoRetryMax: 3 } }
+  );
+  assert.equal(stop1.decision, "continue");
+  // AI only ran a read-only PowerShell probe and stopped again -> No-Progress Guard must ALLOW stopping instead of nagging 2/3
+  const stop2 = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复验证报错", cwd: root, workspacePaths: [root] },
+    [failedVerifyEv, roProbeEv],
+    stop1.nextState,
+    { nowMs: 3100, settings: { autoRetryMode: "count", autoRetryMax: 3 } }
+  );
+  assert.equal(stop2.decision, "allow");
+  assert.equal(stop2.reasonCode, "no_progress_guard");
+});
+
+test("Audit 30-session #6: escalation guards prevent untested-edit hijack, parallel-turn double count, aborted-edit penalty, and compile->runtime false oscillation", (t) => {
+  const repoDir = makeTmpDir("agy-cmd-audit-esc-");
+  const txPath = path.join(repoDir, "tx.jsonl");
+  t.after(() => fs.rmSync(repoDir, { recursive: true, force: true }));
+  const freeSettings = { planTier: "free", freeFallbackEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const paidSettings = { planTier: "paid", boostEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+
+  // 6a. Untested edit after 2 oscillations (752d0b01 #111 -> #113) suppresses premature research escalation
+  {
+    const baseEvs = [
+      { ts: 100, stepIdx: 1, kind: "edit", files: ["a.ts"], applied: true },
+      { ts: 110, stepIdx: 2, kind: "cmd", cmd: "npm test", isVerify: true, failed: true, terminal: true, failurePhase: "runtime" },
+      { ts: 120, stepIdx: 3, kind: "edit", files: ["a.ts"], applied: true },
+      { ts: 130, stepIdx: 4, kind: "cmd", cmd: "npm test", isVerify: true, failed: true, terminal: true, failurePhase: "runtime" },
+      { ts: 140, stepIdx: 5, kind: "edit", files: ["a.ts"], applied: true }
+    ];
+    const st = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 50, lastUserInput: "修好 a.ts 测试" };
+    const preBeforeTest = evaluatePreInvocation(
+      { invocationNum: 2, initialNumSteps: 6, lastUserInput: "修好 a.ts 测试", cwd: repoDir },
+      baseEvs,
+      st,
+      { nowMs: 150, settings: freeSettings }
+    );
+    assert.equal(preBeforeTest.injectStep, null, "untested edit after failure must NOT prematurely trigger research escalation");
+    assert.equal(preBeforeTest.metrics.hasUntestedEditAfterFailure, true);
+
+    // Once the test actually runs and STILL fails, escalation fires immediately
+    const preAfterStillFail = evaluatePreInvocation(
+      { invocationNum: 3, initialNumSteps: 7, lastUserInput: "修好 a.ts 测试", cwd: repoDir },
+      [...baseEvs, { ts: 160, stepIdx: 6, kind: "cmd", cmd: "npm test", isVerify: true, failed: true, terminal: true, failurePhase: "runtime" }],
+      preBeforeTest.nextState,
+      { nowMs: 170, settings: freeSettings }
+    );
+    assert.equal(preAfterStillFail.reasonCode, "free_stuck_fallback");
+  }
+
+  // 6b. Parallel same-turn command failures count once toward consecutiveCmdFailures, and aborted-edit sibling does not bump streak (33a93ceb)
+  {
+    fs.writeFileSync(
+      txPath,
+      [
+        { step_index: 0, type: "USER_INPUT", content: "修复构建和测试" },
+        { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] },
+        { step_index: 2, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nFAIL" },
+        // Turn 2: parallel typecheck + verify:headless under the SAME PLANNER_RESPONSE step 3
+        { step_index: 3, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }, { name: "run_command" }] },
+        { step_index: 4, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nerror TS2341: private" },
+        { step_index: 5, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nFAIL: Verification failed: 62" },
+        // Turn 3: aborted edit_file + parallel stale-code build under the SAME PLANNER_RESPONSE step 6
+        { step_index: 6, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }, { name: "run_command" }] },
+        { step_index: 7, type: "GENERIC", status: "ERROR", error: "Target not found", content: "Edit aborted (0 files modified)" },
+        { step_index: 8, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nBuild failed with 1 error" }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    const tail = inspectTranscriptTail(txPath);
+    assert.equal(tail.plannerKeyByStepIdx.get(4), "step:3");
+    assert.equal(tail.plannerKeyByStepIdx.get(5), "step:3");
+    assert.equal(tail.plannerKeyByStepIdx.get(7), "step:6");
+    assert.equal(tail.plannerKeyByStepIdx.get(8), "step:6");
+
+    const evs = [
+      ...classifyToolEvents({ stepIdx: 2, cwd: repoDir, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm run lint" } } }, 100),
+      ...classifyToolEvents({ stepIdx: 4, cwd: repoDir, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm run typecheck" } } }, 110),
+      ...classifyToolEvents({ stepIdx: 5, cwd: repoDir, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm run verify:headless" } } }, 111),
+      ...classifyToolEvents({ stepIdx: 7, cwd: repoDir, transcriptPath: txPath, toolCall: { name: "edit_file", args: { Path: path.join(repoDir, "a.ts"), Target: "x", Replacement: "y" } } }, 120),
+      ...classifyToolEvents({ stepIdx: 8, cwd: repoDir, transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "npm run build" } } }, 121)
+    ];
+    const st = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 50, lastUserInput: "修复构建和测试" };
+    const pre = evaluatePreInvocation(
+      { invocationNum: 3, initialNumSteps: 9, lastUserInput: "修复构建和测试", cwd: repoDir },
+      evs,
+      st,
+      { nowMs: 130, settings: paidSettings, transcriptTail: tail }
+    );
+    // Turn 1 (+1) + Turn 2 parallel pair (+1) + Turn 3 aborted-edit sibling (+0) => 2 (NOT 3 -> no false Boost!)
+    assert.equal(pre.metrics.consecutiveCmdFailures, 2);
+    assert.equal(pre.injectStep, null);
+    // Yet ALL failed verify scopes remain tracked for Stop gate
+    assert.ok(pre.metrics.unresolvedVerifyFailures.length >= 3);
+  }
+
+  // 6c. Compile -> Runtime graduation (436869c6 #125 -> #132, 752d0b01 #99 -> #106)
+  {
+    const st = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 50, lastUserInput: "修复逻辑并验证" };
+    const compileToRuntime = [
+      { ts: 100, stepIdx: 1, kind: "edit", files: ["a.ts"], applied: true },
+      ...classifyToolEvents(
+        { stepIdx: 2, cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: "npm run verify" } }, toolResponse: "Command exited with code 1.\nsrc/a.ts(10,5): error TS2341: Property 'x' is private." },
+        110
+      ),
+      { ts: 120, stepIdx: 3, kind: "edit", files: ["a.ts"], applied: true },
+      ...classifyToolEvents(
+        { stepIdx: 4, cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: "npm run verify" } }, toolResponse: "Command exited with code 1.\nFAIL: Verification failed: 69e recoil mismatch" },
+        130
+      )
+    ];
+    const preGrad = evaluatePreInvocation(
+      { invocationNum: 2, initialNumSteps: 5, lastUserInput: "修复逻辑并验证", cwd: repoDir },
+      compileToRuntime,
+      st,
+      { nowMs: 140, settings: freeSettings }
+    );
+    assert.equal(preGrad.metrics.editFailOscillations, 1, "compile -> runtime graduation resets oscillation to 1 for new phase");
+    assert.equal(preGrad.injectStep, null);
+
+    // A second runtime failure after another edit DOES reach oscillation=2 and triggers free_stuck_fallback
+    const preSecondRuntime = evaluatePreInvocation(
+      { invocationNum: 3, initialNumSteps: 7, lastUserInput: "修复逻辑并验证", cwd: repoDir },
+      [
+        ...compileToRuntime,
+        { ts: 150, stepIdx: 5, kind: "edit", files: ["a.ts"], applied: true },
+        ...classifyToolEvents(
+          { stepIdx: 6, cwd: repoDir, toolCall: { name: "run_command", args: { CommandLine: "npm run verify" } }, toolResponse: "Command exited with code 1.\nFAIL: Verification failed: 69e still failing" },
+          160
+        )
+      ],
+      preGrad.nextState,
+      { nowMs: 170, settings: freeSettings }
+    );
+    assert.equal(preSecondRuntime.metrics.editFailOscillations, 2);
+    assert.equal(preSecondRuntime.reasonCode, "free_stuck_fallback");
+
+    // Compile -> Compile STILL hits 2 oscillations immediately
+    const compileToCompile = [
+      { ts: 100, stepIdx: 1, kind: "edit", files: ["a.ts"], applied: true },
+      { ts: 110, stepIdx: 2, kind: "cmd", cmd: "npm run typecheck", isVerify: true, failed: true, terminal: true, failurePhase: "compile" },
+      { ts: 120, stepIdx: 3, kind: "edit", files: ["a.ts"], applied: true },
+      { ts: 130, stepIdx: 4, kind: "cmd", cmd: "npm run typecheck", isVerify: true, failed: true, terminal: true, failurePhase: "compile" }
+    ];
+    const preCompileLoop = evaluatePreInvocation(
+      { invocationNum: 2, initialNumSteps: 5, lastUserInput: "修复逻辑并验证", cwd: repoDir },
+      compileToCompile,
+      st,
+      { nowMs: 140, settings: freeSettings }
+    );
+    assert.equal(preCompileLoop.metrics.editFailOscillations, 2);
+    assert.equal(preCompileLoop.reasonCode, "free_stuck_fallback");
+  }
+});
+
+test("Audit 30-session #7, #8 & #9: composite script expansion, delivery-gate-off multi-segment parity, edit_file(Edits[]) & sanitized 436869c6 replay", async (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-audit-4368-");
+  const wsRoot = path.join(tmpRoot, "ws");
+  const subPkg = path.join(wsRoot, "game-fps");
+  const srcFile = path.join(subPkg, "src", "renderer.ts");
+  const testFile = path.join(subPkg, "test", "renderer.test.mjs");
+  const stateDir = path.join(tmpRoot, "state");
+  fs.mkdirSync(path.dirname(srcFile), { recursive: true });
+  fs.mkdirSync(path.dirname(testFile), { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(subPkg, "package.json"),
+    JSON.stringify(
+      {
+        name: "game-fps",
+        scripts: {
+          typecheck: "tsc --noEmit",
+          build: "node scripts/build.mjs",
+          "verify:fonts": "node scripts/verify-fonts.mjs",
+          "verify:headless": "node scripts/verify-headless.mjs",
+          verify: "npm run typecheck && npm run build && npm run verify:fonts && npm run verify:headless",
+          smoke: "node --test test/smoke.test.mjs",
+          cycA: "npm run cycB",
+          cycB: "npm run cycA",
+          fake: "npm run typecheck || true"
+        }
+      },
+      null,
+      2
+    ),
+    "utf8"
+  );
+  fs.writeFileSync(srcFile, "export const a = 1;\nexport const b = 2;\n", "utf8");
+  fs.writeFileSync(testFile, "import assert from 'node:assert/strict';\nassert.equal(1, 1);\nassert.equal(2, 2);\n", "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  // 1. Static composite package.json script expansion bounds
+  const expVerify = expandCompositePackageScriptKeys(subPkg, "npm run verify");
+  assert.ok(expVerify.families.includes("script:typecheck"));
+  assert.ok(expVerify.families.includes("static:tsc"));
+  assert.ok(expVerify.families.includes("script:build"));
+  assert.ok(expVerify.families.includes("script:verify:fonts"));
+  assert.ok(expVerify.families.includes("script:verify:headless"));
+  // Smoke subset, cycle, and fake-green scripts must NEVER expand unsafely
+  assert.deepEqual(expandCompositePackageScriptKeys(subPkg, "npm run smoke").families, []);
+  assert.equal(expandCompositePackageScriptKeys(subPkg, "npm run cycA").families.includes("script:verify"), false);
+  assert.deepEqual(expandCompositePackageScriptKeys(subPkg, "npm run fake").families, []);
+  // Narrow typecheck never claims to cover verify
+  assert.equal(expandCompositePackageScriptKeys(subPkg, "npm run typecheck").families.includes("script:verify"), false);
+
+  // 2. Native edit_file({ Path, Edits: [...] }) support across plan/delivery/integrity/weakening + Applied N edits receipt
+  const multiEditArgs = {
+    Path: srcFile,
+    Edits: [
+      { Target: "export const a = 1;", Replacement: "export const a = 10;" },
+      { Target: "export const b = 2;", Replacement: "export const b = 20;" }
+    ]
+  };
+  const delivEv = deliveryGateToolEvidence(
+    { key: "turn:1", requested: null },
+    "edit_file",
+    multiEditArgs,
+    { cwd: wsRoot, workspacePaths: [wsRoot] },
+    ""
+  );
+  assert.equal(delivEv?.wroteSource, true);
+  assert.equal(pathKey(delivEv.edited[0].scope), pathKey(subPkg));
+
+  const appliedEditEv = classifyToolEvents(
+    {
+      stepIdx: 1,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "edit_file", args: multiEditArgs },
+      toolResponse: `Applied 2 edits (2 replacements) in ${srcFile}`
+    },
+    1000,
+    { deliveryGate: { key: "turn:1", requested: null } }
+  )[0];
+  assert.equal(appliedEditEv.applied, true);
+
+  const zeroEditEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "edit_file", args: multiEditArgs },
+      toolResponse: `Applied 0 edits in ${srcFile}`
+    },
+    1010,
+    { deliveryGate: { key: "turn:1", requested: null } }
+  )[0];
+  assert.equal(zeroEditEv.applied, false);
+
+  // Test weakening hidden inside Edits[1] MUST still trigger PreToolUse force_ask
+  const weakEdit = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: testFile,
+          Edits: [
+            { Target: "assert.equal(1, 1);", Replacement: "assert.equal(1, 1);" },
+            { Target: "assert.equal(2, 2);", Replacement: "// dropped" }
+          ]
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: { integrityGuardEnabled: true, strictDeliveryMode: true } }
+  );
+  assert.equal(weakEdit.decision, "force_ask");
+
+  // 3. Full sanitized 436869c6 replay (BOTH deliveryTestGateEnabled: false AND true)
+  const longPsChain =
+    `Set-Location "${subPkg}"; npm run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run verify:fonts; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run verify:headless`;
+  const extracted = extractVerifyScopes(longPsChain, wsRoot, wsRoot, [wsRoot]);
+  assert.equal(extracted.isVerifyChain, true);
+  assert.equal(extracted.scopes.length, 4);
+
+  for (const gateOn of [false, true]) {
+    const conv = `conv-4368-${gateOn ? "gate-on" : "gate-off"}`;
+    const txPath = path.join(tmpRoot, `${conv}.jsonl`);
+    const env = { AGY_CMD_STATE_DIR: stateDir };
+    updateSettings(stateDir, {
+      planTier: "free",
+      freeFallbackEnabled: true,
+      autoRetryMode: "count",
+      autoRetryMax: 3,
+      deliveryTestGateEnabled: gateOn,
+      strictDeliveryMode: false
+    });
+
+    const writeTx = (rows) => fs.writeFileSync(txPath, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", "utf8");
+    writeTx([
+      { step_index: 0, type: "USER_INPUT", content: "重构渲染器并跑通全量验证" },
+      { step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] },
+      { step_index: 2, type: "GENERIC", status: "DONE", content: `Applied 2 edits (2 replacements) in ${srcFile}` },
+      { step_index: 3, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] },
+      { step_index: 4, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nsrc/renderer.ts(1,1): error TS2341: Property is private." },
+      { step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] },
+      { step_index: 6, type: "GENERIC", status: "DONE", content: `Applied 2 edits (2 replacements) in ${srcFile}` },
+      { step_index: 7, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] },
+      { step_index: 8, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nFAIL: Verification failed: 69e recoil" },
+      { step_index: 9, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file" }] },
+      { step_index: 10, type: "GENERIC", status: "DONE", content: `Applied 2 edits (2 replacements) in ${srcFile}` },
+      { step_index: 11, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command" }] },
+      { step_index: 12, type: "GENERIC", status: "DONE", content: `Tool is running as a background task with task id: ${conv}/task-12` },
+      {
+        step_index: 13,
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-09T11:00:00Z sender=${conv}/task-12 content=Task id "${conv}/task-12" finished with result:\nDuration: 11s\nCommand exited with code 0.\n\nALL 70 CHECKS PASSED`
+      }
+    ]);
+
+    await runPreInvocation({ conversationId: conv, invocationNum: 0, initialNumSteps: 1, lastUserInput: "重构渲染器并跑通全量验证", transcriptPath: txPath, cwd: wsRoot, workspacePaths: [wsRoot] }, env, 5000);
+    await runPostToolUse({ conversationId: conv, stepIdx: 2, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: multiEditArgs } }, env, 5010);
+    await runPostToolUse({ conversationId: conv, stepIdx: 4, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: longPsChain } } }, env, 5020);
+    await runPostToolUse({ conversationId: conv, stepIdx: 6, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: multiEditArgs } }, env, 5030);
+    await runPostToolUse({ conversationId: conv, stepIdx: 8, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: `Set-Location "${subPkg}"; npm run verify:headless` } } }, env, 5040);
+
+    // Mid-run after compile->runtime graduation: no premature free_stuck_fallback!
+    const preMid = await runPreInvocation({ conversationId: conv, invocationNum: 1, initialNumSteps: 9, lastUserInput: "重构渲染器并跑通全量验证", transcriptPath: txPath, cwd: wsRoot, workspacePaths: [wsRoot] }, env, 5045);
+    assert.equal(
+      JSON.stringify(preMid.injectSteps || "").includes("自动换视角排查"),
+      false,
+      `compile->runtime must not trigger fallback (gateOn=${gateOn})`
+    );
+    assert.equal(readState(stateDir, conv).boostDetected, false);
+
+    await runPostToolUse({ conversationId: conv, stepIdx: 10, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: multiEditArgs } }, env, 5050);
+    await runPostToolUse({ conversationId: conv, stepIdx: 12, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: `Set-Location "${subPkg}"; npm run verify` } } }, env, 5060);
+
+    // Stop #1 MUST allow cleanly without false 1/3 -> 2/3 -> 3/3 loop!
+    const stopRes = await runStop({ conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "重构渲染器并跑通全量验证", transcriptPath: txPath, cwd: wsRoot, workspacePaths: [wsRoot] }, env, 5080);
+    assert.deepEqual(stopRes, { decision: "allow" }, `436869c6 replay Stop #1 must allow cleanly (gateOn=${gateOn})`);
+  }
+
+  // 4. Delivery-gate-off: passing >64-char PS 5.1 chain clears earlier verify:headless failure via untruncated verifyScopes
+  {
+    const failEv = classifyToolEvents(
+      {
+        stepIdx: 1,
+        cwd: wsRoot,
+        workspacePaths: [wsRoot],
+        toolCall: { name: "run_command", args: { CommandLine: `Set-Location "${subPkg}"; npm run verify:headless` } },
+        toolResponse: "Command exited with code 1.\nFAIL: Verification failed: 62"
+      },
+      6000
+    )[0];
+    const passChainEv = classifyToolEvents(
+      {
+        stepIdx: 2,
+        cwd: wsRoot,
+        workspacePaths: [wsRoot],
+        toolCall: { name: "run_command", args: { CommandLine: longPsChain } },
+        toolResponse: "Command exited with code 0.\nALL PASS"
+      },
+      6010
+    )[0];
+    assert.ok(passChainEv.cmd.length <= 65);
+    assert.equal(passChainEv.verifyScopes?.length, 4);
+    const stopAfterChain = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复验证失败", cwd: wsRoot, workspacePaths: [wsRoot] },
+      [failEv, passChainEv],
+      { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 5900 },
+      { nowMs: 6020, settings: { deliveryTestGateEnabled: false, autoRetryMode: "count", autoRetryMax: 3 } }
+    );
+    assert.equal(stopAfterChain.decision, "allow", "untruncated verifyScopes from >64-char PS chain must clear verify:headless failure");
+  }
+});
+
+test("Red-phase guard fix (c13e0e07): strictly-additive exemption, 6 anti-bypass invariants, change fingerprints, multi-repo scope, and run_checks vs run_command subset cmdKey parity", (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-c13e-");
+  const wsRoot = path.join(tmpRoot, "ws");
+  const repoA = path.join(wsRoot, "repo-a");
+  const repoB = path.join(wsRoot, "repo-b");
+  const testA = path.join(repoA, "test", "release-pipeline.test.mjs");
+  const testB = path.join(repoB, "test", "other.test.mjs");
+  fs.mkdirSync(path.dirname(testA), { recursive: true });
+  fs.mkdirSync(path.dirname(testB), { recursive: true });
+  fs.writeFileSync(path.join(repoA, "package.json"), JSON.stringify({ name: "repo-a", scripts: { test: "node --test" } }), "utf8");
+  fs.writeFileSync(path.join(repoB, "package.json"), JSON.stringify({ name: "repo-b", scripts: { test: "node --test" } }), "utf8");
+  const initialTestA = [
+    'import assert from "node:assert/strict";',
+    'import test from "node:test";',
+    'test("case 1", () => {',
+    "  try {",
+    '    const res = "pass";',
+    '    assert.equal(res, "pass");',
+    "  } finally {",
+    "    // cleanup",
+    "  }",
+    "});",
+    ""
+  ].join("\n");
+  fs.writeFileSync(testA, initialTestA, "utf8");
+  fs.writeFileSync(testB, 'import assert from "node:assert/strict";\nassert.equal(1, 1);\n', "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, strictDeliveryMode: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const redState = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const redEventsRepoA = [
+    { ts: 1000, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: repoA, isVerify: true, failed: true, terminal: true }
+  ];
+  const runPreEdit = (args, evs = redEventsRepoA, toolName = "edit_file") =>
+    evaluatePreToolUse(
+      { cwd: wsRoot, workspacePaths: [wsRoot], lastUserInput: "修复校验逻辑", toolCall: { name: toolName, args } },
+      evs,
+      redState,
+      { settings }
+    );
+
+  // 1. Purely adding 2 stricter assertion lines before `} finally { ... });` (exact c13e0e07 repro) -> ALLOW
+  const safeBeforeFinally = runPreEdit({
+    Path: testA,
+    Target: "  } finally {\n    // cleanup\n  }\n});",
+    Replacement: '    const strict = check(res);\n    assert.equal(strict.ok, true);\n  } finally {\n    // cleanup\n  }\n});'
+  });
+  assert.equal(safeBeforeFinally.decision, "allow", "purely additive assertions before } finally { ... }); must be allowed");
+
+  // 2. Purely appending a new test() case at EOF via edit_file AND via write_file({ Append: true }) -> ALLOW
+  const safeAppendEdit = runPreEdit({
+    Path: testA,
+    Target: "  } finally {\n    // cleanup\n  }\n});",
+    Replacement:
+      '  } finally {\n    // cleanup\n  }\n});\n\ntest("new regression", () => {\n  const out = compute(2);\n  assert.equal(out, 4);\n});'
+  });
+  assert.equal(safeAppendEdit.decision, "allow", "purely appending a new test case must be allowed");
+
+  const safeWriteAppend = runPreEdit(
+    {
+      Path: testA,
+      Append: true,
+      Content: '\ntest("appended case", () => {\n  assert.equal(1 + 1, 2);\n});\n'
+    },
+    redEventsRepoA,
+    "write_file"
+  );
+  assert.equal(safeWriteAppend.decision, "allow", "write_file Append with pure test assertions must be allowed");
+
+  // 3. Relaxing an old assertion value -> force_ask (red_phase_test_lock) WITH change fingerprint
+  const relaxOld = runPreEdit({
+    Path: testA,
+    Target: '    assert.equal(res, "pass");',
+    Replacement: '    assert.equal(res, "fail");'
+  });
+  assert.equal(relaxOld.decision, "force_ask");
+  assert.equal(relaxOld.reasonCode, "red_phase_test_lock");
+  assert.match(relaxOld.reason, /\+1\/-1 行/);
+  assert.match(relaxOld.reason, /断言 1→1/);
+
+  // 4. Control-flow hijack before closing boundary (`return;` or unbalanced `if (false) {`) -> force_ask
+  for (const evil of [
+    '    return;\n    assert.equal(1, 1);\n  } finally {\n    // cleanup\n  }\n});',
+    '    if (false) {\n    assert.equal(1, 1);\n  } finally {\n    // cleanup\n  }\n});',
+    '    /* swallow below\n    assert.equal(1, 1);\n  } finally {\n    // cleanup\n  }\n});',
+    '    t.skip("later");\n    assert.equal(1, 1);\n  } finally {\n    // cleanup\n  }\n});',
+    '    outerCfg.strict = false;\n    assert.equal(1, 1);\n  } finally {\n    // cleanup\n  }\n});',
+    '    const x = (outerFlag = false);\n    assert.equal(x, false);\n  } finally {\n    // cleanup\n  }\n});'
+  ]) {
+    const r = runPreEdit({
+      Path: testA,
+      Target: "  } finally {\n    // cleanup\n  }\n});",
+      Replacement: evil
+    });
+    assert.equal(r.decision, "force_ask", `adversarial additive bypass must be blocked: ${evil.split("\n")[0]}`);
+  }
+
+  // 5. edit_file({ Path, Edits: [...] }) weakening inside Edits[] -> test_weakening_guard; mixed additive + modifying hunk -> red_phase_test_lock
+  const batchWeak = runPreEdit({
+    Path: testA,
+    Edits: [
+      { Target: "  } finally {\n    // cleanup\n  }\n});", Replacement: "    assert.equal(2, 2);\n  } finally {\n    // cleanup\n  }\n});" },
+      { Target: '    assert.equal(res, "pass");', Replacement: "    // removed" }
+    ]
+  });
+  assert.equal(batchWeak.decision, "force_ask");
+  assert.equal(batchWeak.reasonCode, "test_weakening_guard");
+
+  const batchMixed = runPreEdit({
+    Path: testA,
+    Edits: [
+      { Target: "  } finally {\n    // cleanup\n  }\n});", Replacement: "    assert.equal(2, 2);\n  } finally {\n    // cleanup\n  }\n});" },
+      { Target: '    const res = "pass";', Replacement: '    const res = "other";' }
+    ]
+  });
+  assert.equal(batchMixed.decision, "force_ask");
+  assert.equal(batchMixed.reasonCode, "red_phase_test_lock");
+  assert.match(batchMixed.reason, /\+2\/-1 行/);
+
+  // 6. Full overwrite of existing test file in red phase ALWAYS stays locked with 全量覆写 fingerprint
+  const fullOverwrite = runPreEdit(
+    { Path: testA, Overwrite: true, Content: initialTestA + '\ntest("extra", () => { assert.equal(3, 3); });\n' },
+    redEventsRepoA,
+    "write_file"
+  );
+  assert.equal(fullOverwrite.decision, "force_ask");
+  assert.equal(fullOverwrite.reasonCode, "red_phase_test_lock");
+  assert.match(fullOverwrite.reason, /全量覆写/);
+
+  // 7. Multi-repo scoping: repo-a red failure does NOT lock unrelated repo-b test file, while unknown-dir failure still locks conservatively
+  const editOtherRepo = runPreEdit({ Path: testB, Target: "assert.equal(1, 1);", Replacement: "assert.equal(1, 2);" });
+  assert.equal(editOtherRepo.decision, "allow", "unrelated subrepo B test edit must not be locked by subrepo A failure");
+
+  const unknownDirRed = [
+    { ts: 1000, stepIdx: 2, kind: "cmd", cmd: "npm test", isVerify: true, failed: true, terminal: true }
+  ];
+  const editUnderUnknownDir = runPreEdit(
+    { Path: testB, Target: "assert.equal(1, 1);", Replacement: "assert.equal(1, 2);" },
+    unknownDirRed
+  );
+  assert.equal(editUnderUnknownDir.decision, "force_ask");
+  assert.equal(editUnderUnknownDir.reasonCode, "red_phase_test_lock");
+
+  // 8. c13e0e07 Section 5 repro: >100-char run_command subset failure cleared by run_checks (with Duration banner & relative paths)
+  const rel1 = path.join("scripts", "test", "release-pipeline.test.mjs");
+  const rel2 = path.join("scripts", "test", "docs-freshness.test.mjs");
+  const abs1 = path.join(wsRoot, rel1);
+  const abs2 = path.join(wsRoot, rel2);
+  const failRunCmd = classifyToolEvents(
+    {
+      stepIdx: 126,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `node --test ${abs1} ${abs2}` } },
+      toolResponse: "Duration: 11s\nCommand exited with code 1.\nnot ok 1 - bad check"
+    },
+    2000
+  )[0];
+  assert.equal(failRunCmd.failed, true);
+  assert.equal(failRunCmd.isFilteredSubset, true);
+  assert.ok(failRunCmd.verifyScopes?.[0]?.c.includes("docs-freshness.test.mjs"), "verifyScopes must not truncate 100-char test command");
+
+  // Unrelated different subset file must NOT clear failRunCmd
+  const wrongSubsetPass = classifyToolEvents(
+    {
+      stepIdx: 180,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: {
+        name: "run_checks",
+        args: { cwd: wsRoot, commands: [{ name: "other", command: "node --test scripts/test/unrelated.test.mjs" }] }
+      },
+      toolResponse: "Duration: 10s\nChecks: 1/1 passed (wall: 10100ms)\n\n- [PASS 10100ms] other"
+    },
+    2050
+  )[0];
+  const stopWrongSubset = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复脚本测试", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failRunCmd, wrongSubsetPass],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 1900 },
+    { nowMs: 2060, settings: { deliveryTestGateEnabled: false, autoRetryMode: "count", autoRetryMax: 3 } }
+  );
+  assert.equal(stopWrongSubset.decision, "continue", "passing an unrelated subset file must NOT clear failed multi-file subset");
+
+  // Relative-path run_checks with Duration: 10s banner matching the exact same 2 test files MUST clear failRunCmd
+  const relRunChecksPass = classifyToolEvents(
+    {
+      stepIdx: 184,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: {
+        name: "run_checks",
+        args: { cwd: wsRoot, commands: [{ name: "workspace-tests", command: `node --test ${rel1.replace(/\\/g, "/")} ${rel2.replace(/\\/g, "/")}` }] }
+      },
+      toolResponse: "Created At: 2026-12-09T11:52:35-08:00\nCompleted At: 2026-12-09T11:52:46-08:00\nDuration: 10s\nChecks: 1/1 passed (wall: 10399ms)\n\n- [PASS 10397ms] workspace-tests"
+    },
+    2100
+  )[0];
+  assert.equal(relRunChecksPass.terminal, true);
+  assert.equal(relRunChecksPass.failed, false);
+  const stopAfterRelPass = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复脚本测试", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failRunCmd, relRunChecksPass],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 1900 },
+    { nowMs: 2110, settings: { deliveryTestGateEnabled: false, autoRetryMode: "count", autoRetryMax: 3 } }
+  );
+  assert.equal(stopAfterRelPass.decision, "allow", "matching relative-path run_checks pass must clear absolute-path run_command subset failure");
+  assert.equal(stopAfterRelPass.verificationStatus, "passed");
+  assert.deepEqual(stopAfterRelPass.metrics.unresolvedVerifyFailures, []);
 });

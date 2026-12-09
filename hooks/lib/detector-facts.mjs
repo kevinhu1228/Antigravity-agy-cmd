@@ -19,6 +19,12 @@ import {
 } from "./common.mjs";
 import { isPlanApprovalNotice, stripTranscriptStepHeaders } from "./transcript.mjs";
 import {
+  hasTrailingBenignSearchPipe,
+  hasVerifyCommand,
+  isReadOnlyInspectCommand,
+  stripLeadingCdAndRedirect
+} from "./command-intent.mjs";
+import {
   analyzeEditIntegrity,
   detectFakeGreenTestCommand,
   detectStubPlaceholdersDetails,
@@ -32,6 +38,7 @@ import {
   confirmsPlanReply,
   deliveryGateToolEvidence,
   detectTestAssertionWeakeningDetails,
+  extractVerifyScopes,
   filterTestWeakeningByAppliedFiles,
   isPlanRevisionFeedback,
   matchAppliedFileEntries,
@@ -108,18 +115,17 @@ function resolvePendingPlanApprovalState(inputEnvelope, transcriptTail, eventBlo
   };
 }
 
-const VERIFY_CMD_RE =
-  /(?:\b(?:test|vitest|jest|pytest|mocha|ava|playwright|cypress|rspec|phpunit|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|tsc|typecheck|lint|eslint|biome|ruff|flake8|mypy|gradle|mvn|dotnet\s+(?:test|build)|make|cmake|bazel\s+(?:test|build)|deno\s+test|swift\s+test|mix\s+test|npm\s+(?:test|t|run\s+(?:build|check|verify|lint|test|typecheck))|pnpm\s+(?:build|check|verify|lint|test|typecheck)|yarn\s+(?:build|check|verify|lint|test|typecheck)|bun\s+(?:test|build)|(?:node|tsx)\s+--test|(?:python3?|py)\s+-m\s+(?:unittest|pytest)|uv\s+run\s+(?:pytest|ruff|mypy|python\s+-m\s+(?:pytest|unittest)))\b|(?:^|[\s/\\"'`])(?:run_?tests?|test_[A-Za-z0-9_]+)\.(?:py|sh|ps1|mjs|cjs|js|ts)\b)/i;
-
 const NON_FAILURE_EXIT1_CMD_RE =
-  /^\s*(?:rg|ripgrep|grep|egrep|fgrep|findstr|select-string|git\s+diff\b[^\n]*--quiet|git\s+grep\b|diff\b|fc\b|test\b|\[)\b/i;
-
-const READ_ONLY_INSPECT_CMD_RE =
-  /^\s*(?:git\s+(?:(?:status|diff|log|show|branch|rev-parse|ls-files|grep)\b|remote(?:\s+-v)?$|tag\s+(?:-l|--list|--points-at)\b|config\s+(?:--get|--list|-l)\b)|ls\b|dir\b|pwd\b|echo\b|rg\b|ripgrep\b|grep\b|egrep\b|fgrep\b|findstr\b|select-string\b|which\b|where(?:\.exe)?\b|command\s+-v\b|Get-ChildItem\b|Get-Location\b|Test-Path\b|cat\b|head\b|tail\b|wc\b|stat\b|file\b|(?:node|python3?|py|npm|pnpm|yarn|bun|git|go|cargo|rustc|java|dotnet|gh|agy|uv|docker)(?:\.exe|\.cmd)?\s+(?:-v|-V|--version)\b)/i;
+  /^\s*(?:rg|ripgrep|grep|egrep|fgrep|findstr|select-string|sls|git\s+diff\b[^\n]*--quiet|git\s+grep\b|diff\b|fc\b|test\b|\[)\b/i;
 
 const SHELL_CHAIN_RE = /(?:&&|\|\||[;|`])/;
 
-const LEADING_CD_RE = /^\s*cd\s+(?:\/d\s+)?(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*/i;
+const COMPILE_FAILURE_RE =
+  /(?:\berror\s+TS\d{3,5}\s*:|^error\[E\d{4}\]:|\b(?:SyntaxError|ParseError|CompilationError|CompileError|IndentationError)\s*:|\b(?:Build failed with \d+ error|Failed to compile|Cannot find name\b|tsc\s+failed)\b|^\S+\.go:\d+:\d+:\s+(?:undefined:|cannot use|syntax error|imported and not used))/im;
+const RUNTIME_FAILURE_RE =
+  /(?:\b(?:AssertionError|AssertionFailed|Assertion failed)\b|FAIL:\s*Verification failed|\bnot ok\s+\d+\b|^\s*✖\s+|^\s*FAILED\s+\S+::|^\s*---\s*FAIL:\s+Test|\btest result:\s+FAILED\.)/im;
+const PURE_STATIC_CHECK_CMD_RE =
+  /^(?:(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+)?(?:tsc(?:\.cmd|\.exe)?(?:\s|$)|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?typecheck(?:\s|$)|cargo(?:\.exe)?\s+check(?:\s|$)|go(?:\.exe)?\s+vet(?:\s|$))/i;
 
 const PLAN_MODE_BLOCK_RE =
   /(?:plan\s*mode|only\s+read[- ]?only\s+tools|read[- ]?only\s+mode|cannot\s+write\s+in\s+plan|writes?\s+(?:are|is)\s+(?:disabled|blocked|not\s+allowed|forbidden)|tool\s+not\s+allowed\s+in\s+plan|计划模式|只读模式)/i;
@@ -557,24 +563,22 @@ export function unwrapCliFilterCommand(rawCmd) {
   return trimmed;
 }
 
-function stripLeadingCdAndRedirect(cmdStr) {
-  if (!cmdStr) return "";
-  return cmdStr
-    .replace(LEADING_CD_RE, "")
-    .replace(/\s+2>&1\s*$/, "")
-    .trim();
-}
-
 function isBenignSearchCommand(cmdStr) {
   const inner = stripLeadingCdAndRedirect(cmdStr);
-  if (!inner || SHELL_CHAIN_RE.test(inner)) return false;
-  return NON_FAILURE_EXIT1_CMD_RE.test(inner);
+  if (!inner) return false;
+  if (!SHELL_CHAIN_RE.test(inner) && NON_FAILURE_EXIT1_CMD_RE.test(inner)) {
+    return true;
+  }
+  return hasTrailingBenignSearchPipe(cmdStr);
 }
 
-function isReadOnlyInspectCommand(cmdStr) {
-  const inner = stripLeadingCdAndRedirect(cmdStr);
-  if (!inner || SHELL_CHAIN_RE.test(inner)) return false;
-  return READ_ONLY_INSPECT_CMD_RE.test(inner);
+function classifyCommandFailurePhase(errorText, bodyText, rawCmd = "") {
+  const combined = `${errorText || ""}\n${bodyText || ""}`;
+  if (COMPILE_FAILURE_RE.test(combined)) return "compile";
+  if (RUNTIME_FAILURE_RE.test(combined)) return "runtime";
+  const cleanedCmd = stripLeadingCdAndRedirect(rawCmd);
+  if (cleanedCmd && PURE_STATIC_CHECK_CMD_RE.test(cleanedCmd)) return "compile";
+  return "unknown";
 }
 
 function extractErrorText(payload = {}) {
@@ -630,7 +634,7 @@ function hasExplicitErrorFlag(payload = {}) {
 function isBenignSearchExit1(isBenignCmd, errorText, bodyText) {
   if (!isBenignCmd) return false;
   const combined = `${errorText}\n${bodyText}`;
-  if (REAL_CMD_ERROR_RE.test(combined)) {
+  if (REAL_CMD_ERROR_RE.test(combined) || /\berror\s+TS\d{3,5}\s*:/i.test(combined)) {
     return false;
   }
   if (/exit(?:ed)?(?:\s+with)?\s*(?:status|code)\s*:?\s*1\b/i.test(combined)) {
@@ -718,11 +722,11 @@ function extractRunChecksItems(args = {}, deliveryTestCommand = "", fallbackCwd 
     const matchesCustom = Boolean(
       rawCmd && deliveryTestCommand && matchesCustomCheckCommand(rawCmd, deliveryTestCommand)
     );
-    const isVerify = Boolean(rawCmd && (VERIFY_CMD_RE.test(rawCmd) || matchesCustom));
+    const isVerify = Boolean(rawCmd && (hasVerifyCommand(rawCmd) || matchesCustom));
     const isReadOnly = Boolean(rawCmd && isReadOnlyInspectCommand(rawCmd));
     const isFakeGreen = Boolean(rawCmd && detectFakeGreenTestCommand(rawCmd));
     const isFilteredSubset = Boolean(rawCmd && isVerify && isFilteredTestSubsetCommand(rawCmd));
-    out.push({ label, cmd: sanitizeSnippet(rawCmd, 96), cwd: itemCwd, isVerify, isReadOnly, isFakeGreen, isFilteredSubset });
+    out.push({ label, cmd: sanitizeSnippet(rawCmd, 240), cwd: itemCwd, isVerify, isReadOnly, isFakeGreen, isFilteredSubset });
   }
   return out;
 }
@@ -777,7 +781,7 @@ function hasSuccessfulNativeTestSummary(output, errorText) {
   return unittestSummary.test(summary) || nodeSummary.test(summary);
 }
 
-function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseText, explicitError, checkMeta = null, isVerify = false) {
+function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseText, explicitError, checkMeta = null, isVerify = false, rawCmd = "") {
   const body = stripTranscriptStepHeaders(rawResponseText);
 
   if (BG_RUNNING_RE.test(body) && !explicitError) {
@@ -849,10 +853,12 @@ function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseTex
     }
   }
 
+  const failurePhase = failed ? classifyCommandFailurePhase(errorText, body, rawCmd) : "unknown";
   return {
     backgroundRunning: false,
     terminal,
     failed,
+    ...(failed && failurePhase !== "unknown" ? { failurePhase } : {}),
     ...(failedIsVerify !== undefined ? { failedIsVerify } : {}),
     ...(Array.isArray(passedLabels) && passedLabels.length > 0 ? { passedLabels } : {}),
     ...(Array.isArray(failedLabels) && failedLabels.length > 0 ? { failedLabels } : {}),
@@ -926,8 +932,10 @@ function classifyEditOutcome(bareTool, hasArtifactMeta, looksLikePlanPath, error
     if (verifyMatch) {
       const status = verifyMatch[1].toUpperCase();
       const verifyFailed = status !== "PASS";
+      const verifyPhase = verifyFailed ? classifyCommandFailurePhase(errorText, body) : "unknown";
       verifyResult = {
         failed: verifyFailed,
+        ...(verifyFailed && verifyPhase !== "unknown" ? { failurePhase: verifyPhase } : {}),
         errSig: verifyFailed ? extractErrorSignature(errorText, body) : ""
       };
     }
@@ -939,7 +947,7 @@ function classifyEditOutcome(bareTool, hasArtifactMeta, looksLikePlanPath, error
   if (!editFailed) {
     if (bareTool === "apply_edits") applied = /^Applied edits to [1-9]\d* file\(s\):/i.test(body);
     else if (WRITE_ONLY_TOOLS.has(bareTool)) applied = /^(?:Created file\b|File (?:successfully )?created\b|Successfully created\b|Appended (?:to )?file\b|Overwrote file\b)/i.test(body);
-    else applied = /^(?:Made [1-9]\d* replacements? in\b|Successfully (?:edited|modified|replaced|applied|updated)\b|(?:File|The file)\b[^\r\n]{0,500}\b(?:edited|modified|updated)|Applied (?:the )?(?:edit|change))/i.test(body);
+    else applied = /^(?:Made [1-9]\d* replacements? in\b|Applied [1-9]\d* edits?\b|Successfully (?:edited|modified|replaced|applied|updated)\b|(?:File|The file)\b[^\r\n]{0,500}\b(?:edited|modified|updated)|Applied (?:the )?(?:edit|change))/i.test(body);
   }
   return { editFailed, abortedNoWrite, planModeWriteBlocked, verifyResult, applied, partialReceipt };
 }
@@ -1175,6 +1183,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         isVerify: true,
         ...(verifyIsFakeGreen ? { isFakeGreen: true } : {}),
         ...(verifyIsSubset ? { isFilteredSubset: true } : {}),
+        ...(editOutcome.verifyResult.failurePhase ? { failurePhase: editOutcome.verifyResult.failurePhase } : {}),
         ...(editCwd ? { runDir: editCwd } : {}),
         cmd: sanitizeSnippet(verifyCmd, 64),
         errSig: editOutcome.verifyResult.errSig
@@ -1206,7 +1215,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     );
     const baseIsVerify = isRunChecks
       ? checkItems.some((item) => item.isVerify)
-      : VERIFY_CMD_RE.test(cmdStr) || matchesCustom;
+      : hasVerifyCommand(cmdStr) || matchesCustom;
     const isBenignCmd = bareTool === "run_command" && isBenignSearchCommand(cmdStr);
     const isReadOnlyCmd = isRunChecks
       ? checkItems.length > 0 && checkItems.every((item) => item.isReadOnly)
@@ -1220,6 +1229,13 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     const isMutatingShell = Boolean(
       bareTool === "run_command" && !isReadOnlyCmd && !isBenignCmd && MUTATING_SHELL_RE.test(cmdStr)
     );
+    const verifyScopeMeta =
+      !isRunChecks && baseIsVerify && !isReadOnlyCmd
+        ? extractVerifyScopes(cmdStr, rawArgCwd, payloadCwd, wsRoots, options.deliveryTestCommand || "")
+        : null;
+    const verifyScopes =
+      verifyScopeMeta && verifyScopeMeta.scopes.length > 0 ? verifyScopeMeta.scopes : null;
+    const isVerifyChain = Boolean(verifyScopeMeta?.isVerifyChain);
     const checkMeta =
       isRunChecks && checkItems.length > 0 && !isReadOnlyCmd
         ? checkItems.map((item) => ({
@@ -1257,6 +1273,8 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           ...(isFakeGreen ? { isFakeGreen: true } : {}),
           ...(isFilteredSubset ? { isFilteredSubset: true } : {}),
           ...(isMutatingShell ? { isMutatingShell: true } : {}),
+          ...(verifyScopes ? { verifyScopes } : {}),
+          ...(isVerifyChain ? { isVerifyChain: true } : {}),
           ...(cmdRunDir ? { runDir: cmdRunDir } : {}),
           isBenignSearchCmd: isBenignCmd,
           isReadOnlyCmd,
@@ -1277,7 +1295,8 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
       responseText,
       explicitError,
       checkMeta,
-      baseIsVerify
+      baseIsVerify,
+      cmdStr
     );
     if (cmdOutcome.backgroundRunning) {
       return [];
@@ -1297,6 +1316,9 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         ...(isFakeGreen ? { isFakeGreen: true } : {}),
         ...(isFilteredSubset ? { isFilteredSubset: true } : {}),
         ...(isMutatingShell ? { isMutatingShell: true } : {}),
+        ...(verifyScopes ? { verifyScopes } : {}),
+        ...(isVerifyChain ? { isVerifyChain: true } : {}),
+        ...(cmdOutcome.failurePhase ? { failurePhase: cmdOutcome.failurePhase } : {}),
         ...(cmdRunDir ? { runDir: cmdRunDir } : {}),
         ...(isBenignCmd ? { isBenignSearchCmd: true } : {}),
         ...(isReadOnlyCmd ? { isReadOnlyCmd: true } : {}),

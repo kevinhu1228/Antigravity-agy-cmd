@@ -2,7 +2,9 @@
  * Layer 2 (Ledger): Reconcile pending tool receipts against transcript steps,
  * track per-turn verification metrics, and audit test-assertion weakening.
  */
+import path from "node:path";
 import { nonEmptyString, shortFileLabel } from "./common.mjs";
+import { stripLeadingCdAndRedirect } from "./command-intent.mjs";
 import { stripTranscriptStepHeaders } from "./transcript.mjs";
 import { canonicalTestFileKey } from "./test-audit.mjs";
 import {
@@ -12,6 +14,7 @@ import {
   matchAppliedFileEntries,
   normalizeRunChecksLabel,
   pathKey,
+  resolveVerifyFamily,
   RUNTIME_CONFIG,
   SOURCE
 } from "./plan-verification.mjs";
@@ -58,6 +61,8 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
   const resolvedEvents = [];
 
   const stepsByIndex = transcriptTail?.stepsByIndex instanceof Map ? transcriptTail.stepsByIndex : null;
+  const plannerKeyByStepIdx =
+    transcriptTail?.plannerKeyByStepIdx instanceof Map ? transcriptTail.plannerKeyByStepIdx : null;
   const taskResults = transcriptTail?.taskResultsByStepIdx instanceof Map ? transcriptTail.taskResultsByStepIdx : null;
   const receiptsAdapterUnknown = transcriptTail?.adapter?.states?.toolReceipts === "unknown";
   const tailTruncated = Boolean(transcriptTail?.truncated);
@@ -78,6 +83,12 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
     const cached = key && prevCache[key] ? prevCache[key] : null;
     const txStep = stepIdx !== null && stepsByIndex ? stepsByIndex.get(stepIdx) : null;
     const bgTask = stepIdx !== null && taskResults ? taskResults.get(stepIdx) : null;
+    const txPlannerKey =
+      (stepIdx !== null && plannerKeyByStepIdx ? plannerKeyByStepIdx.get(stepIdx) : "") ||
+      cached?.plannerStepKey ||
+      ev.plannerStepKey ||
+      "";
+    const plannerField = txPlannerKey ? { plannerStepKey: txPlannerKey } : {};
 
     const hasEv = Boolean(ev.planEvidence || ev.deliveryEvidence);
 
@@ -90,21 +101,26 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           bgTask.text,
           false,
           ev.checkMeta,
-          ev.isVerify
+          ev.isVerify,
+          ev.cmd || ""
         );
         const isVerify = outcome.failedIsVerify !== undefined ? outcome.failedIsVerify : Boolean(ev.isVerify);
         nextCache[key] = {
           kind: "cmd",
           failed: outcome.failed,
           errSig: outcome.errSig,
+          ...(outcome.failurePhase ? { failurePhase: outcome.failurePhase } : {}),
+          ...plannerField,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
           terminal: Boolean(outcome.terminal)
         };
         resolvedEvents.push({
           ...ev,
+          ...plannerField,
           failed: outcome.failed,
           isVerify,
+          ...(outcome.failurePhase ? { failurePhase: outcome.failurePhase } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
           terminal: Boolean(outcome.terminal),
@@ -131,16 +147,20 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           txStep.content || "",
           txExplicitErr,
           ev.checkMeta,
-          ev.isVerify
+          ev.isVerify,
+          ev.cmd || ""
         );
         const receipt = outcome.terminal ? outcome : !txExplicitErr && (ev.terminal ? ev : cached?.terminal ? cached : null);
         const terminal = Boolean(receipt);
         const failed = terminal ? receipt.failed : outcome.failed;
         const isVerify = outcome.failedIsVerify !== undefined ? outcome.failedIsVerify : Boolean(ev.isVerify);
+        const failurePhase = failed ? outcome.failurePhase || cached?.failurePhase || ev.failurePhase || "" : "";
         nextCache[key] = {
           kind: "cmd",
           failed,
           errSig: outcome.errSig,
+          ...(failurePhase ? { failurePhase } : {}),
+          ...plannerField,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
@@ -148,8 +168,10 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
         };
         resolvedEvents.push({
           ...ev,
+          ...plannerField,
           failed,
           isVerify,
+          ...(failurePhase ? { failurePhase } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
           terminal,
@@ -161,10 +183,12 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
       }
 
       if (cached && cached.kind === "cmd") {
-        nextCache[key] = cached;
+        nextCache[key] = { ...cached, ...plannerField };
         resolvedEvents.push({
           ...ev,
+          ...plannerField,
           failed: Boolean(cached.failed),
+          ...(cached.failurePhase ? { failurePhase: cached.failurePhase } : {}),
           ...(cached.isVerify !== undefined ? { isVerify: Boolean(cached.isVerify) } : {}),
           ...(cached.terminal !== undefined ? { terminal: Boolean(cached.terminal) } : {}),
           ...(cached.passedLabels ? { passedLabels: cached.passedLabels } : {}),
@@ -187,11 +211,11 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
       if (ev.pending && (receiptsAdapterUnknown || (tailTruncated && stepIdx !== null))) {
         if (receiptsAdapterUnknown) unknownReceipts += 1;
         else pendingOutOfWindow += 1;
-        resolvedEvents.push({ ...ev, terminal: false, evidenceUnknown: true });
+        resolvedEvents.push({ ...ev, ...plannerField, terminal: false, evidenceUnknown: true });
         continue;
       }
 
-      resolvedEvents.push(ev);
+      resolvedEvents.push(txPlannerKey ? { ...ev, ...plannerField } : ev);
       continue;
     }
 
@@ -234,6 +258,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           kind: "edit",
           ...(applied ? { applied: true } : hasEv ? { applied: false } : {}),
           failed: editOut.editFailed,
+          ...plannerField,
           ...(partial ? { partialReceipt: partial } : {}),
           planModeWriteBlocked: editOut.planModeWriteBlocked,
           verifyResult: editOut.verifyResult
@@ -258,6 +283,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
               : ev.files;
         resolvedEvents.push({
           ...ev,
+          ...plannerField,
           failed: editOut.editFailed,
           ...applyEditReceipt({ planEvidence: ev.planEvidence, deliveryEvidence: ev.deliveryEvidence },
             partial, applied, ev.editCwd, ev),
@@ -281,12 +307,14 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           resolvedEvents.push({
             ts: ev.ts,
             stepIdx,
+            ...plannerField,
             kind: "cmd",
             tool: "apply_edits:verify",
             ...(ev.planEvidence ? { planEvidence: ev.planEvidence } : {}),
             ...(ev.deliveryEvidence ? { deliveryEvidence: ev.deliveryEvidence } : {}),
             terminal: true,
             failed: editOut.verifyResult.failed,
+            ...(editOut.verifyResult.failurePhase ? { failurePhase: editOut.verifyResult.failurePhase } : {}),
             isVerify: true,
             ...(ev.verifyFakeGreen ? { isFakeGreen: true } : {}),
             ...(ev.verifySubset ? { isFilteredSubset: true } : {}),
@@ -299,7 +327,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
       }
 
       if (cached && cached.kind === "edit") {
-        nextCache[key] = cached;
+        nextCache[key] = { ...cached, ...plannerField };
         const resolvedWeakening = cached.failed
           ? null
           : cached.partialReceipt?.isPartial
@@ -339,6 +367,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
               : ev.files;
         resolvedEvents.push({
           ...ev,
+          ...plannerField,
           failed: Boolean(cached.failed),
           abortedNoWrite: Boolean(cached.failed),
           ...applyEditReceipt({ planEvidence: ev.planEvidence, deliveryEvidence: ev.deliveryEvidence },
@@ -362,12 +391,14 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           resolvedEvents.push({
             ts: ev.ts,
             stepIdx,
+            ...plannerField,
             kind: "cmd",
             tool: "apply_edits:verify",
             ...(ev.planEvidence ? { planEvidence: ev.planEvidence } : {}),
             ...(ev.deliveryEvidence ? { deliveryEvidence: ev.deliveryEvidence } : {}),
             terminal: true,
             failed: Boolean(cached.verifyResult.failed),
+            ...(cached.verifyResult.failurePhase ? { failurePhase: cached.verifyResult.failurePhase } : {}),
             isVerify: true,
             ...(ev.verifyFakeGreen ? { isFakeGreen: true } : {}),
             ...(ev.verifySubset ? { isFilteredSubset: true } : {}),
@@ -382,15 +413,15 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
       if (ev.pending && (receiptsAdapterUnknown || (tailTruncated && stepIdx !== null))) {
         if (receiptsAdapterUnknown) unknownReceipts += 1;
         else pendingOutOfWindow += 1;
-        resolvedEvents.push({ ...ev, applied: false, evidenceUnknown: true });
+        resolvedEvents.push({ ...ev, ...plannerField, applied: false, evidenceUnknown: true });
         continue;
       }
 
-      resolvedEvents.push(ev);
+      resolvedEvents.push(txPlannerKey ? { ...ev, ...plannerField } : ev);
       continue;
     }
 
-    resolvedEvents.push(ev);
+    resolvedEvents.push(txPlannerKey ? { ...ev, ...plannerField } : ev);
   }
 
   // Keep only resolvedSteps entries that belong to active events (bounded <=120)
@@ -409,71 +440,47 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
   };
 }
 
-function normalizeCmdKey(cmd) {
-  return typeof cmd === "string" ? cmd.trim().toLowerCase().replace(/\s+/g, " ") : "";
+function normalizeCmdKey(cmd, dir = "") {
+  const cleaned = stripLeadingCdAndRedirect(typeof cmd === "string" ? cmd : "").trim();
+  if (!cleaned) return "";
+  const hasAbsDir = typeof dir === "string" && dir.trim() && path.isAbsolute(dir.trim());
+  const baseDir = hasAbsDir ? path.resolve(dir.trim()) : "";
+  const tokens = [];
+  const tokenRe = /"([^"]*)"|'([^']*)'|(\S+)/g;
+  let m;
+  while ((m = tokenRe.exec(cleaned)) !== null) {
+    let tok = m[1] ?? m[2] ?? m[3] ?? "";
+    if (!tok) continue;
+    if (tokens.length === 0) {
+      tok = tok.replace(/\.(?:exe|cmd|bat)$/i, "").toLowerCase();
+      tokens.push(tok);
+      continue;
+    }
+    const isFlag = tok.startsWith("-");
+    const looksLikePath =
+      !isFlag &&
+      (/[\\/]/.test(tok) || /\.(?:[cm]?[jt]sx?|py|go|rs|sh|ps1)$/i.test(tok) || /::/.test(tok));
+    if (looksLikePath) {
+      const nodeIdx = tok.indexOf("::");
+      const pathPart = nodeIdx >= 0 ? tok.slice(0, nodeIdx) : tok;
+      const suffix = nodeIdx >= 0 ? tok.slice(nodeIdx) : "";
+      let resolved = pathPart;
+      if (baseDir && pathPart && !path.isAbsolute(pathPart) && !/^[A-Za-z]:/.test(pathPart)) {
+        resolved = path.resolve(baseDir, pathPart);
+      } else if (pathPart && (path.isAbsolute(pathPart) || /^[A-Za-z]:/.test(pathPart))) {
+        resolved = path.normalize(pathPart);
+      }
+      tok = `${resolved.replace(/[\\/]+/g, "/")}${suffix}`;
+    }
+    tokens.push(tok.toLowerCase());
+  }
+  return tokens.join(" ");
 }
 
 function normalizeDirKey(dir) {
   if (typeof dir !== "string" || !dir.trim()) return "";
   const cleaned = dir.trim().replace(/[\\/]+/g, "/").replace(/\/+$/, "");
   return pathKey(cleaned);
-}
-
-/**
- * Separate verification test family (e.g. `node:test`, `script:test:all`, `python:pytest`,
- * `go:test`, `rust:test`) from coverage (`isFullSuite`), so:
- * - Full-suite `npm test` / `node --test` DOES clear failed single-file `node --test test/a.test.mjs`
- * - Smoke `npm test` (`node:test`) NEVER clears failed named script `npm run test:all` (`script:test:all`)
- * - Filtered subset pass NEVER clears full-suite failure or a different subset file
- */
-function normalizeCanonicalToFamily(key) {
-  if (!key) return "";
-  if (key === "node:--test") return "node:test";
-  const staticNpm = key.match(/^static:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([A-Za-z0-9:_-]+)$/i);
-  if (staticNpm) {
-    const sc = staticNpm[1].toLowerCase();
-    return sc === "t" || sc === "test" ? "node:test" : `script:${sc}`;
-  }
-  return key;
-}
-
-function resolveVerifyFamily(rawCmd, canonicalHint = "") {
-  if (canonicalHint) return normalizeCanonicalToFamily(canonicalHint);
-  const cmd = String(rawCmd || "").trim();
-  if (!cmd) return "";
-  const canonical = autoCheckCanonicalKey(cmd);
-  if (canonical) return normalizeCanonicalToFamily(canonical);
-  const stripped = cmd
-    .replace(/^(?:cd(?:\s+\/d)?\s+(?:"[^"]+"|'[^']+'|[^\s&;]+)\s*(?:&&|;)\s*)+/i, "")
-    .replace(/^(?:(?:[A-Za-z_]\w*=\S+)\s+)+/, "")
-    .replace(/^(?:npx|pnpx|bunx|uv\s+run|pnpm\s+exec|yarn\s+exec)(?:\.cmd|\.exe)?\s+/i, "")
-    .trim();
-  const npmScript = stripped.match(
-    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+(?:--prefix|--cwd|--dir|-C)(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+))*\s+(?:run\s+)?([A-Za-z0-9:_-]+)(?:\s|$)/i
-  );
-  if (npmScript) {
-    const scriptName = npmScript[1].toLowerCase();
-    if (scriptName === "t" || scriptName === "test") return "node:test";
-    if (!["exec", "dlx", "x", "install", "i", "add", "remove", "ci"].includes(scriptName)) {
-      return `script:${scriptName}`;
-    }
-  }
-  if (/^node(?:\.exe)?\s+(?:.*\s)?--test(?:\s|$)/i.test(stripped)) return "node:test";
-  if (/^(?:vitest|jest|mocha|ava|tap|tsx\s+--test)(?:\.cmd|\.exe)?(?:\s|$)/i.test(stripped)) return "node:test";
-  if (/^(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest|pytest(?:\.exe)?)(?:\s|$)/i.test(stripped)) {
-    return "python:pytest";
-  }
-  if (/^(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest(?:\s|$)/i.test(stripped)) {
-    return "python:unittest";
-  }
-  if (/^go(?:\.exe)?\s+test(?:\s|$)/i.test(stripped)) return "go:test";
-  if (/^go(?:\.exe)?\s+vet(?:\s|$)/i.test(stripped)) return "static:go vet";
-  if (/^cargo(?:\.exe)?\s+test(?:\s|$)/i.test(stripped)) return "rust:test";
-  if (/^cargo(?:\.exe)?\s+(check|clippy)(?:\s|$)/i.test(stripped)) {
-    return `static:cargo ${stripped.match(/^cargo(?:\.exe)?\s+(check|clippy)/i)[1].toLowerCase()}`;
-  }
-  if (/^tsc(?:\.cmd|\.exe)?(?:\s|$)/i.test(stripped)) return "static:tsc";
-  return "";
 }
 
 function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
@@ -506,7 +513,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
         dir: itemDir,
         dirKey: normalizeDirKey(itemDir),
         cmd: itemCmd,
-        cmdKey: normalizeCmdKey(itemCmd),
+        cmdKey: normalizeCmdKey(itemCmd, itemDir),
         canonical,
         family,
         isFullSuite,
@@ -523,17 +530,22 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
       if (ev.failed && c?.isChain) continue;
       const dir = nonEmptyString(c?.runDir) || baseRunDir;
       const autoKeys = Array.isArray(c?.autoKeys) && c.autoKeys.length > 0 ? c.autoKeys : c?.autoKey ? [c.autoKey] : [];
+      const coveredFamilies =
+        !ev.failed && Array.isArray(c?.coveredFamilies) && c.coveredFamilies.length > 0
+          ? c.coveredFamilies
+          : null;
       if (autoKeys.length > 0) {
         for (const ak of autoKeys) {
           out.push({
             dir,
             dirKey: normalizeDirKey(dir),
             cmd: baseCmd || ak,
-            cmdKey: normalizeCmdKey(baseCmd || ak),
+            cmdKey: normalizeCmdKey(baseCmd || ak, dir),
             canonical: ak,
             family: resolveVerifyFamily(baseCmd, ak),
             isFullSuite: !baseSubset,
-            isFakeGreen: baseFakeGreen
+            isFakeGreen: baseFakeGreen,
+            ...(coveredFamilies ? { coveredFamilies } : {})
           });
         }
       } else {
@@ -542,16 +554,45 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
           dir,
           dirKey: normalizeDirKey(dir),
           cmd: baseCmd,
-          cmdKey: normalizeCmdKey(baseCmd),
+          cmdKey: normalizeCmdKey(baseCmd, dir),
           canonical,
           family: resolveVerifyFamily(baseCmd, canonical),
           isFullSuite: !baseSubset,
-          isFakeGreen: baseFakeGreen
+          isFakeGreen: baseFakeGreen,
+          ...(coveredFamilies ? { coveredFamilies } : {})
         });
       }
     }
     if (out.length > 0) return out;
     if (ev.failed && checked.every((c) => c?.isChain)) return [];
+  }
+
+  // Delivery-gate-off multi-segment & composite-script scope parity (untruncated verify segments)
+  if (Array.isArray(ev?.verifyScopes) && ev.verifyScopes.length > 0) {
+    if (ev.failed && ev.isVerifyChain) return [];
+    const out = [];
+    for (const sc of ev.verifyScopes) {
+      if (!sc || typeof sc !== "object") continue;
+      const scCmd = nonEmptyString(sc.c) || baseCmd;
+      const scDir = nonEmptyString(sc.d) || baseRunDir;
+      const scSubset = Boolean(sc.sub || isFilteredTestSubsetCommand(scCmd));
+      const canonical = !scSubset ? autoCheckCanonicalKey(scCmd) : "";
+      const family = resolveVerifyFamily(scCmd, canonical);
+      const coveredFamilies =
+        !ev.failed && Array.isArray(sc.cov) && sc.cov.length > 0 ? sc.cov : null;
+      out.push({
+        dir: scDir,
+        dirKey: normalizeDirKey(scDir),
+        cmd: scCmd,
+        cmdKey: normalizeCmdKey(scCmd, scDir),
+        canonical,
+        family,
+        isFullSuite: !scSubset,
+        isFakeGreen: Boolean(sc.fg || baseFakeGreen),
+        ...(coveredFamilies ? { coveredFamilies } : {})
+      });
+    }
+    if (out.length > 0) return out;
   }
 
   const canonical = !baseSubset ? autoCheckCanonicalKey(baseCmd) : "";
@@ -560,7 +601,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
       dir: baseRunDir,
       dirKey: normalizeDirKey(baseRunDir),
       cmd: baseCmd,
-      cmdKey: normalizeCmdKey(baseCmd),
+      cmdKey: normalizeCmdKey(baseCmd, baseRunDir),
       canonical,
       family: resolveVerifyFamily(baseCmd, canonical),
       isFullSuite: !baseSubset,
@@ -594,10 +635,16 @@ function cmdScopeCoversFailure(passScope, failEntry, passStep, passTs, latestEdi
   }
   // Test families must match (e.g. full-suite `npm test` = "node:test" covers failed subset
   // `node --test test/a.test.mjs` = "node:test", while smoke `npm test` NEVER clears failed
-  // named script `npm run test:all` = "script:test:all").
+  // named script `npm run test:all` = "script:test:all"). Passing composite scripts (e.g.
+  // `npm run verify`) may clear their statically expanded sub-script families on PASS side.
   const failFam = failEntry.family || failEntry.canonical || "";
   const passFam = passScope.family || passScope.canonical || "";
-  if ((failFam || passFam) && failFam !== passFam) {
+  const coveredByComposite = Boolean(
+    failFam &&
+      Array.isArray(passScope.coveredFamilies) &&
+      passScope.coveredFamilies.includes(failFam)
+  );
+  if ((failFam || passFam) && failFam !== passFam && !coveredByComposite) {
     return false;
   }
   // A filtered subset pass may only clear the exact same subset command, never a different test file.
@@ -619,6 +666,8 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
   let latestEventTs = 0;
   let latestPlanModeBlock = null;
   let lastFailureCmd = "";
+  let lastFailurePlannerKey = "";
+  let lastFailurePhase = "";
   let hasTurnEdit = false;
   let lastFailureIsVerify = false;
   let hasMutatingShellCmd = false;
@@ -627,6 +676,21 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
   const failedCmds = new Set();
   const unresolvedVerifyMap = new Map();
   const latestEditByDir = new Map();
+
+  // Pre-scan planner turns whose edits all aborted with 0 writes so parallel old-code commands
+  // dispatched in the exact same planner step don't inflate failure/oscillation escalation streaks.
+  const abortedEditPlannerKeys = new Set();
+  const succeededEditPlannerKeys = new Set();
+  for (const ev of events) {
+    if (!ev || ev.kind !== "edit" || !ev.plannerStepKey) continue;
+    const isArtifactOrPlanEdit = Boolean(ev.hasArtifactMeta || ev.looksLikePlanPath);
+    const isZeroWritePartial = Boolean(ev.partialReceipt?.isPartial && ev.partialReceipt.writtenCount === 0);
+    if (ev.failed || ev.abortedNoWrite || isZeroWritePartial) {
+      abortedEditPlannerKeys.add(ev.plannerStepKey);
+    } else if (!isArtifactOrPlanEdit) {
+      succeededEditPlannerKeys.add(ev.plannerStepKey);
+    }
+  }
 
   const recordEditDir = (dir, step, ts) => {
     const dk = normalizeDirKey(dir || "");
@@ -706,7 +770,19 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
             }
           }
         }
-        consecutiveCmdFailures += 1;
+        const evPlannerKey = typeof ev.plannerStepKey === "string" ? ev.plannerStepKey : "";
+        const abortedOnlyEditTurn = Boolean(
+          evPlannerKey &&
+            abortedEditPlannerKeys.has(evPlannerKey) &&
+            !succeededEditPlannerKeys.has(evPlannerKey)
+        );
+        const sameFailurePlannerTurn = Boolean(evPlannerKey && evPlannerKey === lastFailurePlannerKey);
+        if (!abortedOnlyEditTurn && !sameFailurePlannerTurn) {
+          consecutiveCmdFailures += 1;
+        }
+        if (!abortedOnlyEditTurn) {
+          lastFailurePlannerKey = evPlannerKey;
+        }
         if (evTs >= latestFailureTs) {
           latestFailureTs = evTs;
           lastFailureIsVerify = Boolean(ev.isVerify);
@@ -729,12 +805,26 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
             });
           }
         }
-        if (pendingEditedFiles.size > 0) {
-          editFailOscillations += 1;
-          for (const f of pendingEditedFiles) {
-            oscillatingFiles.set(f, (oscillatingFiles.get(f) || 0) + 1);
+        const curPhase = ev.failurePhase || "unknown";
+        if (!abortedOnlyEditTurn && pendingEditedFiles.size > 0) {
+          if (lastFailurePhase === "compile" && curPhase === "runtime" && editFailOscillations >= 1) {
+            // Compile/typecheck errors were fixed and execution graduated to runtime assertions:
+            // count as the 1st failure of the new phase rather than oscillating in the old one.
+            editFailOscillations = 1;
+            oscillatingFiles.clear();
+            for (const f of pendingEditedFiles) {
+              oscillatingFiles.set(f, 1);
+            }
+          } else {
+            editFailOscillations += 1;
+            for (const f of pendingEditedFiles) {
+              oscillatingFiles.set(f, (oscillatingFiles.get(f) || 0) + 1);
+            }
           }
           pendingEditedFiles.clear();
+        }
+        if (!abortedOnlyEditTurn && !(sameFailurePlannerTurn && lastFailurePhase === "compile")) {
+          lastFailurePhase = curPhase;
         }
       } else {
         // Only definitive, non-fake-green terminal passes may clear prior failures or advance latestPassTs.
@@ -753,6 +843,8 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
             if (evTs > latestPassTs) latestPassTs = evTs;
             consecutiveCmdFailures = 0;
             lastFailureIsVerify = false;
+            lastFailurePlannerKey = "";
+            lastFailurePhase = "";
             editFailOscillations = 0;
             pendingEditedFiles.clear();
             oscillatingFiles.clear();
@@ -769,6 +861,8 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
         } else if (unresolvedVerifyMap.size === 0) {
           consecutiveCmdFailures = 0;
           lastFailureIsVerify = false;
+          lastFailurePlannerKey = "";
+          lastFailurePhase = "";
         }
       }
     }
@@ -785,6 +879,7 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
   return {
     consecutiveCmdFailures,
     editFailOscillations,
+    hasUntestedEditAfterFailure: latestFailureTs > 0 && pendingEditedFiles.size > 0,
     latestPassTs,
     latestFailureTs,
     latestEventTs,

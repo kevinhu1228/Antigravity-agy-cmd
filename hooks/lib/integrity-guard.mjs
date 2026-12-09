@@ -10,6 +10,15 @@ import fs from "node:fs";
 import path from "node:path";
 import { nonEmptyString, parseMaybeJson, sanitizeSnippet } from "./common.mjs";
 import {
+  hasVerifyCommand,
+  isReadOnlyInspectCommand,
+  parseStrictAndChain,
+  splitTopLevelByDelims,
+  stripLeadingCdAndRedirect,
+  stripQuotedShellArgs,
+  unwrapSubshellCommands
+} from "./command-intent.mjs";
+import {
   allowsTestWeakening,
   canonicalTestFileKey,
   countPatternMatchesInText,
@@ -287,6 +296,325 @@ function inspectConfigTampering(rawFile, beforeText, afterText) {
  * Unified edit analyzer for PreToolUse (with bounded workspace disk reads for
  * write_file overwrite vs new vs append) and PostToolUse (hunk-only or write_file).
  */
+const ADDITIVE_RAW_COMMENT_MARKER_RE = /\/\*|\*\/|"""|'''/;
+const ADDITIVE_FORBIDDEN_CODE_RE =
+  /(?:\b(?:return|break|continue|if|else|switch|throw|try|catch|except|finally|mock|stub|spyOn|globalThis|delete|eval|Function|global|nonlocal)\b|\bprocess\.(?:exit|env)\b|\bObject\.(?:defineProperty|defineProperties|setPrototypeOf|assign)\b|\.(?:skip|only|todo|xit|xtest|fdescribe|fit)\b|\bt\.skip\b)/;
+
+function trimEmptyBoundaryLines(lines) {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && !lines[start].trim()) start += 1;
+  while (end > start && !lines[end - 1].trim()) end -= 1;
+  return lines.slice(start, end);
+}
+
+function countDiffChangedLines(before, after) {
+  const oldLines = String(before || "").replace(/\r\n/g, "\n").split("\n");
+  const newLines = String(after || "").replace(/\r\n/g, "\n").split("\n");
+  let first = 0;
+  let lastOld = oldLines.length;
+  let lastNew = newLines.length;
+  while (first < lastOld && first < lastNew && oldLines[first] === newLines[first]) first += 1;
+  while (lastOld > first && lastNew > first && oldLines[lastOld - 1] === newLines[lastNew - 1]) {
+    lastOld -= 1;
+    lastNew -= 1;
+  }
+  return {
+    removedLines: Math.max(0, lastOld - first),
+    addedLines: Math.max(0, lastNew - first)
+  };
+}
+
+function isBalancedAdditiveCode(rawText, filePath = "") {
+  const s = String(rawText || "");
+  const isHashCommentLang = /\.(?:py|rb|sh|bash|zsh|ps1)$/i.test(filePath);
+  const stack = [];
+  const pairs = { "{": "}", "(": ")", "[": "]" };
+  const closers = new Set(["}", ")", "]"]);
+  let quote = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    const next = i + 1 < s.length ? s[i + 1] : "";
+    if (quote) {
+      if (ch === "\\" && quote !== "`" && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === "\\" && quote === "`" && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (!isHashCommentLang && ch === "/" && next === "/") {
+      while (i < s.length && s[i] !== "\n") i += 1;
+      continue;
+    }
+    if (isHashCommentLang && ch === "#") {
+      while (i < s.length && s[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || (!isHashCommentLang && ch === "`")) {
+      quote = ch;
+      continue;
+    }
+    if (pairs[ch]) {
+      stack.push(pairs[ch]);
+    } else if (closers.has(ch)) {
+      if (stack.length === 0 || stack[stack.length - 1] !== ch) return false;
+      stack.pop();
+    }
+  }
+  return quote === "" && stack.length === 0;
+}
+
+function hasOuterVarReassignment(maskedAdded, filePath = "") {
+  const isPy = /\.py$/i.test(filePath);
+  const stmts = String(maskedAdded || "").split(/[;\r\n]+/);
+  const bareAssignRe = /(?:[+\-*/%&|^]|&&|\|\||\?\?)?=(?![=>])/;
+  const declPrefixRe =
+    /^(?:export\s+)?(?:const|let|var)\s+(?:[A-Za-z_$][\w$]*|\{[^}]*\}|\[[^\]]*\])(?:\s*:\s*[^=]+)?\s*=(?![=>])/;
+  for (const rawStmt of stmts) {
+    const st = rawStmt.trim();
+    if (!st) continue;
+    // Strip comparison operators (`==`, `===`, `!=`, `!==`, `<=`, `>=`, `=>`) before checking assignment `=`
+    const noCompare = st
+      .replace(/[!=]==|==|!=|<=|>=|=>/g, "  ");
+    if (isPy) {
+      // Disallow attribute/subscript assignment or top-level variable mutation outside keyword args
+      if (/^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*|\[[^\]]+\])+\s*(?:[+\-*/%&|^])?=(?!=)/.test(noCompare)) {
+        return true;
+      }
+      if (/^[A-Za-z_]\w*\s*[+\-*/%&|^]=(?!=)/.test(noCompare)) {
+        return true;
+      }
+      continue;
+    }
+    if (declPrefixRe.test(noCompare)) {
+      const rhs = noCompare.replace(declPrefixRe, "");
+      if (bareAssignRe.test(rhs)) return true;
+      continue;
+    }
+    if (bareAssignRe.test(noCompare)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isSafeClosingBoundaryBlock(bLines, filePath) {
+  if (!Array.isArray(bLines) || bLines.length === 0) return false;
+  const text = bLines.join("\n");
+  const masked = maskCodeForAudit(text, filePath);
+  if (
+    countPatternMatchesInText(masked, TEST_ASSERTION_RE) > 0 ||
+    countPatternMatchesInText(masked, TEST_CASE_DECL_RE) > 0
+  ) {
+    return false;
+  }
+  if (bLines.every((l) => /^\s*[}\]);,]+\s*$/.test(l))) {
+    return true;
+  }
+  // Allow `} finally { <cleanup> } [});]` closing block with zero assertions/test cases and no trailing code after `finally`
+  if (/^\s*\}\s*finally\s*\{/.test(bLines[0])) {
+    const firstBrace = bLines[0].indexOf("{");
+    if (firstBrace < 0) return false;
+    let depth = 0;
+    let closedLineIdx = -1;
+    for (let li = 0; li < bLines.length; li++) {
+      const line = li === 0 ? bLines[li].slice(firstBrace) : bLines[li];
+      for (let ci = 0; ci < line.length; ci++) {
+        if (line[ci] === "{") depth += 1;
+        else if (line[ci] === "}") {
+          depth -= 1;
+          if (depth === 0) {
+            // Anything remaining on the closing line must be closing delimiters only
+            const tail = line.slice(ci + 1).trim();
+            if (tail && !/^[}\]);,]+$/.test(tail)) return false;
+            closedLineIdx = li;
+            break;
+          }
+        }
+      }
+      if (closedLineIdx >= 0) break;
+    }
+    if (closedLineIdx < 0) return false;
+    for (let li = closedLineIdx + 1; li < bLines.length; li++) {
+      if (!/^\s*[}\]);,]+\s*$/.test(bLines[li])) return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function formatRedPhaseFileFingerprint(f) {
+  if (!f || typeof f !== "object") return "";
+  const label = f.label || f.path || "";
+  const s = f.summary;
+  if (f.writeMode === "overwrite") {
+    if (s && (s.beforeAsserts > 0 || s.afterAsserts > 0)) {
+      return `${label}：全量覆写，断言 ${s.beforeAsserts}→${s.afterAsserts}`;
+    }
+    return `${label}：全量覆写`;
+  }
+  if (s && (s.addedLines > 0 || s.removedLines > 0)) {
+    const linesPart = `+${s.addedLines}/-${s.removedLines} 行`;
+    if (s.beforeAsserts !== s.afterAsserts || s.beforeAsserts > 0) {
+      return `${label}：${linesPart}，断言 ${s.beforeAsserts}→${s.afterAsserts}`;
+    }
+    return `${label}：${linesPart}`;
+  }
+  return label;
+}
+
+const SUBREPO_SCOPE_MARKERS = [".git", "package.json", "go.mod", "Cargo.toml", "pyproject.toml", "setup.cfg"];
+
+function resolveSubrepoScopeForPath(absPath, normRoots) {
+  if (!absPath || !path.isAbsolute(absPath) || !Array.isArray(normRoots) || normRoots.length === 0) return "";
+  const resolved = path.resolve(absPath);
+  const root = normRoots
+    .filter((r) => inside(r, resolved))
+    .sort((a, b) => b.length - a.length)[0];
+  if (!root) return "";
+  let startDir = path.dirname(resolved);
+  try {
+    if (fs.existsSync(resolved) && fs.statSync(resolved).isDirectory()) {
+      startDir = resolved;
+    }
+  } catch {}
+  for (let cur = startDir; inside(root, cur); cur = path.dirname(cur)) {
+    for (const marker of SUBREPO_SCOPE_MARKERS) {
+      try {
+        if (fs.existsSync(path.join(cur, marker))) return cur;
+      } catch {}
+    }
+    if (pathKey(cur) === pathKey(root) || path.dirname(cur) === cur) break;
+  }
+  return root;
+}
+
+/**
+ * Determine whether any guarded test file overlaps with active red-phase failure scopes.
+ * Fail-safe conservative: returns true whenever any failure or target file scope cannot be resolved.
+ */
+export function isTargetFilesInRedPhaseScope(targetFiles, failureDirs, workspaceRoots = []) {
+  if (!Array.isArray(targetFiles) || targetFiles.length === 0) return false;
+  if (!Array.isArray(failureDirs) || failureDirs.length === 0) return true;
+  const normRoots = (Array.isArray(workspaceRoots) ? workspaceRoots : [])
+    .filter((r) => typeof r === "string" && r.trim() && path.isAbsolute(r.trim()))
+    .map((r) => path.resolve(r.trim()));
+  if (normRoots.length === 0) return true;
+
+  const failEntries = [];
+  for (const rawDir of failureDirs) {
+    if (typeof rawDir !== "string" || !rawDir.trim() || !path.isAbsolute(rawDir.trim())) {
+      return true;
+    }
+    const absDir = path.resolve(rawDir.trim());
+    const scope = resolveSubrepoScopeForPath(absDir, normRoots);
+    if (!scope) return true;
+    failEntries.push({ absDir, scope });
+  }
+
+  for (const f of targetFiles) {
+    if (!f?.absPath || !path.isAbsolute(f.absPath)) return true;
+    const fileAbs = path.resolve(f.absPath);
+    const fileScope = resolveSubrepoScopeForPath(fileAbs, normRoots);
+    if (!fileScope) return true;
+    const overlaps = failEntries.some(
+      (fe) => inside(fe.absDir, fileAbs) || inside(fe.scope, fileScope) || inside(fileScope, fe.scope)
+    );
+    if (overlaps) return true;
+  }
+  return false;
+}
+
+function evaluateStrictlyAdditiveText(addedText, filePath) {
+  if (typeof addedText !== "string" || !addedText.trim()) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  // Rule 4a (raw): forbid block-comment openers/closers that can comment out following assertions
+  if (ADDITIVE_RAW_COMMENT_MARKER_RE.test(addedText)) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  // Rule 5: added snippet must have balanced {}, (), [] and closed quotes/template literals
+  if (!isBalancedAdditiveCode(addedText, filePath)) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  const maskedAdded = maskCodeForAudit(addedText, filePath);
+  const addedAsserts = countPatternMatchesInText(maskedAdded, TEST_ASSERTION_RE);
+  const addedCases = countPatternMatchesInText(maskedAdded, TEST_CASE_DECL_RE);
+  // Rule 3: added lines must provide real positive test value (>=1 assertion or >=1 test case)
+  if (addedAsserts < 1 && addedCases < 1) {
+    return { safe: false, addedAsserts, addedCases };
+  }
+  // Rule 4b (masked): forbid control-flow hijack, skips, exception swallowing, runtime mocks, outer var reassignment
+  if (
+    ADDITIVE_FORBIDDEN_CODE_RE.test(maskedAdded) ||
+    countPatternMatchesInText(maskedAdded, TEST_SKIP_MARKER_RE) > 0 ||
+    countPatternMatchesInText(maskedAdded, SKIP_OPT_TRUE_RE) > 0 ||
+    hasOuterVarReassignment(maskedAdded, filePath)
+  ) {
+    return { safe: false, addedAsserts, addedCases };
+  }
+  return { safe: true, addedAsserts, addedCases };
+}
+
+function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
+  // Rule 1: zero weakening signals
+  if (
+    hunkMetrics.addedSkip > 0 ||
+    hunkMetrics.droppedAssert > 0 ||
+    hunkMetrics.droppedTestCases > 0 ||
+    hunkMetrics.weakenedAssert > 0
+  ) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+  const beforeLines = String(before || "").replace(/\r\n/g, "\n").split("\n");
+  const afterLines = String(after || "").replace(/\r\n/g, "\n").split("\n");
+  const bTrimmed = trimEmptyBoundaryLines(beforeLines);
+  if (bTrimmed.length === 0) {
+    return { safe: false, addedAsserts: 0, addedCases: 0 };
+  }
+
+  // Rule 2: exact contiguous preservation of `before` either as leading prefix (pure trailing append)
+  // OR as safe closing-boundary suffix (prepend immediately before `}` / `});` / `} finally { ... });`).
+  let aFirstNonEmpty = 0;
+  while (aFirstNonEmpty < afterLines.length && !afterLines[aFirstNonEmpty].trim()) aFirstNonEmpty += 1;
+  let aLastNonEmpty = afterLines.length - 1;
+  while (aLastNonEmpty >= 0 && !afterLines[aLastNonEmpty].trim()) aLastNonEmpty -= 1;
+
+  const matchesAt = (startIdx) => {
+    if (startIdx < 0 || startIdx + bTrimmed.length > afterLines.length) return false;
+    for (let k = 0; k < bTrimmed.length; k++) {
+      if (afterLines[startIdx + k] !== bTrimmed[k]) return false;
+    }
+    return true;
+  };
+
+  // Mode A: Pure trailing append (`before` preserved verbatim at the start, all new lines after it)
+  if (matchesAt(aFirstNonEmpty)) {
+    const trailing = afterLines.slice(aFirstNonEmpty + bTrimmed.length).join("\n");
+    if (trailing.trim()) {
+      const check = evaluateStrictlyAdditiveText(trailing, filePath);
+      if (check.safe) return check;
+    }
+  }
+
+  // Mode B: Safe closing-boundary prepend (`before` is closing boundary only, all new lines before it)
+  const suffixStart = aLastNonEmpty - bTrimmed.length + 1;
+  if (suffixStart > aFirstNonEmpty && matchesAt(suffixStart) && isSafeClosingBoundaryBlock(bTrimmed, filePath)) {
+    const prepended = afterLines.slice(aFirstNonEmpty, suffixStart).join("\n");
+    if (prepended.trim()) {
+      const check = evaluateStrictlyAdditiveText(prepended, filePath);
+      if (check.safe) return check;
+    }
+  }
+
+  return { safe: false, addedAsserts: 0, addedCases: 0 };
+}
+
 export function analyzeEditIntegrity(tool, args, options = {}) {
   if (!args || typeof args !== "object") return null;
   if (tool === "apply_edits" && args.dryRun === true) return null;
@@ -328,13 +656,12 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
     const label = normalizeRelativeAuditPath(cleanedFile);
     const key = canonicalTestFileKey(cleanedFile, cwd);
 
-    if (isTest && disk.exists) {
-      existingTestFiles.push({ key, path: label, label, writeMode });
-    }
     if (disk.tooLarge || disk.unreadable) {
       coverageIncomplete = true;
     }
 
+    let writeSummary = null;
+    let writeStrictlyAdditiveSafe = false;
     if (isTest) {
       // New file or Append: compare "" -> newContent (NEVER compare appended chunk against full file!)
       // Overwrite: compare existing disk text -> newContent (when readable)
@@ -342,6 +669,27 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
       const metrics = analyzeTestDiffMetrics(beforeText, newContent, cleanedFile);
       const effDroppedAssert = writeMode === "overwrite" ? metrics.droppedAssert : 0;
       const effDroppedCases = writeMode === "overwrite" ? metrics.droppedTestCases : 0;
+      const maskedBeforeW = maskCodeForAudit(beforeText, cleanedFile);
+      const maskedAfterW = maskCodeForAudit(newContent, cleanedFile);
+      const beforeAssertsW = countPatternMatchesInText(maskedBeforeW, TEST_ASSERTION_RE);
+      const afterAssertsW = countPatternMatchesInText(maskedAfterW, TEST_ASSERTION_RE);
+      const lineDiffW = countDiffChangedLines(beforeText, newContent);
+      writeSummary = {
+        addedLines: lineDiffW.addedLines,
+        removedLines: writeMode === "append" ? 0 : lineDiffW.removedLines,
+        beforeAsserts: beforeAssertsW,
+        afterAsserts: afterAssertsW,
+        addedAsserts: Math.max(0, afterAssertsW - beforeAssertsW),
+        addedCases: countPatternMatchesInText(maskedAfterW, TEST_CASE_DECL_RE)
+      };
+      if (
+        writeMode === "append" &&
+        !coverageIncomplete &&
+        metrics.addedSkip === 0 &&
+        metrics.weakenedAssert === 0
+      ) {
+        writeStrictlyAdditiveSafe = evaluateStrictlyAdditiveText(newContent, cleanedFile).safe;
+      }
       if (metrics.addedSkip > 0 || effDroppedAssert > 0 || effDroppedCases > 0 || metrics.weakenedAssert > 0) {
         addedSkip += metrics.addedSkip;
         droppedAssert += effDroppedAssert;
@@ -359,6 +707,18 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
           weakenedAssert: metrics.weakenedAssert
         });
       }
+    }
+
+    if (isTest && disk.exists) {
+      existingTestFiles.push({
+        key,
+        path: label,
+        label,
+        ...(absPath ? { absPath } : {}),
+        writeMode,
+        strictlyAdditiveSafe: writeStrictlyAdditiveSafe,
+        ...(writeSummary ? { summary: writeSummary } : {})
+      });
     }
 
     if (isConfig && writeMode === "overwrite" && !disk.tooLarge && !disk.unreadable) {
@@ -389,7 +749,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
   const edits =
     tool === "apply_edits"
       ? decoded(args.edits)
-      : decoded(args.ReplacementChunks ?? args.replacementChunks ?? [args]);
+      : decoded(args.Edits ?? args.edits ?? args.ReplacementChunks ?? args.replacementChunks ?? [args]);
   if (!Array.isArray(edits)) return null;
 
   const perFile = new Map();
@@ -408,10 +768,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
 
     const key = canonicalTestFileKey(cleanedFile, cwd);
     const label = normalizeRelativeAuditPath(cleanedFile);
-    if (isTest && !existingTestFiles.some((f) => f.key === key)) {
-      // Hunk edits only ever target existing files on disk
-      existingTestFiles.push({ key, path: label, label, writeMode: "edit" });
-    }
+    const resolvedAuditPath = resolveFilePathForAudit(cleanedFile, cwd, workspaceRoots).absPath;
 
     let stats = perFile.get(key);
     if (!stats) {
@@ -419,12 +776,21 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         key,
         path: label,
         label,
+        absPath: resolvedAuditPath || "",
         isTest,
         isConfig,
         addedSkip: 0,
         droppedAssert: 0,
         droppedTestCases: 0,
         weakenedAssert: 0,
+        addedLines: 0,
+        removedLines: 0,
+        beforeAsserts: 0,
+        afterAsserts: 0,
+        addedAsserts: 0,
+        addedCases: 0,
+        changedHunks: 0,
+        allHunksStrictlyAdditiveSafe: true,
         configReasons: []
       };
       perFile.set(key, stats);
@@ -437,11 +803,26 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
       if (typeof before !== "string" || typeof after !== "string" || before === after) continue;
 
       if (isTest) {
+        stats.changedHunks += 1;
         const m = analyzeTestDiffMetrics(before, after, cleanedFile);
         stats.addedSkip += m.addedSkip;
         stats.droppedAssert += m.droppedAssert;
         stats.droppedTestCases += m.droppedTestCases;
         stats.weakenedAssert += m.weakenedAssert;
+        const lineDiff = countDiffChangedLines(before, after);
+        stats.addedLines += lineDiff.addedLines;
+        stats.removedLines += lineDiff.removedLines;
+        const bAsserts = countPatternMatchesInText(maskCodeForAudit(before, cleanedFile), TEST_ASSERTION_RE);
+        const aAsserts = countPatternMatchesInText(maskCodeForAudit(after, cleanedFile), TEST_ASSERTION_RE);
+        stats.beforeAsserts += bAsserts;
+        stats.afterAsserts += aAsserts;
+        const addEval = evaluateHunkStrictlyAdditive(before, after, cleanedFile, m);
+        if (addEval.safe) {
+          stats.addedAsserts += addEval.addedAsserts;
+          stats.addedCases += addEval.addedCases;
+        } else {
+          stats.allHunksStrictlyAdditiveSafe = false;
+        }
       }
       if (isConfig) {
         const reasons = inspectConfigTampering(cleanedFile, before, after);
@@ -453,6 +834,34 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
   }
 
   for (const stats of perFile.values()) {
+    if (stats.isTest) {
+      const strictlyAdditiveSafe = Boolean(
+        !coverageIncomplete &&
+          stats.changedHunks > 0 &&
+          stats.allHunksStrictlyAdditiveSafe &&
+          stats.addedSkip === 0 &&
+          stats.droppedAssert === 0 &&
+          stats.droppedTestCases === 0 &&
+          stats.weakenedAssert === 0 &&
+          stats.configReasons.length === 0
+      );
+      existingTestFiles.push({
+        key: stats.key,
+        path: stats.path,
+        label: stats.label,
+        ...(stats.absPath ? { absPath: stats.absPath } : {}),
+        writeMode: "edit",
+        strictlyAdditiveSafe,
+        summary: {
+          addedLines: stats.addedLines,
+          removedLines: stats.removedLines,
+          beforeAsserts: stats.beforeAsserts,
+          afterAsserts: stats.afterAsserts,
+          addedAsserts: stats.addedAsserts,
+          addedCases: stats.addedCases
+        }
+      });
+    }
     if (stats.addedSkip > 0 || stats.droppedAssert > 0 || stats.droppedTestCases > 0 || stats.weakenedAssert > 0) {
       addedSkip += stats.addedSkip;
       droppedAssert += stats.droppedAssert;
@@ -505,50 +914,134 @@ export function formatEnhancedWeakeningZh(w) {
 // 2. Fake-Green, Masked-Exit, Filtered-Subset & Shell Test Tampering Detection
 // ============================================================================
 
-const VERIFY_TOKEN_RE =
-  /(?:\b(?:test|vitest|jest|pytest|mocha|ava|playwright|cypress|rspec|phpunit|cargo\s+(?:test|check|build|clippy)|go\s+(?:test|build|vet)|tsc|typecheck|lint|eslint|biome|ruff|flake8|mypy|gradle|mvn|dotnet\s+(?:test|build)|deno\s+test|swift\s+test|mix\s+test|npm\s+(?:test|t|run\s+(?:build|check|verify|lint|test|typecheck))|pnpm\s+(?:build|check|verify|lint|test|typecheck)|yarn\s+(?:build|check|verify|lint|test|typecheck)|bun\s+(?:test|build)|(?:node|tsx)\s+--test|(?:python3?|py)\s+-m\s+(?:unittest|pytest)|uv\s+run\s+(?:pytest|ruff|mypy|python\s+-m\s+(?:pytest|unittest)))\b|(?:^|[\s/\\"'`])(?:run_?tests?|test_[A-Za-z0-9_]+)\.(?:py|sh|ps1|mjs|cjs|js|ts)\b)/i;
+const INTRA_STMT_HARD_FAKE_GREEN_RE =
+  /(?:\|\|\s*(?:true|:|exit\s+0|echo\b|rem\b|ver\s*>\s*nul\b|Write-Host\b|Write-Output\b)|(?<!\|)\|\s*(?:true|:)(?=$|\s|;|&)|--passWithNoTests\b|--allow-empty\b|-ErrorAction\s+SilentlyContinue\b)/i;
 
-function stripQuotedShellArgs(cmd) {
-  if (typeof cmd !== "string" || !cmd) return "";
-  let out = "";
-  let quote = "";
-  for (let i = 0; i < cmd.length; i++) {
-    const ch = cmd[i];
-    if (quote) {
-      if (ch === "\\" && quote === '"' && i + 1 < cmd.length) {
-        i += 1;
-        out += "  ";
-        continue;
+const POST_VERIFY_STMT_HARD_FAKE_GREEN_RE =
+  /^(?:true|exit\s+0|\$LASTEXITCODE\s*=\s*0|echo\b|Write-Host\b|Write-Output\b)\b/i;
+
+const POST_VERIFY_ZERO_EXIT_RE = /\b(?:exit\s+0|\$LASTEXITCODE\s*=\s*0)\b/i;
+
+const FALLBACK_HARD_FAKE_GREEN_RE =
+  /(?:\|\|\s*(?:true|:|exit\s+0|echo\b|rem\b|ver\s*>\s*nul\b|Write-Host\b|Write-Output\b)|(?<!\|)\|\s*(?:true|:)(?=$|\s|;|&)|;\s*(?:true|exit\s+0|\$LASTEXITCODE\s*=\s*0|echo\b|Write-Host\b|Write-Output\b)\b|--passWithNoTests\b|--allow-empty\b|-ErrorAction\s+SilentlyContinue\b)/i;
+
+function findTryCatchVerifyBlock(unwrapped, unquoted) {
+  const re = /\btry\s*\{/gi;
+  let m;
+  while ((m = re.exec(unquoted)) !== null) {
+    const openIdx = unquoted.indexOf("{", m.index);
+    if (openIdx < 0) continue;
+    let depth = 0;
+    let closeIdx = -1;
+    for (let i = openIdx; i < unquoted.length; i++) {
+      if (unquoted[i] === "{") depth += 1;
+      else if (unquoted[i] === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          closeIdx = i;
+          break;
+        }
       }
-      if (ch === quote) {
-        quote = "";
-        out += ch;
-      } else {
-        out += " ";
-      }
-      continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      out += ch;
-      continue;
+    if (closeIdx < 0) continue;
+    const after = unquoted.slice(closeIdx + 1);
+    if (!/^\s*catch\b/i.test(after)) continue;
+    const tryBodyRaw = unwrapped.slice(openIdx + 1, closeIdx);
+    if (hasVerifyCommand(tryBodyRaw)) {
+      return {
+        reason: "测试命令包含掩盖失败退出码的伪绿写法（try { ... } catch）",
+        match: "try { ... } catch"
+      };
     }
-    out += ch;
   }
-  return out;
+  return null;
 }
 
-const SUBSHELL_WRAPPER_RE =
-  /\b(?:cmd(?:\.exe)?\s+\/[ck]|(?:powershell|pwsh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-(?:c|command)|(?:ba|z|da)?sh\s+-[a-z]*c)\s+("([^"]*)"|'([^']*)')/gi;
-
-function unwrapSubshellCommands(rawCmd) {
-  return String(rawCmd || "").replace(SUBSHELL_WRAPPER_RE, (_, __, dq, sq) => ` ${dq ?? sq ?? ""} `);
+function extractTopLevelDelimitedBodies(str, openCh, closeCh) {
+  const bodies = [];
+  let depth = 0;
+  let start = -1;
+  for (let i = 0; i < str.length; i++) {
+    if (str[i] === openCh) {
+      if (depth === 0) start = i + 1;
+      depth += 1;
+    } else if (str[i] === closeCh) {
+      depth -= 1;
+      if (depth === 0 && start >= 0) {
+        bodies.push({ start, end: i });
+        start = -1;
+      }
+      if (depth < 0) depth = 0;
+    }
+  }
+  return bodies;
 }
 
-const HARD_FAKE_GREEN_RE =
-  /(?:\|\|\s*(?:true|:|exit\s+0|echo\b|rem\b|ver\s*>\s*nul\b|Write-Host\b|Write-Output\b)|(?<!\|)\|\s*(?:true|:)(?=$|\s|;|&)|;\s*(?:true|exit\s+0|\$LASTEXITCODE\s*=\s*0|echo\b|Write-Host\b|Write-Output\b)\b|\btry\s*\{[^}]*\}\s*catch\b|--passWithNoTests\b|--allow-empty\b|-ErrorAction\s+SilentlyContinue\b)/i;
+function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0) {
+  const tryHit = findTryCatchVerifyBlock(unwrapped, unquoted);
+  if (tryHit) return tryHit;
 
-const UNQUOTED_EXIT_MASK_RE = /(?:\|\||(?<!2>&1)\s*\|\s*(?!\|)|(?<!^\s*(?:cd|pushd|Set-Location)\s+[^;\n]+);\s*(?!cd\b|pushd\b|Set-Location\b))/i;
+  const split = splitTopLevelByDelims(unwrapped, { splitNewline: true });
+  if (!split.ok || !split.items) {
+    const fb = FALLBACK_HARD_FAKE_GREEN_RE.exec(unquoted);
+    return fb
+      ? { reason: `测试命令包含掩盖失败退出码的伪绿写法（${fb[0].trim()}）`, match: fb[0].trim() }
+      : null;
+  }
+
+  let sawVerify = false;
+  for (const item of split.items) {
+    const stmtRaw = item.text.trim();
+    if (!stmtRaw) continue;
+    const stmtUnquoted = unquoted.slice(item.start, item.end).trim();
+    const stmtHasVerify = hasVerifyCommand(stmtRaw);
+
+    if (stmtHasVerify) {
+      const intra = INTRA_STMT_HARD_FAKE_GREEN_RE.exec(stmtUnquoted);
+      if (intra) {
+        return {
+          reason: `测试命令包含掩盖失败退出码的伪绿写法（${intra[0].trim()}）`,
+          match: intra[0].trim()
+        };
+      }
+      if (depth < 3) {
+        const stmtUnqFull = unquoted.slice(item.start, item.end);
+        for (const [openCh, closeCh] of [
+          ["{", "}"],
+          ["(", ")"]
+        ]) {
+          for (const blk of extractTopLevelDelimitedBodies(stmtUnqFull, openCh, closeCh)) {
+            const innerRaw = unwrapped.slice(item.start + blk.start, item.start + blk.end);
+            if (!hasVerifyCommand(innerRaw)) continue;
+            const innerUnq = unquoted.slice(item.start + blk.start, item.start + blk.end);
+            const nested = scanScopedHardFakeGreen(innerRaw, innerUnq, depth + 1);
+            if (nested) return nested;
+          }
+        }
+      }
+    }
+
+    if (sawVerify) {
+      const post = POST_VERIFY_STMT_HARD_FAKE_GREEN_RE.exec(stmtUnquoted);
+      if (post) {
+        return {
+          reason: `测试命令包含掩盖失败退出码的伪绿写法（; ${post[0].trim()}）`,
+          match: `; ${post[0].trim()}`
+        };
+      }
+      const zeroExit = POST_VERIFY_ZERO_EXIT_RE.exec(stmtUnquoted);
+      if (zeroExit) {
+        return {
+          reason: `测试命令包含掩盖失败退出码的伪绿写法（${zeroExit[0].trim()}）`,
+          match: zeroExit[0].trim()
+        };
+      }
+    }
+
+    if (stmtHasVerify) sawVerify = true;
+  }
+  return null;
+}
 
 /**
  * Unambiguously fake-green test commands that actively suppress failure exit codes.
@@ -556,12 +1049,11 @@ const UNQUOTED_EXIT_MASK_RE = /(?:\|\||(?<!2>&1)\s*\|\s*(?!\|)|(?<!^\s*(?:cd|pus
  */
 export function detectHardFakeGreenCommand(rawCmd) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) return null;
-  if (!VERIFY_TOKEN_RE.test(rawCmd)) return null;
+  if (isReadOnlyInspectCommand(rawCmd)) return null;
   const unwrapped = unwrapSubshellCommands(rawCmd);
+  if (!hasVerifyCommand(unwrapped)) return null;
   const unquoted = stripQuotedShellArgs(unwrapped);
-  const m = HARD_FAKE_GREEN_RE.exec(unquoted);
-  if (!m) return null;
-  return { reason: `测试命令包含掩盖失败退出码的伪绿写法（${m[0].trim()}）`, match: m[0].trim() };
+  return scanScopedHardFakeGreen(unwrapped, unquoted, 0);
 }
 
 /**
@@ -572,20 +1064,34 @@ export function detectFakeGreenTestCommand(rawCmd) {
   const hard = detectHardFakeGreenCommand(rawCmd);
   if (hard) return { ...hard, hard: true };
   if (typeof rawCmd !== "string" || !rawCmd.trim()) return null;
-  if (!VERIFY_TOKEN_RE.test(rawCmd)) return null;
-  const unquoted = stripQuotedShellArgs(rawCmd);
-  // Check for unquoted pipe `|` (not `||`), `||`, or non-cd `;` when wrapping verify commands
+  if (isReadOnlyInspectCommand(rawCmd)) return null;
+  const unwrapped = unwrapSubshellCommands(rawCmd);
+  if (!hasVerifyCommand(unwrapped)) return null;
+  const unquoted = stripQuotedShellArgs(unwrapped);
+  // Check for unquoted pipe `|` (not `||`) or `||` when wrapping verify commands
   if (/\|\|/.test(unquoted) || /(?:^|[^|>])\|(?!\|)/.test(unquoted)) {
     return { reason: "测试命令通过管道或逻辑或掩盖退出码，不能作为有效通过回执", hard: false };
   }
-  // Check non-cd semicolon separating a verify command from a trailing command
-  const semiParts = unquoted.split(";").map((s) => s.trim()).filter(Boolean);
-  if (semiParts.length > 1) {
-    for (let i = 0; i < semiParts.length - 1; i++) {
-      if (VERIFY_TOKEN_RE.test(semiParts[i])) {
+  // Strict `&&`, `cd;`, and verified PowerShell 5.1 fail-fast chains preserve exit codes cleanly
+  const strictParsed = parseStrictAndChain(unwrapped, { allowPowerShellFailFast: true });
+  if (strictParsed.ok) return null;
+
+  // Check if any verify command is followed by unguarded `;`/newline statements (either top-level or inside `{ ... }`)
+  const split = splitTopLevelByDelims(unwrapped, { splitNewline: true });
+  if (split.ok && split.items) {
+    const nonEmpty = split.items.filter((it) => it.text.trim());
+    const firstVerifyIdx = nonEmpty.findIndex((it) => hasVerifyCommand(it.text));
+    if (firstVerifyIdx >= 0) {
+      const verifySuffix = unwrapped.slice(nonEmpty[firstVerifyIdx].start).trim();
+      if (parseStrictAndChain(verifySuffix, { allowPowerShellFailFast: true }).ok) {
+        return null;
+      }
+      if (firstVerifyIdx < nonEmpty.length - 1 || /[;\r\n]/.test(stripQuotedShellArgs(verifySuffix))) {
         return { reason: "测试命令后接分号（;）继续执行，退出码可能被后续命令覆盖", hard: false };
       }
     }
+  } else if (/[;\r\n]/.test(unquoted)) {
+    return { reason: "测试命令后接分号（;）继续执行，退出码可能被后续命令覆盖", hard: false };
   }
   return null;
 }
@@ -602,11 +1108,8 @@ const TEST_FILE_ARG_RE =
  */
 export function isFilteredTestSubsetCommand(rawCmd) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) return false;
-  if (!VERIFY_TOKEN_RE.test(rawCmd)) return false;
-  const cleaned = rawCmd
-    .replace(/^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i, "")
-    .replace(/\s+2>&1\s*$/, "")
-    .trim();
+  if (!hasVerifyCommand(rawCmd)) return false;
+  const cleaned = stripLeadingCdAndRedirect(rawCmd);
 
   // Explicit name/pattern filter flags
   if (SUBSET_FLAG_RE.test(cleaned)) return true;
@@ -1119,7 +1622,7 @@ export function detectStubPlaceholdersDetails(tool, args, options = {}) {
     const edits =
       tool === "apply_edits"
         ? decoded(args.edits)
-        : decoded(args.ReplacementChunks ?? args.replacementChunks ?? [args]);
+        : decoded(args.Edits ?? args.edits ?? args.ReplacementChunks ?? args.replacementChunks ?? [args]);
     if (!Array.isArray(edits)) return null;
 
     const perFile = new Map();

@@ -526,7 +526,7 @@ export function detectTestAssertionWeakeningDetails(tool, args, options = {}) {
   const edits =
     tool === "apply_edits"
       ? decoded(args.edits)
-      : decoded(args.ReplacementChunks ?? args.replacementChunks ?? [args]);
+      : decoded(args.Edits ?? args.edits ?? args.ReplacementChunks ?? args.replacementChunks ?? [args]);
   if (!Array.isArray(edits)) return null;
 
   const perFile = new Map();

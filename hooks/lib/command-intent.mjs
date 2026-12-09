@@ -29,12 +29,48 @@ const CONTEXTUAL_PLAN_REVISION_ZH_RE =
 const CONTEXTUAL_PLAN_REVISION_EN_RE =
   /\b(?:not\s+approved|reject(?:ed)?|den(?:y|ied)|changes\s+requested|request(?:ing)?\s+changes|revise|revision|rework|(?:update|modify|change|adjust|edit|fix|rewrite)\s+(?:the\s+|this\s+|your\s+)?plan|address\s+(?:the\s+)?(?:following\s+)?(?:annotations?|comments?|feedback)|annotations?|redline|line\s+\d+\s*:|do\s+not\s+(?:proceed|implement|execute)|don['’]t\s+(?:proceed|implement|execute)|hold\s+off|before\s+(?:implementing|executing|coding))\b|\b(?:but|however|except)\b[^\n.!?;]{0,48}\b(?:revise|update|modify|change|adjust|rewrite|remove|drop|keep\s+backwards|fix\s+(?:the\s+)?plan|step\s+\d+|section\s+\d+|before\s+(?:implementing|executing|proceeding))\b/i;
 
-const LEADING_CD_CMD_RE = /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
-const CD_SEGMENT_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
+export const LEADING_CD_CMD_RE =
+  /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
+export const CD_SEGMENT_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-(?:Literal)?Path)?)\s+(.+)$/i;
 const MAX_CUSTOM_SEGMENTS = 8;
 const MAX_CHAIN_PARTS = 32;
 export const MAX_AUTO_CHAIN_SEGMENTS = 16;
 const MAX_CUSTOM_CMD_LEN = 240;
+
+const SUBSHELL_WRAPPER_RE =
+  /\b(?:cmd(?:\.exe)?\s+\/[ck]|(?:powershell|pwsh)(?:\.exe)?\s+(?:-[A-Za-z]+\s+)*-(?:c|command)|(?:ba|z|da)?sh\s+-[a-z]*c)\s+("([^"]*)"|'([^']*)')/gi;
+
+const PS_FAIL_TERM =
+  "(?:\\$LASTEXITCODE\\s*-ne\\s*0|0\\s*-ne\\s*\\$LASTEXITCODE|-not\\s+\\$\\?|!\\s*\\$\\?|\\$\\?\\s*-eq\\s*\\$false|\\$false\\s*-eq\\s*\\$\\?)";
+const PS_FAIL_COND_RE = new RegExp(`^\\s*${PS_FAIL_TERM}(?:\\s+-or\\s+${PS_FAIL_TERM})*\\s*$`, "i");
+const PS_FAIL_BODY_RE = /^exit\s+(?:\$LASTEXITCODE|[1-9]\d*)\s*;?$/i;
+
+const PS_OK_TERM =
+  "(?:\\$LASTEXITCODE\\s*-eq\\s*0|0\\s*-eq\\s*\\$LASTEXITCODE|\\$\\?|\\$\\?\\s*-eq\\s*\\$true|\\$true\\s*-eq\\s*\\$\\?)";
+const PS_OK_COND_RE = new RegExp(`^\\s*${PS_OK_TERM}(?:\\s+-and\\s+${PS_OK_TERM})*\\s*$`, "i");
+const PS_CONTROL_FLOW_START_RE = /^(?:if|elseif|else|try|catch|finally|for|foreach|while|do|switch)\b/i;
+
+const READ_ONLY_MUTATING_HINT_RE =
+  /(?:\b(?:Remove-Item|Set-Content|Add-Content|Out-File|Copy-Item|Move-Item|New-Item|Rename-Item|Clear-Content|Clear-Item|Set-ItemProperty|Remove-ItemProperty|Invoke-Expression|iex|Invoke-WebRequest|Invoke-RestMethod|Start-Process|Stop-Process|rm|mv|cp|mkdir|rmdir|touch|chmod|chown|tee|curl|wget|patch)\b|\bsed\s+-i\b|\bperl\s+-[a-z]*p[a-z]*i\b|\bgit\s+(?:apply|checkout|restore|reset|cherry-pick|revert|commit|push|pull|merge|rebase|clean|add|stash|mv|rm)\b)/i;
+
+const READ_ONLY_INSPECT_HEAD_RE =
+  /^\s*(?:git(?:\.exe)?\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:(?:status|diff|log|show|branch|rev-parse|ls-files|grep)\b|remote(?:\s+-v)?$|tag\s+(?:-l|--list|--points-at)\b|config\s+(?:--get|--list|-l)\b)|ls\b|dir\b|pwd\b|echo\b|rg\b|ripgrep\b|grep\b|egrep\b|fgrep\b|findstr\b|select-string\b|sls\b|which\b|where(?:\.exe)?\b|command\s+-v\b|Get-ChildItem\b|gci\b|Get-Location\b|gl\b|Test-Path\b|Get-Item\b|gi\b|Get-ItemProperty\b|gp\b|Get-Content\b|gc\b|Get-Date\b|Resolve-Path\b|Measure-Object\b|cat\b|head\b|tail\b|wc\b|stat\b|file\b|sort\b|uniq\b|(?:node|python3?|py|npm|pnpm|yarn|bun|git|go|cargo|rustc|java|dotnet|gh|agy|uv|docker|pytest|vitest|jest|tsc|eslint|ruff|mypy)(?:\.exe|\.cmd)?\s+(?:-v|-V|--version)(?=$|\s))/i;
+
+const READ_ONLY_PIPE_STAGE_SIMPLE_RE =
+  /^\s*(?:Select-Object|select|Sort-Object|sort|Format-Table|ft|Format-List|fl|Format-Wide|Measure-Object|measure|Group-Object|group|Select-String|sls|Out-String|head|tail|wc|uniq|cut|tr|grep|egrep|fgrep|rg|ripgrep|findstr|cat|nl)(?:\.exe)?(?=$|\s)/i;
+
+const READ_ONLY_WHERE_STAGE_RE = /^\s*(?:Where-Object|where|\?)(?=\s|$)/i;
+const READ_ONLY_FOREACH_PROP_RE =
+  /^\s*(?:ForEach-Object|foreach|%)\s+(?:(?:-MemberName\s+)?[A-Za-z_][\w.]*|\{\s*\$_\.[A-Za-z_][\w.]*\s*\})\s*$/i;
+
+const TRAILING_SEARCH_FILTER_RE =
+  /^\s*(?:select-string|sls|rg|ripgrep|grep|egrep|fgrep|findstr)(?:\.exe)?(?=$|\s)/i;
+
+const VERIFY_SCRIPT_EXEC_RE =
+  /(?:^|[;&|(\s])(?:(?:node|tsx|ts-node|deno|bun|python3?|py|bash|sh|pwsh|powershell)(?:\.exe|\.cmd)?\s+(?:[^\s;&|]+\s+){0,8}["']?(?:[^\s"'`;&|]*[/\\])?(?:run_?tests?|test_[A-Za-z0-9_.-]+|verify[-_][A-Za-z0-9_.-]+)\.(?:py|sh|ps1|mjs|cjs|js|ts)["']?|["']?(?:\.[\\/]|[^\s"'`;&|]*[/\\])(?:run_?tests?|test_[A-Za-z0-9_.-]+|verify[-_][A-Za-z0-9_.-]+)\.(?:py|sh|ps1|mjs|cjs|js|ts)["']?)(?=$|[\s;&|)])/i;
+
+const VERIFY_UNQUOTED_TOKEN_RE =
+  /(?:^|[;&|(\s])(?:(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+(?:--prefix|--dir|--cwd|-C)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)){0,4}(?:\s+(?:test|t|run\s+(?:(?:build|check|verify|lint|test|typecheck)(?:[:_-][A-Za-z0-9:_-]*)?)|(?:build|check|verify|lint|typecheck)(?:[:_-][A-Za-z0-9:_-]*)?))|(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+(?:--yes\s+|-y\s+)?(?:vitest|jest|playwright|cypress|mocha|ava|tsc|eslint|biome|typecheck|lint)|(?:vitest|jest|pytest|mocha|ava|playwright|cypress|rspec|phpunit|tsc|eslint|biome|ruff|flake8|mypy|ctest)(?:\.cmd|\.exe)?|(?:[^\s;&|]*[/\\])?(?:gradlew?(?:\.bat)?|mvnw?(?:\.cmd)?)|(?:cargo(?:\.exe)?\s+(?:test|check|build|clippy)|go(?:\.exe)?\s+(?:test|build|vet)|dotnet(?:\.exe)?\s+(?:test|build)|bazel(?:\.exe)?\s+(?:test|build)|make(?:\.exe)?\s+(?:test|check|build|lint|verify)|cmake(?:\.exe)?\s+--build|deno(?:\.exe)?\s+(?:test|check|lint)|swift(?:\.exe)?\s+(?:test|build)|mix\s+test|composer\s+test)|(?:node|tsx)(?:\.exe|\.cmd)?\s+(?:[^\s;&|]+\s+){0,8}--test|(?:python3?|py)(?:\.exe)?\s+(?:[^\s;&|]+\s+){0,8}-m\s+(?:unittest|pytest)|uv(?:\.exe)?\s+run\s+(?:pytest|ruff|mypy|python3?\s+-m\s+(?:pytest|unittest)))(?=$|[\s;&|)])/i;
 
 function pathKeyInternal(p) {
   if (typeof p !== "string" || !p) return "";
@@ -144,6 +180,243 @@ export function classifyPlanReply(inputEnvelope, { followsPlan = false, hasAppro
   return { decision: "none", reason: "" };
 }
 
+export function stripQuotedShellArgs(cmd) {
+  if (typeof cmd !== "string" || !cmd) return "";
+  let out = "";
+  let quote = "";
+  for (let i = 0; i < cmd.length; i++) {
+    const ch = cmd[i];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && quote === '"' && i + 1 < cmd.length) {
+        i += 1;
+        out += "  ";
+        continue;
+      }
+      if (ch === quote) {
+        quote = "";
+        out += ch;
+      } else {
+        out += " ";
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out += ch;
+      continue;
+    }
+    out += ch;
+  }
+  return out;
+}
+
+export function unwrapSubshellCommands(rawCmd) {
+  return String(rawCmd || "").replace(SUBSHELL_WRAPPER_RE, (_, __, dq, sq) => ` ${dq ?? sq ?? ""} `);
+}
+
+function hasUnsafeOutputRedirect(unquotedCmd) {
+  // Allow `2>&1`, `>&2`, `2>$null`, `2>/dev/null`; reject any other unquoted `>`
+  const masked = unquotedCmd
+    .replace(/(?:^|[\s;])2>&1(?=$|[\s;|&)])/g, " ")
+    .replace(/(?:^|[\s;])>&2(?=$|[\s;|&)])/g, " ")
+    .replace(/(?:^|[\s;])2>\s*(?:\$null|\/dev\/null|nul)(?=$|[\s;|&)])/gi, " ");
+  return />/.test(masked);
+}
+
+export function splitTopLevelByDelims(raw, { splitPipe = false, splitNewline = false } = {}) {
+  const s = String(raw || "");
+  const items = [];
+  let start = 0;
+  let quote = "";
+  let braceDepth = 0;
+  let parenDepth = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && quote === '"' && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      if (braceDepth < 0) return { ok: false, items: null };
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth < 0) return { ok: false, items: null };
+      continue;
+    }
+    if (braceDepth > 0 || parenDepth > 0) continue;
+
+    if (splitPipe) {
+      if (ch === "|") {
+        if (s[i + 1] === "|") return { ok: false, items: null };
+        items.push({ text: s.slice(start, i), start, end: i, sepAfter: "|" });
+        start = i + 1;
+      }
+      continue;
+    }
+
+    if (ch === ";") {
+      items.push({ text: s.slice(start, i), start, end: i, sepAfter: ";" });
+      start = i + 1;
+      continue;
+    }
+    if (splitNewline && (ch === "\n" || ch === "\r")) {
+      const end = i;
+      if (ch === "\r" && s[i + 1] === "\n") i += 1;
+      items.push({ text: s.slice(start, end), start, end, sepAfter: "\n" });
+      start = i + 1;
+      continue;
+    }
+    if (ch === "&" && s[i + 1] === "&") {
+      items.push({ text: s.slice(start, i), start, end: i, sepAfter: "&&" });
+      i += 1;
+      start = i + 1;
+      continue;
+    }
+  }
+  if (quote || braceDepth !== 0 || parenDepth !== 0) {
+    return { ok: false, items: null };
+  }
+  items.push({ text: s.slice(start), start, end: s.length, sepAfter: "" });
+  return { ok: true, items };
+}
+
+function isSafeWhereObjectStage(stageRaw) {
+  const unquoted = stripQuotedShellArgs(stageRaw);
+  if (READ_ONLY_MUTATING_HINT_RE.test(unquoted)) return false;
+  if (hasUnsafeOutputRedirect(unquoted)) return false;
+  if (/[;`|]|\$\(/.test(unquoted)) return false;
+  // Reject bare assignment `=` (PowerShell comparisons use -eq/-ne/-gt/-lt/-match/-like)
+  if (/(?<![=!<>])=(?!=)/.test(unquoted)) return false;
+  if (/\b(?:Invoke-|Start-|Stop-|Set-|Remove-|Add-|New-|Clear-|Write-)\w+/i.test(unquoted)) return false;
+  return true;
+}
+
+export function isReadOnlyInspectCommand(cmdStr) {
+  if (typeof cmdStr !== "string" || !cmdStr.trim()) return false;
+  const unquoted = stripQuotedShellArgs(cmdStr);
+  if (/[`]|\$\(|\|\|/.test(unquoted)) return false;
+  if (hasUnsafeOutputRedirect(unquoted)) return false;
+  if (READ_ONLY_MUTATING_HINT_RE.test(unquoted)) return false;
+  // Reject standalone background `&` (keep `&&`, `2>&1`, `>&2`)
+  for (let i = 0; i < unquoted.length; i++) {
+    if (unquoted[i] !== "&") continue;
+    if (unquoted[i + 1] === "&") {
+      i += 1;
+      continue;
+    }
+    if (unquoted[i - 1] === ">" || unquoted[i + 1] === ">") continue;
+    return false;
+  }
+
+  const stmtsRes = splitTopLevelByDelims(cmdStr.trim(), { splitNewline: true });
+  if (!stmtsRes.ok || !stmtsRes.items) return false;
+  let hasReadOnlyStmt = false;
+  for (const item of stmtsRes.items) {
+    const stmt = item.text.trim();
+    if (!stmt) {
+      if (item.sepAfter === "\n" || item.sepAfter === "") continue;
+      return false;
+    }
+    if (CD_SEGMENT_RE.test(stmt)) continue;
+    const pipeRes = splitTopLevelByDelims(stmt, { splitPipe: true });
+    if (!pipeRes.ok || !pipeRes.items || pipeRes.items.length === 0) return false;
+    const head = pipeRes.items[0].text
+      .trim()
+      .replace(/\s+(?:2>&1|2>\s*(?:\$null|\/dev\/null|nul))\s*$/i, "")
+      .trim();
+    if (!head || !READ_ONLY_INSPECT_HEAD_RE.test(head)) return false;
+    for (let j = 1; j < pipeRes.items.length; j++) {
+      const stage = pipeRes.items[j].text
+        .trim()
+        .replace(/\s+(?:2>&1|2>\s*(?:\$null|\/dev\/null|nul))\s*$/i, "")
+        .trim();
+      if (!stage) return false;
+      if (READ_ONLY_PIPE_STAGE_SIMPLE_RE.test(stage)) continue;
+      if (READ_ONLY_WHERE_STAGE_RE.test(stage) && isSafeWhereObjectStage(stage)) continue;
+      if (READ_ONLY_FOREACH_PROP_RE.test(stage)) continue;
+      return false;
+    }
+    hasReadOnlyStmt = true;
+  }
+  return hasReadOnlyStmt;
+}
+
+export function hasTrailingBenignSearchPipe(cmdStr) {
+  if (typeof cmdStr !== "string" || !cmdStr.trim()) return false;
+  const stmtsRes = splitTopLevelByDelims(cmdStr.trim(), { splitNewline: true });
+  if (!stmtsRes.ok || !stmtsRes.items) return false;
+  const nonEmpty = stmtsRes.items.map((it) => it.text.trim()).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  const lastStmt = nonEmpty[nonEmpty.length - 1];
+  const lastUnquoted = stripQuotedShellArgs(lastStmt);
+  if (/\|\|/.test(lastUnquoted)) return false;
+  const pipeRes = splitTopLevelByDelims(lastStmt, { splitPipe: true });
+  if (!pipeRes.ok || !pipeRes.items || pipeRes.items.length < 2) return false;
+  const tailStage = pipeRes.items[pipeRes.items.length - 1].text
+    .trim()
+    .replace(/\s+(?:2>&1|2>\s*(?:\$null|\/dev\/null|nul))\s*$/i, "")
+    .trim();
+  return TRAILING_SEARCH_FILTER_RE.test(tailStage);
+}
+
+export function hasVerifyCommand(rawCmd) {
+  if (typeof rawCmd !== "string" || !rawCmd.trim()) return false;
+  if (isReadOnlyInspectCommand(rawCmd)) return false;
+  const unwrapped = unwrapSubshellCommands(rawCmd);
+  if (VERIFY_SCRIPT_EXEC_RE.test(unwrapped)) return true;
+  const unquoted = stripQuotedShellArgs(unwrapped);
+  return VERIFY_UNQUOTED_TOKEN_RE.test(unquoted);
+}
+
+export function peelLeadingCdSegments(rawCmd, initialDir = "") {
+  if (typeof rawCmd !== "string" || !rawCmd.trim()) {
+    return { dir: initialDir, rest: "", peeled: 0, unsafe: false };
+  }
+  let curDir = initialDir;
+  let rest = rawCmd.trim();
+  let peeled = 0;
+  const singleLeadingRe =
+    /^((?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+))\s*(?:&&|;)\s*/i;
+  while (peeled < 8) {
+    const m = singleLeadingRe.exec(rest);
+    if (!m) break;
+    const cdTarget = parseCdTarget(m[1]);
+    if (cdTarget === undefined) {
+      return { dir: initialDir, rest: rawCmd.trim(), peeled: 0, unsafe: true };
+    }
+    if (cdTarget === null) break;
+    if (path.isAbsolute(cdTarget)) {
+      curDir = path.resolve(cdTarget);
+    } else if (curDir && path.isAbsolute(curDir)) {
+      curDir = path.resolve(curDir, cdTarget);
+    } else {
+      curDir = curDir ? path.join(curDir, cdTarget) : cdTarget;
+    }
+    rest = rest.slice(m[0].length).trim();
+    peeled += 1;
+  }
+  return { dir: curDir, rest, peeled, unsafe: false };
+}
+
 export function stripLeadingCdAndRedirect(cmd) {
   if (typeof cmd !== "string") return "";
   return cmd
@@ -164,15 +437,350 @@ function isEscapedByBackslash(str, idx) {
   return count % 2 === 1;
 }
 
+function parsePsIfBlock(seg) {
+  const s = String(seg || "").trim();
+  if (!/^if\s*\(/i.test(s)) return null;
+  let i = s.indexOf("(");
+  let depth = 0;
+  let quote = "";
+  let condEnd = -1;
+  for (; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && quote === '"' && i + 1 < s.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        condEnd = i;
+        break;
+      }
+    }
+  }
+  if (condEnd < 0) return null;
+  const cond = s.slice(s.indexOf("(") + 1, condEnd).trim();
+  let braceStart = condEnd + 1;
+  while (braceStart < s.length && /\s/.test(s[braceStart])) braceStart++;
+  if (s[braceStart] !== "{") return null;
+  let bDepth = 0;
+  let braceEnd = -1;
+  quote = "";
+  for (let j = braceStart; j < s.length; j++) {
+    const ch = s[j];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && quote === '"' && j + 1 < s.length) {
+        j += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === "{") bDepth += 1;
+    else if (ch === "}") {
+      bDepth -= 1;
+      if (bDepth === 0) {
+        braceEnd = j;
+        break;
+      }
+    }
+  }
+  if (braceEnd < 0) return null;
+  // Reject any trailing tokens (`else`, `elseif`, extra commands) after the closing brace
+  if (s.slice(braceEnd + 1).trim()) return null;
+  return { cond, body: s.slice(braceStart + 1, braceEnd).trim() };
+}
+
+function matchPsFailFastGuard(seg) {
+  const blk = parsePsIfBlock(seg);
+  if (!blk) return false;
+  return PS_FAIL_COND_RE.test(blk.cond) && PS_FAIL_BODY_RE.test(blk.body);
+}
+
+function matchPsSuccessBlock(seg) {
+  const blk = parsePsIfBlock(seg);
+  if (!blk || !blk.body) return null;
+  if (!PS_OK_COND_RE.test(blk.cond)) return null;
+  return blk;
+}
+
+function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _depth = 0 } = {}) {
+  if (_depth > 4) {
+    return {
+      ok: false,
+      parts: null,
+      errorCode: "unsupported_syntax",
+      error: "命令嵌套层数过深"
+    };
+  }
+  const s = rawCmd.trim();
+  const items = [];
+  let cur = "";
+  let quote = "";
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let lastSep = "";
+
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      cur += ch;
+      if ((ch === "\\" || ch === "`") && quote === '"' && i + 1 < s.length) {
+        i += 1;
+        cur += s[i];
+        continue;
+      }
+      if (ch === quote && (quote === "'" || !isEscapedByBackslash(s, i))) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      cur += ch;
+      continue;
+    }
+    if (ch === "`" || (ch === "$" && s[i + 1] === "(")) {
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "unsupported_syntax",
+        error: "自定义验证命令不支持命令替换语法（反引号或 $()）"
+      };
+    }
+    if (ch === "|") {
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "unsupported_syntax",
+        error: "自定义验证命令不支持管道（|）或逻辑或（||）"
+      };
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth -= 1;
+      if (braceDepth < 0) {
+        return { ok: false, parts: null, errorCode: "unsupported_syntax", error: "存在未匹配的花括号" };
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      cur += ch;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth -= 1;
+      if (parenDepth < 0) {
+        return { ok: false, parts: null, errorCode: "unsupported_syntax", error: "存在未匹配的括号" };
+      }
+      cur += ch;
+      continue;
+    }
+    if (ch === "&") {
+      if (s[i + 1] === "&") {
+        if (braceDepth === 0 && parenDepth === 0) {
+          const seg = cur.trim();
+          if (!seg) {
+            return { ok: false, parts: null, errorCode: "empty_segment", error: "自定义验证命令包含空的 && 命令段" };
+          }
+          items.push({ text: seg, sepAfter: "&&" });
+          cur = "";
+          lastSep = "&&";
+          i += 1;
+          continue;
+        }
+        cur += "&&";
+        i += 1;
+        continue;
+      }
+      if (s[i - 1] === ">" || s[i + 1] === ">") {
+        cur += ch;
+        continue;
+      }
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "unsupported_syntax",
+        error: "自定义验证命令不支持后台操作符（&）"
+      };
+    }
+    if (braceDepth === 0 && parenDepth === 0 && (ch === ";" || ch === "\n" || ch === "\r")) {
+      const sep = ch === ";" ? ";" : "\n";
+      if (ch === "\r" && s[i + 1] === "\n") i += 1;
+      const seg = cur.trim();
+      if (!seg) {
+        if (sep === "\n") continue;
+        return { ok: false, parts: null, errorCode: "empty_segment", error: "自定义验证命令包含空的分号命令段" };
+      }
+      items.push({ text: seg, sepAfter: ";" });
+      cur = "";
+      lastSep = sep;
+      continue;
+    }
+    cur += ch;
+  }
+
+  if (quote) {
+    return { ok: false, parts: null, errorCode: "unclosed_quote", error: "自定义验证命令存在未闭合的引号" };
+  }
+  if (braceDepth !== 0 || parenDepth !== 0) {
+    return { ok: false, parts: null, errorCode: "unsupported_syntax", error: "存在未闭合的括号或花括号" };
+  }
+  const tail = cur.trim();
+  if (!tail) {
+    if (lastSep && lastSep !== "\n") {
+      return { ok: false, parts: null, errorCode: "empty_segment", error: `自定义验证命令末尾存在悬空的 ${lastSep}` };
+    }
+    if (items.length > 0 && lastSep === "\n") {
+      items[items.length - 1].sepAfter = "";
+    }
+  } else {
+    items.push({ text: tail, sepAfter: "" });
+  }
+
+  const parts = [];
+  let hasExecCommand = false;
+  for (let i = 0; i < items.length; i++) {
+    const { text: seg, sepAfter } = items[i];
+    const nextSeg = i + 1 < items.length ? items[i + 1].text : "";
+
+    if (CD_SEGMENT_RE.test(seg)) {
+      parts.push(seg);
+      if (parts.length > maxParts) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "too_many_segments",
+          error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+        };
+      }
+      continue;
+    }
+
+    if (matchPsFailFastGuard(seg)) {
+      if (!hasExecCommand || sepAfter === "&&") {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell 短路守卫位置不合法"
+        };
+      }
+      continue;
+    }
+
+    const okBlk = matchPsSuccessBlock(seg);
+    if (okBlk) {
+      if (!hasExecCommand || sepAfter === "&&") {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell 条件链位置不合法"
+        };
+      }
+      // After `if ($LASTEXITCODE -eq 0) { ... };`, any following segment MUST also be guarded,
+      // otherwise a failing earlier command would let the unguarded trailing command mask exit code to 0.
+      if (sepAfter === ";") {
+        if (!nextSeg || (!matchPsFailFastGuard(nextSeg) && !matchPsSuccessBlock(nextSeg))) {
+          return {
+            ok: false,
+            parts: null,
+            errorCode: "unsupported_syntax",
+            error: "PowerShell 条件链后存在无守卫的尾随语句，可能掩盖前序失败退出码"
+          };
+        }
+      }
+      const cleanedBody = okBlk.body.replace(/;\s*$/, "").trim();
+      const inner = parseStrictChainWithPsFailFast(cleanedBody, {
+        maxParts: maxParts - parts.length,
+        _depth: _depth + 1
+      });
+      if (!inner.ok || !inner.parts || inner.parts.length === 0) {
+        return inner.ok
+          ? { ok: false, parts: null, errorCode: "empty_segment", error: "PowerShell 条件块为空" }
+          : inner;
+      }
+      for (const p of inner.parts) parts.push(p);
+      if (parts.length > maxParts) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "too_many_segments",
+          error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+        };
+      }
+      continue;
+    }
+
+    if (PS_CONTROL_FLOW_START_RE.test(seg)) {
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "unsupported_syntax",
+        error: "自定义验证命令不支持非严格短路控制流语句"
+      };
+    }
+
+    parts.push(seg);
+    hasExecCommand = true;
+    if (parts.length > maxParts) {
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "too_many_segments",
+        error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+      };
+    }
+
+    if (sepAfter === ";") {
+      if (!nextSeg || (!matchPsFailFastGuard(nextSeg) && !matchPsSuccessBlock(nextSeg))) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "自定义验证命令仅允许在 cd/pushd/Set-Location 后或严格 PowerShell 失败短路守卫前使用分号（;）"
+        };
+      }
+    }
+  }
+
+  return { ok: true, parts, errorCode: "", error: "" };
+}
+
 /**
  * Safely split a shell command string on `&&` (and `;` ONLY immediately after a
- * `cd`/`pushd`/`Set-Location` segment), while rejecting unquoted operators that
- * can mask a test failure (`||`, `|`, non-cd `;`, standalone `&`, backticks, `$(`),
+ * `cd`/`pushd`/`Set-Location` segment, or strict PowerShell 5.1 fail-fast guards when
+ * `allowPowerShellFailFast` is true), while rejecting unquoted operators that
+ * can mask a test failure (`||`, `|`, unguarded `;`, standalone `&`, backticks, `$(`),
  * empty chain segments, and unclosed quotes.
  */
-export function parseStrictAndChain(rawCmd, { maxParts = MAX_CHAIN_PARTS } = {}) {
+export function parseStrictAndChain(
+  rawCmd,
+  { maxParts = MAX_CHAIN_PARTS, allowPowerShellFailFast = false } = {}
+) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) {
     return { ok: true, parts: [], errorCode: "", error: "" };
+  }
+  if (allowPowerShellFailFast) {
+    return parseStrictChainWithPsFailFast(rawCmd, { maxParts });
   }
   const s = rawCmd.trim();
   const parts = [];
@@ -348,8 +956,8 @@ function formatCdTargetForDisplay(dir) {
   return dir;
 }
 
-export function splitStrictAndChain(rawCmd) {
-  const res = parseStrictAndChain(rawCmd);
+export function splitStrictAndChain(rawCmd, options = {}) {
+  const res = parseStrictAndChain(rawCmd, options);
   return res.ok ? res.parts : null;
 }
 
@@ -362,8 +970,8 @@ export function parseCdTarget(segment) {
   return quoted ? quoted[2] : rawTarget.trim();
 }
 
-export function splitChainedCommands(rawCmd) {
-  const parts = splitStrictAndChain(rawCmd);
+export function splitChainedCommands(rawCmd, options = {}) {
+  const parts = splitStrictAndChain(rawCmd, options);
   if (!parts) return [];
   const out = [];
   for (const part of parts) {

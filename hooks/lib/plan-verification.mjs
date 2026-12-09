@@ -1,17 +1,20 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { redactBasicSecrets } from "./common.mjs";
+import { redactBasicSecrets, sanitizeSnippet } from "./common.mjs";
 import {
   classifyPlanReply,
   collapseUnquotedWhitespace,
   confirmsPlanReply,
+  hasVerifyCommand,
   inspectCustomCheckCommand,
   isPlanRevisionFeedback,
+  LEADING_CD_CMD_RE,
   MAX_AUTO_CHAIN_SEGMENTS,
   normalizeCustomSegment,
   parseCdTarget,
   parseCustomCheckSpec,
+  peelLeadingCdSegments,
   splitChainedCommands,
   splitStrictAndChain,
   stripLeadingCdAndRedirect,
@@ -19,7 +22,8 @@ import {
 } from "./command-intent.mjs";
 import {
   detectFakeGreenTestCommand,
-  detectHardFakeGreenCommand
+  detectHardFakeGreenCommand,
+  isFilteredTestSubsetCommand
 } from "./integrity-guard.mjs";
 import {
   allowsTestWeakening,
@@ -260,7 +264,7 @@ function changesCodeForDelivery(before, after) {
 function codePaths(tool, args, allowConfig, { delivery = false } = {}) {
   const target = args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath;
   const edits = tool === "apply_edits" ? decoded(args.edits) :
-    decoded(args.ReplacementChunks ?? args.replacementChunks ?? [args]);
+    decoded(args.Edits ?? args.edits ?? args.ReplacementChunks ?? args.replacementChunks ?? [args]);
   if (!Array.isArray(edits)) return [];
   const checkHunk = delivery ? changesCodeForDelivery : changesCode;
   const result = [];
@@ -490,6 +494,12 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
       if (dirs.size === 1 && segs[0]?.runDir) {
         absDir = segs[0].runDir;
       }
+    } else {
+      const peeled = peelLeadingCdSegments(rawCmd, absDir);
+      if (!peeled.unsafe && peeled.peeled > 0 && peeled.dir) {
+        absDir = peeled.dir;
+        effectiveSegRaw = peeled.rest || rawCmd;
+      }
     }
   }
   if (effectiveSegRaw && absDir) {
@@ -708,8 +718,8 @@ function unwrapSegmentPackageDirFlag(cleanSeg, curDir) {
  * executable segment's true `runDir` so neither leading nor mid-chain targeting
  * can misattribute a check to the wrong package.
  */
-function resolveExecutedSegments(rawCmd, initialDir) {
-  const parts = splitStrictAndChain(rawCmd);
+export function resolveExecutedSegments(rawCmd, initialDir) {
+  const parts = splitStrictAndChain(rawCmd, { allowPowerShellFailFast: true });
   if (!parts || !parts.length) return [];
   let curDir = initialDir;
   const resolved = [];
@@ -728,6 +738,226 @@ function resolveExecutedSegments(rawCmd, initialDir) {
     if (resolved.length > MAX_AUTO_CHAIN_SEGMENTS) return [];
   }
   return resolved;
+}
+
+export function normalizeCanonicalToFamily(key) {
+  if (!key) return "";
+  if (key === "node:--test") return "node:test";
+  if (key === "static:tsc --noEmit") return "static:tsc";
+  if (key === "static:go vet ./...") return "static:go vet";
+  const staticNpm = key.match(/^static:(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?([A-Za-z0-9:_-]+)$/i);
+  if (staticNpm) {
+    const sc = staticNpm[1].toLowerCase();
+    return sc === "t" || sc === "test" ? "node:test" : `script:${sc}`;
+  }
+  return key;
+}
+
+export function resolveVerifyFamily(rawCmd, canonicalHint = "") {
+  if (canonicalHint) return normalizeCanonicalToFamily(canonicalHint);
+  const cmd = String(rawCmd || "").trim();
+  if (!cmd) return "";
+  const canonical = autoCheckCanonicalKey(cmd);
+  if (canonical) return normalizeCanonicalToFamily(canonical);
+  const stripped = cmd
+    .replace(LEADING_CD_CMD_RE, "")
+    .replace(/^(?:(?:[A-Za-z_]\w*=\S+)\s+)+/, "")
+    .replace(/^(?:npx|pnpx|bunx|uv\s+run|pnpm\s+exec|yarn\s+exec)(?:\.cmd|\.exe)?\s+/i, "")
+    .trim();
+  const npmScript = stripped.match(
+    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+(?:--prefix|--cwd|--dir|-C)(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+))*\s+(?:run\s+)?([A-Za-z0-9:_-]+)(?:\s|$)/i
+  );
+  if (npmScript) {
+    const scriptName = npmScript[1].toLowerCase();
+    if (scriptName === "t" || scriptName === "test") return "node:test";
+    if (!["exec", "dlx", "x", "install", "i", "add", "remove", "ci"].includes(scriptName)) {
+      return `script:${scriptName}`;
+    }
+  }
+  if (/^node(?:\.exe)?\s+(?:.*\s)?--test(?:\s|$)/i.test(stripped)) return "node:test";
+  if (/^(?:vitest|jest|mocha|ava|tap|tsx\s+--test)(?:\.cmd|\.exe)?(?:\s|$)/i.test(stripped)) return "node:test";
+  if (/^(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest|pytest(?:\.exe)?)(?:\s|$)/i.test(stripped)) {
+    return "python:pytest";
+  }
+  if (/^(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest(?:\s|$)/i.test(stripped)) {
+    return "python:unittest";
+  }
+  if (/^go(?:\.exe)?\s+test(?:\s|$)/i.test(stripped)) return "go:test";
+  if (/^go(?:\.exe)?\s+vet(?:\s|$)/i.test(stripped)) return "static:go vet";
+  if (/^cargo(?:\.exe)?\s+test(?:\s|$)/i.test(stripped)) return "rust:test";
+  if (/^cargo(?:\.exe)?\s+(check|clippy)(?:\s|$)/i.test(stripped)) {
+    return `static:cargo ${stripped.match(/^cargo(?:\.exe)?\s+(check|clippy)/i)[1].toLowerCase()}`;
+  }
+  if (/^tsc(?:\.cmd|\.exe)?(?:\s|$)/i.test(stripped)) return "static:tsc";
+  return "";
+}
+
+const NON_SCRIPT_PM_VERBS = new Set([
+  "exec", "dlx", "x", "install", "i", "add", "remove", "rm", "uninstall", "ci",
+  "init", "publish", "pack", "version", "audit", "outdated", "ls", "list",
+  "config", "cache", "login", "logout", "whoami", "ping", "update", "up", "run"
+]);
+
+function extractExactPackageScriptName(rawCmd) {
+  const cleaned = collapseUnquotedWhitespace(stripLeadingCdAndRedirect(rawCmd));
+  if (!cleaned) return "";
+  const m = cleaned.match(/^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?([A-Za-z0-9:_-]+)$/i);
+  if (!m) return "";
+  let name = m[1];
+  if (name === "t") name = "test";
+  if (NON_SCRIPT_PM_VERBS.has(name.toLowerCase())) return "";
+  return name;
+}
+
+/**
+ * Statically expand a composite `package.json` script (e.g. `npm run verify` defined as
+ * `npm run typecheck && npm run build && npm run verify:headless`) into its constituent
+ * canonical autoKeys, verify families, and normalized segments.
+ * Read-only (<=256 KB), cycle-safe, depth <=3, strict `&&` non-fake-green non-subset only.
+ * Callers MUST apply expanded keys on PASS side only (never to fabricate failures).
+ */
+export function expandCompositePackageScriptKeys(dir, rawCmd) {
+  const empty = { autoKeys: [], families: [], segments: [] };
+  if (!dir || typeof rawCmd !== "string" || !rawCmd.trim()) return empty;
+  if (detectFakeGreenTestCommand(rawCmd) || isFilteredTestSubsetCommand(rawCmd)) return empty;
+  const rootScript = extractExactPackageScriptName(rawCmd);
+  if (!rootScript) return empty;
+
+  const pkgPath = path.join(dir, "package.json");
+  const text = readSmallText(pkgPath, 256 * 1024);
+  if (!text) return empty;
+  let scripts = null;
+  try {
+    const parsed = JSON.parse(text);
+    if (parsed && typeof parsed.scripts === "object" && parsed.scripts) {
+      scripts = parsed.scripts;
+    }
+  } catch {
+    return empty;
+  }
+  if (!scripts) return empty;
+
+  const autoKeys = [];
+  const families = [];
+  const segments = [];
+  const seenAuto = new Set();
+  const seenFam = new Set();
+  const seenSeg = new Set();
+  const rootFamily = resolveVerifyFamily(rawCmd);
+  const visited = new Set();
+
+  const walk = (scriptName, depth) => {
+    if (depth > 3 || visited.has(scriptName) || families.length >= 16) return;
+    const body = scripts[scriptName];
+    if (typeof body !== "string" || !body.trim()) return;
+    visited.add(scriptName);
+    if (detectFakeGreenTestCommand(body)) return;
+    const parts = splitStrictAndChain(body);
+    if (!parts || parts.length === 0) return;
+    // Never misattribute scripts that change directories internally
+    if (parts.some((p) => parseCdTarget(p) !== null)) return;
+
+    for (const part of parts) {
+      const seg = stripTrailingStderrRedirect(part);
+      if (!seg || detectFakeGreenTestCommand(seg) || isFilteredTestSubsetCommand(seg)) continue;
+      const ak = autoCheckCanonicalKey(seg);
+      if (ak && !seenAuto.has(ak) && autoKeys.length < 16) {
+        seenAuto.add(ak);
+        autoKeys.push(ak);
+      }
+      const fam = resolveVerifyFamily(seg, ak);
+      if (fam && fam !== rootFamily && !seenFam.has(fam) && families.length < 16) {
+        seenFam.add(fam);
+        families.push(fam);
+      }
+      const normSeg = normalizeCustomSegment(seg);
+      if (normSeg && !seenSeg.has(normSeg) && segments.length < 16) {
+        seenSeg.add(normSeg);
+        segments.push(normSeg);
+      }
+      const subScript = extractExactPackageScriptName(seg);
+      if (subScript && depth < 3) {
+        walk(subScript, depth + 1);
+      }
+    }
+  };
+
+  walk(rootScript, 1);
+  return { autoKeys, families, segments };
+}
+
+export function extractVerifyScopes(
+  rawCmd,
+  rawDir = "",
+  fallbackCwd = "",
+  workspaceRoots = [],
+  deliveryTestCommand = ""
+) {
+  if (typeof rawCmd !== "string" || !rawCmd.trim()) {
+    return { scopes: [], isVerifyChain: false };
+  }
+  const roots = Array.isArray(workspaceRoots)
+    ? workspaceRoots.map((r) => location(r)).filter(Boolean)
+    : [];
+  const baseCwd = location(fallbackCwd) || roots[0] || "";
+  const initialDir = location(rawDir, baseCwd) || baseCwd;
+  const segs = resolveExecutedSegments(rawCmd, initialDir);
+  if (segs.length > 0) {
+    const isVerifyChain = segs.length > 1;
+    const scopes = [];
+    for (const seg of segs) {
+      const matchesCustom = Boolean(
+        deliveryTestCommand && matchesCustomCheckCommand(seg.raw, deliveryTestCommand)
+      );
+      if (!hasVerifyCommand(seg.raw) && !matchesCustom) continue;
+      const pkgDir = seg.runDir
+        ? resolveCommandPackageDir("", seg.runDir, baseCwd, roots) || seg.runDir
+        : "";
+      const fg = Boolean(detectFakeGreenTestCommand(seg.raw));
+      const sub = Boolean(isFilteredTestSubsetCommand(seg.raw));
+      const cov =
+        !fg && !sub && pkgDir
+          ? expandCompositePackageScriptKeys(pkgDir, seg.raw).families.slice(0, 12)
+          : [];
+      scopes.push({
+        ...(pkgDir ? { d: pkgDir } : {}),
+        c: sanitizeSnippet(seg.raw, 240),
+        ...(sub ? { sub: 1 } : {}),
+        ...(fg ? { fg: 1 } : {}),
+        ...(cov.length > 0 ? { cov } : {})
+      });
+      if (scopes.length >= 8) break;
+    }
+    return { scopes, isVerifyChain };
+  }
+
+  const peeled = peelLeadingCdSegments(rawCmd, initialDir);
+  const rest = !peeled.unsafe && peeled.rest ? peeled.rest : rawCmd.trim();
+  const matchesCustom = Boolean(
+    deliveryTestCommand && matchesCustomCheckCommand(rawCmd, deliveryTestCommand)
+  );
+  if (!hasVerifyCommand(rest) && !matchesCustom) {
+    return { scopes: [], isVerifyChain: false };
+  }
+  const pkgDir = resolveCommandPackageDir(rawCmd, rawDir, fallbackCwd, roots) || initialDir;
+  const fg = Boolean(detectFakeGreenTestCommand(rawCmd));
+  const sub = Boolean(isFilteredTestSubsetCommand(rawCmd));
+  const cov =
+    !fg && !sub && pkgDir
+      ? expandCompositePackageScriptKeys(pkgDir, rest).families.slice(0, 12)
+      : [];
+  return {
+    scopes: [
+      {
+        ...(pkgDir ? { d: pkgDir } : {}),
+        c: sanitizeSnippet(rest, 240),
+        ...(sub ? { sub: 1 } : {}),
+        ...(fg ? { fg: 1 } : {}),
+        ...(cov.length > 0 ? { cov } : {})
+      }
+    ],
+    isVerifyChain: false
+  };
 }
 
 export function autoCheckCanonicalKey(cmd) {
@@ -889,7 +1119,7 @@ export function detectDeliveryProject(fileDir, root, cache = new Map(), editedFi
 export function matchesCustomCheckCommand(rawCmd, customCommand) {
   const spec = parseCustomCheckSpec(customCommand);
   if (!spec || typeof rawCmd !== "string" || !rawCmd.trim()) return false;
-  const segs = splitChainedCommands(rawCmd).map(normalizeCustomSegment).filter(Boolean);
+  const segs = splitChainedCommands(rawCmd, { allowPowerShellFailFast: true }).map(normalizeCustomSegment).filter(Boolean);
   if (!segs.length) return false;
   const specKeys = new Set(spec.segments.map(s => s.key));
   return segs.some(k => specKeys.has(k));
@@ -948,22 +1178,48 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
       const rawSegsFiltered = group.rawSegs.filter((segRaw) => !detectFakeGreenTestCommand(segRaw));
       if (!rawSegsFiltered.length) continue;
       let autoKeys = [];
+      let coveredAutoKeys = [];
+      let coveredFamilies = [];
+      let coveredSegments = [];
       if (pathKey(pkg.scope) === pathKey(group.runDir)) {
         autoKeys = [...new Set(rawSegsFiltered.map(autoCheckCanonicalKey).filter(Boolean))];
         if (pkg.directNodeTest && autoKeys.includes("node:--test") && !autoKeys.includes("node:test")) {
           autoKeys.push("node:test");
         }
+        const covAutoSet = new Set();
+        const covFamSet = new Set();
+        const covSegSet = new Set();
+        for (const segRaw of rawSegsFiltered) {
+          if (isFilteredTestSubsetCommand(segRaw)) continue;
+          const expanded = expandCompositePackageScriptKeys(group.runDir, segRaw);
+          for (const ak of expanded.autoKeys) {
+            if (!autoKeys.includes(ak)) covAutoSet.add(ak);
+            if (pkg.directNodeTest && ak === "node:--test" && !autoKeys.includes("node:test")) {
+              covAutoSet.add("node:test");
+            }
+          }
+          for (const fam of expanded.families) covFamSet.add(fam);
+          if (trackCustomSegments) {
+            for (const cSeg of expanded.segments) covSegSet.add(cSeg);
+          }
+        }
+        coveredAutoKeys = [...covAutoSet].slice(0, 12);
+        coveredFamilies = [...covFamSet].slice(0, 12);
+        coveredSegments = [...covSegSet].slice(0, 12);
       }
       const autoKey = autoKeys.length === 1 ? autoKeys[0] : "";
       const segments = trackCustomSegments
         ? rawSegsFiltered.map(normalizeCustomSegment).filter(Boolean)
         : [];
-      if (!autoKeys.length && !segments.length) continue;
+      if (!autoKeys.length && !coveredAutoKeys.length && !segments.length && !coveredSegments.length) continue;
       checked.push({
         runDir: group.runDir,
         root: group.root,
         autoKey,
         ...(autoKeys.length > 0 ? { autoKeys } : {}),
+        ...(coveredAutoKeys.length > 0 ? { coveredAutoKeys } : {}),
+        ...(coveredFamilies.length > 0 ? { coveredFamilies } : {}),
+        ...(coveredSegments.length > 0 ? { coveredSegments } : {}),
         ...(isChain ? { isChain: true } : {}),
         ...(entry.checkLabel ? { checkLabel: entry.checkLabel } : {}),
         segments
@@ -1099,10 +1355,12 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
             entryDecidable = false;
           }
         }
-        if (autoKeys.length > 0) {
+        const coveredAutoKeys =
+          entryPassed && Array.isArray(entry.coveredAutoKeys) ? entry.coveredAutoKeys : [];
+        if (autoKeys.length > 0 || coveredAutoKeys.length > 0) {
           progress = addEditBoundary(progress, order);
           // Multi-segment chains only credit individual segments on trusted terminal success;
-          // independent run_checks items settle each item by its own PASS/FAIL receipt.
+          // composite package.json script expansion applies strictly on PASS side only.
           if (entryDecidable) {
             const prevScope = next.scopes[dKey] || {};
             const autoChecks = { ...(prevScope.autoChecks || {}) };
@@ -1110,11 +1368,25 @@ export function advanceDeliveryGate(gate, events, customCommand = "") {
               if (!ak) continue;
               autoChecks[ak] = mergeReceipt(autoChecks[ak], { order, passed: entryPassed });
             }
+            if (entryPassed) {
+              for (const ak of coveredAutoKeys) {
+                if (!ak) continue;
+                autoChecks[ak] = mergeReceipt(autoChecks[ak], { order, passed: true });
+              }
+            }
             next.scopes[dKey] = { ...prevScope, dir: prevScope.dir || entry.runDir, autoChecks };
           }
         }
-        if (customSpec && Array.isArray(entry.segments) && entry.segments.length > 0) {
-          for (const segKey of entry.segments) {
+        const coveredSegments =
+          entryPassed && Array.isArray(entry.coveredSegments) ? entry.coveredSegments : [];
+        const allSegments =
+          Array.isArray(entry.segments) && entry.segments.length > 0
+            ? coveredSegments.length > 0
+              ? [...new Set([...entry.segments, ...coveredSegments])]
+              : entry.segments
+            : coveredSegments;
+        if (customSpec && allSegments.length > 0) {
+          for (const segKey of allSegments) {
             if (!segKey) continue;
             if (customKeySet?.has(segKey)) progress = addEditBoundary(progress, order);
             if (!entryDecidable) continue;

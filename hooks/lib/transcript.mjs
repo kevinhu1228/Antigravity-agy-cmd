@@ -903,11 +903,26 @@ export function resolveWorkerTranscriptIdentity(
   return inspected;
 }
 
+const HOST_TRUNCATED_PREVIEW_HEADER_RE =
+  /^The tool's output was truncated due to being too long\.[^\r\n]*\r?\n(?:[ \t]*\r?\n)*Here is a preview with [^\r\n]{1,80} truncated:\r?\n(?:\r?\n)*/i;
+const HOST_BG_DURATION_HEADER_RE =
+  /^Duration:[ \t]*(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|s|m(?:\s*\d+(?:\.\d+)?s)?|h(?:\s*\d+m(?:\s*\d+(?:\.\d+)?s)?)?)\r?\n(?=(?:The tool's output was truncated due to being too long\.|Command exited with code \d+|Checks:\s*\d+\/\d+\s+passed))/i;
+
 export function stripTranscriptStepHeaders(content) {
   if (typeof content !== "string" || !content) return "";
-  return content
+  let s = content
     .replace(/^(?:(?:Created At|Completed At):[^\n]*\r?\n|A pre-tool hook changed[^\n]*\r?\n|\r?\n)+/i, "")
-    .trim();
+    .trimStart();
+  // Strip host-prepended long-output truncation preview banners and background-task Duration
+  // metadata lines only when they appear in the leading banner area before the exit header.
+  for (let i = 0; i < 3; i++) {
+    const next = s
+      .replace(HOST_TRUNCATED_PREVIEW_HEADER_RE, "")
+      .replace(HOST_BG_DURATION_HEADER_RE, "");
+    if (next === s) break;
+    s = next.trimStart();
+  }
+  return s.trim();
 }
 
 function parseToolCallArgs(rawArgs) {
@@ -977,6 +992,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   });
   const empty = {
     stepsByIndex: new Map(),
+    plannerKeyByStepIdx: new Map(),
     taskResultsByStepIdx: new Map(),
     latestPlanModeDenial: null,
     latestUserInput: "",
@@ -1059,6 +1075,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   }
 
   const stepsByIndex = new Map();
+  const plannerKeyByStepIdx = new Map();
   const taskResultsByStepIdx = new Map();
   let latestPlanModeDenial = null;
   let latestUserInput = "";
@@ -1086,6 +1103,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let wrotePlanArtifactInTurn = false;
   let isPlanRevisionTurn = false;
   let lastPlannerStep = null;
+  let lastPlannerStepKey = "";
   let askQuestionCountSinceUserInput = 0;
   let userTurnHasGrillSlash = false;
   let danglingAskQuestion = null;
@@ -1257,6 +1275,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       pendingSwarmTeardownCheck = false;
       latestPlanModeDenial = null;
       lastPlannerStep = null;
+      lastPlannerStepKey = "";
       awaitingUserApprovalOrQuestion = false;
       rateLimitCount = 0;
       lastRateLimitStepIdx = null;
@@ -1274,6 +1293,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
 
     if (step.type === "PLANNER_RESPONSE") {
       lastPlannerStep = step;
+      lastPlannerStepKey = stepKey;
       hasPlannerResponseSinceUserInput = true;
       const stepModel = nonEmptyString(step.model ?? step.metadata?.model);
       if (stepModel) {
@@ -1550,6 +1570,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       danglingAskQuestion = null;
       if (idx !== null) {
         stepsByIndex.set(idx, step);
+        if (lastPlannerStepKey) {
+          plannerKeyByStepIdx.set(idx, lastPlannerStepKey);
+        }
       }
       const rawContent = typeof step.content === "string" ? step.content : "";
       const body = stripTranscriptStepHeaders(rawContent);
@@ -1681,6 +1704,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
 
   return {
     stepsByIndex,
+    plannerKeyByStepIdx,
     taskResultsByStepIdx,
     latestPlanModeDenial,
     latestUserInput,
