@@ -110,6 +110,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           failed: outcome.failed,
           errSig: outcome.errSig,
           ...(outcome.failurePhase ? { failurePhase: outcome.failurePhase } : {}),
+          ...(outcome.missingTargetError ? { missingTargetError: true } : {}),
           ...plannerField,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
@@ -121,6 +122,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           failed: outcome.failed,
           isVerify,
           ...(outcome.failurePhase ? { failurePhase: outcome.failurePhase } : {}),
+          ...(outcome.missingTargetError ? { missingTargetError: true } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
           terminal: Boolean(outcome.terminal),
@@ -155,11 +157,15 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
         const failed = terminal ? receipt.failed : outcome.failed;
         const isVerify = outcome.failedIsVerify !== undefined ? outcome.failedIsVerify : Boolean(ev.isVerify);
         const failurePhase = failed ? outcome.failurePhase || cached?.failurePhase || ev.failurePhase || "" : "";
+        const missingTargetError = Boolean(
+          failed && (outcome.missingTargetError || cached?.missingTargetError || ev.missingTargetError)
+        );
         nextCache[key] = {
           kind: "cmd",
           failed,
           errSig: outcome.errSig,
           ...(failurePhase ? { failurePhase } : {}),
+          ...(missingTargetError ? { missingTargetError: true } : {}),
           ...plannerField,
           ...(outcome.failedIsVerify !== undefined ? { isVerify } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
@@ -172,6 +178,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           failed,
           isVerify,
           ...(failurePhase ? { failurePhase } : {}),
+          ...(missingTargetError ? { missingTargetError: true } : {}),
           ...(outcome.passedLabels ? { passedLabels: outcome.passedLabels } : {}),
           ...(outcome.failedLabels ? { failedLabels: outcome.failedLabels } : {}),
           terminal,
@@ -189,6 +196,7 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
           ...plannerField,
           failed: Boolean(cached.failed),
           ...(cached.failurePhase ? { failurePhase: cached.failurePhase } : {}),
+          ...(cached.missingTargetError ? { missingTargetError: true } : {}),
           ...(cached.isVerify !== undefined ? { isVerify: Boolean(cached.isVerify) } : {}),
           ...(cached.terminal !== undefined ? { terminal: Boolean(cached.terminal) } : {}),
           ...(cached.passedLabels ? { passedLabels: cached.passedLabels } : {}),
@@ -483,6 +491,12 @@ function normalizeDirKey(dir) {
   return pathKey(cleaned);
 }
 
+function isSubPathKey(parentKey, childKey) {
+  if (!parentKey || !childKey || parentKey === childKey) return false;
+  const prefix = parentKey.endsWith("/") ? parentKey : `${parentKey}/`;
+  return childKey.startsWith(prefix);
+}
+
 function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
   const checked = Array.isArray(ev?.deliveryEvidence?.checked) ? ev.deliveryEvidence.checked : [];
   const baseCmd = typeof ev?.cmd === "string" ? ev.cmd : "";
@@ -514,6 +528,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
         dirKey: normalizeDirKey(itemDir),
         cmd: itemCmd,
         cmdKey: normalizeCmdKey(itemCmd, itemDir),
+        rawCmdKey: normalizeCmdKey(itemCmd, ""),
         canonical,
         family,
         isFullSuite,
@@ -541,6 +556,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
             dirKey: normalizeDirKey(dir),
             cmd: baseCmd || ak,
             cmdKey: normalizeCmdKey(baseCmd || ak, dir),
+            rawCmdKey: normalizeCmdKey(baseCmd || ak, ""),
             canonical: ak,
             family: resolveVerifyFamily(baseCmd, ak),
             isFullSuite: !baseSubset,
@@ -555,6 +571,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
           dirKey: normalizeDirKey(dir),
           cmd: baseCmd,
           cmdKey: normalizeCmdKey(baseCmd, dir),
+          rawCmdKey: normalizeCmdKey(baseCmd, ""),
           canonical,
           family: resolveVerifyFamily(baseCmd, canonical),
           isFullSuite: !baseSubset,
@@ -585,6 +602,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
         dirKey: normalizeDirKey(scDir),
         cmd: scCmd,
         cmdKey: normalizeCmdKey(scCmd, scDir),
+        rawCmdKey: normalizeCmdKey(scCmd, ""),
         canonical,
         family,
         isFullSuite: !scSubset,
@@ -602,6 +620,7 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
       dirKey: normalizeDirKey(baseRunDir),
       cmd: baseCmd,
       cmdKey: normalizeCmdKey(baseCmd, baseRunDir),
+      rawCmdKey: normalizeCmdKey(baseCmd, ""),
       canonical,
       family: resolveVerifyFamily(baseCmd, canonical),
       isFullSuite: !baseSubset,
@@ -612,9 +631,23 @@ function resolveCmdVerifyScopes(ev, { onlyLabels = null } = {}) {
 
 function cmdScopeCoversFailure(passScope, failEntry, passStep, passTs, latestEditByDir) {
   if (passScope.isFakeGreen) return false;
-  // Different package directories cannot clear each other's failures
+  // Different package directories cannot clear each other's real test failures.
+  // Exception: an unambiguous wrong-cwd missing-target invocation error (zero tests ran)
+  // may be cleared once the exact same relative command passes in the target directory
+  // or a child package passes the full suite for the same verify family.
+  let wrongCwdCrossDirMatch = false;
   if (failEntry.dirKey && passScope.dirKey && failEntry.dirKey !== passScope.dirKey) {
-    return false;
+    if (!failEntry.missingTargetError) {
+      return false;
+    }
+    const passInsideFailDir = isSubPathKey(failEntry.dirKey, passScope.dirKey);
+    const sameRawRelCmd = Boolean(
+      failEntry.rawCmdKey && passScope.rawCmdKey && failEntry.rawCmdKey === passScope.rawCmdKey
+    );
+    if (!sameRawRelCmd && !(passInsideFailDir && passScope.isFullSuite)) {
+      return false;
+    }
+    wrongCwdCrossDirMatch = true;
   }
   if (failEntry.dirKey && !passScope.dirKey) {
     return false;
@@ -624,7 +657,19 @@ function cmdScopeCoversFailure(passScope, failEntry, passStep, passTs, latestEdi
     return false;
   }
   // Stale pass dispatched strictly before the latest edit in that directory cannot clear it
-  const editWatermark = latestEditByDir.get(failEntry.dirKey || "") || latestEditByDir.get("") || null;
+  const pickNewerWatermark = (a, b) => {
+    if (!a) return b || null;
+    if (!b) return a;
+    if (a.step !== null && b.step !== null) return a.step >= b.step ? a : b;
+    return a.ts >= b.ts ? a : b;
+  };
+  let editWatermark = pickNewerWatermark(
+    latestEditByDir.get(failEntry.dirKey || ""),
+    latestEditByDir.get("")
+  );
+  if (wrongCwdCrossDirMatch && passScope.dirKey) {
+    editWatermark = pickNewerWatermark(editWatermark, latestEditByDir.get(passScope.dirKey));
+  }
   if (editWatermark) {
     if (passStep !== null && editWatermark.step !== null && passStep < editWatermark.step) {
       return false;
@@ -649,11 +694,15 @@ function cmdScopeCoversFailure(passScope, failEntry, passStep, passTs, latestEdi
   }
   // A filtered subset pass may only clear the exact same subset command, never a different test file.
   if (!passScope.isFullSuite && failEntry.cmdKey && passScope.cmdKey && failEntry.cmdKey !== passScope.cmdKey) {
-    return false;
+    if (!(wrongCwdCrossDirMatch && failEntry.rawCmdKey && passScope.rawCmdKey && failEntry.rawCmdKey === passScope.rawCmdKey)) {
+      return false;
+    }
   }
   // When neither command maps to a recognized test family, require matching normalized command key.
   if (!failFam && !passFam && failEntry.cmdKey && passScope.cmdKey && failEntry.cmdKey !== passScope.cmdKey) {
-    return false;
+    if (!(wrongCwdCrossDirMatch && failEntry.rawCmdKey && passScope.rawCmdKey && failEntry.rawCmdKey === passScope.rawCmdKey)) {
+      return false;
+    }
   }
   return true;
 }
@@ -797,9 +846,11 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
               dirKey: sc.dirKey,
               cmd: sc.cmd,
               cmdKey: sc.cmdKey,
+              rawCmdKey: sc.rawCmdKey,
               canonical: sc.canonical,
               family: sc.family,
               isFullSuite: sc.isFullSuite,
+              missingTargetError: Boolean(ev.missingTargetError),
               ts: evTs,
               stepIdx: evStep
             });

@@ -255,6 +255,9 @@ const BG_TASK_SENDER_RE = /\[Message\]\s+timestamp=[^\n]*\bsender=[^\s\]]*\/task
 const PLAN_MODE_DENY_RE =
   /(?:plan\s*mode\s+is\s+on|only\s+read[- ]?only\s+tools|read[- ]?only\s+mode|cannot\s+write\s+in\s+plan|writes?\s+(?:are|is)\s+(?:disabled|blocked|not\s+allowed|forbidden)|tool\s+not\s+allowed\s+in\s+plan|plan\s*mode\s+is\s+read[- ]?only|计划模式|只读模式)/i;
 const PLAN_MODE_OFF_RE = /^Plan mode is off\.?$/i;
+const USER_PERMISSION_DENIED_RE =
+  /(?:permission\s+check\s+failed\b[^\r\n]{0,240}\buser\s+denied\s+permission\b|\buser\s+denied\s+permission\s+for\b)/i;
+const HOST_STEP_ERROR_PREFIX_RE = /^Encountered error in step execution:\s*/i;
 const PLAN_WRITE_TOOL_RE = /\b(?:write_file|write_to_file)\b/i;
 const PLAN_ARTIFACT_PATH_RE = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i;
 const IMPLEMENTATION_PLAN_FILE_RE = /(?:^|[\\/])(?:implementation[_ -]plan(?:[_ -][^\\/]*)?|plan)\.md$/i;
@@ -995,6 +998,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     plannerKeyByStepIdx: new Map(),
     taskResultsByStepIdx: new Map(),
     latestPlanModeDenial: null,
+    latestUserPermissionDenial: null,
     latestUserInput: "",
     latestUserInputKey: "",
     latestUserInputRef: null,
@@ -1078,6 +1082,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   const plannerKeyByStepIdx = new Map();
   const taskResultsByStepIdx = new Map();
   let latestPlanModeDenial = null;
+  let latestUserPermissionDenial = null;
   let latestUserInput = "";
   let latestUserInputKey = "";
   let latestUserInputRef = null;
@@ -1271,9 +1276,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           }
         }
       }
-      // A new user turn supersedes any prior turn's Plan Mode denial or approval wait
+      // A new user turn supersedes any prior turn's Plan Mode denial, permission denial, or approval wait
       pendingSwarmTeardownCheck = false;
       latestPlanModeDenial = null;
+      latestUserPermissionDenial = null;
       lastPlannerStep = null;
       lastPlannerStepKey = "";
       awaitingUserApprovalOrQuestion = false;
@@ -1514,6 +1520,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         // Subsequent non-plan/non-question tool calls mean execution resumed after user answered
         awaitingUserApprovalOrQuestion = false;
       }
+      if (pCalls.length > 0) {
+        latestUserPermissionDenial = null;
+      }
       continue;
     }
 
@@ -1635,8 +1644,19 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         continue;
       }
 
-      // Catch real Antigravity PreToolUse Plan Mode write_file denials (which never invoke PostToolUse)
+      // Catch real Antigravity PreToolUse Plan Mode write_file denials & host user permission denials
       if (step.status === "ERROR" || Boolean(errText)) {
+        const isUserPermDenied = Boolean(
+          (errText && USER_PERMISSION_DENIED_RE.test(errText)) ||
+            (HOST_STEP_ERROR_PREFIX_RE.test(body) && USER_PERMISSION_DENIED_RE.test(body.slice(0, 500)))
+        );
+        if (isUserPermDenied) {
+          latestUserPermissionDenial = {
+            stepIdx: idx,
+            stepKey,
+            hasAlternativeInstruction: /\balternative\s*:/i.test(errText || body.slice(0, 600))
+          };
+        }
         const combined = `${errText}\n${body}`;
         if (PLAN_MODE_DENY_RE.test(combined) && PLAN_WRITE_TOOL_RE.test(combined)) {
           const calls = Array.isArray(lastPlannerStep?.tool_calls)
@@ -1707,6 +1727,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     plannerKeyByStepIdx,
     taskResultsByStepIdx,
     latestPlanModeDenial,
+    latestUserPermissionDenial,
     latestUserInput,
     latestUserInputKey,
     latestUserInputRef,

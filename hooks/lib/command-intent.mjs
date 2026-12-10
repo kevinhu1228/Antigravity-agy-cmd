@@ -30,8 +30,10 @@ const CONTEXTUAL_PLAN_REVISION_EN_RE =
   /\b(?:not\s+approved|reject(?:ed)?|den(?:y|ied)|changes\s+requested|request(?:ing)?\s+changes|revise|revision|rework|(?:update|modify|change|adjust|edit|fix|rewrite)\s+(?:the\s+|this\s+|your\s+)?plan|address\s+(?:the\s+)?(?:following\s+)?(?:annotations?|comments?|feedback)|annotations?|redline|line\s+\d+\s*:|do\s+not\s+(?:proceed|implement|execute)|don['’]t\s+(?:proceed|implement|execute)|hold\s+off|before\s+(?:implementing|executing|coding))\b|\b(?:but|however|except)\b[^\n.!?;]{0,48}\b(?:revise|update|modify|change|adjust|rewrite|remove|drop|keep\s+backwards|fix\s+(?:the\s+)?plan|step\s+\d+|section\s+\d+|before\s+(?:implementing|executing|proceeding))\b/i;
 
 export const LEADING_CD_CMD_RE =
-  /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
-export const CD_SEGMENT_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-(?:Literal)?Path)?)\s+(.+)$/i;
+  /^(?:(?:cd\s+(?:\/d\s+)?|pushd\s+|(?:Set-Location|Push-Location)\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+)\s*(?:&&|;)\s*)+/i;
+export const CD_SEGMENT_RE =
+  /^(?:cd(?:\s+\/d)?|pushd|(?:Set-Location|Push-Location)(?:\s+-(?:Literal)?Path)?)\s+(.+)$/i;
+export const POP_DIR_SEGMENT_RE = /^(?:Pop-Location|popd)$/i;
 const MAX_CUSTOM_SEGMENTS = 8;
 const MAX_CHAIN_PARTS = 32;
 export const MAX_AUTO_CHAIN_SEGMENTS = 16;
@@ -43,7 +45,10 @@ const SUBSHELL_WRAPPER_RE =
 const PS_FAIL_TERM =
   "(?:\\$LASTEXITCODE\\s*-ne\\s*0|0\\s*-ne\\s*\\$LASTEXITCODE|-not\\s+\\$\\?|!\\s*\\$\\?|\\$\\?\\s*-eq\\s*\\$false|\\$false\\s*-eq\\s*\\$\\?)";
 const PS_FAIL_COND_RE = new RegExp(`^\\s*${PS_FAIL_TERM}(?:\\s+-or\\s+${PS_FAIL_TERM})*\\s*$`, "i");
-const PS_FAIL_BODY_RE = /^exit\s+(?:\$LASTEXITCODE|[1-9]\d*)\s*;?$/i;
+const PS_SAVE_EXIT_RE = /^\$([A-Za-z_]\w*)\s*=\s*\$LASTEXITCODE$/i;
+const PS_EXIT_LAST_RE = /^exit\s+\$LASTEXITCODE$/i;
+const PS_EXIT_NONZERO_RE = /^exit\s+[1-9]\d*$/i;
+const PS_EXIT_VAR_RE = /^exit\s+\$([A-Za-z_]\w*)$/i;
 
 const PS_OK_TERM =
   "(?:\\$LASTEXITCODE\\s*-eq\\s*0|0\\s*-eq\\s*\\$LASTEXITCODE|\\$\\?|\\$\\?\\s*-eq\\s*\\$true|\\$true\\s*-eq\\s*\\$\\?)";
@@ -336,7 +341,7 @@ export function isReadOnlyInspectCommand(cmdStr) {
       if (item.sepAfter === "\n" || item.sepAfter === "") continue;
       return false;
     }
-    if (CD_SEGMENT_RE.test(stmt)) continue;
+    if (CD_SEGMENT_RE.test(stmt) || POP_DIR_SEGMENT_RE.test(stmt)) continue;
     const pipeRes = splitTopLevelByDelims(stmt, { splitPipe: true });
     if (!pipeRes.ok || !pipeRes.items || pipeRes.items.length === 0) return false;
     const head = pipeRes.items[0].text
@@ -395,7 +400,7 @@ export function peelLeadingCdSegments(rawCmd, initialDir = "") {
   let rest = rawCmd.trim();
   let peeled = 0;
   const singleLeadingRe =
-    /^((?:cd\s+(?:\/d\s+)?|pushd\s+|Set-Location\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+))\s*(?:&&|;)\s*/i;
+    /^((?:cd\s+(?:\/d\s+)?|pushd\s+|(?:Set-Location|Push-Location)\s+(?:-(?:Literal)?Path\s+)?)(?:"[^"]+"|'[^']+'|[^\s;&|]+))\s*(?:&&|;)\s*/i;
   while (peeled < 8) {
     const m = singleLeadingRe.exec(rest);
     if (!m) break;
@@ -504,10 +509,121 @@ function parsePsIfBlock(seg) {
   return { cond, body: s.slice(braceStart + 1, braceEnd).trim() };
 }
 
+function findMatchingDelim(str, openIdx, openCh, closeCh) {
+  let depth = 0;
+  let quote = "";
+  for (let i = openIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (quote) {
+      if ((ch === "\\" || ch === "`") && quote === '"' && i + 1 < str.length) {
+        i += 1;
+        continue;
+      }
+      if (ch === quote) quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isSafePsFailFastBody(body) {
+  const split = splitTopLevelByDelims(String(body || "").trim(), { splitNewline: true });
+  if (!split.ok || !split.items) return false;
+  const stmts = [];
+  for (const it of split.items) {
+    if (it.sepAfter === "&&") return false;
+    const text = it.text.trim();
+    if (!text) continue;
+    stmts.push(text);
+  }
+  if (stmts.length === 0) return false;
+  const last = stmts[stmts.length - 1];
+  const saveMatch = PS_SAVE_EXIT_RE.exec(stmts[0]);
+  if (saveMatch && saveMatch[1].toLowerCase() !== "lastexitcode") {
+    if (stmts.length < 2) return false;
+    const exitVar = PS_EXIT_VAR_RE.exec(last);
+    if (!exitVar || exitVar[1].toLowerCase() !== saveMatch[1].toLowerCase()) return false;
+    for (let i = 1; i < stmts.length - 1; i++) {
+      if (!POP_DIR_SEGMENT_RE.test(stmts[i])) return false;
+    }
+    return true;
+  }
+  if (!PS_EXIT_LAST_RE.test(last) && !PS_EXIT_NONZERO_RE.test(last)) return false;
+  for (let i = 0; i < stmts.length - 1; i++) {
+    if (!POP_DIR_SEGMENT_RE.test(stmts[i])) return false;
+  }
+  return true;
+}
+
+function matchPsExitPreservingTail(items, startIdx) {
+  if (!Array.isArray(items) || startIdx < 0 || startIdx >= items.length) return false;
+  const rem = items.slice(startIdx);
+  for (let i = 0; i < rem.length - 1; i++) {
+    if (rem[i].sepAfter !== ";") return false;
+  }
+  if (rem[rem.length - 1].sepAfter !== "") return false;
+  const lastText = rem[rem.length - 1].text;
+  const saveMatch = PS_SAVE_EXIT_RE.exec(rem[0].text);
+  if (saveMatch && saveMatch[1].toLowerCase() !== "lastexitcode") {
+    if (rem.length < 2) return false;
+    const exitVar = PS_EXIT_VAR_RE.exec(lastText);
+    if (!exitVar || exitVar[1].toLowerCase() !== saveMatch[1].toLowerCase()) return false;
+    for (let i = 1; i < rem.length - 1; i++) {
+      if (!POP_DIR_SEGMENT_RE.test(rem[i].text)) return false;
+    }
+    return true;
+  }
+  if (!PS_EXIT_LAST_RE.test(lastText)) return false;
+  for (let i = 0; i < rem.length - 1; i++) {
+    if (!POP_DIR_SEGMENT_RE.test(rem[i].text)) return false;
+  }
+  return true;
+}
+
+function parsePsTryFinallyBlock(seg) {
+  const s = String(seg || "").trim();
+  if (!/^try\s*\{/i.test(s)) return null;
+  const tryOpen = s.indexOf("{");
+  if (tryOpen < 0) return null;
+  const tryClose = findMatchingDelim(s, tryOpen, "{", "}");
+  if (tryClose < 0) return null;
+  const afterTry = s.slice(tryClose + 1);
+  const finMatch = /^\s*finally\s*\{/i.exec(afterTry);
+  if (!finMatch) return null;
+  const finOpen = tryClose + 1 + finMatch[0].length - 1;
+  const finClose = findMatchingDelim(s, finOpen, "{", "}");
+  if (finClose < 0) return null;
+  if (s.slice(finClose + 1).trim()) return null;
+  const tryBody = s.slice(tryOpen + 1, tryClose).trim();
+  const finallyBody = s.slice(finOpen + 1, finClose).trim();
+  if (!tryBody || !finallyBody) return null;
+  const finSplit = splitTopLevelByDelims(finallyBody, { splitNewline: true });
+  if (!finSplit.ok || !finSplit.items) return null;
+  let popCount = 0;
+  for (const it of finSplit.items) {
+    if (it.sepAfter === "&&") return null;
+    const text = it.text.trim();
+    if (!text) continue;
+    if (!POP_DIR_SEGMENT_RE.test(text)) return null;
+    popCount += 1;
+  }
+  if (popCount === 0) return null;
+  return { tryBody, finallyBody, popCount };
+}
+
 function matchPsFailFastGuard(seg) {
   const blk = parsePsIfBlock(seg);
   if (!blk) return false;
-  return PS_FAIL_COND_RE.test(blk.cond) && PS_FAIL_BODY_RE.test(blk.body);
+  return PS_FAIL_COND_RE.test(blk.cond) && isSafePsFailFastBody(blk.body);
 }
 
 function matchPsSuccessBlock(seg) {
@@ -657,19 +773,48 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
 
   const parts = [];
   let hasExecCommand = false;
+  let lastWasFailFastGuard = false;
+  let endedWithExit = false;
+  const pushPart = (p) => {
+    parts.push(p);
+    return parts.length <= maxParts;
+  };
+  const tooManySegmentsErr = () => ({
+    ok: false,
+    parts: null,
+    errorCode: "too_many_segments",
+    error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+  });
+
   for (let i = 0; i < items.length; i++) {
     const { text: seg, sepAfter } = items[i];
     const nextSeg = i + 1 < items.length ? items[i + 1].text : "";
 
     if (CD_SEGMENT_RE.test(seg)) {
-      parts.push(seg);
-      if (parts.length > maxParts) {
+      if (!pushPart(seg)) return tooManySegmentsErr();
+      continue;
+    }
+
+    if (POP_DIR_SEGMENT_RE.test(seg)) {
+      if (hasExecCommand && !lastWasFailFastGuard) {
+        if (matchPsExitPreservingTail(items, i)) {
+          endedWithExit = true;
+          break;
+        }
         return {
           ok: false,
           parts: null,
-          errorCode: "too_many_segments",
-          error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+          errorCode: "unsupported_syntax",
+          error: "Pop-Location/popd 缺少失败短路守卫或退出码透传，可能掩盖前序失败退出码"
         };
+      }
+      if (matchPsExitPreservingTail(items, i)) {
+        endedWithExit = true;
+        break;
+      }
+      const hasSubsequentNonPop = items.slice(i + 1).some((it) => !POP_DIR_SEGMENT_RE.test(it.text));
+      if (hasSubsequentNonPop && !pushPart(seg)) {
+        return tooManySegmentsErr();
       }
       continue;
     }
@@ -683,6 +828,7 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
           error: "PowerShell 短路守卫位置不合法"
         };
       }
+      lastWasFailFastGuard = true;
       continue;
     }
 
@@ -696,9 +842,11 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
           error: "PowerShell 条件链位置不合法"
         };
       }
-      // After `if ($LASTEXITCODE -eq 0) { ... };`, any following segment MUST also be guarded,
-      // otherwise a failing earlier command would let the unguarded trailing command mask exit code to 0.
-      if (sepAfter === ";") {
+      const okFollowedByExitTail = sepAfter === ";" && matchPsExitPreservingTail(items, i + 1);
+      // After `if ($LASTEXITCODE -eq 0) { ... };`, any following segment MUST also be guarded
+      // (or an exit-preserving tail), otherwise a failing earlier command would let the unguarded
+      // trailing command mask exit code to 0.
+      if (sepAfter === ";" && !okFollowedByExitTail) {
         if (!nextSeg || (!matchPsFailFastGuard(nextSeg) && !matchPsSuccessBlock(nextSeg))) {
           return {
             ok: false,
@@ -718,15 +866,74 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
           ? { ok: false, parts: null, errorCode: "empty_segment", error: "PowerShell 条件块为空" }
           : inner;
       }
-      for (const p of inner.parts) parts.push(p);
-      if (parts.length > maxParts) {
+      for (const p of inner.parts) {
+        if (!pushPart(p)) return tooManySegmentsErr();
+      }
+      lastWasFailFastGuard = false;
+      if (okFollowedByExitTail) {
+        endedWithExit = true;
+        break;
+      }
+      continue;
+    }
+
+    const tryFin = parsePsTryFinallyBlock(seg);
+    if (tryFin) {
+      if (sepAfter === "&&") {
         return {
           ok: false,
           parts: null,
-          errorCode: "too_many_segments",
-          error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
+          errorCode: "unsupported_syntax",
+          error: "PowerShell try/finally 块不支持与 && 混用"
         };
       }
+      const hasExitTail = sepAfter === ";" && matchPsExitPreservingTail(items, i + 1);
+      const inner = parseStrictChainWithPsFailFast(tryFin.tryBody.replace(/;\s*$/, "").trim(), {
+        maxParts: maxParts - parts.length,
+        _depth: _depth + 1
+      });
+      if (!inner.ok || !inner.parts || inner.parts.length === 0 || !inner.hasExecCommand) {
+        return inner.ok
+          ? { ok: false, parts: null, errorCode: "empty_segment", error: "PowerShell try 块缺少可执行命令" }
+          : inner;
+      }
+      if (!hasExitTail && !inner.endedWithExit && !inner.endedWithFailFastGuard) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "PowerShell try/finally 块缺少退出码透传或失败短路守卫，finally 清理会掩盖失败退出码"
+        };
+      }
+      for (const p of inner.parts) {
+        if (!pushPart(p)) return tooManySegmentsErr();
+      }
+      hasExecCommand = true;
+      if (hasExitTail) {
+        endedWithExit = true;
+        lastWasFailFastGuard = false;
+        break;
+      }
+      if (sepAfter === ";") {
+        if (inner.endedWithExit || !inner.endedWithFailFastGuard) {
+          return {
+            ok: false,
+            parts: null,
+            errorCode: "unsupported_syntax",
+            error: "PowerShell try/finally 块后存在无守卫的尾随语句"
+          };
+        }
+        const hasSubsequentNonPop = items.slice(i + 1).some((it) => !POP_DIR_SEGMENT_RE.test(it.text));
+        if (hasSubsequentNonPop) {
+          for (let k = 0; k < tryFin.popCount; k++) {
+            if (!pushPart("Pop-Location")) return tooManySegmentsErr();
+          }
+        }
+        lastWasFailFastGuard = true;
+        continue;
+      }
+      endedWithExit = Boolean(inner.endedWithExit);
+      lastWasFailFastGuard = Boolean(inner.endedWithFailFastGuard);
       continue;
     }
 
@@ -739,30 +946,38 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
       };
     }
 
-    parts.push(seg);
+    if (!pushPart(seg)) return tooManySegmentsErr();
     hasExecCommand = true;
-    if (parts.length > maxParts) {
-      return {
-        ok: false,
-        parts: null,
-        errorCode: "too_many_segments",
-        error: `自定义验证命令分段过多（最多支持 ${MAX_CUSTOM_SEGMENTS} 个执行段）`
-      };
-    }
+    lastWasFailFastGuard = false;
 
     if (sepAfter === ";") {
+      if (matchPsExitPreservingTail(items, i + 1)) {
+        endedWithExit = true;
+        break;
+      }
       if (!nextSeg || (!matchPsFailFastGuard(nextSeg) && !matchPsSuccessBlock(nextSeg))) {
         return {
           ok: false,
           parts: null,
           errorCode: "unsupported_syntax",
-          error: "自定义验证命令仅允许在 cd/pushd/Set-Location 后或严格 PowerShell 失败短路守卫前使用分号（;）"
+          error: "自定义验证命令仅允许在 cd/pushd/Set-Location/Push-Location 后或严格 PowerShell 失败短路守卫前使用分号（;）"
         };
       }
     }
   }
 
-  return { ok: true, parts, errorCode: "", error: "" };
+  if (_depth === 0) {
+    return { ok: true, parts, errorCode: "", error: "" };
+  }
+  return {
+    ok: true,
+    parts,
+    errorCode: "",
+    error: "",
+    hasExecCommand,
+    endedWithExit,
+    endedWithFailFastGuard: lastWasFailFastGuard
+  };
 }
 
 /**
@@ -975,6 +1190,7 @@ export function splitChainedCommands(rawCmd, options = {}) {
   if (!parts) return [];
   const out = [];
   for (const part of parts) {
+    if (POP_DIR_SEGMENT_RE.test(part.trim())) continue;
     const cdTarget = parseCdTarget(part);
     if (cdTarget === undefined) return [];
     if (cdTarget !== null) continue;

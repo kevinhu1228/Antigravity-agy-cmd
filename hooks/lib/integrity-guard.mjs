@@ -13,6 +13,7 @@ import {
   hasVerifyCommand,
   isReadOnlyInspectCommand,
   parseStrictAndChain,
+  splitChainedCommands,
   splitTopLevelByDelims,
   stripLeadingCdAndRedirect,
   stripQuotedShellArgs,
@@ -1086,8 +1087,12 @@ export function detectFakeGreenTestCommand(rawCmd) {
       if (parseStrictAndChain(verifySuffix, { allowPowerShellFailFast: true }).ok) {
         return null;
       }
-      if (firstVerifyIdx < nonEmpty.length - 1 || /[;\r\n]/.test(stripQuotedShellArgs(verifySuffix))) {
+      const verifySuffixUnquoted = stripQuotedShellArgs(verifySuffix);
+      if (firstVerifyIdx < nonEmpty.length - 1 || /[;\r\n]/.test(verifySuffixUnquoted)) {
         return { reason: "测试命令后接分号（;）继续执行，退出码可能被后续命令覆盖", hard: false };
+      }
+      if (/\btry\s*\{[\s\S]*\}\s*finally\s*\{/i.test(verifySuffixUnquoted)) {
+        return { reason: "PowerShell try/finally 块缺少退出码透传，finally 清理会掩盖失败退出码", hard: false };
       }
     }
   } else if (/[;\r\n]/.test(unquoted)) {
@@ -1099,17 +1104,10 @@ export function detectFakeGreenTestCommand(rawCmd) {
 const SUBSET_FLAG_RE =
   /(?:^|\s)(?:--test-name-pattern|--grep|--filter|--only|--match|-t|-g|-k|-run)(?:=|\s|$)/i;
 const TEST_FILE_ARG_RE =
-  /(?:^|\s)(?:["']?[^\s"']*(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.(?:py|go)|test_[^/\s"']+\.py|::\w+)["']?)(?=$|\s)/i;
+  /(?:^|\s)(?:["']?[^\s"'`;&|)]*(?:\.(?:test|spec)\.[cm]?[jt]sx?|_test\.(?:py|go)|test_[^/\s"'`;&|)]+\.py|::\w+)["']?)(?=$|[\s;&|)])/i;
 
-/**
- * Detect whether a verify command runs only a filtered subset (single test file,
- * single test name/pattern, single Go subpackage, or single Cargo test target)
- * rather than the full project suite.
- */
-export function isFilteredTestSubsetCommand(rawCmd) {
-  if (typeof rawCmd !== "string" || !rawCmd.trim()) return false;
-  if (!hasVerifyCommand(rawCmd)) return false;
-  const cleaned = stripLeadingCdAndRedirect(rawCmd);
+function isSingleVerifySegmentFilteredSubset(cleaned) {
+  if (!cleaned) return false;
 
   // Explicit name/pattern filter flags
   if (SUBSET_FLAG_RE.test(cleaned)) return true;
@@ -1123,7 +1121,7 @@ export function isFilteredTestSubsetCommand(rawCmd) {
   }
 
   // `go test` without `./...` (e.g., `go test ./pkg/foo` or `go test .`)
-  if (/^go(?:\.exe)?\s+test\b/i.test(cleaned) && !/(?:^|\s)\.\/\.\.\.(?=$|\s)/.test(cleaned)) {
+  if (/^go(?:\.exe)?\s+test\b/i.test(cleaned) && !/(?:^|\s)\.\/\.\.\.(?=$|[\s;&|)])/.test(cleaned)) {
     return true;
   }
 
@@ -1154,6 +1152,26 @@ export function isFilteredTestSubsetCommand(rawCmd) {
   }
 
   return false;
+}
+
+/**
+ * Detect whether a verify command runs only a filtered subset (single test file,
+ * single test name/pattern, single Go subpackage, or single Cargo test target)
+ * rather than the full project suite.
+ */
+export function isFilteredTestSubsetCommand(rawCmd) {
+  if (typeof rawCmd !== "string" || !rawCmd.trim()) return false;
+  if (!hasVerifyCommand(rawCmd)) return false;
+
+  const chained = splitChainedCommands(rawCmd, { allowPowerShellFailFast: true });
+  if (chained.length > 0) {
+    const verifySegs = chained.filter((seg) => hasVerifyCommand(seg));
+    if (verifySegs.length > 0) {
+      return verifySegs.every((seg) => isSingleVerifySegmentFilteredSubset(stripLeadingCdAndRedirect(seg)));
+    }
+  }
+
+  return isSingleVerifySegmentFilteredSubset(stripLeadingCdAndRedirect(rawCmd));
 }
 
 const SHELL_MUTATE_CMD_RE =

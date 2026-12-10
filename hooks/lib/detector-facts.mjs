@@ -124,6 +124,10 @@ const COMPILE_FAILURE_RE =
   /(?:\berror\s+TS\d{3,5}\s*:|^error\[E\d{4}\]:|\b(?:SyntaxError|ParseError|CompilationError|CompileError|IndentationError)\s*:|\b(?:Build failed with \d+ error|Failed to compile|Cannot find name\b|tsc\s+failed)\b|^\S+\.go:\d+:\d+:\s+(?:undefined:|cannot use|syntax error|imported and not used))/im;
 const RUNTIME_FAILURE_RE =
   /(?:\b(?:AssertionError|AssertionFailed|Assertion failed)\b|FAIL:\s*Verification failed|\bnot ok\s+\d+\b|^\s*✖\s+|^\s*FAILED\s+\S+::|^\s*---\s*FAIL:\s+Test|\btest result:\s+FAILED\.)/im;
+const MISSING_TARGET_INVOCATION_RE =
+  /(?:^Could not find\s+['"][^'"\r\n]+['"]\s*$|npm\s+(?:ERR!|error)\s+code\s+ENOENT\b[\s\S]{0,240}package\.json|ENOENT:\s*no such file or directory,\s*open\s+['"][^'"]*package\.json['"]|No\s+package\.json\s+found\b|^ERROR:\s*file or directory not found:\s+\S+|error:\s*could not find\s+[`']Cargo\.toml[`']|go:\s*go\.mod\s+file\s+not\s+found\s+in\s+current\s+directory)/im;
+const ANY_TEST_FAIL_SUMMARY_RE =
+  /(?:^[ℹ#]\s*fail\s+[1-9]\d*\b|^\s*✖\s+failing\s+tests:|^\s*FAILED\s+\S+::|^\s*---\s*FAIL:\s+Test|\b[1-9]\d*\s+failed\b)/im;
 const PURE_STATIC_CHECK_CMD_RE =
   /^(?:(?:npx|pnpx|bunx)(?:\.cmd|\.exe)?\s+)?(?:tsc(?:\.cmd|\.exe)?(?:\s|$)|(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+(?:run\s+)?typecheck(?:\s|$)|cargo(?:\.exe)?\s+check(?:\s|$)|go(?:\.exe)?\s+vet(?:\s|$))/i;
 
@@ -581,6 +585,18 @@ function classifyCommandFailurePhase(errorText, bodyText, rawCmd = "") {
   return "unknown";
 }
 
+function isMissingTargetInvocationError(errorText, bodyText) {
+  const combined = `${errorText || ""}\n${bodyText || ""}`;
+  if (
+    COMPILE_FAILURE_RE.test(combined) ||
+    RUNTIME_FAILURE_RE.test(combined) ||
+    ANY_TEST_FAIL_SUMMARY_RE.test(combined)
+  ) {
+    return false;
+  }
+  return MISSING_TARGET_INVOCATION_RE.test(combined);
+}
+
 function extractErrorText(payload = {}) {
   const direct = nonEmptyString(payload.error);
   if (direct) return direct;
@@ -854,11 +870,15 @@ function classifyCommandOutcome(bareTool, isBenignCmd, errorText, rawResponseTex
   }
 
   const failurePhase = failed ? classifyCommandFailurePhase(errorText, body, rawCmd) : "unknown";
+  const missingTargetError = Boolean(
+    failed && !isBenignCmd && failurePhase === "unknown" && isMissingTargetInvocationError(errorText, body)
+  );
   return {
     backgroundRunning: false,
     terminal,
     failed,
     ...(failed && failurePhase !== "unknown" ? { failurePhase } : {}),
+    ...(missingTargetError ? { missingTargetError: true } : {}),
     ...(failedIsVerify !== undefined ? { failedIsVerify } : {}),
     ...(Array.isArray(passedLabels) && passedLabels.length > 0 ? { passedLabels } : {}),
     ...(Array.isArray(failedLabels) && failedLabels.length > 0 ? { failedLabels } : {}),
@@ -1319,6 +1339,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         ...(verifyScopes ? { verifyScopes } : {}),
         ...(isVerifyChain ? { isVerifyChain: true } : {}),
         ...(cmdOutcome.failurePhase ? { failurePhase: cmdOutcome.failurePhase } : {}),
+        ...(cmdOutcome.missingTargetError ? { missingTargetError: true } : {}),
         ...(cmdRunDir ? { runDir: cmdRunDir } : {}),
         ...(isBenignCmd ? { isBenignSearchCmd: true } : {}),
         ...(isReadOnlyCmd ? { isReadOnlyCmd: true } : {}),

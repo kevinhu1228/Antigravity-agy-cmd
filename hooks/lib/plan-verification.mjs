@@ -15,6 +15,7 @@ import {
   parseCdTarget,
   parseCustomCheckSpec,
   peelLeadingCdSegments,
+  POP_DIR_SEGMENT_RE,
   splitChainedCommands,
   splitStrictAndChain,
   stripLeadingCdAndRedirect,
@@ -722,13 +723,22 @@ export function resolveExecutedSegments(rawCmd, initialDir) {
   const parts = splitStrictAndChain(rawCmd, { allowPowerShellFailFast: true });
   if (!parts || !parts.length) return [];
   let curDir = initialDir;
+  const dirStack = [];
   const resolved = [];
   for (const part of parts) {
+    if (POP_DIR_SEGMENT_RE.test(part.trim())) {
+      if (dirStack.length === 0) return [];
+      curDir = dirStack.pop();
+      continue;
+    }
     const cdTarget = parseCdTarget(part);
     if (cdTarget === undefined) return [];
     if (cdTarget !== null) {
       const nextDir = location(cdTarget, curDir);
       if (!nextDir) return [];
+      if (/^(?:pushd|Push-Location)\b/i.test(part.trim())) {
+        dirStack.push(curDir);
+      }
       curDir = nextDir;
       continue;
     }

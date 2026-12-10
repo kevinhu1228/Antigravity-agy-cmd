@@ -2114,6 +2114,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !activePlanBlock &&
     !approval.isRevisionRequested &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
+    !transcriptTail?.latestUserPermissionDenial &&
     !isDebugDiscussion &&
     !(isNewUserTurn && (nextState.turnUnattendedGoal || requestsMigration(intentProse)));
 
@@ -3536,6 +3537,21 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         metrics
       },
       "not_run"
+    );
+  }
+  // Host tool permission denial (e.g. user clicked Deny and optionally provided an alternative question):
+  // when the agent pauses without invoking further tools to answer or ask for confirmation, let Stop allow.
+  if (transcriptTail?.latestUserPermissionDenial) {
+    return finalizeStop(
+      {
+        decision: "allow",
+        reason: "",
+        reasonCode: "user_denied_tool_permission",
+        nextState,
+        stateChanged,
+        metrics
+      },
+      "user_exempt"
     );
   }
 

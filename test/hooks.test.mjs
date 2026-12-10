@@ -89,7 +89,8 @@ import {
 } from "../hooks/lib/command-intent.mjs";
 import {
   detectFakeGreenTestCommand,
-  detectHardFakeGreenCommand
+  detectHardFakeGreenCommand,
+  isFilteredTestSubsetCommand
 } from "../hooks/lib/integrity-guard.mjs";
 import {
   hasPersistedWorkerIdentities,
@@ -137,6 +138,7 @@ import {
   planToolEvidence,
   requestedProjectCheck,
   resolveCommandPackageDir,
+  resolveExecutedSegments,
   resolveToolWorkspaceContext,
   resolveVerifyFamily,
   skipsPrePlanReview
@@ -17282,4 +17284,458 @@ test("Red-phase guard fix (c13e0e07): strictly-additive exemption, 6 anti-bypass
   assert.equal(stopAfterRelPass.decision, "allow", "matching relative-path run_checks pass must clear absolute-path run_command subset failure");
   assert.equal(stopAfterRelPass.verificationStatus, "passed");
   assert.deepEqual(stopAfterRelPass.metrics.unresolvedVerifyFailures, []);
+});
+
+test("Session 23b5214f #1: PowerShell 5.1 Push-Location/Pop-Location & exit-preserving idioms vs masking rejection", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-ps-pushpop-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  const pkgA = path.join(wsRoot, "pkg-a");
+  const pkgB = path.join(wsRoot, "pkg-b");
+  fs.mkdirSync(pkgA, { recursive: true });
+  fs.mkdirSync(pkgB, { recursive: true });
+  fs.writeFileSync(path.join(pkgA, "package.json"), JSON.stringify({ name: "pkg-a", scripts: { test: "node --test" } }), "utf8");
+  fs.writeFileSync(path.join(pkgB, "package.json"), JSON.stringify({ name: "pkg-b", scripts: { test: "node --test" } }), "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  // 1. Valid PowerShell 5.1 exit-preserving Push-Location / Pop-Location idioms
+  const validPsCmds = [
+    `Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code`,
+    `Push-Location -Path "${pkgA}"; npm test; $ec = $LASTEXITCODE; popd; exit $ec`,
+    `Push-Location ${pkgA}; npm test; Pop-Location; exit $LASTEXITCODE`,
+    `Push-Location ${pkgA}; npm run verify:pkg; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run brief:check; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; Pop-Location`,
+    `Push-Location ${pkgA}; npm run verify:pkg; if ($LASTEXITCODE -ne 0) { $c=$LASTEXITCODE; Pop-Location; exit $c }; Pop-Location`,
+    `Push-Location ${pkgA}; npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build }; $code=$LASTEXITCODE; Pop-Location; exit $code`,
+    `Push-Location ${pkgA}; try { npm test; exit $LASTEXITCODE } finally { Pop-Location }`,
+    `Push-Location ${pkgA}; try { npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } } finally { Pop-Location }`,
+    `Push-Location ${pkgA}; try { npm test } finally { Pop-Location }; exit $LASTEXITCODE`
+  ];
+  for (const cmd of validPsCmds) {
+    assert.equal(detectHardFakeGreenCommand(cmd), null, `hard fake-green must allow: ${cmd}`);
+    assert.equal(detectFakeGreenTestCommand(cmd), null, `fake-green must allow exit-preserving PS idiom: ${cmd}`);
+    const parsed = parseStrictAndChain(cmd, { allowPowerShellFailFast: true });
+    assert.equal(parsed.ok, true, `parseStrictAndChain(PS) must accept: ${cmd}`);
+    assert.deepEqual(Object.keys(parsed).sort(), ["error", "errorCode", "ok", "parts"]);
+    assert.equal(
+      pathKey(resolveCommandPackageDir(cmd, wsRoot, wsRoot, [wsRoot])),
+      pathKey(pkgA),
+      `resolveCommandPackageDir must resolve Push-Location target for: ${cmd}`
+    );
+  }
+
+  // Multi-package Push-Location -> Pop-Location -> Push-Location directory stack tracking
+  const multiPkgCmd =
+    `Push-Location pkg-a; npm test; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; Pop-Location; ` +
+    `Push-Location pkg-b; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code`;
+  assert.equal(detectFakeGreenTestCommand(multiPkgCmd), null);
+  const segs = resolveExecutedSegments(multiPkgCmd, wsRoot);
+  assert.equal(segs.length, 2);
+  assert.equal(pathKey(segs[0].runDir), pathKey(pkgA));
+  assert.equal(segs[0].raw, "npm test");
+  assert.equal(pathKey(segs[1].runDir), pathKey(pkgB));
+  assert.equal(segs[1].raw, "npm test");
+
+  // Push-Location/Pop-Location read-only inspection parity
+  assert.equal(isReadOnlyInspectCommand(`Push-Location ${pkgA}; git status -s; Pop-Location`), true);
+  assert.equal(isReadOnlyInspectCommand("Pop-Location"), false);
+  assert.equal(peelLeadingCdSegments(`Push-Location -Path "${pkgA}"; npm test`, wsRoot).rest, "npm test");
+
+  // 2. Exit-masking & adversarial PowerShell forms MUST stay rejected
+  const unsafePsCmds = [
+    `Push-Location ${pkgA}; npm test; Pop-Location`,
+    `Push-Location ${pkgA}; try { npm test } finally { Pop-Location }`,
+    `Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $other`,
+    `Push-Location ${pkgA}; npm test; $code=0; Pop-Location; exit $code`,
+    `Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit 0`,
+    `Push-Location ${pkgA}; npm test; if ($LASTEXITCODE -ne 0) { Pop-Location; exit 0 }; Pop-Location`,
+    `Push-Location ${pkgA}; npm test; if ($LASTEXITCODE -ne 0) { Pop-Location }; Pop-Location`,
+    `Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code; echo done`,
+    `Push-Location ${pkgA}; try { npm test; exit $LASTEXITCODE } catch { } finally { Pop-Location }`,
+    `Push-Location ${pkgA}; npm run typecheck; if ($LASTEXITCODE -eq 0) { npm run build }; Pop-Location`
+  ];
+  for (const cmd of unsafePsCmds) {
+    assert.equal(
+      parseStrictAndChain(cmd, { allowPowerShellFailFast: true }).ok,
+      false,
+      `parseStrictAndChain(PS) must reject exit-masking cmd: ${cmd}`
+    );
+    assert.ok(
+      detectFakeGreenTestCommand(cmd),
+      `detectFakeGreenTestCommand must flag exit-masking cmd: ${cmd}`
+    );
+  }
+  assert.ok(detectHardFakeGreenCommand(`Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit 0`));
+  assert.ok(detectHardFakeGreenCommand(`Push-Location ${pkgA}; npm test; if ($LASTEXITCODE -ne 0) { Pop-Location; exit 0 }; Pop-Location`));
+  assert.ok(detectHardFakeGreenCommand(`Push-Location ${pkgA}; try { npm test; exit $LASTEXITCODE } catch { } finally { Pop-Location }`));
+
+  // 3. isFilteredTestSubsetCommand accuracy with PowerShell Push/Pop-Location suffixes
+  assert.equal(
+    isFilteredTestSubsetCommand(`Push-Location ${pkgA}; node --test tests/foo.test.mjs; $code=$LASTEXITCODE; Pop-Location; exit $code`),
+    true
+  );
+  assert.equal(
+    isFilteredTestSubsetCommand(`Push-Location ${pkgA}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code`),
+    false
+  );
+  assert.equal(
+    isFilteredTestSubsetCommand(`Push-Location ${pkgA}; cargo test; $code=$LASTEXITCODE; Pop-Location; exit $code`),
+    false
+  );
+  assert.equal(
+    isFilteredTestSubsetCommand(`Push-Location ${pkgA}; go test ./...; $code=$LASTEXITCODE; Pop-Location; exit $code`),
+    false
+  );
+  assert.equal(
+    isFilteredTestSubsetCommand(`Push-Location ${pkgA}; python -m unittest discover; $code=$LASTEXITCODE; Pop-Location; exit $code`),
+    false
+  );
+});
+
+test("Session 23b5214f #2: wrong-cwd missingTargetError safe cross-dir clearing vs real test failure isolation", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-wrong-cwd-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  const subRepo = path.join(wsRoot, "agy-dart");
+  const otherRepo = path.join(wsRoot, "other-repo");
+  fs.mkdirSync(subRepo, { recursive: true });
+  fs.mkdirSync(otherRepo, { recursive: true });
+  fs.writeFileSync(path.join(subRepo, "package.json"), JSON.stringify({ name: "agy-dart", scripts: { test: "node --test" } }), "utf8");
+  fs.writeFileSync(path.join(otherRepo, "package.json"), JSON.stringify({ name: "other-repo", scripts: { test: "node --test" } }), "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const stopOpts = { nowMs: 5000, settings: { deliveryTestGateEnabled: false, autoRetryMode: "count", autoRetryMax: 3 } };
+  const baseState = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const stopPayload = { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 agy-dart bug", cwd: wsRoot, workspacePaths: [wsRoot] };
+
+  // Wrong-cwd invocation at wsRoot (0 tests ran: Could not find 'tests/a.test.mjs')
+  const wrongCwdFail = classifyToolEvents(
+    {
+      stepIdx: 10,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "node --test tests/a.test.mjs" } },
+      toolResponse: "Command exited with code 1.\n\nCommand output:\nCould not find 'tests/a.test.mjs'\n"
+    },
+    1000
+  )[0];
+  assert.equal(wrongCwdFail.failed, true);
+  assert.equal(wrongCwdFail.missingTargetError, true);
+
+  // Without any passing re-run, Stop MUST still block
+  const stopStillBlocked = evaluateStop(stopPayload, [wrongCwdFail], baseState, stopOpts);
+  assert.equal(stopStillBlocked.decision, "continue", "wrong-cwd failure with no subsequent pass must still block Stop");
+
+  // Passing a DIFFERENT subset file in subRepo MUST NOT clear wrongCwdFail
+  const diffSubsetPass = classifyToolEvents(
+    {
+      stepIdx: 12,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `Push-Location ${subRepo}; node --test tests/b.test.mjs; $code=$LASTEXITCODE; Pop-Location; exit $code` } },
+      toolResponse: "Command exited with code 0.\n✔ b pass\n"
+    },
+    1200
+  )[0];
+  const stopDiffFile = evaluateStop(stopPayload, [wrongCwdFail, diffSubsetPass], baseState, stopOpts);
+  assert.equal(stopDiffFile.decision, "continue", "passing an unrelated subset file in child dir must NOT clear wrong-cwd failure");
+
+  // Passing the EXACT SAME relative test command in subRepo MUST clear wrongCwdFail
+  const sameRelPass = classifyToolEvents(
+    {
+      stepIdx: 14,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `Push-Location ${subRepo}; node --test tests/a.test.mjs; $code=$LASTEXITCODE; Pop-Location; exit $code` } },
+      toolResponse: "Command exited with code 0.\n✔ a pass\n"
+    },
+    1400
+  )[0];
+  assert.equal(sameRelPass.isFakeGreen, undefined);
+  const stopSameRel = evaluateStop(stopPayload, [wrongCwdFail, sameRelPass], baseState, stopOpts);
+  assert.equal(stopSameRel.decision, "allow", "re-running exact same relative command in target dir must clear wrong-cwd missingTargetError");
+  assert.deepEqual(stopSameRel.metrics.unresolvedVerifyFailures, []);
+
+  // Passing child-dir full suite (same family) MUST also clear wrongCwdFail
+  const fullSuitePass = classifyToolEvents(
+    {
+      stepIdx: 16,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `Push-Location ${subRepo}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code` } },
+      toolResponse: "Command exited with code 0.\nℹ pass 10\nℹ fail 0\n"
+    },
+    1600
+  )[0];
+  const stopFullSuite = evaluateStop(stopPayload, [wrongCwdFail, fullSuitePass], baseState, stopOpts);
+  assert.equal(stopFullSuite.decision, "allow", "child package full suite of same family must clear parent wrong-cwd missingTargetError");
+
+  // Real test failure (AssertionError even if stdout mentions 'Could not find') MUST NEVER get missingTargetError or clear cross-dir
+  const realFailInSub = classifyToolEvents(
+    {
+      stepIdx: 20,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `Push-Location ${subRepo}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code` } },
+      toolResponse: "Command exited with code 1.\nCould not find 'x'\nAssertionError [ERR_ASSERTION]: true !== false\nℹ fail 1\n"
+    },
+    2000
+  )[0];
+  assert.equal(realFailInSub.missingTargetError, undefined);
+  const otherRepoPass = classifyToolEvents(
+    {
+      stepIdx: 22,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: `Push-Location ${otherRepo}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code` } },
+      toolResponse: "Command exited with code 0.\nℹ pass 5\nℹ fail 0\n"
+    },
+    2200
+  )[0];
+  const stopRealCrossDir = evaluateStop(stopPayload, [realFailInSub, otherRepoPass], baseState, stopOpts);
+  assert.equal(stopRealCrossDir.decision, "continue", "real test failure in subRepo must NEVER be cleared by passing tests in otherRepo");
+});
+
+test("Session 23b5214f #3: host user denied permission pauses Stop & PreInvocation; resuming tools or stdout spoofing does not bypass", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-perm-deny-"));
+  const wsRoot = path.join(tmpRoot, "work");
+  fs.mkdirSync(wsRoot, { recursive: true });
+  const txPath = path.join(tmpRoot, "transcript.jsonl");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const writeTx = (steps) => fs.writeFileSync(txPath, steps.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+  const failingEv = classifyToolEvents(
+    {
+      stepIdx: 4,
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 1.\nAssertionError: expected false\n"
+    },
+    1000
+  )[0];
+  const baseState = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const settings = { deliveryTestGateEnabled: false, autoRetryMode: "count", autoRetryMax: 3, freeFallbackEnabled: true };
+
+  // 1. User denies permission with alternative question -> agent explains without calling tools -> Stop ALLOWS
+  writeTx([
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修吧\n</USER_REQUEST>" },
+    { step_index: 5, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: "tests/a.test.mjs" } }] },
+    {
+      step_index: 6,
+      type: "GENERIC",
+      status: "ERROR",
+      content: 'Created At: 2026-12-09T21:38:21-08:00\nEncountered error in step execution: permission check failed for write_file "E:/work/tests/a.test.mjs": user denied permission for write_file(E:/work/tests/a.test.mjs). The following instruction was provided by the user as an alternative: 怎么回事宝宝',
+      error: 'permission check failed for write_file "E:/work/tests/a.test.mjs": user denied permission for write_file(E:/work/tests/a.test.mjs). The following instruction was provided by the user as an alternative: 怎么回事宝宝'
+    },
+    { step_index: 7, type: "PLANNER_RESPONSE", content: "刚漏写了 Content-Type，我现在继续改测试文件好不好？", tool_calls: [] }
+  ]);
+  const tailDenied = inspectTranscriptTail(txPath);
+  assert.ok(tailDenied.latestUserPermissionDenial);
+  assert.equal(tailDenied.latestUserPermissionDenial.hasAlternativeInstruction, true);
+
+  const stopAfterDeny = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修吧", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failingEv],
+    baseState,
+    { nowMs: 2000, settings, transcriptTail: tailDenied }
+  );
+  assert.equal(stopAfterDeny.decision, "allow", "Stop must allow when user denied tool permission and agent paused to answer");
+  assert.equal(stopAfterDeny.reasonCode, "user_denied_tool_permission");
+  assert.equal(stopAfterDeny.verificationStatus, "user_exempt");
+
+  // PreInvocation also suppresses stuck escalation while waiting after permission denial
+  const preAfterDeny = evaluatePreInvocation(
+    { initialNumSteps: 7, lastUserInput: "修吧", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failingEv, { ...failingEv, stepIdx: 5, ts: 1100 }, { ...failingEv, stepIdx: 6, ts: 1200 }],
+    baseState,
+    { nowMs: 1900, settings, transcriptTail: tailDenied }
+  );
+  assert.equal(preAfterDeny.injectStep, null, "PreInvocation must not inject stuck escalation right after user denied permission");
+
+  // 2. Agent resumes invoking tools after denial -> latestUserPermissionDenial clears -> Stop blocks again
+  writeTx([
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修吧\n</USER_REQUEST>" },
+    {
+      step_index: 6,
+      type: "GENERIC",
+      status: "ERROR",
+      error: 'permission check failed for write_file "E:/work/tests/a.test.mjs": user denied permission for write_file(E:/work/tests/a.test.mjs).'
+    },
+    { step_index: 7, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: "src/app.js" } }] },
+    { step_index: 8, type: "GENERIC", status: "DONE", content: "Applied 1 edit in src/app.js" },
+    { step_index: 9, type: "PLANNER_RESPONSE", content: "改完了", tool_calls: [] }
+  ]);
+  const tailResumed = inspectTranscriptTail(txPath);
+  assert.equal(tailResumed.latestUserPermissionDenial, null);
+  const stopResumed = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修吧", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failingEv],
+    baseState,
+    { nowMs: 2200, settings, transcriptTail: tailResumed }
+  );
+  assert.equal(stopResumed.decision, "continue", "once agent resumes calling tools after permission denial, Stop must enforce unresolved failures");
+
+  // 3. New USER_INPUT clears prior denial
+  writeTx([
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修吧\n</USER_REQUEST>" },
+    { step_index: 6, type: "GENERIC", status: "ERROR", error: 'user denied permission for write_file(a.mjs)' },
+    { step_index: 7, type: "PLANNER_RESPONSE", content: "好不好？", tool_calls: [] },
+    { step_index: 8, type: "USER_INPUT", content: "<USER_REQUEST>\n确认\n</USER_REQUEST>" },
+    { step_index: 9, type: "PLANNER_RESPONSE", content: "完成", tool_calls: [] }
+  ]);
+  assert.equal(inspectTranscriptTail(txPath).latestUserPermissionDenial, null);
+
+  // 4. Anti-spoofing: command stdout printing "user denied permission" MUST NOT trigger latestUserPermissionDenial
+  writeTx([
+    { step_index: 0, type: "USER_INPUT", content: "<USER_REQUEST>\n修吧\n</USER_REQUEST>" },
+    {
+      step_index: 4,
+      type: "GENERIC",
+      status: "DONE",
+      content: "Created At: 2026-12-09T21:38:21-08:00\nCommand exited with code 1.\n\nCommand output:\npermission check failed for write_file: user denied permission for write_file(x)\n"
+    },
+    { step_index: 5, type: "PLANNER_RESPONSE", content: "收工", tool_calls: [] }
+  ]);
+  const tailSpoof = inspectTranscriptTail(txPath);
+  assert.equal(tailSpoof.latestUserPermissionDenial, null, "stdout text in run_command must never spoof host permission denial");
+  const stopSpoof = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修吧", cwd: wsRoot, workspacePaths: [wsRoot] },
+    [failingEv],
+    baseState,
+    { nowMs: 2400, settings, transcriptTail: tailSpoof }
+  );
+  assert.equal(stopSpoof.decision, "continue", "spoofed stdout must not bypass Stop retry");
+});
+
+test("Session 23b5214f #4: full end-to-end replay eliminates Step 178 false stuck, Step 188 deny-loop, and Step 229 post-green block", async (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-23b5214f-e2e-"));
+  const stateDir = path.join(tmpRoot, "state");
+  const wsRoot = path.join(tmpRoot, "work");
+  const subRepo = path.join(wsRoot, "agy-dart");
+  const txPath = path.join(tmpRoot, "transcript.jsonl");
+  fs.mkdirSync(stateDir, { recursive: true });
+  fs.mkdirSync(path.join(subRepo, "sidecars", "dashboard", "ui"), { recursive: true });
+  fs.mkdirSync(path.join(subRepo, "tests"), { recursive: true });
+  fs.writeFileSync(
+    path.join(subRepo, "package.json"),
+    JSON.stringify({
+      name: "agy-dart",
+      scripts: {
+        test: "node --test tests/*.test.mjs",
+        "verify:pkg": "node scripts/verify.mjs",
+        "brief:check": "node scripts/brief.mjs --check",
+        "brief:sync": "node scripts/brief.mjs --write",
+        "prefix:budget": "node scripts/budget.mjs"
+      }
+    }),
+    "utf8"
+  );
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const env = { ...process.env, AGY_CMD_STATE_DIR: stateDir };
+  updateSettings(stateDir, {
+    planTier: "paid",
+    boostEnabled: false,
+    freeFallbackEnabled: true,
+    deliveryTestGateEnabled: false,
+    integrityGuardEnabled: true,
+    autoRetryMode: "count",
+    autoRetryMax: 3,
+    autoRetryScope: "smart"
+  });
+
+  const conv = "replay-23b5214f";
+  const txSteps = [];
+  const pushTx = (step) => {
+    txSteps.push(step);
+    fs.writeFileSync(txPath, txSteps.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+  };
+
+  // Turn 1: user approves fix
+  pushTx({ step_index: 140, type: "USER_INPUT", content: "<USER_REQUEST>\n修吧宝宝\n</USER_REQUEST>" });
+  await runPreInvocation({ conversationId: conv, initialNumSteps: 141, lastUserInput: "修吧宝宝", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 1000);
+
+  // Edit source files (Step 152)
+  pushTx({ step_index: 151, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: path.join(subRepo, "sidecars", "dashboard", "ui", "app.js") } }] });
+  pushTx({ step_index: 152, type: "GENERIC", status: "DONE", content: "Applied 1 edit in app.js" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 152, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: { Path: path.join(subRepo, "sidecars", "dashboard", "ui", "app.js"), Target: "a = 1;", Replacement: "a = 2;" } } }, env, 1100);
+
+  // Step 161: wrong-cwd node --test at wsRoot -> Could not find
+  pushTx({ step_index: 159, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: "node --test tests/a.test.mjs" } }] });
+  pushTx({ step_index: 161, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\n\nCommand output:\nCould not find 'tests/a.test.mjs'\n" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 161, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: "node --test tests/a.test.mjs" } } }, env, 1200);
+
+  // Step 163: re-run exact same test with Push-Location + $code=$LASTEXITCODE; Pop-Location; exit $code as background task -> PASS
+  const step163Cmd = `Push-Location ${subRepo}; node --test tests/a.test.mjs; $code=$LASTEXITCODE; Pop-Location; exit $code`;
+  pushTx({ step_index: 162, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: step163Cmd } }] });
+  pushTx({ step_index: 163, type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${conv}/task-163` });
+  await runPostToolUse({ conversationId: conv, stepIdx: 163, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: step163Cmd } } }, env, 1300);
+  pushTx({ step_index: 165, type: "SYSTEM_MESSAGE", content: `[Message] timestamp=2026-12-10T05:29:00Z sender=${conv}/task-163 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-163" finished with result:\nDuration: 37s\nCommand exited with code 0.\n\nCommand output:\n✔ pass\nℹ fail 0\n` });
+
+  // Edit test file (Step 172) and run new test first time (Step 177) -> FAILS once
+  pushTx({ step_index: 171, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: path.join(subRepo, "tests", "a.test.mjs") } }] });
+  pushTx({ step_index: 172, type: "GENERIC", status: "DONE", content: "Applied 1 edit in tests/a.test.mjs" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 172, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: { Path: path.join(subRepo, "tests", "a.test.mjs"), Target: "x", Replacement: "y" } } }, env, 1400);
+
+  const step177Cmd = `Push-Location ${subRepo}; node --test --test-name-pattern="ka-16" tests/a.test.mjs; $code=$LASTEXITCODE; Pop-Location; exit $code`;
+  pushTx({ step_index: 174, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: step177Cmd } }] });
+  pushTx({ step_index: 177, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nAssertionError [ERR_ASSERTION]: true !== false\nℹ fail 1\n" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 177, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: step177Cmd } } }, env, 1500);
+
+  // Step 178 PreInvocation: Step 163 cleared Step 161, so Step 177 is only the 1st oscillation -> NO stuck alert!
+  const step178 = await runPreInvocation({ conversationId: conv, initialNumSteps: 178, lastUserInput: "修吧宝宝", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 1600);
+  assert.deepEqual(step178, {}, "Step 178 must NOT fire premature Stuck escalation after Step 163 cleared Step 161");
+
+  // Step 186: user denies edit permission with alternative question -> Step 187 text reply -> Step 188 Stop ALLOWS
+  pushTx({ step_index: 183, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: path.join(subRepo, "tests", "a.test.mjs") } }] });
+  pushTx({
+    step_index: 186,
+    type: "GENERIC",
+    status: "ERROR",
+    content: 'Encountered error in step execution: permission check failed for write_file "tests/a.test.mjs": user denied permission for write_file(tests/a.test.mjs). The following instruction was provided by the user as an alternative: 怎么回事宝宝',
+    error: 'permission check failed for write_file "tests/a.test.mjs": user denied permission for write_file(tests/a.test.mjs). The following instruction was provided by the user as an alternative: 怎么回事宝宝'
+  });
+  pushTx({ step_index: 187, type: "PLANNER_RESPONSE", content: "小乌龙，漏写了 Content-Type，我现在继续改测试好不好？", tool_calls: [] });
+  const step188 = await runStop({ conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修吧宝宝", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 1700);
+  assert.equal(step188.decision, "allow", "Step 188 Stop must allow after user denied tool permission and agent asked for confirmation");
+
+  // Turn 2: user replies "确认" -> agent fixes test & passes Step 196, fails Step 199 gates, passes Step 202 gates,
+  // fails Step 200 npm test (bg), then re-runs Step 225 npm test (bg) and PASSES 932/932 -> Step 229 Stop ALLOWS!
+  pushTx({ step_index: 190, type: "USER_INPUT", content: "<USER_REQUEST>\n确认\n</USER_REQUEST>" });
+  await runPreInvocation({ conversationId: conv, initialNumSteps: 191, lastUserInput: "确认", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 2000);
+
+  pushTx({ step_index: 191, type: "PLANNER_RESPONSE", tool_calls: [{ name: "edit_file", args: { Path: path.join(subRepo, "tests", "a.test.mjs") } }] });
+  pushTx({ step_index: 193, type: "GENERIC", status: "DONE", content: "Applied 1 edit in tests/a.test.mjs" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 193, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "edit_file", args: { Path: path.join(subRepo, "tests", "a.test.mjs"), Target: "y", Replacement: "z" } } }, env, 2100);
+
+  pushTx({ step_index: 194, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: step177Cmd } }] });
+  pushTx({ step_index: 196, type: "GENERIC", status: "DONE", content: "Command exited with code 0.\n✔ ka-16\nℹ pass 1\nℹ fail 0\n" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 196, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: step177Cmd } } }, env, 2200);
+
+  const step199Cmd = `Push-Location ${subRepo}; npm run verify:pkg; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run brief:check; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run prefix:budget; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; Pop-Location`;
+  const step202Cmd = `Push-Location ${subRepo}; npm run brief:sync; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run verify:pkg; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run brief:check; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; npm run prefix:budget; if ($LASTEXITCODE -ne 0) { Pop-Location; exit $LASTEXITCODE }; Pop-Location`;
+  const npmTestCmd = `Push-Location ${subRepo}; npm test; $code=$LASTEXITCODE; Pop-Location; exit $code`;
+
+  pushTx({ step_index: 197, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: step199Cmd } }, { name: "run_command", args: { CommandLine: npmTestCmd } }] });
+  pushTx({ step_index: 199, type: "GENERIC", status: "DONE", content: "Command exited with code 1.\nAI_REVIEW_BRIEF.md is out of sync\n" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 199, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: step199Cmd } } }, env, 2300);
+
+  pushTx({ step_index: 200, type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${conv}/task-200` });
+  await runPostToolUse({ conversationId: conv, stepIdx: 200, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: npmTestCmd } } }, env, 2350);
+
+  pushTx({ step_index: 201, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: step202Cmd } }] });
+  pushTx({ step_index: 202, type: "GENERIC", status: "DONE", content: "Command exited with code 0.\nPASS\n" });
+  await runPostToolUse({ conversationId: conv, stepIdx: 202, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: step202Cmd } } }, env, 2400);
+
+  // task-200 finishes with exit 1
+  pushTx({ step_index: 204, type: "SYSTEM_MESSAGE", content: `[Message] timestamp=2026-12-10T05:49:49Z sender=${conv}/task-200 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-200" finished with result:\nThe tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nDuration: 3m50s\nCommand exited with code 1.\nAssertionError: port\nℹ fail 2\n` });
+
+  // Agent re-runs EXACT npm test (Step 225 bg task) and passes 932/932
+  pushTx({ step_index: 223, type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: npmTestCmd } }] });
+  pushTx({ step_index: 225, type: "GENERIC", status: "RUNNING", content: `Tool is running as a background task with task id: ${conv}/task-225` });
+  await runPostToolUse({ conversationId: conv, stepIdx: 225, cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath, toolCall: { name: "run_command", args: { CommandLine: npmTestCmd } } }, env, 2600);
+  pushTx({ step_index: 227, type: "SYSTEM_MESSAGE", content: `[Message] timestamp=2026-12-10T05:58:37Z sender=${conv}/task-225 priority=MESSAGE_PRIORITY_HIGH content=Task id "${conv}/task-225" finished with result:\nThe tool's output was truncated due to being too long.\n\nHere is a preview with the middle of the output truncated:\nDuration: 3m44s\nCommand exited with code 0.\n\nCommand output:\nℹ tests 932\nℹ pass 932\nℹ fail 0\n` });
+  pushTx({ step_index: 228, type: "PLANNER_RESPONSE", content: "932/932 全绿通过，是否提交发版？", tool_calls: [] });
+
+  // Step 229 Stop MUST ALLOW!
+  const step229 = await runStop({ conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "确认", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 2700);
+  assert.equal(step229.decision, "allow", "Step 229 Stop MUST allow once Push-Location npm test (task-225) passes 932/932");
 });
