@@ -263,7 +263,12 @@ async function runBudgetCheck() {
       label: "inject:auto_boost",
       limit: BUDGETS.maxSingleInjectBytes,
       expectedReason: "auto_boost",
-      mustMatch: [/\[agy-cmd → 自动 Boost\]/, /src\/auth\.ts/, /TypeName='DeepCoder'/],
+      mustMatch: [
+        /\[agy-cmd → 自动 Boost\]/,
+        /src\/auth\.ts/,
+        /TypeName='DeepCoder'/,
+        /Trust subagent read-only conclusions backed by file:line evidence/
+      ],
       res: evaluatePreInvocation(
         { invocationNum: 1, initialNumSteps: 8, lastUserInput: "继续修 auth 竞态问题" },
         threeOsc,
@@ -275,7 +280,12 @@ async function runBudgetCheck() {
       label: "inject:free_stuck_fallback",
       limit: BUDGETS.maxSingleInjectBytes,
       expectedReason: "free_stuck_fallback",
-      mustMatch: [/\[agy-cmd → 自动换视角排查\]/, /src\/auth\.ts/, /"research"/],
+      mustMatch: [
+        /\[agy-cmd → 自动换视角排查\]/,
+        /src\/auth\.ts/,
+        /"research"/,
+        /Trust subagent read-only conclusions backed by file:line evidence/
+      ],
       mustNotMatch: [/\/boost|\/teamwork|\/swarm|\/run-workflow/],
       res: evaluatePreInvocation(
         { invocationNum: 1, initialNumSteps: 6, lastUserInput: "继续修 auth 测试" },

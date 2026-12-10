@@ -1036,12 +1036,15 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
   ]) {
     assert.equal(cliDoc.includes(flag), true, `cli-config.md missing CLI option: ${flag}`);
   }
+  assert.match(cliDoc, /--boost-after-plan-approval[^\n]*20%–55%/);
+  assert.match(cliDoc, /--strict-delivery[^\n]*20%–55%/);
+  assert.match(cliDoc, /--pre-plan-review[^\n]*20%–55%/);
 
   const swarmCard = fs.readFileSync(path.join(refsDir, "swarm-playbook.md"), "utf8");
   for (const needle of [
     "默认省略 `model`", "新版 Swarm 运行时协议要点", "open_board", "#seq",
     "选模合规", "flash_lite", "swarm_pane", "swarm_monitor", "Team Harness", "Swarm 启动前自检清单",
-    "[dead_end]", "仅停当前分支", "复现清单"
+    "[dead_end]", "仅停当前分支", "复现清单", "make this 100x faster"
   ]) {
     assert.equal(swarmCard.includes(needle), true, `swarm-playbook.md missing: ${needle}`);
   }
@@ -1052,7 +1055,14 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
   }
 
   const goalCard = fs.readFileSync(path.join(refsDir, "goal-teamwork-playbook.md"), "utf8");
-  for (const needle of ["Goal · 长程治理闭环", "GOAL_COMPLETE", "Teamwork", "development", "Subagents", "Boost", "复现清单"]) {
+  for (const needle of [
+    "Goal · 长程治理闭环", "GOAL_COMPLETE", "Teamwork", "development", "Subagents", "Boost", "复现清单",
+    "Boris 三要素", "深度破局放大器",
+    "delete half the codebase without breaking anything",
+    "make this 100x faster",
+    "turn every bug we've ever fixed into a property test",
+    "find all implicit invariants, formally prove them or find counterexamples"
+  ]) {
     assert.equal(goalCard.includes(needle), true, `goal-teamwork-playbook.md missing: ${needle}`);
   }
 

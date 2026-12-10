@@ -840,6 +840,10 @@ test("Boost routes explicit hard tasks on entry, respecting tier, manual routing
     assert.ok(message.includes(`invoke_subagent once with TypeName='${role}'`));
     assert.match(message, /obtain approval before implementation/);
     assert.match(message, /If the call fails, continue in the main session/);
+    assert.match(
+      message,
+      /Trust subagent read-only conclusions backed by file:line evidence; verify only key edit points instead of re-investigating from scratch\./
+    );
   }
   for (const request of [
     "修复文档里的错别字", "解释什么是竞态", "如何排查内存泄漏？", "翻译这句话：修复竞态",
@@ -910,6 +914,10 @@ test("Trigger 2a: >=2 edit<->fail oscillations trigger /boost once, and passing 
   assert.match(out1.injectSteps[0].systemMessage.systemMessage, /built-in read-only "research" subagent \(Workspace='inherit'/);
   assert.doesNotMatch(out1.injectSteps[0].systemMessage.systemMessage, /dart-reviewer/);
   assert.match(out1.injectSteps[0].systemMessage.systemMessage, /src\/auth\.ts/);
+  assert.match(
+    out1.injectSteps[0].systemMessage.systemMessage,
+    /Trust subagent read-only conclusions backed by file:line evidence; verify only key edit points instead of re-investigating from scratch\./
+  );
 
   // Cooldown: must NOT fire again immediately during same episode
   const out2 = await runPreInvocation(

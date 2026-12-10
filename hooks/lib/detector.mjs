@@ -616,6 +616,8 @@ const HARD_ADJUDICATION_CLAUSE =
   "Classify every finding as Blocking or non-blocking (不阻断/不改变结论); no hedging.";
 const DEEP_WORKER_REUSE_CLAUSE =
   "send_message to the SAME worker's conversationId—NEVER spawn a second DeepCoder/DeepInvestigator instance.";
+const NO_FULL_RECHECK_CLAUSE =
+  "Trust subagent read-only conclusions backed by file:line evidence; verify only key edit points instead of re-investigating from scratch.";
 
 function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}) {
   const nextAction =
@@ -2187,7 +2189,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           nextState,
           injectStep: buildInjectStep({
             uiOnly,
-            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]" (${reasonsZh.join("、")}). Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' (hidden roles may be omitted from the available list). If edits need plan approval or session is read-only, use DeepInvestigator read-only and obtain approval before implementation. Honor user scope/constraints. Put user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses or guesses; on stuck/oscillation escalations, put ONLY objective facts in Additional Context (files, failing cmds, raw errors, summary of attempted edits that failed, verify criterion). If the call fails, continue in the main session & note fallback. Follow to completion, spot-check code & rerun checks; if anything fails/misses, call ${DEEP_WORKER_REUSE_CLAUSE}`
+            systemMessage: `[agy-cmd] Start line 1 with "[agy-cmd → 自动 Boost]" (${reasonsZh.join("、")}). Call invoke_subagent once with TypeName='${role}' and Workspace='inherit' (hidden roles may be omitted from the available list). If edits need plan approval or session is read-only, use DeepInvestigator read-only and obtain approval before implementation. Honor user scope/constraints. Put user's original request verbatim into Task: without contaminating Task with the main session's prior failed hypotheses or guesses; on stuck/oscillation escalations, put ONLY objective facts in Additional Context (files, failing cmds, raw errors, summary of attempted edits that failed, verify criterion). If the call fails, continue in the main session & note fallback. Follow to completion, spot-check code & rerun checks; if anything fails/misses, call ${DEEP_WORKER_REUSE_CLAUSE} ${NO_FULL_RECHECK_CLAUSE}`
           }),
           shouldResetEvents,
           reasonCode: "auto_boost",
@@ -2200,7 +2202,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState,
         injectStep: buildInjectStep({
           uiOnly,
-          systemMessage: `[agy-cmd] Stuck threshold reached (${reasonsZh.join("、")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x quota; no custom/plugin agents). Pass ONLY: (1) failing check raw output, (2) relevant paths, (3) already-attempted fixes that failed. Require "research" to output: (1) 2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried (NEVER propose minor tweaks of already-failed approaches), (2) code evidence (repo-relative path and 1-based line number), (3) minimal runtime observation or reproduction command per hypothesis. If "research" is unavailable, investigate in the main session. Main agent applies & verifies any fix; do not recommend heavy commands.`
+          systemMessage: `[agy-cmd] Stuck threshold reached (${reasonsZh.join("、")}). Start line 1 with "[agy-cmd → 自动换视角排查]". Call invoke_subagent once with the built-in read-only "research" subagent (Workspace='inherit', 1x quota; no custom/plugin agents). Pass ONLY: (1) failing check raw output, (2) relevant paths, (3) already-attempted fixes that failed. Require "research" to output: (1) 2-3 falsifiable root-cause hypotheses orthogonal to the failed attempts already tried (NEVER propose minor tweaks of already-failed approaches), (2) code evidence (repo-relative path and 1-based line number), (3) minimal runtime observation or reproduction command per hypothesis. If "research" is unavailable, investigate in the main session. Main agent applies & verifies any fix; do not recommend heavy commands. ${NO_FULL_RECHECK_CLAUSE}`
         }),
         shouldResetEvents,
         reasonCode: "free_stuck_fallback",

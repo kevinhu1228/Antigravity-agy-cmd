@@ -4206,4 +4206,14 @@ test("Anti-Shortcut settings & UI: legacy defaults, strictDeliveryMode toggles w
   ]) {
     assert.ok(html.includes(`id="${id}"`), `index.html missing #${id}`);
   }
+
+  // 5. High-cost review / plan-boost switches include model-tier & token-cost guidance
+  for (const rowId of ["row-strict-delivery", "row-pre-plan-review", "row-plan-boost"]) {
+    const startIdx = html.indexOf(`id="${rowId}"`);
+    assert.ok(startIdx >= 0, `index.html missing #${rowId}`);
+    const endIdx = html.indexOf("</details>", startIdx);
+    assert.ok(endIdx > startIdx, `index.html missing </details> for #${rowId}`);
+    const block = html.slice(startIdx, endIdx);
+    assert.match(block, /适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启/, `missing tier/cost guidance in #${rowId}`);
+  }
 });
