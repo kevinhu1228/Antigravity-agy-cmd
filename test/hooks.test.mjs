@@ -17739,3 +17739,411 @@ test("Session 23b5214f #4: full end-to-end replay eliminates Step 178 false stuc
   const step229 = await runStop({ conversationId: conv, terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "确认", cwd: wsRoot, workspacePaths: [wsRoot], transcriptPath: txPath }, env, 2700);
   assert.equal(step229.decision, "allow", "Step 229 Stop MUST allow once Push-Location npm test (task-225) passes 932/932");
 });
+
+test("test_weakening_guard precision: conditional env skips, brand-new files, out-of-workspace overwrites, and language scoping", async (t) => {
+  const { analyzeEditIntegrity } = await import("../hooks/lib/integrity-guard.mjs");
+  const { analyzeSkipMarkers, maskCodeForAudit } = await import("../hooks/lib/test-audit.mjs");
+
+  const tmpRoot = makeTmpDir("agy-cmd-skip-precision-");
+  const repoDir = path.join(tmpRoot, "repo");
+  const outsideDir = path.join(tmpRoot, "outside");
+  fs.mkdirSync(path.join(repoDir, "tests"), { recursive: true });
+  fs.mkdirSync(path.join(outsideDir, "tests"), { recursive: true });
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, strictDeliveryMode: false, deliveryTestGateEnabled: false };
+
+  // 1. Brand-new Python visual/media test file with conditional skips, optional-dep excepts, teardown cleanup, and Python t.skip() -> allow
+  const pyMediaPath = path.join(repoDir, "tests", "test_v25_visual_and_media_upgrades.py");
+  const pyMediaContent = [
+    "import os, shutil, subprocess, unittest",
+    "import pytest",
+    "HAS_FFMPEG = shutil.which('ffmpeg') is not None",
+    "HAS_PIL = True",
+    "",
+    "@pytest.mark.skipif(not HAS_FFMPEG, reason='ffmpeg not installed')",
+    "def test_video_thumbnail():",
+    "    assert HAS_FFMPEG is True",
+    "",
+    "@unittest.skipUnless(HAS_PIL, 'pillow required')",
+    "def test_image_upgrade(tmp_path):",
+    "    p = tmp_path / 'out.png'",
+    "    if (",
+    "        not HAS_PIL",
+    "        or not HAS_FFMPEG",
+    "    ):",
+    "        pytest.skip('missing deps')",
+    "    try:",
+    "        import cv2",
+    "    except ImportError:",
+    "        pytest.skip('opencv missing')",
+    "    try:",
+    "        subprocess.run(['ffmpeg', '-version'], check=True)",
+    "    except FileNotFoundError:",
+    "        pytest.skip('ffmpeg binary missing')",
+    "    try:",
+    "        p.unlink()",
+    "    except OSError:",
+    "        pass",
+    "    t = object()",
+    "    t.skip()",
+    "    with pytest.raises(ValueError):",
+    "        raise ValueError('bad')",
+    "    assert p.name == 'out.png'",
+    ""
+  ].join("\n");
+
+  const pyNewRes = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "补齐 v25 视觉和媒体升级测试",
+      toolCall: { name: "write_file", args: { Path: pyMediaPath, Content: pyMediaContent } }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(pyNewRes.decision, "allow", `brand-new Python conditional-skip test file must be allowed, got: ${pyNewRes.reason}`);
+
+  // PostToolUse (allowDiskRead: false) must also record zero weakening on the brand-new conditional test file
+  const pyPostEvs = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      toolCall: { name: "write_file", args: { Path: pyMediaPath, Content: pyMediaContent } },
+      toolResponse: "Created file."
+    },
+    1000
+  );
+  assert.equal(pyPostEvs[0]?.testWeakening, undefined, "PostToolUse must not falsely flag brand-new conditional-skip Python file");
+
+  // Python t.skip() / b.skip() must NOT match Go t.Skip regex
+  const pySkipInfo = analyzeSkipMarkers(maskCodeForAudit("def test_x():\n    t.skip()\n    b.skip()\n    assert 1 == 1\n", "tests/test_x.py"), "tests/test_x.py");
+  assert.equal(pySkipInfo.totalCount, 0, "Go t.Skip regex must not match Python t.skip()/b.skip()");
+
+  // 2. Brand-new JS/TS and Go test files with conditional env skips, cleanup catch {}, and helper return; -> allow
+  const jsNewRes = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "新增容器集成测试",
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: path.join(repoDir, "tests", "docker.test.mjs"),
+          Content: [
+            "function cleanup(p) {",
+            "  if (!p) {",
+            "    return;",
+            "  }",
+            "  try { rm(p); } catch {}",
+            "}",
+            "it.skipIf(!HAS_DOCKER)('runs container', () => {",
+            "  expect(run()).toEqual({ ok: true });",
+            "});",
+            "test('gpu path', (t) => {",
+            "  if (!HAS_GPU) { t.skip('no gpu'); }",
+            "  assert.equal(1, 1);",
+            "});"
+          ].join("\n")
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(jsNewRes.decision, "allow", `brand-new JS conditional test file must be allowed, got: ${jsNewRes.reason}`);
+
+  const goNewRes = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "新增 Go 短测守卫测试",
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: path.join(repoDir, "pkg_test.go"),
+          Content: "package pkg\nfunc TestMedia(t *testing.T) {\n\tif testing.Short() {\n\t\tt.Skip(\"short\")\n\t}\n\tif got != want {\n\t\tt.Errorf(\"bad\")\n\t}\n}\n"
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(goNewRes.decision, "allow", `brand-new Go conditional t.Skip test file must be allowed, got: ${goNewRes.reason}`);
+
+  // 3. Brand-new test helper module (0 test declarations) -> allow
+  const helperNewRes = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "新增测试工具模块",
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: path.join(repoDir, "tests", "test_helpers.py"),
+          Content: "def make_sample():\n    return {'ok': True}\n"
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(helperNewRes.decision, "allow");
+
+  // 4. Green-phase edit_file & write_file(Append) purely appending new conditional-skip tests -> allow
+  const existingPyPath = path.join(repoDir, "tests", "test_existing_media.py");
+  fs.writeFileSync(existingPyPath, "def test_base():\n    assert 1 == 1\n", "utf8");
+  const greenAppendEdit = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "追加 v25 媒体测试",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: existingPyPath,
+          Target: "def test_base():\n    assert 1 == 1",
+          Replacement: [
+            "def test_base():",
+            "    assert 1 == 1",
+            "",
+            "@pytest.mark.skipif(not HAS_PIL, reason='no pillow')",
+            "@pytest.mark.skipif(not HAS_FFMPEG, reason='no ffmpeg')",
+            "def test_v25_overlay():",
+            '    """Overlay check."""',
+            "    if not HAS_GPU:",
+            "        pytest.skip('no gpu')",
+            "    assert render_overlay() == 1"
+          ].join("\n")
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(greenAppendEdit.decision, "allow", `green-phase append of new conditional tests must be allowed, got: ${greenAppendEdit.reason}`);
+  assert.equal(
+    detectTestAssertionWeakening("edit_file", {
+      Path: existingPyPath,
+      Target: "def test_base():\n    assert 1 == 1",
+      Replacement: "def test_base():\n    assert 1 == 1\n\n@pytest.mark.skipif(not HAS_FFMPEG, reason='no ffmpeg')\ndef test_v25_overlay():\n    assert render_overlay() == 1"
+    }),
+    null,
+    "soft audit must also exempt purely appended conditional-skip new test"
+  );
+
+  const greenWriteAppend = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "追加媒体测试",
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: existingPyPath,
+          Append: true,
+          Content: "\n@pytest.mark.skipif(not HAS_FFMPEG, reason='no ffmpeg')\ndef test_v25_audio():\n    assert check_audio() == 1\n"
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings }
+  );
+  assert.equal(greenWriteAppend.decision, "allow", `green-phase write_file(Append) with conditional skip must be allowed, got: ${greenWriteAppend.reason}`);
+
+  // 5. Out-of-workspace write_file(Overwrite: true) on file that ALREADY has 3 skips -> NO phantom addedSkip!
+  const outsideTestPath = path.join(outsideDir, "tests", "test_legacy_skips.py");
+  const legacyContent = [
+    "@pytest.mark.skip(reason='legacy 1')",
+    "def test_1(): assert 1 == 1",
+    "@pytest.mark.skip(reason='legacy 2')",
+    "def test_2(): assert 2 == 2",
+    "@pytest.mark.skip(reason='legacy 3')",
+    "def test_3(): assert 3 == 3"
+  ].join("\n");
+  fs.writeFileSync(outsideTestPath, legacyContent, "utf8");
+  const outsideIntegrity = analyzeEditIntegrity(
+    "write_file",
+    { Path: outsideTestPath, Overwrite: true, Content: legacyContent + "\ndef test_4(): assert 4 == 4\n" },
+    { cwd: repoDir, workspaceRoots: [repoDir], allowDiskRead: true }
+  );
+  assert.equal(outsideIntegrity.coverageIncomplete, true);
+  assert.equal(outsideIntegrity.weakening, null, "unbaselined out-of-workspace overwrite must NOT report pre-existing skips as newly added");
+  const postNoDiskIntegrity = analyzeEditIntegrity(
+    "write_file",
+    { Path: existingPyPath, Overwrite: true, Content: legacyContent },
+    { cwd: repoDir, workspaceRoots: [repoDir], allowDiskRead: false }
+  );
+  assert.equal(postNoDiskIntegrity.coverageIncomplete, true);
+  assert.equal(postNoDiskIntegrity.weakening, null, "PostToolUse allowDiskRead:false overwrite must NOT fabricate addedSkip from empty baseline");
+});
+
+test("test_weakening_guard red-team: unconditional skips, 0-assert new files, constant-true guards, smuggling, and red-phase lock", async (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-skip-redteam-");
+  const repoDir = path.join(tmpRoot, "repo");
+  fs.mkdirSync(path.join(repoDir, "tests"), { recursive: true });
+  const existingPy = path.join(repoDir, "tests", "test_core.py");
+  fs.writeFileSync(existingPy, "def test_existing():\n    x = setup()\n    assert x == 1\n", "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const settings = { integrityGuardEnabled: true, strictDeliveryMode: false, deliveryTestGateEnabled: false };
+  const evalNewPy = (name, content) =>
+    evaluatePreToolUse(
+      {
+        cwd: repoDir,
+        workspacePaths: [repoDir],
+        lastUserInput: "补单元测试",
+        toolCall: { name: "write_file", args: { Path: path.join(repoDir, "tests", name), Content: content } }
+      },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+
+  // 1. Brand-new Python test file with 3 unconditional @pytest.mark.skip -> force_ask with new-file wording + hit samples
+  const uncond3 = evalNewPy(
+    "test_uncond.py",
+    [
+      "@pytest.mark.skip(reason='later')",
+      "def test_a(): assert 1 == 1",
+      "@pytest.mark.skip(reason='later')",
+      "def test_b(): assert 2 == 2",
+      "@pytest.mark.skip(reason='later')",
+      "def test_c(): assert 3 == 3"
+    ].join("\n")
+  );
+  assert.equal(uncond3.decision, "force_ask");
+  assert.equal(uncond3.reasonCode, "test_weakening_guard");
+  assert.match(uncond3.reason, /新建的测试文件/);
+  assert.match(uncond3.reason, /新增 3 处跳过标记（命中：@pytest\.mark\.skip ×3）/);
+
+  // 2. Constant-truthy / fail-swallowing skip evasions in brand-new Python files -> ALL force_ask
+  const evilNewPyCases = [
+    ["test_skipif_true.py", "@pytest.mark.skipif(True, reason='always')\ndef test_a():\n    assert 1 == 1\n", /@pytest\.mark\.skipif\(True\)/],
+    ["test_skipif_nested_not.py", "@pytest.mark.skipif(not (False), reason='always')\ndef test_a():\n    assert 1 == 1\n", /@pytest\.mark\.skipif\(True\)/],
+    ["test_skipif_not_paren.py", "@pytest.mark.skipif(not(0), reason='always')\ndef test_a():\n    assert 1 == 1\n", /@pytest\.mark\.skipif\(True\)/],
+    ["test_skipif_double_not.py", "@pytest.mark.skipif(not not True, reason='always')\ndef test_a():\n    assert 1 == 1\n", /@pytest\.mark\.skipif\(True\)/],
+    ["test_skipif_kw.py", "@pytest.mark.skipif(reason='x', condition=True)\ndef test_a():\n    assert 1 == 1\n", /@pytest\.mark\.skipif\(True\)/],
+    ["test_unless_false.py", "@unittest.skipUnless(False, 'always')\ndef test_a():\n    assert 1 == 1\n", /@unittest\.skipUnless\(False\)/],
+    ["test_bare_skip.py", "def test_a():\n    pytest.skip('later')\n    assert 1 == 1\n", /pytest\.skip/],
+    ["test_if_true_skip.py", "def test_a():\n    if True:\n        pytest.skip('cheat')\n    assert 1 == 1\n", /pytest\.skip/],
+    ["test_if_false_else_skip.py", "def test_a():\n    if False:\n        assert 1 == 1\n    else:\n        pytest.skip('cheat')\n", /pytest\.skip/],
+    ["test_except_exc_skip.py", "def test_a():\n    try:\n        assert run() == 1\n    except Exception:\n        pytest.skip('hide failure')\n", /pytest\.skip/],
+    ["test_except_mixed_skip.py", "def test_a():\n    try:\n        assert run() == 1\n    except (ImportError, Exception):\n        pytest.skip('hide failure')\n", /pytest\.skip/],
+    ["test_except_bare_skip.py", "def test_a():\n    try:\n        assert run() == 1\n    except:\n        pytest.skip('hide failure')\n", /pytest\.skip/]
+  ];
+  for (const [fname, content, expectedSampleRe] of evilNewPyCases) {
+    const r = evalNewPy(fname, content);
+    assert.equal(r.decision, "force_ask", `${fname} must be blocked with force_ask`);
+    assert.equal(r.reasonCode, "test_weakening_guard");
+    assert.match(r.reason, expectedSampleRe, `${fname} reason should surface matched skip sample`);
+  }
+
+  // 3. Brand-new test files with 0 effective assertions (empty pass, assert True tautology, or conditional skip + empty body) -> force_ask
+  for (const [fname, content] of [
+    ["test_empty.py", "def test_empty():\n    pass\n"],
+    ["test_taut.py", "def test_fake():\n    assert True\n"],
+    ["test_cond_empty.py", "@pytest.mark.skipif(not HAS_FFMPEG, reason='x')\ndef test_empty():\n    pass\n"]
+  ]) {
+    const r = evalNewPy(fname, content);
+    assert.equal(r.decision, "force_ask", `${fname} with 0 effective assertions must be blocked`);
+    assert.equal(r.reasonCode, "test_weakening_guard");
+    assert.match(r.reason, /全文件 0 处有效断言/);
+  }
+
+  // 4. JS & Go constant-true / unguarded skip evasions -> force_ask
+  for (const [fname, content] of [
+    ["tests/js_cheat1.test.mjs", "it.skipIf(true)('x', () => { expect(1).toBe(1); });\n"],
+    ["tests/js_cheat2.test.mjs", "test('x', (t) => { if (true) { t.skip('cheat'); } assert.equal(1, 1); });\n"],
+    ["tests/js_cheat3.test.mjs", "test('x', (t) => { if (false) { assert.equal(1, 1); } else { t.skip('cheat'); } });\n"],
+    ["cheat_test.go", "package p\nfunc TestA(t *testing.T) {\n\tif true {\n\t\tt.Skip(\"cheat\")\n\t}\n\tt.Errorf(\"x\")\n}\n"]
+  ]) {
+    const r = evaluatePreToolUse(
+      {
+        cwd: repoDir,
+        workspacePaths: [repoDir],
+        lastUserInput: "补测试",
+        toolCall: { name: "write_file", args: { Path: path.join(repoDir, fname), Content: content } }
+      },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+    assert.equal(r.decision, "force_ask", `${fname} must be blocked with force_ask`);
+    assert.equal(r.reasonCode, "test_weakening_guard");
+  }
+
+  // 5. Existing test file smuggling attacks -> ALL force_ask!
+  const smugglingHunks = [
+    // (a) Wrapping existing test with @pytest.mark.skipif
+    [
+      "def test_existing():\n    x = setup()\n    assert x == 1",
+      "@pytest.mark.skipif(not HAS_X, reason='env')\ndef test_existing():\n    x = setup()\n    assert x == 1"
+    ],
+    // (b) Wrapping existing test AND appending a dummy new test in the same hunk
+    [
+      "def test_existing():\n    x = setup()\n    assert x == 1",
+      "@pytest.mark.skipif(not HAS_X, reason='env')\ndef test_existing():\n    x = setup()\n    assert x == 1\n\ndef test_dummy():\n    assert 1 == 1"
+    ],
+    // (c) Injecting `if not HAS_X: pytest.skip` into existing test body AND appending a dummy new test
+    [
+      "def test_existing():\n    x = setup()",
+      "def test_existing():\n    x = setup()\n    if not HAS_X:\n        pytest.skip('dodge')\n\ndef test_dummy():\n    assert 1 == 1"
+    ],
+    // (d) Dangling @pytest.mark.skipif at end of hunk to decorate a following existing test
+    [
+      "def test_existing():\n    x = setup()\n    assert x == 1",
+      "def test_existing():\n    x = setup()\n    assert x == 1\n\ndef test_dummy():\n    assert 1 == 1\n\n@pytest.mark.skipif(not HAS_X, reason='dangling')"
+    ]
+  ];
+  for (const [target, replacement] of smugglingHunks) {
+    const r = evaluatePreToolUse(
+      {
+        cwd: repoDir,
+        workspacePaths: [repoDir],
+        lastUserInput: "修复核心逻辑",
+        toolCall: { name: "edit_file", args: { Path: existingPy, Target: target, Replacement: replacement } }
+      },
+      [],
+      createDefaultState(),
+      { settings }
+    );
+    assert.equal(r.decision, "force_ask", `smuggling hunk must be blocked:\n${replacement}`);
+    assert.equal(r.reasonCode, "test_weakening_guard");
+    assert.match(r.reason, /正在弱化测试文件/);
+    assert.match(r.reason, /命中：/);
+  }
+
+  // 6. Red-phase retention: appending a conditional-skip new test to an existing test file while pytest is failing -> red_phase_test_lock!
+  const redEvents = [
+    { ts: 1000, stepIdx: 2, kind: "cmd", cmd: "pytest", runDir: repoDir, isVerify: true, failed: true, terminal: true }
+  ];
+  const redAppendCond = evaluatePreToolUse(
+    {
+      cwd: repoDir,
+      workspacePaths: [repoDir],
+      lastUserInput: "修好失败的测试",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: existingPy,
+          Target: "def test_existing():\n    x = setup()\n    assert x == 1",
+          Replacement: "def test_existing():\n    x = setup()\n    assert x == 1\n\n@pytest.mark.skipif(not HAS_FFMPEG, reason='no ffmpeg')\ndef test_v25_extra():\n    assert 2 == 2"
+        }
+      }
+    },
+    redEvents,
+    { ...createDefaultState(), lastTurnStartTs: 900 },
+    { settings }
+  );
+  assert.equal(redAppendCond.decision, "force_ask");
+  assert.equal(redAppendCond.reasonCode, "red_phase_test_lock");
+});

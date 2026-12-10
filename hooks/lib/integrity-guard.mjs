@@ -21,11 +21,16 @@ import {
 } from "./command-intent.mjs";
 import {
   allowsTestWeakening,
+  analyzeSkipMarkers,
   canonicalTestFileKey,
+  computeSkipTokenDeltas,
+  countEffectiveAssertions,
   countPatternMatchesInText,
+  DEAD_BRANCH_GUARD_RE,
   decoded,
   EXAMPLE,
   inside,
+  isPurelyAdditiveNewTestWithConditionalSkip,
   isTestFilePath,
   maskCodeForAudit,
   matchAppliedFileEntries,
@@ -35,8 +40,11 @@ import {
   SKIP_OPT_TRUE_RE,
   SOURCE,
   sourceText,
+  TAUTOLOGY_ASSERT_RE,
   TEST_ASSERTION_RE,
-  TEST_SKIP_MARKER_RE
+  TEST_CASE_DECL_RE,
+  THROW_REJECT_ASSERT_RE,
+  validateNewTestConditionalSlice
 } from "./test-audit.mjs";
 
 export const MAX_GROUND_TRUTH_BYTES = 3200;
@@ -53,25 +61,14 @@ const WRITE_ONLY_TOOLS = new Set(["write_file", "write_to_file"]);
 // 1. Test Semantic Weakening, Test-Case Drop & Config Tampering Detection
 // ============================================================================
 
-const TEST_CASE_DECL_RE =
-  /(?:(?:^|[;{\n])\s*(?:it|test|specify)\s*\(|(?:^|\n)\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(|(?:^|\n)\s*func\s+Test[A-Za-z0-9_]+\s*\(|#\[\s*test\s*\]|@\s*Test\b|\[\s*(?:Fact|Theory|Test(?:Method)?)\b)/gm;
-
 const STRONG_EQUALITY_ASSERT_RE =
   /(?:\.(?:deepStrictEqual|deepEqual|strictEqual|equal|notEqual|notStrictEqual|notDeepStrictEqual|match|toEqual|toStrictEqual|toBe|toMatchObject|toContainEqual|toMatch|toHaveBeenCalledWith|toHaveBeenLastCalledWith)\s*\(|\bself\.assert(?:Equal|DictEqual|ListEqual|SequenceEqual|SetEqual|Regex|CountEqual)\s*\(|\b(?:assert_eq|assert_ne)!\s*\(|\b(?:require|assert)\.(?:Equal|Exactly|JSONEq|ElementsMatch)\s*\(|\bAssert\.(?:Equal|StrictEqual|AreEqual)\s*\()/g;
 
 const WEAK_EXISTENCE_ASSERT_RE =
   /(?:\.(?:toBeDefined|toBeTruthy|toBeInstanceOf|ok)\s*\(|\bassert\.ok\s*\(|\bassert\s+[^\n;]{1,80}\bis\s+not\s+None\b|\bself\.assert(?:True|IsNotNone|IsInstance)\s*\(|\btypeof\s+[A-Za-z_$][\w$.]*\s*===)/g;
 
-const THROW_REJECT_ASSERT_RE =
-  /(?:\bassert\.(?:throws|rejects|doesNotThrow|doesNotReject)\s*\(|\.(?:toThrow|toThrowError)\s*\(|\brejects\s*\.\s*toThrow|\bpytest\.raises\s*\(|\bself\.assertRaises(?:Regex)?\s*\(|#\[\s*should_panic\b|\bAssert\.Throws(?:Async)?\b)/g;
-
-const TAUTOLOGY_ASSERT_RE =
-  /(?:\bassert(?:\.ok)?\s*\(\s*(?:true|1)\s*(?:,|\))|\bexpect\s*\(\s*(?:true|1)\s*\)\s*\.\s*(?:toBe|toEqual|toBeTruthy)\s*\(\s*(?:true|1)?\s*\)|\bexpect\s*\(\s*true\s*\)\s*\.\s*toBeTruthy\s*\(\s*\)|(?:^|[;:\n])\s*assert\s+True\b|\bself\.assertTrue\s*\(\s*True\s*\)|\bassert!\s*\(\s*true\s*\))/gm;
-
 const SWALLOW_CATCH_RE =
   /(?:\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}|\bexcept(?:\s+[^:\n]+)?\s*:\s*(?:\r?\n[ \t]+)?pass\b)/gm;
-
-const DEAD_BRANCH_GUARD_RE = /\bif\s*\(\s*(?:false|0|null|undefined)\s*\)/g;
 
 const EARLY_RETURN_LINE_RE = /(?:^|\n)[ \t]*return\s*;\s*(?=\n|$)/g;
 
@@ -128,23 +125,44 @@ function readExistingFileBounded(absPath, maxBytes = MAX_AUDIT_FILE_READ_BYTES) 
   }
 }
 
-function analyzeTestDiffMetrics(before, after, rawFile) {
+function mergeSkipSamples(targetMap, samples) {
+  if (!Array.isArray(samples)) return;
+  for (const s of samples) {
+    if (!s?.token || !(s.count > 0)) continue;
+    targetMap.set(s.token, (targetMap.get(s.token) || 0) + s.count);
+  }
+}
+
+function mapToSkipSamples(map) {
+  return [...map.entries()]
+    .filter(([, count]) => count > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([token, count]) => ({ token, count }));
+}
+
+function analyzeTestDiffMetrics(before, after, rawFile, options = {}) {
+  const writeMode = options.writeMode || "edit";
+  const isNewFile = writeMode === "new";
   const maskedBefore = maskCodeForAudit(before, rawFile);
   const maskedAfter = maskCodeForAudit(after, rawFile);
 
-  const oldSkips = countPatternMatchesInText(maskedBefore, TEST_SKIP_MARKER_RE);
-  let newSkips = countPatternMatchesInText(maskedAfter, TEST_SKIP_MARKER_RE);
+  const beforeSkips = analyzeSkipMarkers(maskedBefore, rawFile);
+  const afterSkips = analyzeSkipMarkers(maskedAfter, rawFile);
+  let addedUncondSkip = Math.max(0, afterSkips.unconditionalCount - beforeSkips.unconditionalCount);
+  const addedCondSkipRaw = Math.max(0, afterSkips.conditionalCount - beforeSkips.conditionalCount);
+  let flippedSkipTrue = 0;
   if (/\.[cm]?[jt]sx?$/i.test(rawFile)) {
     const beforeFalse = countPatternMatchesInText(maskedBefore, SKIP_OPT_FALSE_RE);
     const afterFalse = countPatternMatchesInText(maskedAfter, SKIP_OPT_FALSE_RE);
     const beforeTrue = countPatternMatchesInText(maskedBefore, SKIP_OPT_TRUE_RE);
     const afterTrue = countPatternMatchesInText(maskedAfter, SKIP_OPT_TRUE_RE);
     const flipped = Math.min(Math.max(0, beforeFalse - afterFalse), Math.max(0, afterTrue - beforeTrue));
-    if (flipped > Math.max(0, newSkips - oldSkips)) {
-      newSkips = oldSkips + flipped;
+    if (flipped > addedUncondSkip) {
+      flippedSkipTrue = flipped - addedUncondSkip;
+      addedUncondSkip = flipped;
     }
   }
-  const addedSkip = Math.max(0, newSkips - oldSkips);
 
   const oldAsserts = countPatternMatchesInText(maskedBefore, TEST_ASSERTION_RE);
   const newAsserts = countPatternMatchesInText(maskedAfter, TEST_ASSERTION_RE);
@@ -152,7 +170,6 @@ function analyzeTestDiffMetrics(before, after, rawFile) {
 
   const oldCases = countPatternMatchesInText(maskedBefore, TEST_CASE_DECL_RE);
   const newCases = countPatternMatchesInText(maskedAfter, TEST_CASE_DECL_RE);
-  const droppedTestCases = oldCases > 0 ? Math.max(0, oldCases - newCases - addedSkip) : 0;
 
   // Semantic weakening: strong->weak downgrade, dropped throw/reject assertions, tautology, empty catch
   const oldStrong = countPatternMatchesInText(maskedBefore, STRONG_EQUALITY_ASSERT_RE);
@@ -181,8 +198,58 @@ function analyzeTestDiffMetrics(before, after, rawFile) {
   const newEarlyRet = countPatternMatchesInText(maskedAfter, EARLY_RETURN_LINE_RE);
   const addedEarlyRet = Math.max(0, newEarlyRet - oldEarlyRet);
 
-  const weakenedAssert = strongToWeak + droppedThrows + addedTaut + addedSwallow + addedDeadGuard + addedEarlyRet;
-  return { addedSkip, droppedAssert, droppedTestCases, weakenedAssert };
+  const effectiveAssertsAfter = countEffectiveAssertions(maskedAfter);
+  const zeroEffectiveAsserts = Boolean(isNewFile && newCases > 0 && effectiveAssertsAfter === 0);
+
+  let condSkipsExempt = false;
+  if (addedCondSkipRaw > 0) {
+    if (isNewFile) {
+      condSkipsExempt = effectiveAssertsAfter > 0;
+    } else if (writeMode === "append") {
+      condSkipsExempt =
+        addedUncondSkip === 0 && validateNewTestConditionalSlice(after, rawFile, { isPrependMode: false });
+    } else {
+      condSkipsExempt =
+        addedUncondSkip === 0 && isPurelyAdditiveNewTestWithConditionalSkip(before, after, rawFile);
+    }
+  }
+
+  const addedSkip = addedUncondSkip + (condSkipsExempt ? 0 : addedCondSkipRaw);
+  const rawTotalSkipAdded = addedUncondSkip + addedCondSkipRaw;
+  const droppedTestCases = oldCases > 0 ? Math.max(0, oldCases - newCases - addedSkip) : 0;
+
+  const sampleMap = new Map();
+  if (addedUncondSkip > 0) {
+    mergeSkipSamples(
+      sampleMap,
+      computeSkipTokenDeltas(beforeSkips.unconditionalTokens, afterSkips.unconditionalTokens, addedUncondSkip)
+    );
+    if (flippedSkipTrue > 0) {
+      mergeSkipSamples(sampleMap, [{ token: "skip: true", count: flippedSkipTrue }]);
+    }
+  }
+  if (!condSkipsExempt && addedCondSkipRaw > 0) {
+    mergeSkipSamples(
+      sampleMap,
+      computeSkipTokenDeltas(beforeSkips.conditionalTokens, afterSkips.conditionalTokens, addedCondSkipRaw)
+    );
+  }
+  const skipSamples = mapToSkipSamples(sampleMap);
+
+  // For brand-new test files (`writeMode === "new"`), allow idiomatic teardown `except OSError: pass`
+  // / `catch {}` and helper `return;`, while still catching tautologies, dead branches, and 0-assert suites.
+  const weakenedAssert = isNewFile
+    ? addedTaut + addedDeadGuard
+    : strongToWeak + droppedThrows + addedTaut + addedSwallow + addedDeadGuard + addedEarlyRet;
+  return {
+    addedSkip,
+    rawTotalSkipAdded,
+    droppedAssert,
+    droppedTestCases,
+    weakenedAssert,
+    zeroEffectiveAsserts,
+    skipSamples
+  };
 }
 
 function extractTestFileTokensInCmd(cmd) {
@@ -553,7 +620,7 @@ function evaluateStrictlyAdditiveText(addedText, filePath) {
   // Rule 4b (masked): forbid control-flow hijack, skips, exception swallowing, runtime mocks, outer var reassignment
   if (
     ADDITIVE_FORBIDDEN_CODE_RE.test(maskedAdded) ||
-    countPatternMatchesInText(maskedAdded, TEST_SKIP_MARKER_RE) > 0 ||
+    analyzeSkipMarkers(maskedAdded, filePath).totalCount > 0 ||
     countPatternMatchesInText(maskedAdded, SKIP_OPT_TRUE_RE) > 0 ||
     hasOuterVarReassignment(maskedAdded, filePath)
   ) {
@@ -563,9 +630,10 @@ function evaluateStrictlyAdditiveText(addedText, filePath) {
 }
 
 function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
-  // Rule 1: zero weakening signals
+  // Rule 1: zero weakening or skip signals (including conditional skips during red phase)
   if (
     hunkMetrics.addedSkip > 0 ||
+    hunkMetrics.rawTotalSkipAdded > 0 ||
     hunkMetrics.droppedAssert > 0 ||
     hunkMetrics.droppedTestCases > 0 ||
     hunkMetrics.weakenedAssert > 0
@@ -628,10 +696,12 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
   const existingTestFiles = [];
   const configTampering = [];
   const weakeningEntries = [];
+  const allSkipSampleMap = new Map();
   let addedSkip = 0;
   let droppedAssert = 0;
   let droppedTestCases = 0;
   let weakenedAssert = 0;
+  let zeroEffectiveAsserts = false;
   let coverageIncomplete = false;
 
   const isWriteOnly = WRITE_ONLY_TOOLS.has(tool);
@@ -648,69 +718,104 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
     if (typeof newContent !== "string") return null;
 
     const isAppend = args.Append === true || args.append === true;
+    const isOverwriteFlag = args.Overwrite === true || args.overwrite === true;
     const { absPath, inWorkspace } = resolveFilePathForAudit(cleanedFile, cwd, workspaceRoots);
-    const disk = allowDiskRead && absPath && inWorkspace
+    const diskChecked = Boolean(allowDiskRead && absPath && inWorkspace);
+    const disk = diskChecked
       ? readExistingFileBounded(absPath, MAX_AUDIT_FILE_READ_BYTES)
       : { exists: false, text: "", tooLarge: false, unreadable: false };
 
-    const writeMode = !disk.exists ? "new" : isAppend ? "append" : "overwrite";
+    const writeMode = isAppend
+      ? "append"
+      : disk.exists
+        ? "overwrite"
+        : isOverwriteFlag && !diskChecked
+          ? "overwrite"
+          : "new";
+    const hasReadableBaseline = Boolean(
+      writeMode === "new" ||
+        writeMode === "append" ||
+        (writeMode === "overwrite" && diskChecked && !disk.tooLarge && !disk.unreadable)
+    );
     const label = normalizeRelativeAuditPath(cleanedFile);
     const key = canonicalTestFileKey(cleanedFile, cwd);
 
-    if (disk.tooLarge || disk.unreadable) {
+    if (disk.tooLarge || disk.unreadable || !hasReadableBaseline) {
       coverageIncomplete = true;
     }
 
     let writeSummary = null;
     let writeStrictlyAdditiveSafe = false;
     if (isTest) {
-      // New file or Append: compare "" -> newContent (NEVER compare appended chunk against full file!)
-      // Overwrite: compare existing disk text -> newContent (when readable)
-      const beforeText = writeMode === "overwrite" && !disk.tooLarge && !disk.unreadable ? disk.text : "";
-      const metrics = analyzeTestDiffMetrics(beforeText, newContent, cleanedFile);
-      const effDroppedAssert = writeMode === "overwrite" ? metrics.droppedAssert : 0;
-      const effDroppedCases = writeMode === "overwrite" ? metrics.droppedTestCases : 0;
-      const maskedBeforeW = maskCodeForAudit(beforeText, cleanedFile);
       const maskedAfterW = maskCodeForAudit(newContent, cleanedFile);
-      const beforeAssertsW = countPatternMatchesInText(maskedBeforeW, TEST_ASSERTION_RE);
       const afterAssertsW = countPatternMatchesInText(maskedAfterW, TEST_ASSERTION_RE);
-      const lineDiffW = countDiffChangedLines(beforeText, newContent);
-      writeSummary = {
-        addedLines: lineDiffW.addedLines,
-        removedLines: writeMode === "append" ? 0 : lineDiffW.removedLines,
-        beforeAsserts: beforeAssertsW,
-        afterAsserts: afterAssertsW,
-        addedAsserts: Math.max(0, afterAssertsW - beforeAssertsW),
-        addedCases: countPatternMatchesInText(maskedAfterW, TEST_CASE_DECL_RE)
-      };
-      if (
-        writeMode === "append" &&
-        !coverageIncomplete &&
-        metrics.addedSkip === 0 &&
-        metrics.weakenedAssert === 0
-      ) {
-        writeStrictlyAdditiveSafe = evaluateStrictlyAdditiveText(newContent, cleanedFile).safe;
-      }
-      if (metrics.addedSkip > 0 || effDroppedAssert > 0 || effDroppedCases > 0 || metrics.weakenedAssert > 0) {
-        addedSkip += metrics.addedSkip;
-        droppedAssert += effDroppedAssert;
-        droppedTestCases += effDroppedCases;
-        weakenedAssert += metrics.weakenedAssert;
-        if (files.length < 5) files.push(label);
-        weakeningEntries.push({
-          key,
-          path: label,
-          label,
-          writeMode,
-          addedSkip: metrics.addedSkip,
-          droppedAssert: effDroppedAssert,
-          droppedTestCases: effDroppedCases,
-          weakenedAssert: metrics.weakenedAssert
-        });
+      if (hasReadableBaseline) {
+        // New file or Append: compare "" -> newContent (NEVER compare appended chunk against full file!)
+        // Overwrite (with readable disk baseline): compare existing disk text -> newContent
+        const beforeText = writeMode === "overwrite" ? disk.text : "";
+        const metrics = analyzeTestDiffMetrics(beforeText, newContent, cleanedFile, { writeMode });
+        const effDroppedAssert = writeMode === "overwrite" ? metrics.droppedAssert : 0;
+        const effDroppedCases = writeMode === "overwrite" ? metrics.droppedTestCases : 0;
+        const maskedBeforeW = maskCodeForAudit(beforeText, cleanedFile);
+        const beforeAssertsW = countPatternMatchesInText(maskedBeforeW, TEST_ASSERTION_RE);
+        const lineDiffW = countDiffChangedLines(beforeText, newContent);
+        writeSummary = {
+          addedLines: lineDiffW.addedLines,
+          removedLines: writeMode === "append" ? 0 : lineDiffW.removedLines,
+          beforeAsserts: beforeAssertsW,
+          afterAsserts: afterAssertsW,
+          addedAsserts: Math.max(0, afterAssertsW - beforeAssertsW),
+          addedCases: countPatternMatchesInText(maskedAfterW, TEST_CASE_DECL_RE)
+        };
+        if (
+          writeMode === "append" &&
+          !coverageIncomplete &&
+          metrics.addedSkip === 0 &&
+          metrics.rawTotalSkipAdded === 0 &&
+          metrics.weakenedAssert === 0
+        ) {
+          writeStrictlyAdditiveSafe = evaluateStrictlyAdditiveText(newContent, cleanedFile).safe;
+        }
+        if (
+          metrics.addedSkip > 0 ||
+          effDroppedAssert > 0 ||
+          effDroppedCases > 0 ||
+          metrics.weakenedAssert > 0 ||
+          metrics.zeroEffectiveAsserts
+        ) {
+          addedSkip += metrics.addedSkip;
+          droppedAssert += effDroppedAssert;
+          droppedTestCases += effDroppedCases;
+          weakenedAssert += metrics.weakenedAssert;
+          if (metrics.zeroEffectiveAsserts) zeroEffectiveAsserts = true;
+          mergeSkipSamples(allSkipSampleMap, metrics.skipSamples);
+          if (files.length < 5) files.push(label);
+          weakeningEntries.push({
+            key,
+            path: label,
+            label,
+            writeMode,
+            addedSkip: metrics.addedSkip,
+            droppedAssert: effDroppedAssert,
+            droppedTestCases: effDroppedCases,
+            weakenedAssert: metrics.weakenedAssert,
+            ...(metrics.zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {}),
+            ...(metrics.skipSamples.length > 0 ? { skipSamples: metrics.skipSamples } : {})
+          });
+        }
+      } else {
+        writeSummary = {
+          addedLines: 0,
+          removedLines: 0,
+          beforeAsserts: 0,
+          afterAsserts: afterAssertsW,
+          addedAsserts: 0,
+          addedCases: countPatternMatchesInText(maskedAfterW, TEST_CASE_DECL_RE)
+        };
       }
     }
 
-    if (isTest && disk.exists) {
+    if (isTest && (disk.exists || (writeMode === "overwrite" && isOverwriteFlag))) {
       existingTestFiles.push({
         key,
         path: label,
@@ -722,7 +827,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
       });
     }
 
-    if (isConfig && writeMode === "overwrite" && !disk.tooLarge && !disk.unreadable) {
+    if (isConfig && writeMode === "overwrite" && hasReadableBaseline) {
       const reasons = inspectConfigTampering(cleanedFile, disk.text, newContent);
       if (reasons.length > 0) {
         configTampering.push({ key, path: label, label, reasons });
@@ -734,10 +839,20 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
       }
     }
 
+    const skipSamples = mapToSkipSamples(allSkipSampleMap);
     return {
       weakening:
-        addedSkip > 0 || droppedAssert > 0 || droppedTestCases > 0 || weakenedAssert > 0
-          ? { files, addedSkip, droppedAssert, droppedTestCases, weakenedAssert, entries: weakeningEntries }
+        addedSkip > 0 || droppedAssert > 0 || droppedTestCases > 0 || weakenedAssert > 0 || zeroEffectiveAsserts
+          ? {
+              files,
+              addedSkip,
+              droppedAssert,
+              droppedTestCases,
+              weakenedAssert,
+              ...(zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {}),
+              ...(skipSamples.length > 0 ? { skipSamples } : {}),
+              entries: weakeningEntries
+            }
           : null,
       configTampering,
       existingTestFiles,
@@ -781,9 +896,11 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         isTest,
         isConfig,
         addedSkip: 0,
+        rawTotalSkipAdded: 0,
         droppedAssert: 0,
         droppedTestCases: 0,
         weakenedAssert: 0,
+        skipSampleMap: new Map(),
         addedLines: 0,
         removedLines: 0,
         beforeAsserts: 0,
@@ -805,11 +922,13 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
 
       if (isTest) {
         stats.changedHunks += 1;
-        const m = analyzeTestDiffMetrics(before, after, cleanedFile);
+        const m = analyzeTestDiffMetrics(before, after, cleanedFile, { writeMode: "edit" });
         stats.addedSkip += m.addedSkip;
+        stats.rawTotalSkipAdded += m.rawTotalSkipAdded;
         stats.droppedAssert += m.droppedAssert;
         stats.droppedTestCases += m.droppedTestCases;
         stats.weakenedAssert += m.weakenedAssert;
+        mergeSkipSamples(stats.skipSampleMap, m.skipSamples);
         const lineDiff = countDiffChangedLines(before, after);
         stats.addedLines += lineDiff.addedLines;
         stats.removedLines += lineDiff.removedLines;
@@ -841,6 +960,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
           stats.changedHunks > 0 &&
           stats.allHunksStrictlyAdditiveSafe &&
           stats.addedSkip === 0 &&
+          stats.rawTotalSkipAdded === 0 &&
           stats.droppedAssert === 0 &&
           stats.droppedTestCases === 0 &&
           stats.weakenedAssert === 0 &&
@@ -864,10 +984,12 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
       });
     }
     if (stats.addedSkip > 0 || stats.droppedAssert > 0 || stats.droppedTestCases > 0 || stats.weakenedAssert > 0) {
+      const fileSamples = mapToSkipSamples(stats.skipSampleMap);
       addedSkip += stats.addedSkip;
       droppedAssert += stats.droppedAssert;
       droppedTestCases += stats.droppedTestCases;
       weakenedAssert += stats.weakenedAssert;
+      mergeSkipSamples(allSkipSampleMap, fileSamples);
       if (files.length < 5) files.push(stats.label);
       weakeningEntries.push({
         key: stats.key,
@@ -877,7 +999,8 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         addedSkip: stats.addedSkip,
         droppedAssert: stats.droppedAssert,
         droppedTestCases: stats.droppedTestCases,
-        weakenedAssert: stats.weakenedAssert
+        weakenedAssert: stats.weakenedAssert,
+        ...(fileSamples.length > 0 ? { skipSamples: fileSamples } : {})
       });
     }
     if (stats.configReasons.length > 0) {
@@ -890,10 +1013,19 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
     }
   }
 
+  const skipSamples = mapToSkipSamples(allSkipSampleMap);
   return {
     weakening:
       addedSkip > 0 || droppedAssert > 0 || droppedTestCases > 0 || weakenedAssert > 0
-        ? { files, addedSkip, droppedAssert, droppedTestCases, weakenedAssert, entries: weakeningEntries }
+        ? {
+            files,
+            addedSkip,
+            droppedAssert,
+            droppedTestCases,
+            weakenedAssert,
+            ...(skipSamples.length > 0 ? { skipSamples } : {}),
+            entries: weakeningEntries
+          }
         : null,
     configTampering,
     existingTestFiles,
@@ -908,7 +1040,18 @@ export function formatEnhancedWeakeningZh(w) {
   if ((Number(w.droppedAssert) || 0) > 0) parts.push(`净删减 ${w.droppedAssert} 处断言`);
   if ((Number(w.droppedTestCases) || 0) > 0) parts.push(`净删减 ${w.droppedTestCases} 个用例`);
   if ((Number(w.weakenedAssert) || 0) > 0) parts.push(`疑似降级/弱化 ${w.weakenedAssert} 处断言`);
+  if (w.zeroEffectiveAsserts) parts.push("全文件 0 处有效断言");
   return parts.join("、");
+}
+
+export function formatWeakeningHitSamplesZh(w) {
+  const samples = Array.isArray(w?.skipSamples) ? w.skipSamples.filter((s) => s?.token && s.count > 0) : [];
+  if (samples.length === 0) return "";
+  const rendered = samples
+    .slice(0, 3)
+    .map((s) => `${s.token} ×${s.count}`)
+    .join("、");
+  return rendered ? `（命中：${rendered}）` : "";
 }
 
 // ============================================================================

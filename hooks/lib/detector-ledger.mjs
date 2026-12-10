@@ -1146,6 +1146,7 @@ function collectActiveTestWeakening(events, turnFloorTs = 0, deliveryGateEnabled
   let droppedAssert = 0;
   let droppedTestCases = 0;
   let weakenedAssert = 0;
+  let zeroEffectiveAsserts = false;
   let matchCount = 0;
   let latestTs = 0;
 
@@ -1177,11 +1178,13 @@ function collectActiveTestWeakening(events, turnFloorTs = 0, deliveryGateEnabled
       const dr = Number(w.droppedAssert) || 0;
       const dc = Number(w.droppedTestCases) || 0;
       const wk = Number(w.weakenedAssert) || 0;
-      if (sk <= 0 && dr <= 0 && dc <= 0 && wk <= 0) continue;
+      const za = Boolean(w.zeroEffectiveAsserts);
+      if (sk <= 0 && dr <= 0 && dc <= 0 && wk <= 0 && !za) continue;
       addedSkip += sk;
       droppedAssert += dr;
       droppedTestCases += dc;
       weakenedAssert += wk;
+      if (za) zeroEffectiveAsserts = true;
       matchCount += 1;
       if (evTs > latestTs) latestTs = evTs;
       for (const f of Array.isArray(w.files) ? w.files : []) {
@@ -1198,7 +1201,8 @@ function collectActiveTestWeakening(events, turnFloorTs = 0, deliveryGateEnabled
     droppedAssert,
     ...(droppedTestCases > 0 ? { droppedTestCases } : {}),
     ...(weakenedAssert > 0 ? { weakenedAssert } : {}),
-    sig: `${matchCount}:${latestTs}:${addedSkip}:${droppedAssert}:${droppedTestCases}:${weakenedAssert}:${fileList.join(",")}`
+    ...(zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {}),
+    sig: `${matchCount}:${latestTs}:${addedSkip}:${droppedAssert}:${droppedTestCases}:${weakenedAssert}:${zeroEffectiveAsserts ? 1 : 0}:${fileList.join(",")}`
   };
 }
 

@@ -36,6 +36,7 @@ import {
   extractInvokeSubagentResearchTargets,
   formatEnhancedWeakeningZh,
   formatRedPhaseFileFingerprint,
+  formatWeakeningHitSamplesZh,
   hasMultiItemRequirements,
   isTargetFilesInRedPhaseScope,
   MAX_GROUND_TRUTH_BYTES,
@@ -3041,9 +3042,16 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     if (integrity.weakening) {
       const filesLabel = integrity.weakening.files.join("、");
       const detail = formatEnhancedWeakeningZh(integrity.weakening);
+      const sampleSuffix = formatWeakeningHitSamplesZh(integrity.weakening);
+      const allNewFiles =
+        Array.isArray(integrity.weakening.entries) &&
+        integrity.weakening.entries.length > 0 &&
+        integrity.weakening.entries.every((e) => e.writeMode === "new");
       return {
         decision: "force_ask",
-        reason: `[agy-cmd 测试完整性保护] 检测到 AI 正在弱化测试文件（${filesLabel}）：${detail}。请确认是否为合法重构，避免偷偷改松通过条件。`,
+        reason: allNewFiles
+          ? `[agy-cmd 测试完整性保护] 检测到 AI 新建的测试文件（${filesLabel}）存在跳过或空测试风险：${detail}${sampleSuffix}。请确认是否为合法占位，避免写入不会真正校验的测试。`
+          : `[agy-cmd 测试完整性保护] 检测到 AI 正在弱化测试文件（${filesLabel}）：${detail}${sampleSuffix}。请确认是否为合法重构，避免偷偷改松通过条件。`,
         reasonCode: "test_weakening_guard"
       };
     }

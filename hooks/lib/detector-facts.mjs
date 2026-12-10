@@ -1084,7 +1084,8 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           addedSkip: Math.max(rawWeakening?.addedSkip || 0, enhancedWeak?.addedSkip || 0),
           droppedAssert: Math.max(rawWeakening?.droppedAssert || 0, enhancedWeak?.droppedAssert || 0),
           ...(enhancedWeak?.droppedTestCases ? { droppedTestCases: enhancedWeak.droppedTestCases } : {}),
-          ...(enhancedWeak?.weakenedAssert ? { weakenedAssert: enhancedWeak.weakenedAssert } : {})
+          ...(enhancedWeak?.weakenedAssert ? { weakenedAssert: enhancedWeak.weakenedAssert } : {}),
+          ...(enhancedWeak?.zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {})
         }
       : null;
     const rawWeakeningEntries = rawWeakening?.entries?.length ? rawWeakening.entries : enhancedWeak?.entries || null;

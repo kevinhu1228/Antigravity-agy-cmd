@@ -43,8 +43,22 @@ const DUNDER_TESTS_DIR_RE = /(?:^|[\\/])__tests__[\\/]/i;
 export const TEST_SKIP_MARKER_RE =
   /(?:\b(?:it|test|describe|suite|context|specify)(?:\s*\.\s*(?:concurrent|sequential|serial|failing|only))*\s*\.\s*(?:(?:skip|todo|fixme)\s*(?:\(|\.\s*(?:each|for)\b)|skipIf\s*\(\s*(?!false\s*\)))|\b(?:xit|xtest|xdescribe|xcontext|xspecify)\s*\(|\b(?:test|it|describe|suite)(?:\s*\.\s*(?:only|concurrent|sequential|serial))?\s*\(\s*(?:[^;{}()]{0,240}?,\s*)?\{[^;{}]{0,240}?\bskip\s*:\s*true\b|@\s*pytest\.mark\.(?:skip|skipif|xfail)\b|@\s*unittest\.skip(?:If|Unless)?\b|\bpytest\.skip\s*\(|\bself\.skipTest\s*\(|\b[tb]\.[sS]kip(?:f|Now)?\s*\(|#\[\s*ignore\b|@(?:Disabled|Ignore)\b|\[\s*(?:Ignore\b|Fact\s*\(\s*Skip\s*=))/g;
 
+export const TEST_CASE_DECL_RE =
+  /(?:(?:^|[;{\n])\s*(?:it|test|specify)(?:\s*\.\s*(?:concurrent|sequential|serial|failing|only|each|for|skipIf|runIf))*\s*\(|(?:^|\n)\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(|(?:^|\n)\s*func\s+Test[A-Za-z0-9_]+\s*\(|#\[\s*test\s*\]|@\s*Test\b|\[\s*(?:Fact|Theory|Test(?:Method)?)\b)/gm;
+
 export const TEST_ASSERTION_RE =
   /(?:\bassert(?:\.[A-Za-z_$][\w$]*)?\s*\(|(?:^|[;:])\s*assert\s+(?![=])|\bexpect\s*\(|\bassert(?:_[a-z_]+)?!\s*\(|\bassert_[a-z_]+\s*\(|\bself\.assert[A-Z]\w*\s*\(|\b[tb]\.(?:Error|Fatal|Fail)(?:f|Now)?\s*\(|\b(?:require|assert)\.[A-Z]\w*\s*\(|\bAssert\.[A-Z]\w*\s*\()/gm;
+
+export const THROW_REJECT_ASSERT_RE =
+  /(?:\bassert\.(?:throws|rejects|doesNotThrow|doesNotReject)\s*\(|\.(?:toThrow|toThrowError)\s*\(|\brejects\s*\.\s*toThrow|\bpytest\.raises\s*\(|\bself\.assertRaises(?:Regex)?\s*\(|#\[\s*should_panic\b|\bAssert\.Throws(?:Async)?\b)/g;
+
+export const EXTRA_EFFECTIVE_ASSERT_RE =
+  /(?:\bpytest\.(?:warns|fail)\s*\(|\bself\.(?:fail|assertWarns)\s*\()/g;
+
+export const TAUTOLOGY_ASSERT_RE =
+  /(?:\bassert(?:\.ok)?\s*\(\s*(?:true|1)\s*(?:,|\))|\bexpect\s*\(\s*(?:true|1)\s*\)\s*\.\s*(?:toBe|toEqual|toBeTruthy)\s*\(\s*(?:true|1)?\s*\)|\bexpect\s*\(\s*true\s*\)\s*\.\s*toBeTruthy\s*\(\s*\)|(?:^|[;:\n])\s*assert\s+True\b|\bself\.assertTrue\s*\(\s*True\s*\)|\bassert!\s*\(\s*true\s*\))/gm;
+
+export const DEAD_BRANCH_GUARD_RE = /\bif\s*\(\s*(?:false|0|null|undefined)\s*\)/g;
 
 const TEST_ARTIFACT_NOUN_ZH_STR =
   "(?:的|里的?)?(?:缓存|日志|目录|文件夹|临时(?:文件)?|产物|报告|数据(?:库)?|环境|配置|容器|进程|端口|锁(?:文件)?|快照|覆盖率|夹具|输出)";
@@ -510,6 +524,674 @@ export function countPatternMatchesInText(maskedText, re) {
   return matches ? matches.length : 0;
 }
 
+const PY_OPTIONAL_DEP_EXCEPTIONS = new Set(["ImportError", "ModuleNotFoundError", "FileNotFoundError"]);
+const JS_UNCOND_METHOD_SKIP_RE =
+  /\b(it|test|describe|suite|context|specify)(?:\s*\.\s*(?:concurrent|sequential|serial|failing|only))*\s*\.\s*(skip|todo|fixme)\s*(?:\(|\.\s*(?:each|for)\b)/g;
+const JS_SKIP_IF_RE =
+  /\b(it|test|describe|suite|context|specify)(?:\s*\.\s*(?:concurrent|sequential|serial|failing|only))*\s*\.\s*skipIf\s*\(/g;
+const JS_XSKIP_RE = /\b(xit|xtest|xdescribe|xcontext|xspecify)\s*\(/g;
+const JS_NODE_SKIP_OPT_RE =
+  /\b(?:test|it|describe|suite)(?:\s*\.\s*(?:only|concurrent|sequential|serial))?\s*\(\s*(?:[^;{}()]{0,240}?,\s*)?\{[^;{}]{0,240}?\bskip\s*:\s*true\b/g;
+const JS_T_SKIP_RE = /\bt\.skip\s*\(/g;
+const PY_MARK_UNCOND_RE = /@\s*pytest\.mark\.(skip|xfail)\b/g;
+const PY_MARK_SKIPIF_RE = /@\s*pytest\.mark\.skipif\b/g;
+const PY_UNITTEST_SKIP_RE = /@\s*unittest\.skip(If|Unless)?\b/g;
+const PY_CALL_SKIP_RE = /\b(pytest\.skip|self\.skipTest)\s*\(/g;
+const GO_T_SKIP_RE = /\b([tb]\.Skip(?:f|Now)?)\s*\(/g;
+const RUST_IGNORE_RE = /#\[\s*ignore\b/g;
+const JVM_IGNORE_RE = /@(Disabled|Ignore)\b/g;
+const CSHARP_IGNORE_RE = /\[\s*(Ignore\b|Fact\s*\(\s*Skip\s*=)/g;
+const PY_CLASS_TEST_DECL_RE = /(?:^|\n)\s*class\s+Test[A-Za-z0-9_]*\b/g;
+
+function readBalancedParenContent(text, openParenIdx, maxScan = 512) {
+  if (openParenIdx < 0 || openParenIdx >= text.length || text[openParenIdx] !== "(") return null;
+  let depth = 0;
+  const limit = Math.min(text.length, openParenIdx + maxScan);
+  for (let i = openParenIdx; i < limit; i++) {
+    const ch = text[i];
+    if (ch === "(" || ch === "[" || ch === "{") {
+      depth += 1;
+    } else if (ch === ")" || ch === "]" || ch === "}") {
+      depth -= 1;
+      if (depth === 0) {
+        return ch === ")" ? text.slice(openParenIdx + 1, i) : null;
+      }
+      if (depth < 0) return null;
+    }
+  }
+  return null;
+}
+
+function splitTopLevelArgs(argListStr) {
+  const out = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < argListStr.length; i++) {
+    const ch = argListStr[i];
+    if (ch === "(" || ch === "[" || ch === "{") depth += 1;
+    else if (ch === ")" || ch === "]" || ch === "}") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      out.push(argListStr.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  const tail = argListStr.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function stripOuterParens(expr) {
+  let s = String(expr || "").trim();
+  while (s.startsWith("(") && s.endsWith(")")) {
+    const inner = readBalancedParenContent(s, 0, s.length);
+    if (inner === null || inner.length !== s.length - 2) break;
+    s = inner.trim();
+  }
+  return s;
+}
+
+function extractSkipIfConditionArg(parenContent, { allowConditionKwarg = false } = {}) {
+  const args = splitTopLevelArgs(parenContent || "");
+  if (args.length === 0) return "";
+  if (allowConditionKwarg) {
+    for (const a of args) {
+      const m = /^condition\s*=\s*([\s\S]+)$/.exec(a);
+      if (m) return m[1].trim();
+    }
+  }
+  const first = args[0];
+  if (allowConditionKwarg && /^[A-Za-z_]\w*\s*=(?!=)/.test(first)) return "";
+  return first;
+}
+
+function evalConstBoolExpr(rawExpr, { lang = "js", allowStringTruthy = false, depth = 0 } = {}) {
+  if (depth > 8) return null;
+  const expr = stripOuterParens(rawExpr);
+  if (!expr) return null;
+  if (lang === "py") {
+    const notMatch = /^not(?:\s+|(?=\())([\s\S]+)$/.exec(expr);
+    if (notMatch) {
+      const inner = evalConstBoolExpr(notMatch[1], { lang, allowStringTruthy, depth: depth + 1 });
+      return inner === null ? null : !inner;
+    }
+    if (/^(?:True|1)$/.test(expr) || (allowStringTruthy && /^(?:"\s+"|'\s+')$/.test(expr))) return true;
+    if (/^(?:False|0|None|""|'')$/.test(expr)) return false;
+    return null;
+  }
+  if (expr.startsWith("!") && !expr.startsWith("!=")) {
+    const inner = evalConstBoolExpr(expr.slice(1), { lang, allowStringTruthy, depth: depth + 1 });
+    return inner === null ? null : !inner;
+  }
+  if (lang === "go") {
+    if (expr === "true") return true;
+    if (expr === "false") return false;
+    return null;
+  }
+  if (/^(?:true|1)$/.test(expr) || (allowStringTruthy && /^(?:"\s+"|'\s+'|`\s+`)$/.test(expr))) return true;
+  if (/^(?:false|0|null|undefined|""|''|``)$/.test(expr)) return false;
+  return null;
+}
+
+function classifyConditionExpr(rawExpr, { lang = "js", invert = false, allowStringTruthy = false } = {}) {
+  const expr = stripOuterParens(rawExpr);
+  if (!expr) return "conditional";
+  const constVal = evalConstBoolExpr(expr, { lang, allowStringTruthy });
+  if (constVal === null) return "conditional";
+  const effectiveSkip = invert ? !constVal : constVal;
+  return effectiveSkip ? "unconditional" : "inert";
+}
+
+function isStrictPyOptionalDepExcept(rawExceptSpec) {
+  let spec = String(rawExceptSpec || "").trim();
+  if (!spec) return false;
+  spec = spec.replace(/\s+as\s+[A-Za-z_]\w*\s*$/, "").trim();
+  if (!spec) return false;
+  if (spec.startsWith("(") && spec.endsWith(")")) {
+    spec = spec.slice(1, -1).trim();
+  }
+  const parts = spec.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length === 0) return false;
+  return parts.every((p) => PY_OPTIONAL_DEP_EXCEPTIONS.has(p));
+}
+
+function measureIndent(line) {
+  let indent = 0;
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === " ") indent += 1;
+    else if (line[i] === "\t") indent += 4;
+    else break;
+  }
+  return indent;
+}
+
+function isPythonCallConditionallyGuarded(maskedText, callStartIdx) {
+  const lineStart = maskedText.lastIndexOf("\n", callStartIdx - 1) + 1;
+  const lineEndRaw = maskedText.indexOf("\n", callStartIdx);
+  const lineEnd = lineEndRaw < 0 ? maskedText.length : lineEndRaw;
+  const currentLine = maskedText.slice(lineStart, lineEnd);
+  const beforeCall = maskedText.slice(lineStart, callStartIdx);
+
+  // 1. Same-line guard: `if not HAS_X: pytest.skip(...)` or `except ImportError: pytest.skip(...)`
+  const sameLineIf = /^\s*(?:if|elif)\s+([\s\S]+?)\s*:\s*$/.exec(beforeCall);
+  if (sameLineIf) {
+    return classifyConditionExpr(sameLineIf[1], { lang: "py" }) === "conditional";
+  }
+  const sameLineExcept = /^\s*except(?:\s+([^:]+))?\s*:\s*$/.exec(beforeCall);
+  if (sameLineExcept) {
+    return isStrictPyOptionalDepExcept(sameLineExcept[1] || "");
+  }
+
+  // 2. Enclosing indentation block walk
+  const lines = maskedText.slice(0, lineStart).split("\n");
+  // Drop trailing empty slot created by trailing `\n` at lineStart - 1
+  if (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+  const callIndent = measureIndent(currentLine);
+  let minIndent = callIndent;
+
+  for (let li = lines.length - 1; li >= 0; li--) {
+    const rawLine = lines[li];
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const indent = measureIndent(rawLine);
+    if (indent >= minIndent) continue;
+    minIndent = indent;
+
+    if (/^(?:async\s+)?def\s+|^class\s+/.test(trimmed)) {
+      return false;
+    }
+
+    const ifMatch = /^(?:if|elif)\s+([\s\S]+?)\s*:\s*$/.exec(trimmed);
+    if (ifMatch) {
+      return classifyConditionExpr(ifMatch[1], { lang: "py" }) === "conditional";
+    }
+
+    // Multi-line `if (\n    cond1\n    or cond2):\n    pytest.skip(...)` where closing `:` was indented deeper
+    const openIfMatch = /^(?:if|elif)\s+([\s\S]+)$/.exec(trimmed);
+    if (openIfMatch && !trimmed.endsWith(":")) {
+      let combined = openIfMatch[1];
+      let closed = false;
+      for (let down = li + 1; down < lines.length && down <= li + 12; down++) {
+        const downTrim = lines[down].trim();
+        if (!downTrim) continue;
+        combined = `${combined} ${downTrim}`;
+        if (downTrim.endsWith(":")) {
+          combined = combined.slice(0, -1).trim();
+          closed = true;
+          break;
+        }
+      }
+      if (closed) {
+        return classifyConditionExpr(combined, { lang: "py" }) === "conditional";
+      }
+    }
+
+    // Multi-line `if (\n  cond1\n  or cond2\n):` closing header line
+    if (/^\)\s*:\s*$/.test(trimmed) || (trimmed.endsWith(":") && !/^(?:else|try|finally|except|with|for|while|match|case)\b/.test(trimmed))) {
+      let combined = trimmed.slice(0, -1).trim();
+      for (let up = li - 1; up >= 0 && up >= li - 12; up--) {
+        const upRaw = lines[up];
+        const upTrim = upRaw.trim();
+        if (!upTrim) continue;
+        combined = `${upTrim} ${combined}`;
+        const upIf = /^(?:if|elif)\s+([\s\S]+)$/.exec(combined);
+        if (upIf) {
+          return classifyConditionExpr(upIf[1], { lang: "py" }) === "conditional";
+        }
+        if (/^(?:async\s+)?def\s+|^class\s+|^except\b|^try\b|^for\b|^while\b|^with\b/.test(upTrim)) {
+          break;
+        }
+      }
+    }
+
+    if (/^else\s*:\s*$/.test(trimmed)) {
+      // Find matching `if`/`elif` at the same indent
+      for (let up = li - 1; up >= 0; up--) {
+        const upRaw = lines[up];
+        const upTrim = upRaw.trim();
+        if (!upTrim) continue;
+        const upIndent = measureIndent(upRaw);
+        if (upIndent < indent) break;
+        if (upIndent === indent) {
+          const matchIf = /^(?:if|elif)\s+([\s\S]+?)\s*:\s*$/.exec(upTrim);
+          if (matchIf) {
+            return classifyConditionExpr(matchIf[1], { lang: "py" }) === "conditional";
+          }
+          if (/^(?:try|for|while)\b/.test(upTrim)) return false;
+        }
+      }
+      return false;
+    }
+
+    const exceptMatch = /^except(?:\s+([^:]+))?\s*:\s*$/.exec(trimmed);
+    if (exceptMatch) {
+      return isStrictPyOptionalDepExcept(exceptMatch[1] || "");
+    }
+  }
+  return false;
+}
+
+function readPrecedingBraceCondition(maskedText, openBraceIdx, lang) {
+  const lookback = maskedText.slice(Math.max(0, openBraceIdx - 260), openBraceIdx).trimEnd();
+  if (!lookback) return { kind: "other", expr: "" };
+  if (/\belse\s*$/.test(lookback)) {
+    return { kind: "else", expr: "", elseOffset: openBraceIdx - (maskedText.slice(Math.max(0, openBraceIdx - 260), openBraceIdx).length - lookback.length) };
+  }
+  if (lang === "go") {
+    const m = /(?:^|[;{\n])\s*if\s+([\s\S]+?)\s*$/.exec(lookback);
+    if (m) return { kind: "if", expr: m[1].trim() };
+    return { kind: "other", expr: "" };
+  }
+  // JS/TS: `if (<cond>)` right before `{`
+  if (lookback.endsWith(")")) {
+    let depth = 0;
+    let openParen = -1;
+    for (let i = lookback.length - 1; i >= 0; i--) {
+      if (lookback[i] === ")") depth += 1;
+      else if (lookback[i] === "(") {
+        depth -= 1;
+        if (depth === 0) {
+          openParen = i;
+          break;
+        }
+      }
+    }
+    if (openParen >= 0) {
+      const beforeParen = lookback.slice(0, openParen).trimEnd();
+      if (/\bif\s*$/.test(beforeParen)) {
+        return { kind: "if", expr: lookback.slice(openParen + 1, -1).trim() };
+      }
+    }
+  }
+  return { kind: "other", expr: "" };
+}
+
+function isBraceCallConditionallyGuarded(maskedText, callStartIdx, lang) {
+  // 1. JS brace-less single-line guard: `if (!HAS_X) t.skip(...)`
+  if (lang === "js") {
+    const lineStart = maskedText.lastIndexOf("\n", callStartIdx - 1) + 1;
+    const beforeCall = maskedText.slice(lineStart, callStartIdx).trimEnd();
+    if (beforeCall.endsWith(")")) {
+      let depth = 0;
+      let openParen = -1;
+      for (let i = beforeCall.length - 1; i >= 0; i--) {
+        if (beforeCall[i] === ")") depth += 1;
+        else if (beforeCall[i] === "(") {
+          depth -= 1;
+          if (depth === 0) {
+            openParen = i;
+            break;
+          }
+        }
+      }
+      if (openParen >= 0 && /\bif\s*$/.test(beforeCall.slice(0, openParen).trimEnd())) {
+        const expr = beforeCall.slice(openParen + 1, -1).trim();
+        return classifyConditionExpr(expr, { lang: "js", allowStringTruthy: true }) === "conditional";
+      }
+    }
+  }
+
+  // 2. Find enclosing `{`
+  let depth = 0;
+  let enclosingOpen = -1;
+  for (let i = callStartIdx - 1; i >= 0; i--) {
+    const ch = maskedText[i];
+    if (ch === "}") depth += 1;
+    else if (ch === "{") {
+      if (depth === 0) {
+        enclosingOpen = i;
+        break;
+      }
+      depth -= 1;
+    }
+  }
+  if (enclosingOpen < 0) return false;
+
+  const header = readPrecedingBraceCondition(maskedText, enclosingOpen, lang);
+  if (header.kind === "if") {
+    return classifyConditionExpr(header.expr, { lang, allowStringTruthy: lang === "js" }) === "conditional";
+  }
+  if (header.kind === "else") {
+    // Walk back across the preceding `if { ... }` block before `else`
+    const beforeElse = maskedText.slice(0, enclosingOpen).replace(/\belse\s*$/, "").trimEnd();
+    if (beforeElse.endsWith("}")) {
+      let bDepth = 0;
+      let ifOpen = -1;
+      for (let i = beforeElse.length - 1; i >= 0; i--) {
+        if (beforeElse[i] === "}") bDepth += 1;
+        else if (beforeElse[i] === "{") {
+          bDepth -= 1;
+          if (bDepth === 0) {
+            ifOpen = i;
+            break;
+          }
+        }
+      }
+      if (ifOpen >= 0) {
+        const ifHeader = readPrecedingBraceCondition(maskedText, ifOpen, lang);
+        if (ifHeader.kind === "if") {
+          return classifyConditionExpr(ifHeader.expr, { lang, allowStringTruthy: lang === "js" }) === "conditional";
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministically classify test skip markers into unconditional/constant-truthy skips
+ * vs runtime-conditional environment/dependency skips, scoped by file extension.
+ */
+export function analyzeSkipMarkers(maskedText, filePath = "") {
+  const empty = {
+    unconditionalCount: 0,
+    conditionalCount: 0,
+    totalCount: 0,
+    unconditionalTokens: [],
+    conditionalTokens: [],
+    conditionalMatches: []
+  };
+  if (!maskedText) return empty;
+
+  const ext = path.extname(stripAuditQuotes(filePath)).toLowerCase();
+  const isPy = ext === ".py";
+  const isJsTs = /\.[cm]?[jt]sx?$/.test(ext);
+  const isGo = ext === ".go";
+  const isRust = ext === ".rs";
+  const isJavaKt = ext === ".java" || ext === ".kt";
+  const isCSharp = ext === ".cs";
+  const isUnknownExt = !ext;
+  const isJsLike = isJsTs || isUnknownExt || ext === ".rb" || ext === ".dart" || ext === ".ex" || ext === ".exs";
+
+  const unconditionalTokens = [];
+  const conditionalTokens = [];
+  const conditionalMatches = [];
+  const pushUncond = (token) => {
+    unconditionalTokens.push(token);
+  };
+  const pushCond = (token, kind, index) => {
+    conditionalTokens.push(token);
+    conditionalMatches.push({ token, kind, index });
+  };
+
+  if (isJsLike) {
+    JS_UNCOND_METHOD_SKIP_RE.lastIndex = 0;
+    let m;
+    while ((m = JS_UNCOND_METHOD_SKIP_RE.exec(maskedText)) !== null) {
+      pushUncond(`${m[1]}.${m[2]}`);
+    }
+    JS_SKIP_IF_RE.lastIndex = 0;
+    while ((m = JS_SKIP_IF_RE.exec(maskedText)) !== null) {
+      const openIdx = m.index + m[0].length - 1;
+      const inner = readBalancedParenContent(maskedText, openIdx);
+      const cond = extractSkipIfConditionArg(inner || "");
+      const cls = classifyConditionExpr(cond, { lang: "js", allowStringTruthy: true });
+      if (cls === "unconditional") pushUncond(`${m[1]}.skipIf(true)`);
+      else if (cls === "conditional") pushCond(`${m[1]}.skipIf`, "decl", m.index);
+    }
+    JS_XSKIP_RE.lastIndex = 0;
+    while ((m = JS_XSKIP_RE.exec(maskedText)) !== null) {
+      pushUncond(m[1]);
+    }
+    JS_NODE_SKIP_OPT_RE.lastIndex = 0;
+    while ((m = JS_NODE_SKIP_OPT_RE.exec(maskedText)) !== null) {
+      pushUncond("{ skip: true }");
+    }
+  }
+
+  if (isJsTs || isUnknownExt) {
+    JS_T_SKIP_RE.lastIndex = 0;
+    let m;
+    while ((m = JS_T_SKIP_RE.exec(maskedText)) !== null) {
+      if (isBraceCallConditionallyGuarded(maskedText, m.index, "js")) {
+        pushCond("if→t.skip", "call", m.index);
+      } else {
+        pushUncond("t.skip");
+      }
+    }
+  }
+
+  if (isPy || isUnknownExt) {
+    PY_MARK_UNCOND_RE.lastIndex = 0;
+    let m;
+    while ((m = PY_MARK_UNCOND_RE.exec(maskedText)) !== null) {
+      pushUncond(`@pytest.mark.${m[1]}`);
+    }
+    PY_MARK_SKIPIF_RE.lastIndex = 0;
+    while ((m = PY_MARK_SKIPIF_RE.exec(maskedText)) !== null) {
+      const afterEnd = m.index + m[0].length;
+      const rest = maskedText.slice(afterEnd);
+      const parenMatch = /^\s*\(/.exec(rest);
+      if (parenMatch) {
+        const openIdx = afterEnd + parenMatch[0].length - 1;
+        const inner = readBalancedParenContent(maskedText, openIdx);
+        const cond = extractSkipIfConditionArg(inner || "", { allowConditionKwarg: true });
+        const cls = classifyConditionExpr(cond, { lang: "py", allowStringTruthy: false });
+        if (cls === "unconditional") pushUncond("@pytest.mark.skipif(True)");
+        else if (cls === "conditional") pushCond("@pytest.mark.skipif", "decorator", m.index);
+      } else {
+        pushCond("@pytest.mark.skipif", "decorator", m.index);
+      }
+    }
+    PY_UNITTEST_SKIP_RE.lastIndex = 0;
+    while ((m = PY_UNITTEST_SKIP_RE.exec(maskedText)) !== null) {
+      const variant = m[1] || "";
+      if (!variant) {
+        pushUncond("@unittest.skip");
+        continue;
+      }
+      const afterEnd = m.index + m[0].length;
+      const rest = maskedText.slice(afterEnd);
+      const parenMatch = /^\s*\(/.exec(rest);
+      if (parenMatch) {
+        const openIdx = afterEnd + parenMatch[0].length - 1;
+        const inner = readBalancedParenContent(maskedText, openIdx);
+        const cond = extractSkipIfConditionArg(inner || "", { allowConditionKwarg: true });
+        const invert = variant === "Unless";
+        const cls = classifyConditionExpr(cond, { lang: "py", invert, allowStringTruthy: false });
+        if (cls === "unconditional") {
+          pushUncond(invert ? "@unittest.skipUnless(False)" : "@unittest.skipIf(True)");
+        } else if (cls === "conditional") {
+          pushCond(`@unittest.skip${variant}`, "decorator", m.index);
+        }
+      } else {
+        pushCond(`@unittest.skip${variant}`, "decorator", m.index);
+      }
+    }
+    PY_CALL_SKIP_RE.lastIndex = 0;
+    while ((m = PY_CALL_SKIP_RE.exec(maskedText)) !== null) {
+      if (isPythonCallConditionallyGuarded(maskedText, m.index)) {
+        pushCond(`if→${m[1]}`, "call", m.index);
+      } else {
+        pushUncond(m[1]);
+      }
+    }
+  }
+
+  if (isGo || isUnknownExt) {
+    GO_T_SKIP_RE.lastIndex = 0;
+    let m;
+    while ((m = GO_T_SKIP_RE.exec(maskedText)) !== null) {
+      if (isBraceCallConditionallyGuarded(maskedText, m.index, "go")) {
+        pushCond(`if→${m[1]}`, "call", m.index);
+      } else {
+        pushUncond(m[1]);
+      }
+    }
+  }
+
+  if (isRust || isUnknownExt) {
+    RUST_IGNORE_RE.lastIndex = 0;
+    while (RUST_IGNORE_RE.exec(maskedText) !== null) {
+      pushUncond("#[ignore]");
+    }
+  }
+
+  if (isJavaKt || isUnknownExt) {
+    JVM_IGNORE_RE.lastIndex = 0;
+    let m;
+    while ((m = JVM_IGNORE_RE.exec(maskedText)) !== null) {
+      pushUncond(`@${m[1]}`);
+    }
+  }
+
+  if (isCSharp || isUnknownExt) {
+    CSHARP_IGNORE_RE.lastIndex = 0;
+    let m;
+    while ((m = CSHARP_IGNORE_RE.exec(maskedText)) !== null) {
+      pushUncond(m[1].startsWith("Fact") ? "[Fact(Skip=...)]" : "[Ignore]");
+    }
+  }
+
+  return {
+    unconditionalCount: unconditionalTokens.length,
+    conditionalCount: conditionalTokens.length,
+    totalCount: unconditionalTokens.length + conditionalTokens.length,
+    unconditionalTokens,
+    conditionalTokens,
+    conditionalMatches
+  };
+}
+
+export function computeSkipTokenDeltas(beforeTokens, afterTokens, cap = Infinity) {
+  const beforeCounts = new Map();
+  for (const tok of beforeTokens || []) {
+    beforeCounts.set(tok, (beforeCounts.get(tok) || 0) + 1);
+  }
+  const afterCounts = new Map();
+  for (const tok of afterTokens || []) {
+    afterCounts.set(tok, (afterCounts.get(tok) || 0) + 1);
+  }
+  const deltas = [];
+  let remaining = Number.isFinite(cap) ? Math.max(0, cap) : Infinity;
+  for (const [token, aCount] of afterCounts.entries()) {
+    if (remaining <= 0) break;
+    const diff = aCount - (beforeCounts.get(token) || 0);
+    if (diff > 0) {
+      const take = Math.min(diff, remaining);
+      deltas.push({ token, count: take });
+      remaining -= take;
+    }
+  }
+  return deltas;
+}
+
+export function countEffectiveAssertions(maskedText) {
+  if (!maskedText) return 0;
+  const rawAsserts = countPatternMatchesInText(maskedText, TEST_ASSERTION_RE);
+  const tautAsserts = countPatternMatchesInText(maskedText, TAUTOLOGY_ASSERT_RE);
+  const throwAsserts = countPatternMatchesInText(maskedText, THROW_REJECT_ASSERT_RE);
+  const extraAsserts = countPatternMatchesInText(maskedText, EXTRA_EFFECTIVE_ASSERT_RE);
+  return Math.max(0, rawAsserts - tautAsserts) + throwAsserts + extraAsserts;
+}
+
+function findPatternMatchOffsets(maskedText, re) {
+  const offsets = [];
+  if (!maskedText) return offsets;
+  re.lastIndex = 0;
+  let m;
+  while ((m = re.exec(maskedText)) !== null) {
+    offsets.push(m.index);
+  }
+  return offsets;
+}
+
+function isPurelyClosingBoundary(bLines, filePath) {
+  if (!Array.isArray(bLines) || bLines.length === 0) return false;
+  const text = bLines.join("\n");
+  const masked = maskCodeForAudit(text, filePath);
+  if (
+    countPatternMatchesInText(masked, TEST_ASSERTION_RE) > 0 ||
+    countPatternMatchesInText(masked, TEST_CASE_DECL_RE) > 0
+  ) {
+    return false;
+  }
+  return bLines.every((l) => /^\s*[}\]);,]+\s*$/.test(l));
+}
+
+export function validateNewTestConditionalSlice(addedSlice, filePath, { isPrependMode = false } = {}) {
+  if (typeof addedSlice !== "string" || !addedSlice.trim()) return false;
+  if (isPrependMode && /\/\*|\*\/|"""|'''/.test(addedSlice)) return false;
+
+  const masked = maskCodeForAudit(addedSlice, filePath);
+  if (countPatternMatchesInText(masked, DEAD_BRANCH_GUARD_RE) > 0) return false;
+  if (countPatternMatchesInText(masked, TAUTOLOGY_ASSERT_RE) > 0) return false;
+
+  const skipInfo = analyzeSkipMarkers(masked, filePath);
+  if (skipInfo.unconditionalCount > 0 || skipInfo.conditionalCount === 0) return false;
+  if (countEffectiveAssertions(masked) < 1) return false;
+
+  const caseOffsets = findPatternMatchOffsets(masked, TEST_CASE_DECL_RE);
+  const pyClassOffsets = /\.py$/i.test(filePath) ? findPatternMatchOffsets(masked, PY_CLASS_TEST_DECL_RE) : [];
+  const allTargetOffsets = [...caseOffsets, ...pyClassOffsets].sort((a, b) => a - b);
+  if (caseOffsets.length === 0) return false;
+  const firstCaseIdx = caseOffsets[0];
+  const lastTargetIdx = allTargetOffsets[allTargetOffsets.length - 1];
+
+  // Positional invariants:
+  // - Call-based conditional skips (`if -> pytest.skip`, `if -> t.Skip`, etc.) MUST occur
+  //   AFTER a newly declared test case inside `addedSlice` (blocks smuggling skips into an
+  //   existing test body right before a dummy new test!).
+  // - Decorator conditional skips (`@pytest.mark.skipif`, `@unittest.skipIf/Unless`) MUST
+  //   have a newly declared test case or `class Test*` AFTER them inside `addedSlice`
+  //   (blocks dangling decorators that attach to an existing test following the hunk!).
+  for (const cm of skipInfo.conditionalMatches) {
+    if (cm.kind === "call" && cm.index < firstCaseIdx) {
+      return false;
+    }
+    if (cm.kind === "decorator" && cm.index > lastTargetIdx) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Determine whether conditional skip additions in `before -> after` live strictly
+ * inside newly appended test declarations (leaving every pre-existing test untouched).
+ */
+export function isPurelyAdditiveNewTestWithConditionalSkip(before, after, filePath) {
+  const beforeLines = String(before || "").replace(/\r\n/g, "\n").split("\n");
+  const afterLines = String(after || "").replace(/\r\n/g, "\n").split("\n");
+  let bStart = 0;
+  let bEnd = beforeLines.length;
+  while (bStart < bEnd && !beforeLines[bStart].trim()) bStart += 1;
+  while (bEnd > bStart && !beforeLines[bEnd - 1].trim()) bEnd -= 1;
+  const bTrimmed = beforeLines.slice(bStart, bEnd);
+  if (bTrimmed.length === 0) return false;
+
+  let aFirst = 0;
+  while (aFirst < afterLines.length && !afterLines[aFirst].trim()) aFirst += 1;
+  let aLast = afterLines.length - 1;
+  while (aLast >= 0 && !afterLines[aLast].trim()) aLast -= 1;
+
+  const matchesAt = (startIdx) => {
+    if (startIdx < 0 || startIdx + bTrimmed.length > afterLines.length) return false;
+    for (let k = 0; k < bTrimmed.length; k++) {
+      if (afterLines[startIdx + k] !== bTrimmed[k]) return false;
+    }
+    return true;
+  };
+
+  // Mode A: `before` preserved verbatim at the start, all new tests appended after it
+  if (matchesAt(aFirst)) {
+    const trailing = afterLines.slice(aFirst + bTrimmed.length).join("\n");
+    if (trailing.trim() && validateNewTestConditionalSlice(trailing, filePath, { isPrependMode: false })) {
+      return true;
+    }
+  }
+
+  // Mode B: `before` is purely closing delimiters (`}`, `});`), new tests prepended before it
+  const suffixStart = aLast - bTrimmed.length + 1;
+  if (suffixStart > aFirst && matchesAt(suffixStart) && isPurelyClosingBoundary(bTrimmed, filePath)) {
+    const prepended = afterLines.slice(aFirst, suffixStart).join("\n");
+    if (prepended.trim() && validateNewTestConditionalSlice(prepended, filePath, { isPrependMode: true })) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Reuse edit tool hunk arguments (zero disk I/O) to detect suspected test weakening:
  * newly added skip/ignore markers or net reduction of existing assertions in test files.
@@ -558,8 +1240,19 @@ export function detectTestAssertionWeakeningDetails(tool, args, options = {}) {
       const maskedBefore = maskCodeForAudit(before, rawFile);
       const maskedAfter = maskCodeForAudit(after, rawFile);
 
-      const oldSkipsHunk = countPatternMatchesInText(maskedBefore, TEST_SKIP_MARKER_RE);
-      let newSkipsHunk = countPatternMatchesInText(maskedAfter, TEST_SKIP_MARKER_RE);
+      const beforeSkipInfo = analyzeSkipMarkers(maskedBefore, rawFile);
+      const afterSkipInfo = analyzeSkipMarkers(maskedAfter, rawFile);
+      const addedUncondHunk = Math.max(0, afterSkipInfo.unconditionalCount - beforeSkipInfo.unconditionalCount);
+      const addedCondRawHunk = Math.max(0, afterSkipInfo.conditionalCount - beforeSkipInfo.conditionalCount);
+      const exemptCondHunk =
+        addedCondRawHunk > 0 &&
+        addedUncondHunk === 0 &&
+        isPurelyAdditiveNewTestWithConditionalSkip(before, after, rawFile);
+      const effCondBefore = exemptCondHunk ? 0 : beforeSkipInfo.conditionalCount;
+      const effCondAfter = exemptCondHunk ? 0 : afterSkipInfo.conditionalCount;
+
+      const oldSkipsHunk = beforeSkipInfo.unconditionalCount + effCondBefore;
+      let newSkipsHunk = afterSkipInfo.unconditionalCount + effCondAfter;
       // Catch tight hunks inside JS/TS test files that flip `skip: false` -> `skip: true`
       // without including the enclosing `test(` header line, while avoiding double-counting.
       if (/\.[cm]?[jt]sx?$/i.test(rawFile)) {
@@ -691,6 +1384,7 @@ export function filterTestWeakeningByAppliedFiles(weakening, details, partialRec
   let droppedAssert = 0;
   let droppedTestCases = 0;
   let weakenedAssert = 0;
+  let zeroEffectiveAsserts = false;
   const files = [];
   for (let i = 0; i < details.length; i++) {
     if (!matched.has(i)) continue;
@@ -699,16 +1393,20 @@ export function filterTestWeakeningByAppliedFiles(weakening, details, partialRec
     droppedAssert += Number(d.droppedAssert) || 0;
     droppedTestCases += Number(d.droppedTestCases) || 0;
     weakenedAssert += Number(d.weakenedAssert) || 0;
+    if (d.zeroEffectiveAsserts) zeroEffectiveAsserts = true;
     if (d.label && files.length < 5) files.push(d.label);
   }
 
-  if (addedSkip === 0 && droppedAssert === 0 && droppedTestCases === 0 && weakenedAssert === 0) return null;
+  if (addedSkip === 0 && droppedAssert === 0 && droppedTestCases === 0 && weakenedAssert === 0 && !zeroEffectiveAsserts) {
+    return null;
+  }
   return {
     files,
     addedSkip,
     droppedAssert,
     ...(droppedTestCases > 0 ? { droppedTestCases } : {}),
-    ...(weakenedAssert > 0 ? { weakenedAssert } : {})
+    ...(weakenedAssert > 0 ? { weakenedAssert } : {}),
+    ...(zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {})
   };
 }
 
