@@ -27,12 +27,12 @@
 
 ```powershell
 # Windows（PowerShell 一行直装）
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.3/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.4/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux（一行直装）
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.3/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.4/install.sh | sh
 ```
 
 **装好即刻生效：** 默认开启**「免费版保护」**、**「自动重试 3 次」**与**「防偷懒/防伪绿守卫（0 额外额度）」**——改完代码测试仍红、试图写 `|| true` 造假通过或留下未实现假桩时自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16
 <summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.16.3.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.16.3.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.16.4.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.16.4.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -144,7 +144,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
-历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.3/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.3/docs/proposals/free-tier-v2.3.md)
+历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.4/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.4/docs/proposals/free-tier-v2.3.md)
 
 ### 5. 右侧面板与一键自更新
 
@@ -235,6 +235,12 @@ npm run pack:release
 ## 近期更新
 
 完整历史版本与安装包见 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases)。
+
+### v2.16.4
+
+- **测试完整性保护精准区分条件环境跳过与无条件跳过**：不再把 Python 的 `@pytest.mark.skipif(not HAS_FFMPEG, ...)`、`@unittest.skipUnless(...)`、`if ...: pytest.skip(...)`、`except (ImportError, ModuleNotFoundError, FileNotFoundError): pytest.skip(...)`，以及 JS `it.skipIf(!HAS_DOCKER)`、Go `if testing.Short() { t.Skip(...) }` 一刀切判成“偷懒跳过”，并按文件后缀隔离规则避免 Go 正则误伤 Python 的 `t.skip()`/`b.skip()`；真正的无条件跳过、嵌套取反恒真条件（如 `skipif(not (False))` / `skipIf(!!true)`）与宽泛 `except Exception: pytest.skip(...)` 吞错转跳继续严格拦截。
+- **消除新建测试文件与未读盘覆写误报**：新建测试文件在具备有效断言的前提下，合法条件环境跳过与清理代码（`except OSError: pass`、`catch {}`、辅助函数 `return;`）直接放行，但出现无条件跳过、永真断言、死分支或**声明用例却全文件 0 有效断言**时仍强制确认；工作区外、超 512 KB 与 PostToolUse 下的 `Overwrite: true` 覆写不再用空基线把原有 skip 误算为新增。
+- **弹窗文案直接展示命中符号并严守反夹带/红灯底线**：确认弹窗现区分「新建测试文件」与「弱化已有测试」并附具体命中标记（如 `（命中：@pytest.mark.skip ×3）`）；给已有测试套条件跳过、夹带偷改旧用例及红灯失败期内追加跳过测试仍保持强制拦截。
 
 ### v2.16.3
 
