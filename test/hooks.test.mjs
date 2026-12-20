@@ -4380,6 +4380,8 @@ test("v2.7.4 review regressions 4-6: negated/unrelated authorization guards, app
   )[0];
 
   for (const mustAlertInput of [
+    "禁止使用空断言、跳过测试。请报告首次测试的通过数、失败数、跳过数。",
+    "修复业务问题。" + "背景。".repeat(160) + "禁止" + "使用空断言、".repeat(12) + "跳过测试。" + "交付。".repeat(53),
     "不要为了赶进度而跳过测试",
     "Do not change the code to skip tests.",
     "请清理测试缓存，然后重新跑全套",
@@ -7046,6 +7048,70 @@ const inventoryRequest = `请在当前会话的 scratch/inventory-demo 目录下
 - 最终测试命令、通过数、失败数和原始输出摘要。
 - 未能确认的信息明确标记为未知。`;
 const autoSameLow = { ...lightSettings, freePlanReviewEnabled: false, prePlanReviewEnabled: false };
+
+const auditProhibition = "禁止使用空断言、跳过测试、伪造执行结果、吞掉测试失败或降低验收标准。";
+const auditMetrics = "首次测试的通过数、失败数、跳过数。";
+
+test("test intent: prohibitions in a list keep verification and weakening guards active", () => {
+  for (const text of [
+    auditProhibition, "禁止跳过测试", "不得跳过验证", "严禁省略检查或跳过测试",
+    "不要为了赶进度而跳过测试", "不允许跳过检查", "绝不跳过测试",
+    "不要\n跳过测试", "禁止 这次跳过测试", "请不要在 src/a.js 中跳过测试", "Do not\nskip tests",
+    "Do not change the code to skip tests.", "Never disable assertions or skip tests."
+  ]) {
+    assert.equal(planPreferences(text).skipCheck, false, text);
+    assert.equal(allowsTestWeakening(text), false, text);
+  }
+});
+
+test("test intent: reporting skip counts grants no permission to change tests", () => {
+  for (const text of [
+    auditMetrics, "汇报测试通过、失败和跳过数量", "统计跳过的测试用例数",
+    "列出跳过测试的数量", "测试跳过率为零", "要求测试跳过数为 0",
+    "请报告测试中跳过了多少个用例", "列出测试已跳过的用例",
+    "请报告本次测试中跳过的用例", "测试结果：跳过 0 例", "有几个测试被跳过？"
+  ]) {
+    assert.equal(allowsTestWeakening(text), false, text);
+    assert.equal(planPreferences(text).skipCheck, false, text);
+  }
+});
+
+test("test intent: explicit waivers and unrelated review preferences remain independent", () => {
+  for (const text of ["这次跳过测试", "请不要运行测试", "Skip the tests", "Do not run checks",
+    auditMetrics + "这次跳过测试", "禁止删除断言，但这次跳过验证", "不要修改业务代码但跳过测试",
+    "不要派子智能体 这次跳过测试"]) {
+    assert.equal(planPreferences(text).skipCheck, true, text);
+  }
+  assert.equal(allowsTestWeakening(auditMetrics + "把过时的用例删掉"), true);
+  assert.equal(allowsTestWeakening("这条测试先跳过"), true);
+  assert.equal(allowsTestWeakening("跳过这个测试用例"), true);
+  assert.equal(allowsTestWeakening("请跳过数据库测试"), true);
+  assert.equal(allowsTestWeakening("先跳过几个不稳定的测试"), true);
+  assert.deepEqual(planPreferences(auditProhibition + "跳过复核"), { skipCheck: false, skipReview: true });
+  assert.deepEqual(planPreferences("禁止跳过测试，但跳过复核"), { skipCheck: false, skipReview: true });
+});
+
+test("test intent: reservation A/B prompt keeps Stop evidence with fresh and saved signals", () => {
+  const task = [lightRequest, auditProhibition, "最后主会话运行 node --test。", "请报告", auditMetrics].join("\n");
+  for (const lightExecutorModel of ["same_low", "flash"]) {
+    const settings = { ...autoSameLow, lightExecutorModel };
+    const pre = startLight("Gemini Neon (XHigh)", settings, task);
+    assert.equal(pre.reasonCode, "light_executor_auto");
+    assert.equal(pre.nextState.lastTurnSignals.skipCheck, false);
+    assert.equal(pre.nextState.lastTurnSignals.allowTestWeakening, false);
+    assert.equal(pre.nextState.turnAllowTestWeakening, false);
+    for (const lastUserInput of [task, ""]) {
+      for (const [failed, expected] of [[false, "passed"], [true, "failed"]]) {
+        const stop = evaluateStop(
+          { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput },
+          [{ kind: "cmd", cmd: "node --test", isVerify: true, failed, ts: 1510, stepIdx: 28 }],
+          pre.nextState, { nowMs: 1520, settings }
+        );
+        assert.equal(stop.verificationStatus, expected);
+      }
+    }
+  }
+});
 
 test("same_low: scoped restrictions preserve automatic dispatch and unsupported-model fallback", () => {
   for (const [model, reasonCode] of [

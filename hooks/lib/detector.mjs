@@ -1943,7 +1943,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   }
 
   const allowWeakeningThisTurn = Boolean(
-    allowsTestWeakening(intentProse) ||
+    allowsTestWeakening(rawLastUserInput) ||
       nextState.freePlan?.allowTestWeakening ||
       nextState.deliveryGate?.allowTestWeakening ||
       nextState.turnAllowTestWeakening
@@ -4297,7 +4297,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   stateChanged = true;
 
   const stopAllowWeakening = Boolean(
-    (hasFreshInput ? allowsTestWeakening(intentProse) : Boolean(savedSignals?.allowTestWeakening)) ||
+    (hasFreshInput ? allowsTestWeakening(rawLastUserInput) : Boolean(savedSignals?.allowTestWeakening)) ||
       plan?.allowTestWeakening ||
       deliveryGate?.allowTestWeakening ||
       nextState.turnAllowTestWeakening

@@ -1410,21 +1410,35 @@ export function filterTestWeakeningByAppliedFiles(weakening, details, partialRec
   };
 }
 
+// Keep enumeration marks (、) inside the scope of the prohibition. A separate
+// clause can still grant permission, e.g. "禁止删除断言，但这次跳过验证".
+const TEST_CLAUSE_RE = /(?:[^。.!！?？;；\n,，]|\.(?=\w))+/g;
+const NEGATED_TEST_ACTION_ZH =
+  /(?:别|不要|请勿|切勿|勿|不应(?:该)?|不可(?!用|行|能)|不能(?!用|跑|通过)|不许|不得|禁止|严禁|不准|不允许|避免|不(?=跳过|省略))\s*(?:(?!但|不过|而是|\s(?:这|本)[次轮]跳过)[\s\S])*/g;
+const NEGATED_TEST_ACTION_EN =
+  /\b(?:do\s+not|don['’]t|never|must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|avoid|refuse\s+to|forbid(?:den)?(?:\s+to)?|not\s+allowed\s+to|no\s+(?:skipping|removing|deleting|dropping|disabling|weakening))\b(?:(?!\b(?:but|however)\b)[\s\S])*/gi;
+
+function normalizeSkipMentions(text) {
+  return text
+    // A line wrap between "do not" and "skip" must not turn a ban into permission.
+    .replace(/(别|不要|勿|不应该?|不可|不能|不许|不得|禁止|严禁|不准|不允许|避免|\bnot|n['’]t|\bnever|\bavoid)\s+(?=跳过|省略|skip\b|omit\b)/gi, "$1 ")
+    // Mask only the reported action, keeping independent directives in the same request.
+    .replace(/(?:已经?|被)跳过|跳过(?=的(?:测试|单测|用例)|[ \t]*(?:[:：][ \t]*\d|0(?!\d)|了?多少))/g, "未执行")
+    .replace(/跳过(?=[ \t]*(?:(?:测试|单测)(?:用例)?|用例)?的?(?:数量|数目|数(?!据|字|值)|次数|率|比例|情况))/g, "未执行");
+}
+
+export function normalizeSkipNegations(text) {
+  const maskSkip = phrase => phrase.replace(/跳过|省略|\b(?:skip|omit)\b/gi, "保留");
+  // Preserve direct waivers like "不要运行测试" and "do not run tests".
+  return normalizeSkipMentions(String(text || "")).replace(TEST_CLAUSE_RE, clause =>
+    clause.replace(NEGATED_TEST_ACTION_ZH, maskSkip).replace(NEGATED_TEST_ACTION_EN, maskSkip)
+  );
+}
+
 export function allowsTestWeakening(text) {
   const stripped = String(text || "").replace(/```[\s\S]*?```/g, " ");
-  const clauses = stripped.split(/[。.!！?？;\n,，]+/);
-  for (const rawClause of clauses) {
-    const clause = rawClause.trim();
-    if (!clause) continue;
-    const sanitized = clause
-      .replace(
-        /(?:别|不要|请勿|切勿|勿|不应(?:该)?|不可(?!用|行|能)|不能(?!用|跑|通过)|不许|不得|禁止|严禁|不准|不允许)(?:(?!但是|不过|而是)[\s\S])*/g,
-        "保留"
-      )
-      .replace(
-        /\b(?:do\s+not|don['’]t|never|must\s+not|mustn['’]t|should\s+not|shouldn['’]t|cannot|can['’]t|avoid|refuse\s+to|forbid(?:den)?(?:\s+to)?|not\s+allowed\s+to|no\s+(?:skipping|removing|deleting|dropping|disabling|weakening))\b(?:(?!\b(?:but|however)\b)[\s\S])*/gi,
-        "keep"
-      );
+  for (const [clause] of normalizeSkipMentions(stripped).matchAll(TEST_CLAUSE_RE)) {
+    const sanitized = clause.replace(NEGATED_TEST_ACTION_ZH, "保留").replace(NEGATED_TEST_ACTION_EN, "keep");
     if (ALLOW_TEST_WEAKENING_ZH_RE.test(sanitized) || ALLOW_TEST_WEAKENING_EN_RE.test(sanitized)) {
       return true;
     }

@@ -38,6 +38,7 @@ import {
   isTestFilePath,
   matchAppliedFileEntries,
   normalizeRelativeAuditPath,
+  normalizeSkipNegations,
   pathKey,
   SOURCE,
   sourceText
@@ -192,13 +193,6 @@ function receiptStatus(receipt, edits) {
     }
   }
   return passed && !pendingFailure ? "passed" : "pending";
-}
-
-function normalizeSkipNegations(text) {
-  return String(text || "").replace(
-    /(?:别|不要|请勿|不应|不可|不能|不许)\s*(?:跳过|省略)|\b(?:do\s+not|don['’]t|never|must\s+not)\s+(?:skip|omit)\b/gi,
-    "执行"
-  );
 }
 
 export function planPreferences(text) {
