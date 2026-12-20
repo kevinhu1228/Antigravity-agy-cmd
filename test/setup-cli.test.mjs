@@ -218,6 +218,10 @@ test("Phase 0 / Baseline 1: all 26 explicit CLI flags, syntax/semantic exit code
   assert.equal(sInit.configuredByUser, true);
   assert.equal(sInit.onboardingShown, true);
 
+  const sameLow = runCli(["--state-dir", st, "--light-executor-model", "same_low", "--json"]);
+  assert.equal(sameLow.status, 0, sameLow.stderr);
+  assert.equal(JSON.parse(sameLow.stdout).settings.lightExecutorModel, "same_low");
+
   // Paid -> Paid preserves boostEnabled=false
   const rSamePaid = runCli(["--plan-tier", "paid", "--state-dir", st, "--json"]);
   assert.equal(rSamePaid.status, 0, rSamePaid.stderr);
@@ -507,6 +511,12 @@ test("Phase 0 / Baseline 4: standalone skill mode (isolated copy without hooks/l
   assert.equal(tierObj.mode, "standalone");
   assert.equal(tierObj.planTier, "free");
   assert.match(tierObj.configRev, /^[0-9a-f]{16}$/);
+
+  for (const args of [["--light-executor-model", "same_low"], ["--light-executor", "auto"]]) {
+    const result = runCli([...args, "--json", "--config-dir", saCfg, "--state-dir", saState], { script: saCli });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).settings.lightExecutorModel, "same_low");
+  }
 
   // Reinstall prunes unmodified retired.md, keeps user-edited edited.md & user local-notes.md
   fs.writeFileSync(path.join(destSkill, "edited.md"), "user edits\n", "utf8");

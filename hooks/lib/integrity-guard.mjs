@@ -9,7 +9,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { nonEmptyString, parseMaybeJson, sanitizeSnippet } from "./common.mjs";
+import { nonEmptyString, normalizeSubagentRole, parseMaybeJson, sanitizeSnippet } from "./common.mjs";
 import {
   hasVerifyCommand,
   isReadOnlyInspectCommand,
@@ -2610,7 +2610,7 @@ export function extractInvokeSubagentResearchTargets(rawArgs) {
     for (let i = 0; i < parsedList.length; i++) {
       const item = parsedList[i];
       if (!item || typeof item !== "object") continue;
-      const t = nonEmptyString(item.TypeName ?? item.typeName ?? item.type_name).toLowerCase();
+      const t = normalizeSubagentRole(item.TypeName ?? item.typeName ?? item.type_name);
       if (t === "research") {
         targetIndices.push(i);
       }
@@ -2622,7 +2622,7 @@ export function extractInvokeSubagentResearchTargets(rawArgs) {
   }
 
   // Flat shape: TypeName / Prompt
-  const flatType = nonEmptyString(args.TypeName ?? args.typeName ?? args.type_name).toLowerCase();
+  const flatType = normalizeSubagentRole(args.TypeName ?? args.typeName ?? args.type_name);
   if (flatType === "research") {
     const promptKey = Object.prototype.hasOwnProperty.call(args, "Prompt")
       ? "Prompt"

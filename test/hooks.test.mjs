@@ -108,6 +108,7 @@ import { runPostToolUse } from "../hooks/post-tool-use.mjs";
 import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import {
+  formatLightExecutorSummaryZh,
   readSettings,
   SettingsCorruptError,
   SettingsLockTimeoutError,
@@ -2217,8 +2218,13 @@ test("hook bootstrap checks configured roots, ignores the workspace and logs onl
   fs.mkdirSync(slot, { recursive: true });
   fs.cpSync(path.join(PLUGIN_ROOT, "hooks"), path.join(slot, "hooks"), { recursive: true });
   fs.copyFileSync(path.join(PLUGIN_ROOT, "plugin.json"), path.join(slot, "plugin.json"));
-  const env = makeEnv("", { HOME: home, USERPROFILE: home, PLUGIN_DATA: siblingData });
-  for (const key of ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT", "AGY_CMD_DEV_ROOT", "ANTIGRAVITY_CONFIG_DIR", "GEMINI_CONFIG_DIR", "GEMINI_HOME"]) {
+  // A desktop terminal can supply valid plugin roots even when HOME points to a fixture.
+  const env = makeEnv("", {
+    HOME: home, USERPROFILE: home, PLUGIN_DATA: siblingData,
+    ANTIGRAVITY_GEMINI_DIR: path.join(dir, "inherited-host"), ANTIGRAVITY_APP_DATA_DIR: path.join(dir, "host-data")
+  });
+  for (const key of ["PLUGIN_ROOT", "AGY_PLUGIN_ROOT", "AGY_CMD_DEV_ROOT", "ANTIGRAVITY_CONFIG_DIR",
+    "ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_APP_DATA_DIR", "GEMINI_CONFIG_DIR", "GEMINI_HOME"]) {
     delete env[key];
   }
   const spec = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"))["agy-cmd-router"];
@@ -2236,6 +2242,7 @@ test("hook bootstrap checks configured roots, ignores the workspace and logs onl
     }
     for (const name of filenames) fs.writeFileSync(path.join(root, "hooks", name), "");
   }
+  inertPlugin(path.join(dir, "inherited-host", "config", "plugins", "agy-cmd"), { copyRealBootstrap: true });
   inertPlugin(cwd);
   inertPlugin(path.join(dir, ".agents", "plugins", "agy-cmd"));
   const escaped = path.join(dir, "escaped");
@@ -6430,6 +6437,8 @@ test("Plan-High / Execute-Light (built-in 1x self): settings validation, intent 
 
   // 1. Settings defaults, 1x-only validation (rejects 'pro' / custom names), and disk normalization
   const defaults = readSettings(dir);
+  updateSettings(dir, { lightExecutorMode: "auto", lightExecutorModel: "same_low" });
+  assert.match(formatLightExecutorSummaryZh(readSettings(dir)), /本模型低思考 same_low（1×）/);
   assert.equal(defaults.lightExecutorMode, "off");
   assert.equal(defaults.lightExecutorModel, "flash");
 
@@ -6945,6 +6954,357 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.equal(afterCompact.nextState.lastActiveModel, "gemini-4-neon-xhigh");
 });
 
+function lightTail(...steps) {
+  return inspectTranscriptTail("synthetic", {
+    preloadedTailRaw: {
+      entries: steps.map((step, i) => ({ step: { step_index: i, ...step }, byteOffset: i * 100 })),
+      truncated: false, fileSize: steps.length * 100, malformedLines: 0, readStatus: "ok"
+    }
+  });
+}
+
+test("same_low: Helium, Orchestrator, model identity and effort boundaries", async () => {
+  const { resolveSameLowTarget } = await import("../hooks/lib/common.mjs");
+  for (const [name, effort] of [["Gemini Helium (Extra)", "xhigh"], ["gemini-helium-xhigh", "xhigh"],
+    ["Gemini Helium (Max)", "xhigh"], ["gemini-helium-minimal", "minimal"]]) {
+    assert.deepEqual(classifyModelTier(name), { tier: "mid_flash", rank: 2, effort });
+  }
+  assert.equal(classifyModelTier("qwen-max").effort, "unknown");
+  for (const family of ["Neon", "Carbon", "Hydrogen", "Helium"]) {
+    assert.equal(resolveSameLowTarget("gemini-4-" + family + "-high").displayHint, "Gemini " + family + " (Low)");
+  }
+  for (const model of ["Claude Sonnet", "GPT-5", "o3", "Gemini 3.1 Pro", "Flash Lite", "Argon", "Orchestrator (Neon + Helium)"]) {
+    assert.equal(resolveSameLowTarget(model).supported, false, model);
+  }
+  assert.equal(resolveSameLowTarget("future-z", "Neon").supported, null);
+  assert.equal(resolveSameLowTarget("", "Neon").family, "neon");
+  const gate = (activeModel, contextTokens, extra = {}) =>
+    evaluateLightExecutorGate({ activeModel, contextTokens, targetModel: "same_low", ...extra });
+  for (const planner of ["Neon", "Carbon"]) {
+    const tail = lightTail({ type: "USER_INPUT", content: "start" },
+      ...[planner, "Helium"].map(model => ({ type: "PLANNER_RESPONSE", model })));
+    assert.equal(gate("Helium (High)", 150000, { orchestratorDetected: tail.orchestratorDetectedInTail }).reasonCode,
+      "light_executor_skip_orchestrator");
+  }
+  for (const model of ["future-z", "Carbon", "claude-opus-5-5"]) {
+    assert.equal(gate(model, 65000, { settingsModel: "Neon (XHigh)" }).mainEffort, "unknown");
+  }
+  for (const [effort, limit] of [["XHigh", 60000], ["High", 100000], ["Medium", 120000], ["Low", 120000], ["", 100000]]) {
+    const model = "Gemini Helium " + effort;
+    assert.equal(gate(model, limit - 1, { mode: "auto" }).eligible, false);
+    assert.equal(gate(model, limit, { mode: "auto" }).eligible, true);
+    assert.equal(gate(model, 1000).eligible, !["Low", "Medium"].includes(effort));
+  }
+  assert.equal(gate("Helium (Minimal)", 150000).eligible, false);
+  assert.equal(gate("Claude Sonnet", 99999, { mode: "auto" }).reasonCode, "light_executor_skip_small_scope");
+  assert.equal(gate("Helium (High)", 65000, { targetModel: "flash" }).reasonCode, "light_executor_skip_no_spread");
+});
+
+const lightRequest = "修复 src/pay.mjs、src/auth.mjs 和 src/a.mjs 负数金额校验 bug 并补单测";
+const lightSettings = { lightExecutorModel: "same_low", lightExecutorMode: "auto", freePlanReviewEnabled: true };
+function startLight(model, settings = lightSettings, lastUserInput = lightRequest) {
+  return evaluatePreInvocation({ invocationNum: 0, initialNumSteps: 1, lastUserInput }, [], null,
+    { nowMs: 1500, settings, transcriptTail: { latestUserInputKey: "step:0", latestModel: model } });
+}
+
+// Desktop inventory reproduction: restrictions apply to the environment, not the task.
+const inventoryRequest = `请在当前会话的 scratch/inventory-demo 目录下，从零实现一个 Node.js 库存管理模块，直接完成开发和测试。
+
+一、创建以下文件
+- package.json
+- inventory.mjs
+- inventory.test.mjs
+- report.mjs
+- report.test.mjs
+
+二、功能要求
+1. 支持商品入库、出库、库存查询。
+2. 商品 SKU 必须是非空字符串。
+3. 入库和出库数量必须是正整数。
+4. 库存不足时拒绝出库，且不得改变原有库存。
+5. 支持批量出库，任一商品校验失败时整批回滚。
+6. 支持库存汇总、低库存商品筛选和按 SKU 排序。
+7. 汇总结果不得暴露内部可变数据。
+
+三、测试要求
+- 使用 Node.js 内置 node:test 和 assert。
+- 至少编写 18 个独立测试用例。
+- 覆盖正常流程、非法输入、库存不足、批量回滚、重复 SKU、空库存和数据隔离。
+- 最终在主会话中亲自执行 node --test 并核对结果。
+
+四、执行要求
+- 遵循当前客户端及已安装插件的默认执行策略。
+- 如果执行过程中遇到模型不可用、工具调用被拒绝或子任务启动失败，请保留真实错误信息，并继续完成原始开发任务。
+- 不要修改插件、客户端配置、模型设置或环境变量。
+- 不要人为构造错误回执或虚假执行记录。
+- 不安装第三方依赖，不修改 scratch 以外的文件。
+
+五、交付时说明
+- 实际创建的文件。
+- 实际执行任务的模型和分工，如可确认。
+- 是否遇到执行异常，以及如何处理。
+- 最终测试命令、通过数、失败数和原始输出摘要。
+- 未能确认的信息明确标记为未知。`;
+const autoSameLow = { ...lightSettings, freePlanReviewEnabled: false, prePlanReviewEnabled: false };
+
+test("same_low: scoped restrictions preserve automatic dispatch and unsupported-model fallback", () => {
+  for (const [model, reasonCode] of [
+    ["Gemini Neon (High)", "light_executor_auto"],
+    ["Claude Sonnet", "light_executor_same_low_unsupported_fallback"]
+  ]) {
+    const pre = startLight(model, autoSameLow, inventoryRequest);
+    assert.equal(pre.reasonCode, reasonCode);
+    assert.equal(pre.nextState.lastTurnSignals.explicitNoEdit, false);
+    assert.equal(pre.nextState.lastTurnSignals.directFixIntent, true);
+    const message = pre.injectStep.systemMessage.systemMessage;
+    if (model === "Claude Sonnet") {
+      assert.match(message, /Finish in main session.*No self dispatch/);
+      assert.equal(pre.nextState.lastLightExecTurn, 0);
+    } else {
+      assert.match(message, /Gemini Neon \(Low\)/);
+      assert.equal(pre.nextState.lastLightExecTurn, 1);
+    }
+  }
+});
+
+test("same_low: Stop checks desktop verification evidence with fresh or saved scoped intent", () => {
+  const pre = startLight("Gemini Neon (High)", autoSameLow, inventoryRequest);
+  for (const lastUserInput of [inventoryRequest, ""]) {
+    // Only the main-session verification is visible when the worker wrote the source.
+    for (const [failed, expected] of [[false, "passed"], [true, "failed"]]) {
+      const stop = evaluateStop(
+        { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput },
+        [{ kind: "cmd", cmd: "node --test", isVerify: true, failed, ts: 1510, stepIdx: 28 }],
+        pre.nextState, { nowMs: 1520, settings: autoSameLow }
+      );
+      assert.equal(stop.verificationStatus, expected);
+    }
+  }
+});
+
+test("same_low: local exclusions need a separate execution request and never cancel global constraints", () => {
+  for (const request of [
+    lightRequest + "，但不要修改插件配置",
+    lightRequest + "\n- 不要修改插件配置\n- 请汇报结果",
+    "禁止修改数据库结构。请" + lightRequest,
+    lightRequest + "，不要改测试，别动外部接口",
+    lightRequest + "，不要修改 `config/settings.json`",
+    lightRequest + "，只允许修改 src/ 目录内的文件",
+    lightRequest + "，不要修改 scratch 以外的文件",
+    "实现只读接口并补齐 src/a.mjs、src/b.mjs、src/c.mjs 的测试，不要修改配置",
+    "Fix src/pay.mjs, src/auth.mjs and src/a.mjs. Do not modify the database schema."
+  ]) {
+    assert.equal(hasSubstantiveExecutionIntent(request), true, request);
+    assert.equal(startLight("Gemini Neon (High)", autoSameLow, request).reasonCode, "light_executor_auto", request);
+  }
+  for (const request of [
+    "不要修改插件配置",
+    "不要修改插件配置，不修改 scratch 以外的文件。",
+    "帮我审查 src/a.mjs、src/b.mjs、src/c.mjs 的实现，不要修改配置",
+    "不要修改 `src/fix.ts`",
+    "Do not modify build/config.json.",
+    "Do not modify the database schema.",
+    "只读审查 src/a.mjs、src/b.mjs、src/c.mjs 的修复方案，不要修改插件配置",
+    "不要修改代码，只分析问题",
+    "先给方案，确认后再改，禁止修改数据库结构",
+    lightRequest + "，不要修改任何文件",
+    lightRequest + "，不要修改插件配置，也不要修改代码",
+    lightRequest + "，不要修改配置和代码",
+    lightRequest + "，不要修改任何项目文件，禁止修改数据库结构",
+    lightRequest + "，只分析，不要修改模型设置",
+    lightRequest + "，先等我确认后再修改",
+    "先等我确认\n再修改 src/a.mjs、src/b.mjs、src/c.mjs",
+    "Implement src/a.mjs, src/b.mjs and src/c.mjs. Do not edit any files."
+  ]) {
+    assert.equal(hasSubstantiveExecutionIntent(request), false, request);
+    const pre = startLight("Gemini Neon (High)", autoSameLow, request);
+    assert.equal(pre.nextState.lastTurnSignals.explicitNoEdit, true, request);
+    assert.equal(pre.nextState.lastTurnSignals.directFixIntent, false, request);
+    assert.equal(pre.nextState.lastLightExecTurn, 0, request);
+  }
+});
+
+test("same_low: fallback retains opt-in cold review and main-session blind review", () => {
+  const settings = { ...lightSettings, prePlanReviewEnabled: true };
+  for (const model of ["Claude Opus", "Gemini Neon (High)"]) {
+    const pre = startLight(model, settings);
+    const msg = pre.injectStep.systemMessage.systemMessage;
+    assert.match(msg, /TypeName='research'/);
+    assert.match(msg, /same_low/);
+    assert.equal(pre.nextState.freePlan.reviewOnly, true);
+    if (model === "Claude Opus") {
+      assert.equal(pre.reasonCode, "light_executor_same_low_unsupported_fallback");
+      assert.doesNotMatch(msg, /强规划·轻执行|轻模型执行|dispatch TypeName='self'/);
+      assert.equal(pre.nextState.freePlan.lightExecutorSuggested, undefined);
+      assert.equal(pre.nextState.lastPrePlanReviewTurn, pre.nextState.userTurnCount);
+    } else {
+      assert.match(msg, /Gemini Neon \(Low\)/);
+      assert.match(msg, /flash.*flash_lite.*pro/);
+      assert.equal(pre.nextState.freePlan.lightExecutorSuggested, true);
+      assert.equal(pre.nextState.freePlan.lightExecutorDispatched, false);
+    }
+    const reviewed = evaluatePreInvocation({ invocationNum: 1, initialNumSteps: 3, lastUserInput: lightRequest },
+      [{ kind: "edit", applied: true, ts: 1510, stepIdx: 2, path: "src/pay.mjs",
+        planEvidence: { key: pre.nextState.freePlan.key, wroteSource: true, edited: [] } }],
+      pre.nextState, { nowMs: 1520, settings, transcriptTail: { latestUserInputKey: "step:0" } });
+    assert.equal(reviewed.reasonCode, "approved_free_plan_review");
+    assert.match(reviewed.injectStep.systemMessage.systemMessage, /Main-session implementation finished/);
+  }
+  const skip = startLight("Claude Opus", settings, lightRequest + "，跳过计划审查");
+  assert.doesNotMatch(skip.injectStep.systemMessage.systemMessage, /TypeName='research'/);
+  const approval = "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>";
+  const planSettings = { ...lightSettings, lightExecutorMode: "plan_approved" };
+  assert.equal(startLight("GPT-5", planSettings, approval).reasonCode, "light_executor_same_low_unsupported_fallback");
+  const plan = startLight("Gemini Helium (High)", planSettings, approval);
+  assert.match(plan.injectStep.systemMessage.systemMessage, /Gemini Helium \(Low\)/);
+});
+
+test("same_low: rejected, pending and successful dispatch receipts control Stop exemptions", () => {
+  const input = { type: "USER_INPUT", content: lightRequest };
+  const call = id => ({ name: "invoke_subagent", id, args: { TypeName: "self", Model: "Gemini Neon (Low)" } });
+  const request = { type: "PLANNER_RESPONSE", tool_calls: [call("a")] };
+  const reject = { type: "GENERIC", tool_call_id: "a", status: "ERROR", error: "Unsupported model" };
+  const ok = { type: "GENERIC", tool_call_id: "a", status: "DONE", content: "Launched subagent" };
+  const done = { type: "PLANNER_RESPONSE", content: "已完成全部修复，问题已解决。" };
+  const scoped = startLight("Gemini Neon (High)", autoSameLow, inventoryRequest);
+  const rejected = evaluateStop({ terminationReason: "NO_TOOL_CALL", fullyIdle: true },
+    [], scoped.nextState, { nowMs: 1550, settings: autoSameLow, transcriptTail: lightTail(
+      { type: "USER_INPUT", content: inventoryRequest }, request, reject, done) });
+  assert.equal(rejected.reasonCode, "zero_edit_false_completion");
+  const stop = (...steps) => evaluateStop({ terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: lightRequest },
+    [], startLight("Gemini Neon (High)").nextState,
+    { nowMs: 1550, settings: lightSettings, transcriptTail: lightTail(input, ...steps, done) });
+  const batch = { ...request, tool_calls: [{ ...call("a"), args: { Subagents: [
+    { TypeName: "research" }, { TypeName: "self" }
+  ] } }] };
+  const partial = { ...ok, content: JSON.stringify({ results: [
+    { conversationId: "read-only" }, { error: "Unsupported model" }
+  ] }) };
+  for (const steps of [[], [request], [request, reject], [request, { ...reject, tool_call_id: "" }],
+    [request, { ...ok, tool_call_id: "unrelated" }], [request, ok, input], [batch, partial],
+    [request, { ...ok, content: "Encountered error in step execution: unsupported model" }]]) {
+    const result = stop(...steps);
+    assert.equal(result.reasonCode, "zero_edit_false_completion", JSON.stringify(steps));
+    assert.equal(result.nextState.freePlan.lightExecutorDispatched, false);
+  }
+  const peer = { ...request, tool_calls: [call("a"), { ...call("b"), args: { TypeName: "worker" } }] };
+  const peerResult = stop(peer, reject, { ...ok, tool_call_id: "b" });
+  assert.equal(peerResult.decision, "allow");
+  assert.equal(peerResult.nextState.freePlan.lightExecutorDispatched, false);
+  for (const steps of [[request, ok], [{ ...request, tool_calls: [call("a"), call("b")] }, { ...ok, tool_call_id: "b" }, reject]]) {
+    const result = stop(...steps);
+    assert.equal(result.decision, "allow");
+    assert.equal(result.nextState.freePlan.lightExecutorDispatched, true);
+  }
+});
+
+// hub-2.42 can serialize each string argument as a JSON literal in transcript.jsonl.
+// The full transcript has plain strings. Neither form should require tool_call_id.
+test("host transcript: plain and JSON-quoted self both arm one post-execution review", () => {
+  const input = { type: "USER_INPUT", content: lightRequest };
+  const receipt = { type: "GENERIC", status: "DONE", content:
+    'Created At: earlier\nCompleted At: now\nCreated the following subagent:\n{"conversationId":"child-1234"}\nThe subagent will send you a message.' };
+  const reply = { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=child-1234 content=done" };
+  for (const encode of [s => s, JSON.stringify]) {
+    const call = { name: "invoke_subagent", args: { TypeName: encode("self"), Model: encode("Gemini Neon (Low)"),
+      Workspace: encode("inherit") } };
+    const request = { type: "PLANNER_RESPONSE", tool_calls: [{ name: "update_focus" }, call] };
+    const steps = [input, request, { type: "GENERIC", status: "DONE", content: "OK" }, receipt];
+    const tail = lightTail(...steps, reply);
+    assert.equal(tail.invokedSelfSubagentSinceUserInput, true);
+    assert.equal(tail.selfDispatchStatus, "launched");
+    assert.equal(tail.hasSubagentReplySinceUserInput, true);
+    assert.equal(lightTail(...steps, { ...reply, content: "[Message] timestamp=now sender=other-child content=done" })
+      .hasSubagentReplySinceUserInput, false);
+    const review = state => evaluatePreInvocation({ invocationNum: 1, initialNumSteps: 5, lastUserInput: lightRequest },
+      [], state, { settings: lightSettings, transcriptTail: tail, nowMs: 1600 });
+    const res = review(startLight("Gemini Neon (High)").nextState);
+    assert.equal(res.reasonCode, "approved_free_plan_review");
+    assert.equal(res.nextState.freePlan.lightExecutorDispatched, true);
+    assert.match(res.injectStep.systemMessage.systemMessage, /Light-executor implementation finished/);
+    assert.equal(review(res.nextState).injectStep, null);
+    const rejected = lightTail(input, request, { type: "GENERIC", status: "ERROR", error: "invoke_subagent: model unavailable" }, reply);
+    assert.equal(rejected.selfDispatchStatus, "failed");
+    assert.equal(rejected.hasLaunchedExecutor, false);
+    assert.equal(rejected.hasSubagentReplySinceUserInput, false);
+  }
+});
+
+test("host transcript: quoted research never exempts a false zero-edit completion", () => {
+  for (const args of [{ TypeName: '"research"' }, { typeName: '"RESEARCH"' },
+    { Subagents: JSON.stringify([{ type_name: '"research"' }]) }]) {
+    const tail = lightTail({ type: "USER_INPUT", content: lightRequest },
+      { type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args }] },
+      { type: "GENERIC", status: "DONE", content: '{"conversationId":"audit-1234"}' },
+      { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=audit-1234 content=Verdict: 通过" },
+      { type: "PLANNER_RESPONSE", content: "已完成全部修复，问题已解决。" });
+    assert.equal(tail.researchInvokeCountSinceUserInput, 1);
+    assert.equal(tail.latestResearchReply?.subagentId, "audit-1234");
+    assert.equal(tail.invokedNonResearchSubagentSinceUserInput, false);
+    assert.equal(tail.hasLaunchedExecutor, false);
+    const stop = evaluateStop({ terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: lightRequest },
+      [], startLight("Gemini Neon (High)").nextState, { nowMs: 1550, settings: lightSettings, transcriptTail: tail });
+    assert.equal(stop.reasonCode, "zero_edit_false_completion");
+  }
+});
+
+test("host transcript: quoted mixed batch isolates research overwrite, launch results and replies", () => {
+  const worker = { TypeName: '"self"', Prompt: "Do not rewrite this" };
+  const reviewer = { typeName: '"research"', Prompt: "Review this" };
+  const items = [worker, reviewer];
+  const pre = args => evaluatePreToolUse({ lastUserInput: lightRequest, toolCall: { name: "invoke_subagent", args } },
+    [], { freePlan: { reviewRequested: true } }, { settings: lightSettings, nowMs: 1550 });
+  for (const args of [reviewer, JSON.stringify(reviewer)]) {
+    assert.match(pre(args).overwrite.Prompt, /Review this[\s\S]*Host-Verified Review Ground Truth/);
+  }
+  for (const Subagents of [items, JSON.stringify(items)]) {
+    const args = { Subagents };
+    const out = pre(args);
+    assert.deepEqual(out.overwrite.Subagents[0], worker);
+    assert.match(out.overwrite.Subagents[1].Prompt, /Review this[\s\S]*Host-Verified Review Ground Truth/);
+    const tail = lightTail({ type: "PLANNER_RESPONSE", tool_calls: [{ name: "invoke_subagent", args }] },
+      { type: "GENERIC", status: "DONE", content: JSON.stringify({ results: [
+        { TypeName: '"self"', error: "model unavailable" }, { TypeName: '"research"', conversationId: "audit-batch" }
+      ] }) }, { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=audit-batch content=Verdict: 通过" });
+    assert.equal(tail.latestResearchReply?.subagentId, "audit-batch");
+    assert.equal(tail.selfDispatchStatus, "failed");
+    assert.equal(tail.hasLaunchedExecutor, false);
+    assert.equal(tail.hasSubagentReplySinceUserInput, false);
+  }
+  const unbound = lightTail({ type: "PLANNER_RESPONSE", tool_calls: [
+    { name: "invoke_subagent", args: reviewer }, { name: "invoke_subagent", args: worker }
+  ] }, { type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=unknown-child content=Verdict: 通过" });
+  assert.equal(unbound.hasLaunchedExecutor, false);
+  assert.equal(unbound.hasSubagentReplySinceUserInput, false);
+  for (const TypeName of ['"research', '"self"', 'research-helper', '"research" trailing']) {
+    assert.equal(pre({ TypeName }).reasonCode, "non_research_subagent");
+  }
+});
+
+test("host transcript: unrelated no-ID output or error cannot consume a concurrent dispatch", () => {
+  const error = { type: "GENERIC", status: "ERROR", error: "update_focus failed" };
+  const noise = { type: "GENERIC", status: "DONE", content: "found research and subagent references" };
+  const receipt = { type: "GENERIC", status: "DONE", content: 'Created the following subagent:\n{"conversationId":"agent-1234"}' };
+  for (const TypeName of ["self", "research"]) {
+    const call = { name: "invoke_subagent", args: { TypeName } };
+    const request = { type: "PLANNER_RESPONSE", tool_calls: [{ name: "update_focus" }, call] };
+    for (const other of [error, noise,
+      { ...noise, content: '{"results":[{"path":"src/a.mjs"}]}' },
+      { ...noise, tool_name: "update_focus", content: "Launched subagent" }]) {
+      const pending = lightTail(request, other);
+      assert.equal(pending.hasLaunchedExecutor, false);
+      if (TypeName === "self") assert.equal(pending.selfDispatchStatus, "pending");
+      else assert.equal(pending.researchDispatchesSinceUserInput[0].resolvedGeneric, false);
+      const tail = lightTail(request, other, receipt);
+      if (TypeName === "self") assert.equal(tail.selfDispatchStatus, "launched");
+      else assert.deepEqual(tail.researchDispatchesSinceUserInput[0].subagentIds, ["agent-1234"]);
+    }
+    const rejection = lightTail(request, { ...error, error: "invoke_subagent: unsupported model" });
+    if (TypeName === "self") assert.equal(rejection.selfDispatchStatus, "failed");
+    else assert.equal(rejection.researchDispatchesSinceUserInput[0].failed, true);
+  }
+});
+
 test("XHigh effort awareness: classifyModelTier effort parsing matrix and monotonic 60k/100k/120k gate", () => {
   assert.equal(LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS, 60000);
   assert.equal(LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS, 100000);
@@ -7410,7 +7770,8 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
       { nowMs: 6000, settings, transcriptTail: inspectTranscriptTail(txPath) }
     );
     assert.equal(dispatchRes.reasonCode, "approved_plan_light_executor");
-    assert.equal(dispatchRes.nextState.freePlan?.lightExecutorDispatched, true);
+    assert.equal(dispatchRes.nextState.freePlan?.lightExecutorSuggested, true);
+    assert.equal(dispatchRes.nextState.freePlan?.lightExecutorDispatched, false);
 
     // Step B: main session invokes self, mid-turn (before reply) must NOT trigger review prematurely
     fs.appendFileSync(
@@ -7465,6 +7826,7 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
       { nowMs: 6030, settings, transcriptTail: inspectTranscriptTail(txPath) }
     );
     assert.equal(reviewRes.reasonCode, "approved_free_plan_review");
+    assert.equal(reviewRes.nextState.freePlan.lightExecutorDispatched, true);
     const reviewMsg = reviewRes.injectStep?.systemMessage?.systemMessage || "";
     assert.match(reviewMsg, /Light-executor implementation finished/);
     assert.match(reviewMsg, /TypeName='research' and Workspace='inherit'/);
@@ -7511,7 +7873,8 @@ test("All-tier 1x research blind review: paid approved plan, plan_approved light
     );
     assert.equal(autoRes.reasonCode, "light_executor_auto");
     assert.equal(autoRes.nextState.freePlan?.reviewOnly, true);
-    assert.equal(autoRes.nextState.freePlan?.lightExecutorDispatched, true);
+    assert.equal(autoRes.nextState.freePlan?.lightExecutorSuggested, true);
+    assert.equal(autoRes.nextState.freePlan?.lightExecutorDispatched, false);
 
     // self invoked, host wakes up BEFORE flushing [Message] to transcript
     fs.appendFileSync(

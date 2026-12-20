@@ -6,6 +6,8 @@ import crypto from "node:crypto";
 import { stripVTControlCharacters } from "node:util";
 import {
   classifyModelTier,
+  isSameModelIdentity,
+  resolveSameLowTarget,
   CMD_TOOL_NAMES,
   EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
@@ -161,6 +163,13 @@ const UNATTENDED_GOAL_RE =
 
 const NEGATED_EDIT_INTENT_RE =
   /(?:(?:先)?(?:别|不要|不用|不必|勿|禁止)(?:修改|改动|改代码|动代码|写代码|改(?!动|代码)|动(?!代码)|写(?!代码)|修(?!改))(?!\s*(?:别的|其他|其它|无关|其余))|只(?:看|查|分析|解释|排查|定位|跑|运行|看看)|仅(?:分析|排查|查看|解释|定位)|\b(?:do\s+not|don'?t)\s+(?:edit|modify|change|fix)(?!\s+(?:other|unrelated|any\s+other))|\bonly\s+(?:analyze|explain|check|inspect|diagnose|run)\b)/i;
+
+// Recognize complete, bounded targets only. An unknown target or a mixed list
+// such as "配置和代码" must retain the original no-edit veto.
+const SCOPED_EDIT_TARGET_RE =
+  /^(?:(?:插件|客户端|模型|系统|项目|数据库)?(?:配置(?:文件)?|设置)|插件|环境变量|数据库结构|(?:外部|公共|公开)?接口|测试(?:文件|用例)?|(?:the\s+)?(?:plugin|(?:plugin\s+|client\s+|model\s+)?(?:settings|config(?:uration)?)|environment variables?|database schema|public api|tests?))$/i;
+const SCOPED_EDIT_PATH_RE =
+  /^(?:(?:[\w.-]+[\\/])+[\w.-]*|[\w-]+\.[a-z0-9.]+|[\w./\\-]+\s*(?:目录)?(?:以外|之外)的文件)$/i;
 
 const DEFERRED_EDIT_INTENT_RE =
   /(?:(?:改动|修改|编辑|写)(?:代码|文件)?之?前(?:请)?(?:先|务必先)?[^\n。；！？.;!?]{0,24}(?:复述|确认|对齐|告知|说明|汇报|出方案|给方案|提方案|讨论|沟通|审批|批准)|先[^\n。；！？.;!?]{0,24}(?:复述(?:计划|方案)|确认(?:范围|方案|计划)|对齐(?:范围|方案|需求)|出(?:方案|计划)|等(?:我|用户)(?:确认|批准|同意|点头))[^\n。；！？.;!?]{0,16}(?:再|后)(?:改|修|写|动|执行|实施)|(?:确认|批准|同意|点头|对齐)(?:范围|方案|计划)?之?后(?:再|才)(?:改|修改|改动|写|动)(?:代码|文件)?|\b(?:before\s+(?:editing|modifying|changing|writing)(?:\s+(?:any\s+)?(?:code|files?))?[^\n.!?;]{0,40}\b(?:confirm|restate|align|review|ask|approve|plan)\b|(?:confirm|restate|align|review|approve)\b[^\n.!?;]{0,40}\bbefore\s+(?:editing|modifying|changing|writing)\b))/i;
@@ -1369,7 +1378,9 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
 function extractProseForIntent(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) return "";
   // Remove fenced code blocks so pasted logs, rules, or docs do not false-trigger intent regexes
-  const withoutCode = rawText.replace(/```[\s\S]*?```/g, " ").replace(/\s+/g, " ").trim();
+  // Unpunctuated bullet lists still need a boundary between a restriction and the next task.
+  const withoutCode = rawText.replace(/```[\s\S]*?```/g, " ")
+    .replace(/\s+/g, gap => gap.includes("\n") ? "\n" : " ").trim();
   if (withoutCode.length <= 600) return withoutCode;
   return `${withoutCode.slice(0, 400)} ${withoutCode.slice(-200)}`;
 }
@@ -1407,7 +1418,7 @@ function deriveTurnSignals(rawText, wsRoots) {
     debugDiscussion: DEBUG_DISCUSSION_RE.test(prose),
     allowFix: directFixIntent && !/只读|\bread[- ]only\b/i.test(prose),
     directFixIntent,
-    explicitNoEdit: NEGATED_EDIT_INTENT_RE.test(prose) || DEFERRED_EDIT_INTENT_RE.test(prose),
+    explicitNoEdit: hasExplicitNoEditIntent(prose),
     matchesHardTask: DEBUG_ACTION_RE.test(prose) && HARD_DEBUG_TASK_RE.test(prose),
     skipCheck: Boolean(prefs.skipCheck),
     skipReview: Boolean(prefs.skipReview),
@@ -1418,11 +1429,34 @@ function deriveTurnSignals(rawText, wsRoots) {
   };
 }
 
-function hasDirectFixOrChangeIntent(intentProse) {
-  if (!intentProse) return false;
-  if (NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)) {
-    return false;
+// A scoped prohibition cannot supply its own positive verb ("不要修改" / "do not edit").
+// Keep the original request intact for the agent and use the remainder only for intent.
+function hasExplicitNoEditIntent(prose) {
+  if (DEFERRED_EDIT_INTENT_RE.test(prose.replace(/\n/g, " "))) return true;
+  if (!NEGATED_EDIT_INTENT_RE.test(prose)) return false;
+  if (/只读(?:审查|审阅|检查|分析|模式)|(?:只|仅)(?:审查|审阅|检查)|\b(?:read[- ]only|only)\s+(?:review|inspect|check)\b/i.test(prose)) return true;
+
+  let hasTask = false;
+  for (const clause of prose.split(/[\n，。；！？,;!?]|\.(?=\s|$)/)) {
+    const veto = NEGATED_EDIT_INTENT_RE.exec(clause);
+    if (veto) {
+      if (/^(?:只|仅|only)/i.test(veto[0])) return true;
+      const objects = clause.slice(veto.index + veto[0].length).split(/、|和|或|以及|及|与|\s+(?:and|or)\s+/i);
+      for (const item of objects) {
+        const target = item.trim().replace(/^[`'"]|[`'"]$/g, "");
+        if (!SCOPED_EDIT_TARGET_RE.test(target) && !SCOPED_EDIT_PATH_RE.test(target)) return true;
+      }
+    }
+    // Mask the entire exclusion, including filenames such as src/update.mjs.
+    const task = (veto ? clause.slice(0, veto.index) : clause).replace(CODE_FILE_TOKEN_RE, " ");
+    if (/^(?:[-*\s]*)(?:请|帮我|请帮我)?(?:审查|审阅|检查|分析|解释|评估|不修改|不改动|(?:please\s+)?review\b)/i.test(task)) continue;
+    if (SUBSTANTIVE_EXEC_INTENT_RE.test(task)) hasTask = true;
   }
+  return !hasTask;
+}
+
+function hasDirectFixOrChangeIntent(intentProse) {
+  if (!intentProse || hasExplicitNoEditIntent(intentProse)) return false;
   if (IMPERATIVE_FIX_INTENT_RE.test(intentProse)) {
     return true;
   }
@@ -1435,8 +1469,7 @@ function hasDirectFixOrChangeIntent(intentProse) {
 function hasSubstantiveExecutionIntent(intentProse) {
   if (!intentProse) return false;
   if (
-    NEGATED_EDIT_INTENT_RE.test(intentProse) ||
-    DEFERRED_EDIT_INTENT_RE.test(intentProse) ||
+    hasExplicitNoEditIntent(intentProse) ||
     DEBUG_DISCUSSION_RE.test(intentProse) ||
     GLOBAL_SETTINGS_ONLY_RE.test(intentProse) ||
     FEASIBILITY_QUESTION_RE.test(intentProse)
@@ -1500,7 +1533,7 @@ function evaluateLightExecutorGate({
   const effectiveEffort =
     mainTier.effort !== "unknown"
       ? mainTier.effort
-      : settingsTier.tier === mainTier.tier || mainTier.tier === "unknown"
+      : !nonEmptyString(activeModel) || isSameModelIdentity(activeModel, settingsModel)
         ? settingsTier.effort
         : "unknown";
 
@@ -1555,9 +1588,14 @@ function evaluateLightExecutorGate({
 
   // G4: Model price spread OR context-bloat isolation gate (>=120k for same/lower tier)
   const targetRank = targetModel === "flash_lite" ? 1 : 2;
-  const hasPositiveSpread = mainTier.tier === "unknown" ? null : mainTier.rank > targetRank;
+  const sameLow = targetModel === "same_low" ? resolveSameLowTarget(activeModel, settingsModel) : null;
+  // For same-model execution use effort as a heuristic, never raise Minimal to Low.
+  const hasPositiveSpread = sameLow
+    ? effectiveEffort === "unknown" ? null : ["high", "xhigh"].includes(effectiveEffort)
+    : mainTier.tier === "unknown" ? null : mainTier.rank > targetRank;
   const contextIsolationNeeded = ctxTok >= LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS;
-  if (hasPositiveSpread === false && !contextIsolationNeeded) {
+  if (sameLow?.supported !== false && hasPositiveSpread === false &&
+      (!contextIsolationNeeded || (sameLow && effectiveEffort === "minimal"))) {
     return {
       eligible: false,
       reasonCode: "light_executor_skip_no_spread",
@@ -1581,9 +1619,16 @@ function evaluateLightExecutorGate({
     };
   }
 
+  if (sameLow?.supported === false) {
+    return {
+      eligible: false, reasonCode: "light_executor_same_low_unsupported_fallback",
+      mainTier: mainTier.tier, mainEffort: effectiveEffort, distinctFileCount, contextTokens: ctxTok
+    };
+  }
   return {
     eligible: true,
     reasonCode: "eligible",
+    ...(sameLow ? { sameLowTargetHint: sameLow.displayHint } : {}),
     mainTier: mainTier.tier,
     mainEffort: effectiveEffort,
     hasPositiveSpread,
@@ -1754,6 +1799,7 @@ export {
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
+  hasExplicitNoEditIntent,
   hasFreshTranscriptGoalActivity,
   hasFreshTranscriptSwarmActivity,
   hasSubstantiveExecutionIntent,

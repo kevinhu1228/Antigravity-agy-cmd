@@ -258,6 +258,9 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
         `tool ${tool.name} Use when line must contrast at least one named sibling tool`
       );
       assert.equal(tool.inputSchema?.additionalProperties, false);
+      if (tool.name === "cmd_configure") {
+        assert.deepEqual(tool.inputSchema.properties.lightExecutorModel.enum, ["flash", "flash_lite", "same_low"]);
+      }
       assert.deepEqual(
         collectMissingSchemaDescriptions(tool.inputSchema, ""),
         [],
@@ -322,6 +325,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
         planTier: "paid",
         autoRetryMode: "count",
         autoRetryMax: 5,
+        lightExecutorModel: "same_low",
         deliveryTestGateEnabled: true,
         deliveryTestCommand: "npm test"
       }
@@ -330,6 +334,7 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
     assert.equal(cfgPaidPayload.settings?.planTier, "paid");
     assert.equal(cfgPaidPayload.settings?.boostEnabled, true);
     assert.equal(cfgPaidPayload.settings?.autoRetryMax, 5);
+    assert.equal(cfgPaidPayload.settings?.lightExecutorModel, "same_low");
     assert.equal(cfgPaidPayload.settings?.deliveryTestGateEnabled, true);
     assert.equal(cfgPaidPayload.settings?.deliveryTestCommand, "npm test");
 

@@ -357,9 +357,9 @@ const RAW_TOOL_DEFINITIONS = [
         },
         lightExecutorModel: {
           type: "string",
-          enum: ["flash", "flash_lite"],
+          enum: ["flash", "flash_lite", "same_low"],
           description:
-            "Target model tier passed to the built-in 1x self subagent when Light-Executor delegation activates ('flash' or 'flash_lite')."
+            "Built-in self target: flash (default), flash_lite, or same_low for the current model's Low effort. If unavailable, finish in the main session."
         },
         autoRetryMode: {
           type: "string",

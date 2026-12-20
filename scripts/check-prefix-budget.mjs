@@ -506,6 +506,49 @@ async function runBudgetCheck() {
     failures.push("User-skip tests must omit Delivery Test Gate clause and custom command from light_executor_auto");
   }
 
+  const lightSample = (mode, model, command = "", target = "same_low") => evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: mode === "auto" ? threeFileInput : planApproveInput },
+    [], null, {
+      nowMs: 1000,
+      settings: {
+        lightExecutorMode: mode, lightExecutorModel: target, prePlanReviewEnabled: Boolean(command),
+        deliveryTestGateEnabled: Boolean(command), deliveryTestCommand: command
+      },
+      transcriptTail: { latestUserInputKey: "step:5", latestModel: model, latestContextTokens: 150000 }
+    }
+  );
+  const model = "Gemini Hydrogen (High)";
+  const dispatch = [/same_low/, /Gemini Hydrogen \(Low\)/, /TypeName='self'/, /Workspace='inherit'/, /MAX_RETRIES=2/];
+  injectionChecks.push({
+    label: "inject:light_executor_same_low", limit: BUDGETS.maxSingleInjectBytes,
+    expectedReason: "light_executor_auto", mustMatch: dispatch, res: lightSample("auto", model)
+  }, {
+    label: "inject:same_low_unsupported_fallback", limit: BUDGETS.maxSingleInjectBytes,
+    expectedReason: "light_executor_same_low_unsupported_fallback",
+    mustMatch: [/same_low/, /main session/], mustNotMatch: [/轻模型执行|强规划·轻执行|TypeName='self'/],
+    res: lightSample("auto", "Claude Opus")
+  });
+  for (const mode of ["auto", "plan_approved"]) {
+    const label = mode === "auto" ? "light_auto" : "plan_light";
+    for (const command of [gateCmd, "npm test -- " + "测".repeat(228)]) {
+      // Use a full 240-character command with multibyte arguments and require it verbatim.
+      const long = command !== gateCmd;
+      const res = lightSample(mode, model, command);
+      const msg = res.injectStep?.systemMessage?.systemMessage || "";
+      if (!msg.includes(command)) failures.push(`${label} lost the custom verification command`);
+      if (long) {
+        const flash = lightSample(mode, model, command, "flash");
+        const baseline = flash.injectStep?.systemMessage?.systemMessage || "";
+        if (utf8Bytes(msg) > utf8Bytes(baseline)) failures.push(`${label} same_low exceeds flash with long command`);
+      }
+      injectionChecks.push({
+        label: `combo:${label}_same_low+cold+gate${long ? "+long" : ""}`, limit: BUDGETS.maxCombinedInjectBytes,
+        expectedReason: mode === "auto" ? "light_executor_auto" : "approved_plan_light_executor",
+        mustMatch: [...dispatch, /TypeName='research'/, /Delivery Test Gate is enabled/], res
+      });
+    }
+  }
+
   for (const item of injectionChecks) {
     const msg = item.res?.injectStep?.systemMessage?.systemMessage || "";
     const bytes = utf8Bytes(msg);

@@ -25,8 +25,10 @@ node scripts/setup-auto-router.mjs --integrity-guard on --strict-delivery off
 # 注：--pre-plan-review 适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启
 node scripts/setup-auto-router.mjs --pre-plan-review on --free-plan-review on
 
-# 强规划·轻执行（off / plan_approved / auto）与档位（内置 self 1x：flash / flash_lite；6 维门控 + OWNS/DONE_WHEN + 2 次熔断）
+# 强规划·轻执行（off / plan_approved / auto）与档位（内置 self 1x：flash / flash_lite / same_low；6 维门控 + OWNS/DONE_WHEN + 2 次熔断）
 node scripts/setup-auto-router.mjs --light-executor auto --light-executor-model flash
+# 同模型低思考（含 Gemini Helium）。无匹配 Low 时由主会话完成并说明原因
+node scripts/setup-auto-router.mjs --light-executor auto --light-executor-model same_low
 
 # 自更新与下载源（auto / official / cn；静态清单强制 Ed25519 + SHA-256 校验）
 node scripts/setup-auto-router.mjs --auto-update-check on --auto-update-install off --update-source auto

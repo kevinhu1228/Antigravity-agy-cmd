@@ -576,6 +576,7 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.ok(html.includes('data-light-exec-mode="auto"'));
     assert.ok(html.includes('data-light-exec-model="flash"'));
     assert.ok(html.includes('data-light-exec-model="flash_lite"'));
+    assert.ok(html.includes('data-light-exec-model="same_low"'));
     assert.ok(html.includes('id="light-exec-box"'));
     assert.ok(html.includes('id="light-exec-boost-warn"'));
     assert.ok(html.includes('id="lbl-light-exec-status"'));
@@ -1659,7 +1660,7 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
     return elements.get(id);
   };
   const modeBtns = ["off", "plan_approved", "auto"].map((m) => makeEl(`btn-mode-${m}`, { lightExecMode: m }));
-  const modelBtns = ["flash", "flash_lite"].map((m) => makeEl(`btn-model-${m}`, { lightExecModel: m }));
+  const modelBtns = ["flash", "flash_lite", "same_low"].map((m) => makeEl(`btn-model-${m}`, { lightExecModel: m }));
 
   const ctx = {
     document: {
@@ -1723,10 +1724,16 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(readSettings(dir).lightExecutorMode, "auto");
   assert.match(getEl("lbl-light-exec-status").textContent, /全自动一条龙 · flash_lite（1×）/);
 
+  await modelBtns[2].trigger("click");
+  assert.equal(readSettings(dir).lightExecutorModel, "same_low");
+  assert.match(getEl("lbl-light-exec-status").textContent, /本模型低思考 same_low（1×）/);
+  assert.deepEqual(modelBtns.map(b => b.classList.contains("active")), [false, false, true]);
+
   // Enable paid + boostEnabled + boostAfterPlanApproval -> Boost priority warning appears, row-free-plan-review STAYS visible
   updateSettings(dir, { planTier: "paid", boostEnabled: true, boostAfterPlanApproval: true });
   await modeBtns[1].trigger("click");
   assert.equal(getEl("light-exec-boost-warn").hidden, false);
+  assert.deepEqual(modelBtns.map(b => b.classList.contains("active")), [false, false, true]);
   assert.equal(getEl("row-free-plan-review").hidden, false);
   assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：已开启/);
 

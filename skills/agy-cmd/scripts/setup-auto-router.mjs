@@ -452,7 +452,7 @@ function fallbackDefaults() {
 const VALID_RETRY_MODES = new Set(["off", "count", "infinite"]);
 const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]);
 const VALID_LIGHT_MODES = new Set(["off", "plan_approved", "auto"]);
-const VALID_LIGHT_MODELS = new Set(["flash", "flash_lite"]);
+const VALID_LIGHT_MODELS = new Set(["flash", "flash_lite", "same_low"]);
 const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 const VALID_STAR_STATES = new Set(["pending", "clicked", "dismissed", "copied_cli"]);
 const CD_SEG_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
@@ -1347,7 +1347,7 @@ const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--auto-retry VALUE] [--retry-scope {smart,all_failures,goal_only}] [--plan-tier {free,paid}]
   [--boost {on,off}] [--boost-after-plan-approval {on,off}] [--pre-plan-review {on,off}]
   [--free-plan-review {on,off}] [--light-executor {off,plan_approved,auto}]
-  [--light-executor-model {flash,flash_lite}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
+  [--light-executor-model {flash,flash_lite,same_low}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
   [--integrity-guard {on,off}] [--strict-delivery {on,off}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
@@ -1363,7 +1363,7 @@ const VAL_MAP = {
   "--plan-tier": ["planTier", ["free", "paid"]], "--boost": ["boost", ON_OFF],
   "--boost-after-plan-approval": ["boostAfterPlanApproval", ON_OFF], "--pre-plan-review": ["prePlanReview", ON_OFF],
   "--free-plan-review": ["freePlanReview", ON_OFF], "--light-executor": ["lightExecutor", ["off", "plan_approved", "auto"]],
-  "--light-executor-model": ["lightExecutorModel", ["flash", "flash_lite"]], "--delivery-test-gate": ["deliveryTestGate", ON_OFF],
+  "--light-executor-model": ["lightExecutorModel", ["flash", "flash_lite", "same_low"]], "--delivery-test-gate": ["deliveryTestGate", ON_OFF],
   "--delivery-test-cmd": ["deliveryTestCmd", null], "--integrity-guard": ["integrityGuard", ON_OFF],
   "--strict-delivery": ["strictDelivery", ON_OFF], "--free-fallback": ["freeFallback", ON_OFF],
   "--plan-fallback": ["planFallback", ON_OFF], "--auto-update-check": ["autoUpdateCheck", ON_OFF],

@@ -19,7 +19,7 @@ export const VALID_RETRY_MODES = new Set(["off", "count", "infinite"]);
 export const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]);
 export const VALID_PLAN_TIERS = new Set(["free", "paid"]);
 export const VALID_LIGHT_EXECUTOR_MODES = new Set(["off", "plan_approved", "auto"]);
-export const VALID_LIGHT_EXECUTOR_MODELS = new Set(["flash", "flash_lite"]);
+export const VALID_LIGHT_EXECUTOR_MODELS = new Set(["flash", "flash_lite", "same_low"]);
 export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 
 const CN_DIGIT_MAP = {
@@ -597,7 +597,7 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
     if (Object.hasOwn(patch, "lightExecutorModel")) {
       if (typeof patch.lightExecutorModel !== "string" || !VALID_LIGHT_EXECUTOR_MODELS.has(patch.lightExecutorModel)) {
         const err = new Error(
-          `Invalid lightExecutorModel '${patch.lightExecutorModel}'. Expected 'flash' or 'flash_lite' (built-in self 1x quota only).`
+          `Invalid lightExecutorModel '${patch.lightExecutorModel}'. Expected 'flash', 'flash_lite' or 'same_low' (built-in self 1x quota only).`
         );
         err.statusCode = 400;
         throw err;
@@ -939,7 +939,8 @@ export function formatLightExecutorSummaryZh(settings = {}) {
     return "强规划 · 轻执行：关闭";
   }
   const modeLabel = s.lightExecutorMode === "auto" ? "全自动一条龙" : "获批后派工";
-  return `强规划 · 轻执行：${modeLabel} · ${s.lightExecutorModel}（1×）`;
+  const model = s.lightExecutorModel === "same_low" ? "本模型低思考 same_low" : s.lightExecutorModel;
+  return `强规划 · 轻执行：${modeLabel} · ${model}（1×）`;
 }
 
 export function formatPrePlanReviewSummaryZh(settings = {}) {

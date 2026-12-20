@@ -22,18 +22,50 @@ export const MODEL_ORCHESTRATOR_RE = /(?:^|[^a-z])orchestrator(?=$|[^a-z])/i;
 const MODEL_TIER_LITE_RE =
   /\bflash[-_\s]*lite\b|\bhelix\b|\bhaiku\b|\b(?:gpt|o\d)[^\s]*mini\b|\bmini\b/i;
 const MODEL_TIER_MID_FLASH_RE =
-  /\bhydrogen\b|\bgemini[-_\s]*flash[-_\s]*worker\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?)[-_/\s]*)?flash\b/i;
+  /\b(?:hydrogen|helium)\b|\bgemini[-_\s]*flash[-_\s]*worker\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?)[-_/\s]*)?flash\b/i;
 const MODEL_TIER_PREMIUM_RE =
   /\b(?:carbon|argon|neon)\b|\b(?:gemini[-_\s]*(?:2\.5|3(?:\.\d+)?|4(?:\.\d+)?)[-_/\s]*pro|gemini[-_\s]*pro)\b|\b(?:opus|fable|sonnet)\b|\bgpt[-_\s]*(?:5(?:\.\d+)?|4\.1|4o(?!-mini))\b|\bo[134](?:\b|-pro|-high)/i;
 
 export function extractModelEffort(modelName) {
   const raw = nonEmptyString(modelName);
   if (!raw) return "unknown";
+  if (/\(\s*(?:extra|max)\s*\)/i.test(raw)) return "xhigh";
+  if (/(?:^|[^a-z])minimal(?=$|[^a-z])/i.test(raw)) return "minimal";
   if (/(?:^|[^a-z])(?:x[-_\s]?high|extra[-_\s]?high)(?=$|[^a-z])/i.test(raw)) return "xhigh";
   if (/(?:^|[^a-z])high(?=$|[^a-z])/i.test(raw)) return "high";
   if (/(?:^|[^a-z])(?:medium|med)(?=$|[^a-z])/i.test(raw)) return "medium";
   if (/(?:^|[^a-z])low(?=$|[^a-z])/i.test(raw)) return "low";
   return "unknown";
+}
+
+const LOW_FAMILIES = new Map([
+  ["neon", "Neon"], ["carbon", "Carbon"], ["helium", "Helium"], ["hydrogen", "Hydrogen"]
+]);
+
+export function extractModelIdentity(modelName) {
+  const raw = nonEmptyString(modelName).toLowerCase().replace(/_/g, "-");
+  if (!raw) return "";
+  if (MODEL_ORCHESTRATOR_RE.test(raw)) return "orchestrator";
+  const gemini = raw.match(/^(?:gemini(?:[-\s]+4(?:\.\d+)?)?[-\s]+)?(neon|carbon|helium|hydrogen|argon)\b/);
+  if (gemini) return gemini[1];
+  // Keep version and variant tokens for other families, including unknown future models.
+  return raw.replace(/(?:^|[-\s(]+)(?:x[-\s]?high|extra[-\s]?high|high|medium|med|low|minimal)\)?$|\s*\(\s*(?:max|extra)\s*\)$/i, "")
+    .replace(/[\s./-]+/g, "-");
+}
+
+export function isSameModelIdentity(a, b) {
+  const identity = extractModelIdentity(a);
+  return Boolean(identity && identity === extractModelIdentity(b));
+}
+
+export function resolveSameLowTarget(activeModel, settingsModel = "") {
+  const raw = nonEmptyString(activeModel) || nonEmptyString(settingsModel);
+  const family = extractModelIdentity(raw);
+  const label = LOW_FAMILIES.get(family);
+  if (label) return { supported: true, family, displayHint: "Gemini " + label + " (Low)" };
+  const known = classifyModelTier(raw).tier !== "unknown" ||
+    /^(?:claude|gpt|o[1-4]|gemini[-_\s]+(?:2\.5|3(?:\.\d+)?))\b/i.test(raw.replace(/_/g, "-"));
+  return { supported: known ? false : null, family: known ? family : "", displayHint: "" };
 }
 
 export function classifyModelTier(modelName) {
@@ -124,6 +156,20 @@ export function parseMaybeJson(val) {
   return null;
 }
 
+// Desktop transcripts may encode each tool argument as a JSON literal. Decode
+// exactly one string layer for the role only, leaving prompts and other fields intact.
+export function normalizeSubagentRole(value) {
+  let role = nonEmptyString(value);
+  if (role.startsWith('"')) {
+    try {
+      role = nonEmptyString(JSON.parse(role));
+    } catch {
+      return "";
+    }
+  }
+  return role.includes('"') ? "" : role.toLowerCase();
+}
+
 export const EDIT_TOOL_NAMES = new Set([
   "edit_file",
   "write_file",
@@ -142,6 +188,9 @@ export function normalizeBareTool(rawName, args = {}) {
     const mcpTool = nonEmptyString(args.ToolName ?? args.toolName);
     const mcpArgs = parseMaybeJson(args.Arguments ?? args.arguments) || {};
     return { bareTool: mcpTool || "call_mcp_tool", effectiveArgs: mcpArgs };
+  }
+  if (name === "invoke_subagent") {
+    return { bareTool: name, effectiveArgs: parseMaybeJson(args) || {} };
   }
   const suffixMatch = name.match(/(?:^|[_:])(apply_edits|run_checks)$/);
   if (suffixMatch) {

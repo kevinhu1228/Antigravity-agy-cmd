@@ -1373,7 +1373,8 @@
           <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
           <div class="rule-fold-body">
             <p>仅派发官方内置 <code>self</code>（1× 原价，避开自定义 Agent 历史 4× 溢价），附带 <code>OWNS / DONE_WHEN</code> 边界与同错 2 次熔断。</p>
-            <p>划算判定：有价差时多文件/大任务直派，全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k）；同价模型仅 ≥120k 才隔离。</p>
+            <p>全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k）。选择 flash 或 flash_lite 时，有价差的多文件任务可直接派发，同价模型仅 ≥120k 才隔离。</p>
+            <p>本模型低思考只用当前模型的 Low 档。High 或更高档可降档，Medium / Low 仅在 ≥120k 时隔离，Minimal 留在主会话。没有匹配项时由主会话完成并说明原因。</p>
             <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
           </div>
         </details>
@@ -1395,7 +1396,7 @@
 
         <div id="light-exec-box" class="gate-box" hidden>
           <div class="gate-cmd-label">轻量助手档位（内置 <code>self</code>，1× 原价）</div>
-          <div class="seg-grid-2" role="radiogroup" aria-label="轻执行模型档位">
+          <div class="seg-grid" role="radiogroup" aria-label="轻执行模型档位">
             <button class="seg-btn" data-light-exec-model="flash" type="button">
               <strong>flash（推荐）</strong>
               <span>写码与测试更稳</span>
@@ -1403,6 +1404,10 @@
             <button class="seg-btn" data-light-exec-model="flash_lite" type="button">
               <strong>flash_lite</strong>
               <span>仅限简单机械活</span>
+            </button>
+            <button class="seg-btn" data-light-exec-model="same_low" type="button">
+              <strong>本模型低思考</strong>
+              <span>same_low</span>
             </button>
           </div>
           <div class="gate-sub-hint">
@@ -2465,7 +2470,7 @@
         chkFreeFb.checked = Boolean(s.freeFallbackEnabled);
         chkPlanFb.checked = Boolean(s.planFallbackEnabled);
         const lightMode = typeof s.lightExecutorMode === "string" ? s.lightExecutorMode : "off";
-        const lightModel = s.lightExecutorModel === "flash_lite" ? "flash_lite" : "flash";
+        const lightModel = ["flash_lite", "same_low"].includes(s.lightExecutorModel) ? s.lightExecutorModel : "flash";
         lightExecModeBtns.forEach((btn) => {
           btn.classList.toggle("active", btn.dataset.lightExecMode === lightMode);
         });
@@ -2737,7 +2742,7 @@
           const model = btn.dataset.lightExecModel;
           return savePatch(
             { lightExecutorModel: model },
-            `已切换轻执行模型：${model}`
+            `已切换轻执行模型：${model === "same_low" ? "本模型低思考 same_low" : model}`
           );
         });
       });

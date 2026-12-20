@@ -7,6 +7,7 @@ import {
   isCompactSlashCommand,
   isResumeNormalSessionRequest,
   nonEmptyString,
+  normalizeSubagentRole,
   unwrapUserRequestText
 } from "./common.mjs";
 import {
@@ -78,7 +79,7 @@ function extractMessageBody(content) {
   return text;
 }
 
-function extractResearchSubagentIdsFromGeneric(body, dispatch) {
+function extractSubagentIdsFromGeneric(body, dispatch, role = "research") {
   if (typeof body !== "string" || !body.trim() || !dispatch) return [];
   const trimmed = body.trim();
   const normalizeId = (raw) => {
@@ -107,9 +108,9 @@ function extractResearchSubagentIdsFromGeneric(body, dispatch) {
           for (let i = 0; i < list.length; i++) {
             const item = list[i];
             if (!item || typeof item !== "object") continue;
-            const itemType = nonEmptyString(item.TypeName ?? item.typeName ?? item.type_name ?? item.type).toLowerCase();
+            const itemType = normalizeSubagentRole(item.TypeName ?? item.typeName ?? item.type_name ?? item.type);
             const isTarget =
-              itemType === "research" ||
+              itemType === role ||
               (!itemType && dispatch.kind === "batch" && targetIdxSet?.has(i)) ||
               (!itemType && dispatch.kind === "flat" && i === 0);
             if (!isTarget) continue;
@@ -126,12 +127,12 @@ function extractResearchSubagentIdsFromGeneric(body, dispatch) {
   }
 
   // 2. Multi-line text output with labeled lines (e.g. `research: conversationId=...` or indexed list)
-  const idTokenRe = /(?:conversation[_ ]?id|subagent[_ ]?id|id)\s*[:=]\s*["'`]?([A-Za-z0-9._:/-]{4,128})/gi;
+  const idTokenRe = /\b(?:conversation[_ ]?id|subagent[_ ]?id|id)["']?\s*[:=]\s*["'`]?([A-Za-z0-9._:/-]{4,128})/gi;
   if (dispatch.kind === "batch") {
     const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
     const labeledIds = [];
     for (const line of lines) {
-      if (!/\bresearch\b/i.test(line)) continue;
+      if (!(role === "self" ? /\bself\b/i : /\bresearch\b/i).test(line)) continue;
       idTokenRe.lastIndex = 0;
       const m = idTokenRe.exec(line);
       if (m) {
@@ -159,7 +160,7 @@ function extractResearchSubagentIdsFromGeneric(body, dispatch) {
     return [];
   }
 
-  // 3. Flat single research dispatch
+  // 3. Flat single dispatch
   idTokenRe.lastIndex = 0;
   const m = idTokenRe.exec(trimmed);
   if (m) {
@@ -942,6 +943,40 @@ function parseToolCallArgs(rawArgs) {
   return {};
 }
 
+function isSubagentReceipt(body, error, status, concurrent) {
+  if (status === "ERROR" || error || HOST_STEP_ERROR_PREFIX_RE.test(body)) {
+    return !concurrent || [error, body].some(text =>
+      /\binvoke_subagent\b/i.test(text) || /^subagent (?:launch|service|dispatch)\b/i.test(text));
+  }
+  if (/^(?:created the following subagents?:|launched subagents?\b|subagents? (?:invoked|launched|created)\b)/i.test(body)) return true;
+  if (/^(?:\{|\[)/.test(body) && /"(?:conversation_?id|subagent_?id|subagents)"\s*:/i.test(body)) return true;
+  return !concurrent && /(?:conversation[_ ]?id|subagent|research|invoked|launched)/i.test(body);
+}
+
+// The outer call can succeed even when only the read-only part of a batch launched.
+function recordExecutionReceipt(execution, body, failed) {
+  const result = parseToolCallArgs(body);
+  const rejected = item => Boolean(item?.error || item?.success === false || item?.status === "ERROR");
+  if (failed || rejected(result)) {
+    execution.status = "failed";
+    return;
+  }
+  const items = Array.isArray(result) ? result : result.results ?? result.subagents ?? result.agents;
+  if (Array.isArray(items)) {
+    const accepted = i => items[i] != null && !rejected(items[i]);
+    execution.otherLaunched = execution.roles.some((role, i) =>
+      role && role !== "research" && role !== "self" && accepted(i));
+    if (!execution.targetIndices.some(accepted)) {
+      execution.status = "failed";
+      return;
+    }
+  }
+  execution.status = "launched";
+  if (execution.targetIndices.length) {
+    execution.ids = extractSubagentIdsFromGeneric(body, execution, "self").map(id => id.toLowerCase());
+  }
+}
+
 function hasMeaningfulArtifactMeta(val) {
   if (!val) return false;
   if (typeof val === "object") return Object.keys(val).length > 0;
@@ -1021,6 +1056,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestInputFollowsPlan: false,
     hasPlannerResponseSinceUserInput: false,
     hasBgTaskCompletionSinceUserInput: false,
+    selfDispatchStatus: "none",
+    hasLaunchedExecutor: false,
     invokedSelfSubagentSinceUserInput: false,
     invokedNonResearchSubagentSinceUserInput: false,
     hasSubagentReplySinceUserInput: false,
@@ -1117,9 +1154,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let latestInputFollowsPlan = false;
   let hasPlannerResponseSinceUserInput = false;
   let hasBgTaskCompletionSinceUserInput = false;
-  let invokedSelfSubagentSinceUserInput = false;
-  let invokedNonResearchSubagentSinceUserInput = false;
-  let hasSubagentReplySinceUserInput = false;
+  // A tool request alone does not confirm that a worker was launched.
+  const executions = [];
   let swarmLifecycle = "none";
   let latestSwarmActivityKey = "";
   let latestSwarmActivityStep = null;
@@ -1198,9 +1234,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             : `byte:${byteOffset}`;
       hasPlannerResponseSinceUserInput = false;
       hasBgTaskCompletionSinceUserInput = false;
-      invokedSelfSubagentSinceUserInput = false;
-      invokedNonResearchSubagentSinceUserInput = false;
-      hasSubagentReplySinceUserInput = false;
+      executions.length = 0;
       sawResearchSinceUserInput = false;
       researchInvokeCountSinceUserInput = 0;
       latestResearchInvokeStep = null;
@@ -1357,37 +1391,21 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         if (name === "invoke_subagent") {
           const cArgs = parseToolCallArgs(c?.args);
           const researchTarget = extractInvokeSubagentResearchTargets(cArgs);
-          const batchList = Array.isArray(cArgs.Subagents)
-            ? cArgs.Subagents
-            : Array.isArray(cArgs.subagents)
-              ? cArgs.subagents
-              : null;
-          if (batchList) {
-            let batchHasSelf = false;
-            let batchHasNonResearch = false;
-            for (const item of batchList) {
-              const st = nonEmptyString(item?.TypeName ?? item?.typeName ?? item?.type_name).toLowerCase();
-              if (st === "self") batchHasSelf = true;
-              if (st && st !== "research") batchHasNonResearch = true;
-            }
-            if (batchHasSelf) {
-              invokedSelfSubagentSinceUserInput = true;
-              hasSubagentReplySinceUserInput = false;
-            }
-            if (batchHasNonResearch) {
-              invokedNonResearchSubagentSinceUserInput = true;
-            }
-          } else {
-            const subType = nonEmptyString(cArgs.TypeName ?? cArgs.typeName ?? cArgs.type_name).toLowerCase();
-            if (subType === "self") {
-              invokedSelfSubagentSinceUserInput = true;
-              hasSubagentReplySinceUserInput = false;
-              invokedNonResearchSubagentSinceUserInput = true;
-            } else if (subType && subType !== "research") {
-              invokedNonResearchSubagentSinceUserInput = true;
-            }
-          }
-          const callId = nonEmptyString(c?.id);
+          const batch = parseToolCallArgs(cArgs.Subagents ?? cArgs.subagents);
+          const batchList = Array.isArray(batch) ? batch : null;
+          const roles = (batchList || [cArgs]).map(item =>
+            normalizeSubagentRole(item?.TypeName ?? item?.typeName ?? item?.type_name));
+          const execution = roles.some(role => role && role !== "research") ? {
+            kind: batchList ? "batch" : "flat",
+            roles, totalBatchItems: roles.length,
+            targetIndices: roles.flatMap((role, i) => role === "self" ? [i] : []),
+            status: "pending", ids: [], replied: false, otherLaunched: false
+          } : null;
+          if (execution) executions.push(execution);
+          const callId = nonEmptyString(c?.id ?? c?.tool_call_id ?? c?.toolCallId);
+          const entry = { toolCallId: callId, dispatchRec: null, execution, concurrent: pCalls.length > 1 };
+          pendingDispatchQueue.push(entry);
+          if (callId) dispatchesByToolCallId.set(callId, entry);
           if (researchTarget.kind !== "none") {
             sawResearchSinceUserInput = true;
             researchInvokeCountSinceUserInput += 1;
@@ -1412,16 +1430,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
               verdict: null
             };
             researchDispatchesSinceUserInput.push(dispatchRec);
-            pendingDispatchQueue.push({ toolCallId: callId, dispatchRec });
-            if (callId) {
-              dispatchesByToolCallId.set(callId, dispatchRec);
-            }
-          } else {
-            // Track non-research invoke_subagent by toolCallId & queue so concurrent GENERIC receipts never mis-pair
-            pendingDispatchQueue.push({ toolCallId: callId, dispatchRec: null });
-            if (callId) {
-              dispatchesByToolCallId.set(callId, null);
-            }
+            entry.dispatchRec = dispatchRec;
           }
           continue;
         }
@@ -1568,8 +1577,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             replyStepIdx: idx,
             verdict
           };
-        } else if (invokedSelfSubagentSinceUserInput) {
-          hasSubagentReplySinceUserInput = true;
+        } else if (executions.length) {
+          // Older hosts can send a reply before the launch receipt.
+          const candidates = executions.filter(e => e.targetIndices.length && e.status !== "failed");
+          const uniqueWorker = executions.length === 1 && !researchDispatchesSinceUserInput.length;
+          const self = candidates.find(e => e.ids.includes(sender)) ||
+            (candidates.length === 1 && !candidates[0].ids.length && !/\bresearch\b/i.test(sender) &&
+              (uniqueWorker || /\bself\b/i.test(sender)) ? candidates[0] : null);
+          if (self) self.replied = true;
         }
       }
       continue;
@@ -1589,38 +1604,37 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
 
       if ((pendingDispatchQueue.length > 0 || dispatchesByToolCallId.size > 0) && step.status !== "RUNNING") {
         const genericToolCallId = nonEmptyString(step.tool_call_id ?? step.toolCallId ?? step.metadata?.toolCallId);
-        let dispatchRec = null;
-        let matched = false;
+        let entry = null;
         if (genericToolCallId) {
           // Receipt carries a toolCallId: strictly match ONLY by that ID, never fall back positionally.
           if (dispatchesByToolCallId.has(genericToolCallId)) {
-            dispatchRec = dispatchesByToolCallId.get(genericToolCallId);
+            entry = dispatchesByToolCallId.get(genericToolCallId);
             dispatchesByToolCallId.delete(genericToolCallId);
             const qIdx = pendingDispatchQueue.findIndex((entry) => entry?.toolCallId === genericToolCallId);
             if (qIdx >= 0) pendingDispatchQueue.splice(qIdx, 1);
-            matched = Boolean(dispatchRec);
           }
         } else if (pendingDispatchQueue.length === 1) {
-          // Receipt lacks a toolCallId: only pair positionally when the pending candidate is unique.
-          const looksLikeSubagentResult =
-            step.status === "ERROR" ||
-            Boolean(errText) ||
-            /(?:conversation[_ ]?id|subagent|research|invoked|launched)/i.test(body);
-          if (looksLikeSubagentResult) {
-            const entry = pendingDispatchQueue.shift();
+          // A single pending dispatch may still have sibling calls (e.g. update_focus).
+          // With no call ID, ambiguous errors and unrelated tool output must not consume it.
+          const explicitTool = nonEmptyString(step.tool_name ?? step.toolName ?? step.metadata?.toolName);
+          const matches = explicitTool ? explicitTool === "invoke_subagent"
+            : isSubagentReceipt(body, errText, step.status, pendingDispatchQueue[0].concurrent);
+          if (matches) {
+            entry = pendingDispatchQueue.shift();
             if (entry?.toolCallId) {
               dispatchesByToolCallId.delete(entry.toolCallId);
             }
-            dispatchRec = entry?.dispatchRec || null;
-            matched = Boolean(dispatchRec);
           }
         }
-        if (matched && dispatchRec) {
+        const failed = step.status === "ERROR" || Boolean(errText) || HOST_STEP_ERROR_PREFIX_RE.test(body);
+        const { execution, dispatchRec } = entry || {};
+        if (execution) recordExecutionReceipt(execution, body, failed);
+        if (dispatchRec) {
           dispatchRec.resolvedGeneric = true;
-          if (step.status === "ERROR" || Boolean(errText)) {
+          if (failed) {
             dispatchRec.failed = true;
           } else {
-            const ids = extractResearchSubagentIdsFromGeneric(body, dispatchRec);
+            const ids = extractSubagentIdsFromGeneric(body, dispatchRec);
             dispatchRec.subagentIds = ids;
             for (const sid of ids) {
               researchSubagentIdMap.set(sid.toLowerCase(), dispatchRec);
@@ -1708,6 +1722,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       : stepsByIndex.size > 0 || taskResultsByStepIdx.size > 0
         ? "confirmed"
         : "not_applicable";
+  const launched = e => e.status !== "failed" && (e.status === "launched" || e.replied);
+  const selfCalls = executions.filter(e => e.targetIndices.length);
+  const selfDispatchStatus = selfCalls.some(launched) ? "launched"
+    : selfCalls.some(e => e.status === "pending") ? "pending" : selfCalls.length ? "failed" : "none";
 
   const hostRateLimitStop =
     rateLimitCount >= 2 || (rateLimitCount >= 1 && !hasPlannerResponseAfterRateLimit);
@@ -1750,9 +1768,11 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,
     hasBgTaskCompletionSinceUserInput,
-    invokedSelfSubagentSinceUserInput,
-    invokedNonResearchSubagentSinceUserInput,
-    hasSubagentReplySinceUserInput,
+    invokedSelfSubagentSinceUserInput: selfCalls.length > 0,
+    invokedNonResearchSubagentSinceUserInput: executions.length > 0,
+    selfDispatchStatus,
+    hasLaunchedExecutor: executions.some(e => launched(e) || e.otherLaunched),
+    hasSubagentReplySinceUserInput: selfCalls.some(e => launched(e) && e.replied),
     trailingHostIdleWakeupOnly: cleanIdleTail && sawTrailingIdleNotice && pendingIdleIds !== null,
     pendingIdleIds,
     idlePlannerBoundary,

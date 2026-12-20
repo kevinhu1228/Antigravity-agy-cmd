@@ -31,7 +31,7 @@
 | Swarm 角色 | 推荐模型（按账户可选） | 推荐思考深度 | 职责与经济性 |
 | --- | --- | --- | --- |
 | **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 默认 **`High`** 起步；仅架构攻坚 / 终审切 **`XHigh`**（单旗舰 `XHigh` 写机械码易烧额；轻执行对独立单模 `XHigh` 单文件放行阈值 `≥60k`，原生 Orchestrator 自动跳过） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
-| **Workers / Executors** | `Gemini 4 Hydrogen` | **`Medium` / `High`**（机械批改可降 `Low`） | 并行读写、构建与跑测；单价约 Neon 一半，共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
+| **Workers / Executors** | `Gemini Helium` / `Hydrogen` | **`Medium` / `High`**（机械批改可降 `Low`） | 并行读写、构建与跑测；共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
 | **Verifier / Auditor** | `Gemini 4 Carbon`（或与 Worker 不同的模型） | **`High`**（高危安全 / 架构终审可切 **`XHigh`**） | 跨模型审 Diff、重跑测试、打回缺证据的 `[done]` 声明，消除自审盲区 |
 
 - **自定义 Subagent 4× 配额与 `model` 限制（#1890）**：自 Antigravity `1.5.17+` 起，自定义/插件 Agent（`.agents/agents/*.md`、`plugins/*/agents/*.md`）及其子智能体按约 **4× 配额**扣费，且其 `model` frontmatter 仅支持档位（`inherit`、`flash_lite`、`flash`、`pro`）。需要子代理与主模型同级精度时，用 `inherit`（或省略 `Model`），不要显式传 `pro`：上游 #1652 曾把 `pro` 路由到 Flash 级模型。上游修复后可删除本句。日常单点调查、计划独立复核统一改派官方内置只读 **`research`**（编码用内置 **`self`**）以维持 **1× 原价**；按角色锁模型优先在 `/swarm` 中指定并在侧栏 `Members` 标签核对。

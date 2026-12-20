@@ -84,7 +84,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 - **防偷懒 / 防伪绿 & 严格交付**：默认零额外额度拦下假通过命令、改弱测试断言、未实现假桩和零改动谎报完工；按需一键开启「严格交付模式」还能自动联动测试门禁与独立盲审。
 - **卡壳自动换视角**：连挂即叫停盲改——免费版转只读查根因，会员版自动调度 Boost 子智能体。
 - **审批锁死 & 免费护航**：只读 Plan Mode 强制正文交方案并硬拦 `exit_plan_mode`，出厂默认关闭付费口令保住周配额。
-- **强规划 · 轻执行 & 侧栏面板**：按 6 维智能门控可选将实现委派给内置 1× `self`（`flash` / `flash_lite`），所有开关与验签自更新均在右侧面板即点即生效。
+- **强规划 · 轻执行 & 侧栏面板**：按 6 维智能门控可选将实现委派给内置 1× `self`（`flash` / `flash_lite` / `same_low`），所有开关与验签自更新均在右侧面板即点即生效。
 
 ## 装好先看这两项
 
@@ -141,6 +141,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 - **套餐与配额**：`/boost` 和 `/teamwork` 属于付费功能，`/swarm` 与 `/run-workflow` 在 App 全套餐开放。免费模式下插件默认顺序执行，帮免费号省下周配额；在支持的 App 会话里你仍可手动点名使用后两项。IDE 或宿主能力未知时，路由稳妥留在主会话。[官方套餐对照](https://antigravity.google/docs/boost/) · [工作流说明](https://antigravity.google/docs/dynamic-workflows/)
 - **强规划 · 轻执行三档切换**：高思考单模型主会话定细方案，内置 6 维智能成本门控（自动跳过原生 Orchestrator、微调小改与紧耦合排错；有价差时多文件/大任务直派，全自动单文件按 XHigh ≥60k / 常规 ≥100k 放行，同价模型仅 ≥120k 超长窗口才隔离），仅在划算时委派官方内置 `self`（`flash` / `flash_lite`，1× 原价，避开自定义 Agent 历史 4× 溢价风险）落地改码跑测。
+- **本模型低思考**。选择 `same_low` 后，只使用当前模型对应的 Low 档，支持 Gemini Helium。High 和 Extra 可以降档，Medium 和 Low 仅在上下文 ≥120k 时隔离，Minimal 留在主会话。找不到匹配项或派工失败时，主会话继续执行并说明原因。默认档位仍为 `flash`。
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
@@ -194,9 +195,10 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
 # 全套餐开启计划或轻执行完工后一次独立盲审（内置只读 1x research，含批准计划条款 vs Diff 防跑偏核销）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --free-plan-review on
 
-# 强规划 · 轻执行三档（off / plan_approved / auto）与内置 self 档位（1x 原价：flash / flash_lite）
+# 强规划 · 轻执行三档（off / plan_approved / auto）与内置 self 档位（1x 原价：flash / flash_lite / same_low）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor plan_approved --light-executor-model flash
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model flash_lite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model same_low
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor off
 
 # 开关后台定期自动检查新版本（默认开启）

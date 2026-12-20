@@ -84,7 +84,7 @@ Coding agents still announce "all done" on red tests, mask failures with `|| tru
 - **Anti-shortcut Integrity Guard & Strict Delivery**: blocks fake-green test masking, weakened assertions, executable stubs, and zero-edit false completions at zero extra quota; opt-in **Strict Delivery Mode** combines test gates with bounded independent blind review.
 - **Fresh-perspective recovery**: repeated failures stop blind edits immediately—switching to read-only diagnosis on free tiers or Boost subagents on Pro / Ultra.
 - **Hard approval & free-tier guards**: forces inline plans and blocks `exit_plan_mode` bypasses in read-only Plan Mode, while keeping paid-only commands off by default.
-- **Plan-High / Execute-Light & Sidecar panel**: optionally delegates implementation to built-in 1× `self` (`flash` / `flash_lite`) behind a 6-dimension ROI gate, with live controls and verified self-updates in the right-hand panel.
+- **Plan-High / Execute-Light & Sidecar panel**: optionally delegates implementation to built-in 1× `self` (`flash` / `flash_lite` / `same_low`) behind a 6-dimension ROI gate, with live controls and verified self-updates in the right-hand panel.
 
 ## First Two Settings to Check
 
@@ -141,6 +141,7 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 
 - **Plan and quota**: Google restricts `/boost` and `/teamwork` to paid tiers, while `/swarm` and `/run-workflow` are open on all App tiers. In free mode, `agy-cmd` runs sequentially by default to conserve weekly quota; you can still invoke the latter two explicitly in supported App sessions. In the IDE or unknown hosts, routing stays safely in the main session. [Boost and plan comparison](https://antigravity.google/docs/boost/) · [Dynamic Workflows](https://antigravity.google/docs/dynamic-workflows/)
 - **Plan-High / Execute-Light 3-mode switch**: keep your high-reasoning standalone main session for architecture and planning, then delegate implementation and tests to the built-in `self` subagent (`flash` or `flash_lite`, 1× standard quota—avoiding custom-agent quota premiums) only when a built-in 6-dimension ROI gate clears (auto-skips native Orchestrator, trivial micro-edits, and tight debug loops; dispatches multi-file work on price spread, auto single-file edits at XHigh ≥60k / standard ≥100k, and same-tier isolation only at ≥120k).
+- **Same-model execution**. Select `same_low` to request the current model's exact Low option, including Gemini Helium. High and Extra can step down. Medium and Low require ≥120k for isolation. Minimal stays in the main session. If no matching Low is available, the main session finishes and explains why. The default remains `flash`.
 - **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 
@@ -194,9 +195,10 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --pre-plan-review on
 # Enable one independent blind review (1x built-in research) after an approved plan or light-executor run on any tier (with approved plan-vs-diff clause reconciliation)
 node skills/agy-cmd/scripts/setup-auto-router.mjs --free-plan-review on
 
-# Configure Plan-High / Execute-Light mode (off / plan_approved / auto) and built-in 1x self tier (flash / flash_lite)
+# Configure Plan-High / Execute-Light mode (off / plan_approved / auto) and built-in 1x self tier (flash / flash_lite / same_low)
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor plan_approved --light-executor-model flash
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model flash_lite
+node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor auto --light-executor-model same_low
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor off
 
 # Toggle background automatic GitHub Releases check (on by default)

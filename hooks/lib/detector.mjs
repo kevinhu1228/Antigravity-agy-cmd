@@ -76,7 +76,6 @@ import {
   DEBUG_DISCUSSION_RE,
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
-  DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
   detectCompactConversationRequest,
   evaluateLightExecutorGate,
@@ -84,6 +83,7 @@ import {
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
+  hasExplicitNoEditIntent,
   hasFreshTranscriptGoalActivity,
   hasFreshTranscriptSwarmActivity,
   hasSubstantiveExecutionIntent,
@@ -97,7 +97,6 @@ import {
   LEADING_GOAL_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
   mergeMonotonicClearPosition,
-  NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
   requestsMigration,
   resolvePendingPlanApprovalState,
@@ -638,10 +637,51 @@ function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}
   );
 }
 
+const SAME_LOW_FALLBACK = "light_executor_same_low_unsupported_fallback";
+
+function syncLightDispatch(plan, tail) {
+  if (!plan?.lightExecutorSuggested) return plan;
+  const status = tail?.selfDispatchStatus;
+  if (!status || status === "none" || status === "pending") return plan;
+  const dispatched = status === "launched";
+  return plan.lightExecutorDispatched === dispatched ? plan : { ...plan, lightExecutorDispatched: dispatched };
+}
+
+function buildSameLowStep({ uiOnly, mode, sameLowTargetHint, fallback, prePlanReviewEnabled, gateClause }) {
+  const auto = mode === "auto";
+  const initial = auto
+    ? "Plan read-only. Pause for ambiguity, destructive/contract changes or Plan Mode. Skip trivial/read-only/debug."
+    : "Use approved Plan Mode exit first. Skip trivial edits.";
+  const review = prePlanReviewEnabled
+    ? " Before edits, unless skipped, approved across windows or missing context: invoke_subagent once TypeName='research' and Workspace='inherit' (built-in read-only). Send only specs, draft edits/tests and paths, no history/reasoning. Audit assumptions/gaps/risks" +
+      CROSS_FILE_CALLER_SEARCH_SUFFIX + " Reply: Verdict: 通过 | 需修订, Blocking: path:line or missing req, Assumptions & Edge Cases. " +
+      HARD_ADJUDICATION_CLAUSE + " Revise once. On failure disclose and proceed."
+    : "";
+  const inMain = "Finish in main session, explain why. No self dispatch, custom agents or switch to flash/flash_lite/pro.";
+  if (fallback) {
+    return buildInjectStep({
+      uiOnly,
+      systemMessage: `[agy-cmd] same_low unavailable for this model. ${initial}${review} ${inMain}${gateClause}`
+    });
+  }
+  const hint = sameLowTargetHint ? ` (e.g. '${sameLowTargetHint}')` : "";
+  const badge = auto ? "强规划·轻执行" : "轻模型执行";
+  return buildInjectStep({
+    uiOnly,
+    systemMessage:
+      `[agy-cmd] User explicitly chose same_low. ${initial}${review} ` +
+      `Match the current model family's exact (Low) in live invoke_subagent.Model enum${hint}. ` +
+      `If absent, uncertain or failed: ${inMain} Else invoke_subagent once TypeName='self', Model=match, Workspace='inherit' (1x built-in, no custom/plugin). ` +
+      `Only if launched show "[agy-cmd → ${badge}]". Brief: OWNS / MUST NOT TOUCH (paths/edits), DONE_WHEN (checks), MAX_RETRIES=2 (stop on repeat failure). No full files. Return paths/raw outputs. Main verifies diff/tests.${gateClause}`
+  });
+}
+
 function buildLightExecutorInjectStep({
   uiOnly = false,
   mode = "plan_approved",
   model = "flash",
+  sameLowTargetHint = "",
+  fallback = false,
   deliveryTestGateEnabled = false,
   deliveryTestCommand = "",
   prePlanReviewEnabled = false
@@ -654,6 +694,12 @@ function buildLightExecutorInjectStep({
       ? ` Delivery Test Gate is enabled (${JSON.stringify(deliveryTestCommand)}): run once on main thread so Stop hook records an authoritative receipt.`
       : " Delivery Test Gate is enabled: run final verify cmd once on main thread so Stop hook records an authoritative receipt."
     : "";
+  if (model === "same_low") {
+    const gate = deliveryTestGateEnabled && deliveryTestCommand
+      ? ` Delivery Test Gate is enabled. Run once on main thread: ${JSON.stringify(deliveryTestCommand)}.`
+      : gateClause;
+    return buildSameLowStep({ uiOnly, mode, sameLowTargetHint, fallback, prePlanReviewEnabled, gateClause: gate });
+  }
   const preReviewClause = prePlanReviewEnabled
     ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_light_exec" })}`
     : "";
@@ -1793,7 +1839,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           rawText: txPlanRequest || rawLastUserInput,
           planCheckText: transcriptTail?.planCheckText || ""
         });
-        if (!planGate.eligible) {
+        const fallback = planGate.reasonCode === SAME_LOW_FALLBACK;
+        if (!planGate.eligible && !fallback) {
           return {
             nextState,
             injectStep: null,
@@ -1803,10 +1850,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             metrics
           };
         }
-        nextState.lastLightExecKey = planBoostKey;
-        nextState.lastLightExecTurn = nextState.userTurnCount;
-        if (nextState.freePlan) {
-          nextState.freePlan = { ...nextState.freePlan, lightExecutorDispatched: true };
+        if (!fallback) {
+          nextState.lastLightExecKey = planBoostKey;
+          nextState.lastLightExecTurn = nextState.userTurnCount;
+          if (nextState.freePlan && !uiOnly) {
+            nextState.freePlan = { ...nextState.freePlan, lightExecutorSuggested: true, lightExecutorDispatched: false };
+          }
         }
         if (uiOnly) {
           return {
@@ -1855,12 +1904,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             uiOnly,
             mode: "plan_approved",
             model: effSettings.lightExecutorModel,
+            sameLowTargetHint: planGate.sameLowTargetHint,
+            fallback,
             deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !planSkipCheck),
             deliveryTestCommand: effSettings.deliveryTestCommand,
             prePlanReviewEnabled: runPrePlanReviewBeforeLightExec
           }),
           shouldResetEvents,
-          reasonCode: "approved_plan_light_executor",
+          reasonCode: fallback ? SAME_LOW_FALLBACK : "approved_plan_light_executor",
           stateChanged,
           metrics
         };
@@ -1918,7 +1969,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     preDefaultCwd
   );
 
-  let plan = nextState.freePlan;
+  let plan = syncLightDispatch(nextState.freePlan, transcriptTail);
+  if (plan !== nextState.freePlan) {
+    nextState.freePlan = plan;
+    stateChanged = true;
+  }
   if (plan?.reviewRequested) {
     const planSync = reconcileReviewLedger(
       plan,
@@ -1950,11 +2005,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       stateChanged = true;
     }
   }
+  // Some hosts wake the main session before flushing the worker's reply. This can
+  // prompt a review, but never grants a persistent Stop exemption on its own.
   const lightExecutorCompleted = Boolean(
-    plan?.lightExecutorDispatched &&
+    (plan?.lightExecutorSuggested || plan?.lightExecutorDispatched) &&
       transcriptTail?.invokedSelfSubagentSinceUserInput &&
-      (transcriptTail?.hasSubagentReplySinceUserInput ||
-        (isBgTaskWakeup && !transcriptTail?.hasBgTaskCompletionSinceUserInput))
+      transcriptTail.selfDispatchStatus !== "failed" &&
+      (transcriptTail.hasSubagentReplySinceUserInput ||
+        (isBgTaskWakeup && !transcriptTail.hasBgTaskCompletionSinceUserInput))
   );
   const planReviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
   if ((plan?.wroteSource || lightExecutorCompleted) && planReviewEnabled && !uiOnly && !plan.reviewRequested &&
@@ -1980,9 +2038,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       auditExtra =
         ` Flag strict assertion-integrity review: ${activeTestWeakening.files.join(", ")} (${formatTestWeakeningDetailZh(activeTestWeakening)}).`;
     }
-    const reviewPrefix = plan.lightExecutorDispatched
-      ? "[agy-cmd] Light-executor implementation finished; verify diff/checks first. Call invoke_subagent once with TypeName='research' and Workspace='inherit'"
-      : "[agy-cmd] Approved plan review; finish edits/checks first. Call invoke_subagent once with TypeName='research' and Workspace='inherit'";
+    const reviewIntro = plan.lightExecutorDispatched || lightExecutorCompleted
+      ? "Light-executor implementation finished; verify diff/checks first."
+      : plan.reviewOnly
+        ? "Main-session implementation finished; verify diff/checks first."
+        : "Approved plan review; finish edits/checks first.";
+    const reviewPrefix = `[agy-cmd] ${reviewIntro} Call invoke_subagent once with TypeName='research' and Workspace='inherit'`;
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
     const planSpecLabel = plan.planArtifactLabel || "implementation_plan.md";
     const isolatedItem1 = hasApprovedSpec
@@ -2369,7 +2430,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
 
   // 6B. Priority 4.5: Unattended Plan-High / Execute-Light mode (opt-in via lightExecutorMode === "auto")
   const explicitNoEditAtEntry = hasFreshInput
-    ? NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)
+    ? hasExplicitNoEditIntent(intentProse)
     : Boolean(midTurnSignals?.explicitNoEdit);
   let lightExecAutoSkipReason = "";
   if (
@@ -2404,13 +2465,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       rawText: rawLastUserInput,
       planCheckText: ""
     });
-    if (autoGate.eligible) {
-      nextState.lastLightExecTurn = nextState.userTurnCount;
+    const fallback = autoGate.reasonCode === SAME_LOW_FALLBACK;
+    if (autoGate.eligible || fallback) {
+      if (!fallback) nextState.lastLightExecTurn = nextState.userTurnCount;
       const runAutoPrePlanReview = Boolean(
         effSettings.prePlanReviewEnabled &&
           !skipPrePlanReview &&
           !suppressPrePlanColdReview &&
-          nextState.lastPrePlanReviewTurn !== nextState.userTurnCount
+          nextState.lastPrePlanReviewTurn !== nextState.userTurnCount &&
+          (!fallback || shouldTriggerPrePlanColdReview({ rawText: rawLastUserInput, intentProse, activeSlash }))
       );
       if (runAutoPrePlanReview) {
         nextState.lastPrePlanReviewTurn = nextState.userTurnCount;
@@ -2422,7 +2485,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           skipCheck: Boolean(autoPrefs.skipCheck),
           skipReview: false,
           reviewOnly: true,
-          lightExecutorDispatched: true,
+          ...(!fallback ? { lightExecutorSuggested: true, lightExecutorDispatched: false } : {}),
           ...(allowsTestWeakening(rawLastUserInput) ? { allowTestWeakening: true } : {}),
           requested: null,
           wroteSource: false,
@@ -2439,12 +2502,14 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           uiOnly,
           mode: "auto",
           model: effSettings.lightExecutorModel,
+          sameLowTargetHint: autoGate.sameLowTargetHint,
+          fallback,
           deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !autoSkipCheck),
           deliveryTestCommand: effSettings.deliveryTestCommand,
           prePlanReviewEnabled: runAutoPrePlanReview
         }),
         shouldResetEvents,
-        reasonCode: "light_executor_auto",
+        reasonCode: fallback ? SAME_LOW_FALLBACK : "light_executor_auto",
         stateChanged,
         metrics
       };
@@ -3636,7 +3701,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
 
   let plan =
     effSettings.planTier === "free" || planReviewEnabled
-      ? advancePlan(nextState.freePlan, effectiveEvents)
+      ? syncLightDispatch(advancePlan(nextState.freePlan, effectiveEvents), transcriptTail)
       : null;
   let planReviewEval = null;
   if (plan?.reviewRequested) {
@@ -3876,7 +3941,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
      !stalePlanFailure && !staleGateFailure &&
      !((userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests)) && metrics.lastFailureIsVerify));
   const explicitNoEditInput = hasFreshInput
-    ? NEGATED_EDIT_INTENT_RE.test(intentProse) || DEFERRED_EDIT_INTENT_RE.test(intentProse)
+    ? hasExplicitNoEditIntent(intentProse)
     : Boolean(savedSignals?.explicitNoEdit);
   const directFixIntent = hasFreshInput
     ? hasDirectFixOrChangeIntent(intentProse)
@@ -3967,8 +4032,8 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
 
   // P1: Zero-edit false-completion guard (explicitly exempts delegated subagents & mutating shell commands)
   const hasDelegatedOrShellWork = Boolean(
-    transcriptTail?.invokedSelfSubagentSinceUserInput ||
-      transcriptTail?.invokedNonResearchSubagentSinceUserInput ||
+    (transcriptTail?.hasLaunchedExecutor ??
+      (transcriptTail?.invokedSelfSubagentSinceUserInput || transcriptTail?.invokedNonResearchSubagentSinceUserInput)) ||
       plan?.lightExecutorDispatched ||
       turnIntegrityFacts.hasMutatingShellCmd ||
       metrics.hasMutatingShellCmd
