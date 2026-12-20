@@ -23,16 +23,18 @@
 
 ## 快速安装
 
+如果主分支的版本尚未发布，请使用[最新正式版](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest)对应的安装命令。
+
 环境要求：**Google Antigravity 桌面版**与 **Node.js 20+**（无需 Python）。跑一行固定版本命令（安装前自动校验 `SHA256SUMS.txt` 摘要），重启或刷新 Antigravity 窗口即生效：
 
 ```powershell
 # Windows（PowerShell 一行直装）
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.6/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.17.0/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux（一行直装）
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16.6/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.17.0/install.sh | sh
 ```
 
 **装好即刻生效：** 默认开启**「免费版保护」**、**「自动重试 3 次」**与**「防偷懒/防伪绿守卫（0 额外额度）」**——改完代码测试仍红、试图写 `|| true` 造假通过或留下未实现假桩时自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
@@ -41,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.16
 <summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.16.6.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.16.6.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.17.0.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.17.0.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -145,7 +147,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
-历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.6/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.16.6/docs/proposals/free-tier-v2.3.md)
+历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.17.0/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.17.0/docs/proposals/free-tier-v2.3.md)
 
 ### 5. 右侧面板与一键自更新
 
@@ -237,6 +239,30 @@ npm run pack:release
 ## 近期更新
 
 完整历史版本与安装包见 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases)。
+
+### v2.17.0
+
+#### 本次更新了什么
+
+- 「强规划 · 轻执行」新增可选的 `same_low`，可将实现交给同系列的 Low 模型，支持 Gemini Helium。默认仍为 `flash`。
+- 找不到对应 Low 档或派工被拒时，插件会提示主会话说明原因并继续执行。未成功启动的派工不会作为已执行的凭据。
+- 修复“实现功能，但不要修改插件配置”被误判为全局禁止编辑的问题，保留只读和等待确认的要求。
+
+#### 怎么更新
+
+新版本发布后，在右侧面板点击「检查更新」并选择「立即更新」。原设置会保留。如需启用，请在「强规划 · 轻执行」中选择「本模型低思考」。
+
+#### English Summary
+
+- Opt into `same_low` to delegate to a matching Low model, including Gemini Helium.
+- Scoped edit restrictions now preserve execution and verification. Failed launches no longer count as completed delegation.
+
+<details>
+<summary>技术细节与验证 / Technical Details & Verification</summary>
+
+桌面端实测 Neon High 成功派工给 Neon Low，主会话复跑 21 项测试全部通过。模型不支持及派工被拒的分支通过隔离 Hook 回放验证。
+
+</details>
 
 ### v2.16.6
 
