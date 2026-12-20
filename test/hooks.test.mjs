@@ -7009,6 +7009,124 @@ function startLight(model, settings = lightSettings, lastUserInput = lightReques
     { nowMs: 1500, settings, transcriptTail: { latestUserInputKey: "step:0", latestModel: model } });
 }
 
+const flashId = "11111111-2222-4333-8444-555555555555";
+const flashSettings = { ...lightSettings, lightExecutorModel: "flash" };
+const flashNext = "继续重构 src/pay.mjs、src/auth.mjs 的金额校验并补齐测试";
+const flashUser = content => ({ type: "USER_INPUT", content });
+const flashCall = (name, args) => ({ type: "PLANNER_RESPONSE", tool_calls: [{ name, args }] });
+const flashReply = id => ({ type: "SYSTEM_MESSAGE", content: "[Message] timestamp=now sender=" + id + " content=done" });
+const flashReceipt = id => ({ type: "GENERIC", status: "DONE",
+  content: 'Created the following subagent:\n{"conversationId":"' + id + '"}\nThe subagent will send you a message.' });
+const flashArgs = { TypeName: "self", Model: "flash", Workspace: "inherit" };
+const flashHistory = [flashUser("重构 src/pay.mjs、src/auth.mjs 的校验"), flashCall("invoke_subagent", flashArgs),
+  flashReceipt(flashId), flashReply(flashId)];
+function flashFollow(history = flashHistory, request = flashNext, settings = flashSettings, flushed = true) {
+  const tx = lightTail(...history, ...(flushed ? [flashUser(request)] : []));
+  return evaluatePreInvocation({ invocationNum: 0, initialNumSteps: history.length + 1, lastUserInput: request }, [],
+    startLight("Gemini Neon (High)", flashSettings, flashHistory[0].content).nextState,
+    { nowMs: 2000, settings, transcriptTail: { ...tx, latestModel: "Gemini Neon (High)" } });
+}
+
+test("Flash reuse: same task prefers the confirmed worker before one bounded replacement, even before flush", () => {
+  const settings = { ...flashSettings, prePlanReviewEnabled: true, deliveryTestGateEnabled: true,
+    deliveryTestCommand: "npm run typecheck && npm test" };
+  const quoted = Object.fromEntries(Object.entries(flashArgs).map(([k,v]) => [k, JSON.stringify(v)]));
+  for (const flushed of [true, false]) {
+    const res = flashFollow([flashHistory[0], flashCall("invoke_subagent", quoted), ...flashHistory.slice(2)],
+      flashNext, settings, flushed);
+    assert.equal(res.reasonCode, "light_executor_auto");
+    const msg = res.injectStep.systemMessage.systemMessage;
+    assert.match(msg, new RegExp("send_message.*" + flashId + ".*unavailable.*invoke_subagent once.*Model='flash'"));
+    assert.match(msg, /no duplicate/i);
+    assert.match(msg, /main session/);
+    assert.match(msg, /TypeName='research'.*send_message/);
+    assert.match(msg, /OWNS.*DONE_WHEN.*MAX_RETRIES=2.*npm run typecheck/);
+    assert.ok(Buffer.byteLength(msg) <= 2150);
+  }
+  const approval = "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.<USER_REQUEST></USER_REQUEST>";
+  const draft = [flashUser(flashNext),
+    { type: "PLANNER_RESPONSE", content: "## Implementation Plan\nEdit src/pay.mjs\n<!-- agy-cmd:awaiting-plan-approval -->" }];
+  for (const flushed of [true, false]) {
+    const plan = flashFollow([...flashHistory, ...draft], approval, { ...settings, lightExecutorMode: "plan_approved" }, flushed);
+    assert.equal(plan.reasonCode, "approved_plan_light_executor");
+    assert.match(plan.injectStep.systemMessage.systemMessage, new RegExp("send_message.*" + flashId));
+  }
+  const approved = [...draft, flashUser(approval), ...flashHistory.slice(1)];
+  assert.ok(flashFollow(approved).injectStep.systemMessage.systemMessage.includes(flashId));
+  assert.match(startLight("Gemini Neon (High)", flashSettings).injectStep.systemMessage.systemMessage, /send_message.*same worker/i);
+});
+
+test("Flash reuse: new tasks, incompatible models and unconfirmed workers never get an old recipient", () => {
+  for (const request of ["新任务，" + flashNext, "不要复用旧代理，" + flashNext,
+    "重构 src/search.mjs 和 src/index.mjs 并跑通测试", "继续修复 src/search.mjs 和 src/index.mjs 并跑通测试",
+    "重构 src/auth.mjs 和 src/search.mjs 的搜索索引并跑通测试"]) {
+    const res = flashFollow(flashHistory, request);
+    assert.equal(res.reasonCode, "light_executor_auto");
+    assert.ok(!res.injectStep.systemMessage.systemMessage.includes(flashId));
+  }
+  for (const model of ["same_low", "flash_lite"]) {
+    const res = flashFollow(flashHistory, flashNext, { ...flashSettings, lightExecutorModel: model });
+    assert.doesNotMatch(res.injectStep.systemMessage.systemMessage, /send_message/);
+  }
+  for (const history of [
+    flashHistory.slice(0,3), [...flashHistory.slice(0,3), flashReply("other")],
+    [...flashHistory, flashUser("/compact")], [...flashHistory, flashUser("另一个问题")],
+    [...flashHistory.slice(0,2), { ...flashReceipt(flashId), status: "ERROR" }, flashReply(flashId)],
+    [...flashHistory.slice(0,2), { type: "GENERIC", content: "subagent log " + flashId }, flashReply(flashId)],
+    ...[{ Model: "flash_lite" }, { Workspace: "isolated" }, { TypeName: "research" },
+      { Subagents: [flashArgs, flashArgs] }].map(diff => [flashHistory[0],
+      flashCall("invoke_subagent", { ...flashArgs, ...diff }), ...flashHistory.slice(2)])
+  ]) assert.ok(!flashFollow(history).injectStep?.systemMessage?.systemMessage.includes(flashId));
+});
+
+test("Flash reuse: delivery alone never approves completion, verified reply arms one review, failure allows replacement", () => {
+  const send = flashCall("send_message", { Recipient: JSON.stringify(flashId), Message: "OWNS src/pay.mjs DONE_WHEN npm test" });
+  const delivered = { type: "GENERIC", status: "DONE", content: 'Message sent to "' + flashId + '".' };
+  const rejected = { type: "GENERIC", status: "ERROR", error: "Recipient unavailable" };
+  const history = [...flashHistory, flashUser(flashNext)];
+  const state = flashFollow().nextState;
+  const review = (tx, prev = state, invocationNum = 1) => evaluatePreInvocation(
+    { invocationNum, initialNumSteps: 8, lastUserInput: flashNext }, [], prev,
+    { nowMs: 2300, settings: flashSettings, transcriptTail: tx });
+  for (const steps of [[send], [send, delivered], [send, delivered, flashReply("other")],
+    [send, rejected, flashReply(flashId)], [flashCall("send_message", { Recipient: "other" }), delivered, flashReply(flashId)],
+    [flashCall("send_message", { Recipient: flashId, Message: "status?" }), delivered, flashReply(flashId)]]) {
+    const tail = lightTail(...history, ...steps);
+    assert.equal(tail.hasLaunchedExecutor, false);
+    assert.notEqual(review(tail, state, 0).reasonCode, "approved_free_plan_review");
+    const stop = evaluateStop({ terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: flashNext }, [],
+      state, { nowMs: 2500, settings: flashSettings, transcriptTail: { ...tail, latestPlannerText: "已完成全部修复，问题已解决。" } });
+    assert.equal(stop.reasonCode, "zero_edit_false_completion");
+  }
+  const done = [...history, send, delivered, flashReply(flashId)];
+  const sameTurn = [...flashHistory, send, delivered];
+  assert.equal(lightTail(...sameTurn).hasSubagentReplySinceUserInput, false);
+  assert.equal(lightTail(...sameTurn, flashReply(flashId)).hasSubagentReplySinceUserInput, true);
+  assert.equal(lightTail(...history, send, flashReply(flashId), delivered).hasLaunchedExecutor, false);
+  const tagged = { ...send, tool_calls: [{ ...send.tool_calls[0], id: "wake" }] };
+  assert.equal(lightTail(...history, tagged, { ...delivered, tool_call_id: "other" }, flashReply(flashId)).hasLaunchedExecutor, false);
+  assert.equal(lightTail(...history, tagged, { ...delivered, tool_call_id: "wake" }, flashReply(flashId)).hasLaunchedExecutor, true);
+  const quoted = flashCall("send_message", { Recipient: JSON.stringify(flashId),
+    Message: JSON.stringify("Task\nOWNS: src/pay.mjs\nDONE_WHEN: npm test") });
+  assert.equal(lightTail(...history, quoted, delivered, flashReply(flashId)).selfDispatchStatus, "launched");
+  const tx = lightTail(...done);
+  assert.equal(tx.selfDispatchStatus, "launched");
+  assert.equal(tx.hasLaunchedExecutor, true);
+  const result = review(tx);
+  assert.equal(result.reasonCode, "approved_free_plan_review");
+  assert.equal(review(tx, result.nextState).injectStep, null);
+  assert.ok(flashFollow(done).injectStep.systemMessage.systemMessage.includes(flashId));
+  const replacement = "22222222-3333-4444-8555-666666666666";
+  const fallback = [...history, send, rejected, flashHistory[1], flashReceipt(replacement), flashReply(replacement)];
+  const failed = lightTail(...history, send, rejected, flashHistory[1], rejected);
+  assert.equal(failed.selfDispatchStatus, "failed");
+  assert.equal(failed.hasLaunchedExecutor, false);
+  assert.notEqual(review(failed).reasonCode, "approved_free_plan_review");
+  assert.equal(review(lightTail(...fallback)).reasonCode, "approved_free_plan_review");
+  const msg = flashFollow(fallback).injectStep.systemMessage.systemMessage;
+  assert.ok(msg.includes(replacement) && !msg.includes(flashId));
+});
+
 // Desktop inventory reproduction: restrictions apply to the environment, not the task.
 const inventoryRequest = `请在当前会话的 scratch/inventory-demo 目录下，从零实现一个 Node.js 库存管理模块，直接完成开发和测试。
 

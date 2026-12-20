@@ -81,6 +81,7 @@ import {
   evaluateLightExecutorGate,
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,
+  flashContinuationId,
   HARD_DEBUG_TASK_RE,
   hasDirectFixOrChangeIntent,
   hasExplicitNoEditIntent,
@@ -622,6 +623,14 @@ const NO_FULL_RECHECK_CLAUSE =
   "Trust subagent read-only conclusions backed by file:line evidence; verify only key edit points instead of re-investigating from scratch.";
 
 function buildPrePlanColdReviewContract({ targetStage = "before_approval" } = {}) {
+  if (targetStage === "before_flash") {
+    return "Skip if user opted out, approved across windows or missing draft/context. " +
+      "Call invoke_subagent once TypeName='research' and Workspace='inherit' (built-in read-only). " +
+      "Send ONLY specs, draft edits/risks/checks and paths. No reasoning or history. " +
+      "Audit assumptions, gaps, ownership and regressions" + CROSS_FILE_CALLER_SEARCH_SUFFIX +
+      " Reply: Verdict: 通过 | 需修订, Blocking: path:line or missing req, Assumptions & Edge Cases. " +
+      HARD_ADJUDICATION_CLAUSE + " Revise once. On failure note skipped and proceed.";
+  }
   const nextAction =
     targetStage === "before_light_exec"
       ? "then dispatch TypeName='self'"
@@ -680,6 +689,7 @@ function buildLightExecutorInjectStep({
   uiOnly = false,
   mode = "plan_approved",
   model = "flash",
+  flashId = "",
   sameLowTargetHint = "",
   fallback = false,
   deliveryTestGateEnabled = false,
@@ -701,10 +711,15 @@ function buildLightExecutorInjectStep({
     return buildSameLowStep({ uiOnly, mode, sameLowTargetHint, fallback, prePlanReviewEnabled, gateClause: gate });
   }
   const preReviewClause = prePlanReviewEnabled
-    ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: "before_light_exec" })}`
+    ? ` Before dispatching TypeName='self', run one pre-code plan cold review: ${buildPrePlanColdReviewContract({ targetStage: safeModel === "flash" ? "before_flash" : "before_light_exec" })}`
     : "";
-  const dispatchCall =
-    `call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (1x built-in; NEVER invoke custom/plugin agents and NEVER pass Model='pro').`;
+  const launch = `call invoke_subagent once with TypeName='self', Model='${safeModel}', and Workspace='inherit' (1x built-in; NEVER invoke custom/plugin agents and NEVER pass Model='pro').`;
+  const reuse = flashId
+    ? `For the same task first send_message the brief to Recipient='${flashId}'. Only if unavailable, delivery rejected or task unrelated, `
+    : "";
+  const dispatchCall = safeModel !== "flash" ? launch :
+    reuse + launch + " For fixes/rechecks send_message the same worker (conversationId) with an updated brief. " +
+    "If unavailable, allow ONE replacement total. Pending/uncertain delivery or work in progress: wait, no duplicate. Never reset retry limits.";
 
   if (mode === "auto") {
     return buildInjectStep({
@@ -1286,6 +1301,13 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     /(?:^|[\s，,。；;])(?:换个任务|换一个任务|新任务|全新任务|切换(?:到|成)?新任务|另起一个|不用管刚才|先不管刚才|忘掉刚才|忽略刚才|switch\s+to\s+a\s+new\s+task|new\s+unrelated\s+task|different\s+task|forget\s+the\s+previous|ignore\s+the\s+previous)/i.test(
       trimmedIntentProse
     );
+  // The host may call PreInvocation before flushing this turn's USER_INPUT.
+  const flashRecipient = request => {
+    if (effSettings.lightExecutorModel !== "flash" || explicitNewTaskPivot) return "";
+    const draftOnly = approval.isApproved && transcriptTail?.awaitingPlanReply && !transcriptTail.invokedNonResearchSubagentSinceUserInput;
+    const worker = latestTxMatchesCurrentInput || draftOnly ? transcriptTail?.previousFlash : transcriptTail?.currentFlash;
+    return flashContinuationId(worker, request);
+  };
   const postCompactContinueCue =
     /^(?:(?:好的?|嗯|行|那|现在|接下来|然后)?[，,\s]*(?:请你?|帮我|麻烦|咱们|我们)?\s*)?(?:继续|接着|接续|恢复上下文|回到刚才|把(?:刚才|前面|上面|剩下|剩余|未完成|原|当前)|完成(?:刚才|前面|上面|剩下|剩余|未完成|原|当前))/.test(
       trimmedIntentProse
@@ -1904,6 +1926,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             uiOnly,
             mode: "plan_approved",
             model: effSettings.lightExecutorModel,
+            flashId: flashRecipient(txPlanRequest || rawLastUserInput),
             sameLowTargetHint: planGate.sameLowTargetHint,
             fallback,
             deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !planSkipCheck),
@@ -2502,6 +2525,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
           uiOnly,
           mode: "auto",
           model: effSettings.lightExecutorModel,
+          flashId: flashRecipient(rawLastUserInput),
           sameLowTargetHint: autoGate.sameLowTargetHint,
           fallback,
           deliveryTestGateEnabled: Boolean(effectiveDeliveryGate && !autoSkipCheck),

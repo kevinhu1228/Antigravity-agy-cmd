@@ -1485,8 +1485,8 @@ function hasSubstantiveExecutionIntent(intentProse) {
   return SUBSTANTIVE_EXEC_INTENT_RE.test(intentProse);
 }
 
-function countDistinctFileRefs(rawText) {
-  if (typeof rawText !== "string" || !rawText) return 0;
+function distinctFileRefs(rawText) {
+  if (typeof rawText !== "string" || !rawText) return new Set();
   const cleaned = rawText.replace(/```[\s\S]*?```/g, " ").replace(/https?:\/\/\S+/gi, " ");
   const seen = new Set();
   CODE_FILE_TOKEN_RE.lastIndex = 0;
@@ -1495,7 +1495,26 @@ function countDistinctFileRefs(rawText) {
     const token = match[1].replace(/\\/g, "/").toLowerCase();
     if (token) seen.add(token);
   }
-  return seen.size;
+  return seen;
+}
+
+function countDistinctFileRefs(rawText) {
+  return distinctFileRefs(rawText).size;
+}
+
+// Only choose a recipient after the normal delegation gates pass. A shared
+// filename alone is weak evidence; unrelated tasks often touch the same files.
+export function flashContinuationId(worker, request) {
+  if (!worker?.id || !worker.request || !request) return "";
+  const prose = extractProseForIntent(request).trim();
+  if (!prose || /(?:新任务|另一个任务|换个任务|独立任务|不要复用|不复用|重新(?:派工|新建)|新建.{0,10}(?:代理|agent)|\b(?:new|different|unrelated|separate) task\b|\b(?:new|fresh) (?:flash )?(?:sub)?agent\b|(?:do not|don't|never) reuse)/i.test(prose)) return "";
+  const before = distinctFileRefs(worker.request);
+  const after = distinctFileRefs(request);
+  const overlap = [...after].filter(path => before.has(path)).length;
+  if (before.size && after.size && !overlap) return "";
+  const followUp = /继续|接着|接续|刚才|上(?:一轮|次)|原(?:来|先)的|同一(?:个)?任务|复验|再次验收|再改|\b(?:continue|resume|follow[- ]?up|retest|reverify|same task|previous (?:task|change|fix))\b/i;
+  const sameScope = overlap >= 2 && overlap === before.size && overlap === after.size;
+  return followUp.test(prose) || sameScope || prose === extractProseForIntent(worker.request).trim() ? worker.id : "";
 }
 
 /**

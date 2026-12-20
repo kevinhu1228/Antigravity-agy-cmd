@@ -943,6 +943,25 @@ function parseToolCallArgs(rawArgs) {
   return {};
 }
 
+// Only the host's explicit creation receipt can supply a reusable address. The
+// legacy generic ID fallback also accepts arbitrary UUIDs in logs and URLs.
+const FLASH_CREATION_RE = /^(?:Created the following subagent:\s*)?\{\s*"conversation_?id"\s*:\s*"([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})"/i;
+const FLASH_DELIVERY_RE = /^Message sent to "([^"]+)"\.?$/i;
+
+function isFlashBrief(value) {
+  let message = nonEmptyString(value);
+  if (message.startsWith('"')) {
+    try { message = nonEmptyString(JSON.parse(message)); } catch { return false; }
+  }
+  return /\bOWNS\b/i.test(message) && /\bDONE_WHEN\b/i.test(message);
+}
+
+function confirmedFlash(executions) {
+  const active = executions.filter(e => e.status !== "failed" && !e.superseded);
+  const worker = active.length === 1 ? active[0] : null;
+  return worker?.flashId && worker.confirmedReply ? worker.flashId : "";
+}
+
 function isSubagentReceipt(body, error, status, concurrent) {
   if (status === "ERROR" || error || HOST_STEP_ERROR_PREFIX_RE.test(body)) {
     return !concurrent || [error, body].some(text =>
@@ -955,6 +974,12 @@ function isSubagentReceipt(body, error, status, concurrent) {
 
 // The outer call can succeed even when only the read-only part of a batch launched.
 function recordExecutionReceipt(execution, body, failed) {
+  if (execution.wake) {
+    // Delivery is not completion. Only a later reply from this worker counts.
+    if (failed || FLASH_DELIVERY_RE.exec(body)?.[1]?.toLowerCase() !== execution.flashId) execution.status = "failed";
+    else execution.delivered = true;
+    return;
+  }
   const result = parseToolCallArgs(body);
   const rejected = item => Boolean(item?.error || item?.success === false || item?.status === "ERROR");
   if (failed || rejected(result)) {
@@ -974,6 +999,10 @@ function recordExecutionReceipt(execution, body, failed) {
   execution.status = "launched";
   if (execution.targetIndices.length) {
     execution.ids = extractSubagentIdsFromGeneric(body, execution, "self").map(id => id.toLowerCase());
+    if (execution.flash && execution.ids.length === 1 &&
+        FLASH_CREATION_RE.exec(body)?.[1]?.toLowerCase() === execution.ids[0]) {
+      execution.flashId = execution.ids[0];
+    }
   }
 }
 
@@ -1057,6 +1086,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     hasPlannerResponseSinceUserInput: false,
     hasBgTaskCompletionSinceUserInput: false,
     selfDispatchStatus: "none",
+    previousFlash: null,
+    currentFlash: null,
     hasLaunchedExecutor: false,
     invokedSelfSubagentSinceUserInput: false,
     invokedNonResearchSubagentSinceUserInput: false,
@@ -1156,6 +1187,13 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let hasBgTaskCompletionSinceUserInput = false;
   // A tool request alone does not confirm that a worker was launched.
   const executions = [];
+  let previousFlash = null;
+  const currentFlash = () => {
+    const id = confirmedFlash(executions);
+    if (!id || !latestUserInputKey) return null;
+    const request = isPlanApprovalNotice(latestUserInput) ? planRequest : latestUserInput;
+    return { id, request: unwrapUserRequestText(request) };
+  };
   let swarmLifecycle = "none";
   let latestSwarmActivityKey = "";
   let latestSwarmActivityStep = null;
@@ -1225,6 +1263,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         planArtifactLabel = "";
         hasPlanSpec = false;
       }
+      // A draft may intervene before its approval click. Don't carry an
+      // address across unrelated turns or a truncated launch history.
+      previousFlash = currentFlash() || (prevWasWaitingForPlan && !executions.length ? previousFlash : null);
       const createdAt = nonEmptyString(step.created_at);
       latestUserInputKey =
         idx !== null
@@ -1264,6 +1305,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         const unwrapped = unwrapUserRequestText(step.content);
         userTurnHasGrillSlash = extractActiveSlashCommands(unwrapped).has("grill-me");
         if (isCompactSlashCommand(unwrapped)) {
+          previousFlash = null;
           swarmLifecycle = "none";
           latestSwarmEndKey = stepKey;
           latestSwarmEndStep = idx;
@@ -1381,11 +1423,31 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       let calledAskQuestion = false;
       // Positional GENERIC pairing only applies to the immediately preceding PLANNER_RESPONSE
       pendingDispatchQueue = [];
+      const queueDispatch = (call, execution) => {
+        if (execution) executions.push(execution);
+        const toolCallId = nonEmptyString(call.id ?? call.tool_call_id ?? call.toolCallId);
+        const entry = { toolCallId, dispatchRec: null, execution, concurrent: pCalls.length > 1 };
+        pendingDispatchQueue.push(entry);
+        if (toolCallId) dispatchesByToolCallId.set(toolCallId, entry);
+        return entry;
+      };
       for (const c of pCalls) {
         const name = nonEmptyString(c?.name);
         if (name === "ask_question") {
           calledAskQuestion = true;
           askQuestionCountSinceUserInput += 1;
+          continue;
+        }
+        if (name === "send_message") {
+          const args = parseToolCallArgs(c.args);
+          const recipient = normalizeSubagentRole(args.Recipient ?? args.recipient);
+          const known = confirmedFlash(executions) || (!executions.length && previousFlash?.id);
+          // Ordinary status pings, research, or messages to an arbitrary UUID
+          // must never satisfy the execution or Stop guards.
+          if (known && recipient === known && isFlashBrief(args.Message ?? args.message)) {
+            for (const e of executions) if (e.flashId === known) e.superseded = true;
+            queueDispatch(c, { wake: true, flashId: known, ids: [known], targetIndices: [0], status: "pending" });
+          }
           continue;
         }
         if (name === "invoke_subagent") {
@@ -1397,15 +1459,14 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             normalizeSubagentRole(item?.TypeName ?? item?.typeName ?? item?.type_name));
           const execution = roles.some(role => role && role !== "research") ? {
             kind: batchList ? "batch" : "flat",
+            flash: !batchList && roles[0] === "self" && normalizeSubagentRole(cArgs.Model ?? cArgs.model) === "flash" &&
+              normalizeSubagentRole(cArgs.Workspace ?? cArgs.workspace) === "inherit",
             roles, totalBatchItems: roles.length,
             targetIndices: roles.flatMap((role, i) => role === "self" ? [i] : []),
             status: "pending", ids: [], replied: false, otherLaunched: false
           } : null;
-          if (execution) executions.push(execution);
-          const callId = nonEmptyString(c?.id ?? c?.tool_call_id ?? c?.toolCallId);
-          const entry = { toolCallId: callId, dispatchRec: null, execution, concurrent: pCalls.length > 1 };
-          pendingDispatchQueue.push(entry);
-          if (callId) dispatchesByToolCallId.set(callId, entry);
+          const entry = queueDispatch(c, execution);
+          const callId = entry.toolCallId;
           if (researchTarget.kind !== "none") {
             sawResearchSinceUserInput = true;
             researchInvokeCountSinceUserInput += 1;
@@ -1579,12 +1640,15 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           };
         } else if (executions.length) {
           // Older hosts can send a reply before the launch receipt.
-          const candidates = executions.filter(e => e.targetIndices.length && e.status !== "failed");
+          const candidates = executions.filter(e => e.targetIndices.length && e.status !== "failed" && !e.superseded);
           const uniqueWorker = executions.length === 1 && !researchDispatchesSinceUserInput.length;
           const self = candidates.find(e => e.ids.includes(sender)) ||
             (candidates.length === 1 && !candidates[0].ids.length && !/\bresearch\b/i.test(sender) &&
               (uniqueWorker || /\bself\b/i.test(sender)) ? candidates[0] : null);
-          if (self) self.replied = true;
+          if (self && (!self.wake || self.delivered)) {
+            self.replied = true;
+            if (self.flashId === sender) self.confirmedReply = true;
+          }
         }
       }
       continue;
@@ -1617,8 +1681,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           // A single pending dispatch may still have sibling calls (e.g. update_focus).
           // With no call ID, ambiguous errors and unrelated tool output must not consume it.
           const explicitTool = nonEmptyString(step.tool_name ?? step.toolName ?? step.metadata?.toolName);
-          const matches = explicitTool ? explicitTool === "invoke_subagent"
-            : isSubagentReceipt(body, errText, step.status, pendingDispatchQueue[0].concurrent);
+          const pending = pendingDispatchQueue[0];
+          const matches = explicitTool
+            ? explicitTool === (pending.execution?.wake ? "send_message" : "invoke_subagent")
+            : pending.execution?.wake
+              ? FLASH_DELIVERY_RE.test(body) || (!pending.concurrent && (step.status === "ERROR" || errText || HOST_STEP_ERROR_PREFIX_RE.test(body)))
+              : isSubagentReceipt(body, errText, step.status, pending.concurrent);
           if (matches) {
             entry = pendingDispatchQueue.shift();
             if (entry?.toolCallId) {
@@ -1723,7 +1791,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         ? "confirmed"
         : "not_applicable";
   const launched = e => e.status !== "failed" && (e.status === "launched" || e.replied);
-  const selfCalls = executions.filter(e => e.targetIndices.length);
+  const selfCalls = executions.filter(e => e.targetIndices.length && !e.superseded && (!e.wake || e.replied || e.status === "failed"));
   const selfDispatchStatus = selfCalls.some(launched) ? "launched"
     : selfCalls.some(e => e.status === "pending") ? "pending" : selfCalls.length ? "failed" : "none";
 
@@ -1768,6 +1836,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     latestInputFollowsPlan,
     hasPlannerResponseSinceUserInput,
     hasBgTaskCompletionSinceUserInput,
+    previousFlash,
+    currentFlash: currentFlash(),
     invokedSelfSubagentSinceUserInput: selfCalls.length > 0,
     invokedNonResearchSubagentSinceUserInput: executions.length > 0,
     selfDispatchStatus,
