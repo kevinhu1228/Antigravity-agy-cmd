@@ -1,5 +1,5 @@
 # Minimal non-root container for MCP directory introspection & execution (Glama / mcp-proxy)
-FROM node:22-alpine
+FROM node:26-alpine
 
 WORKDIR /app
 
