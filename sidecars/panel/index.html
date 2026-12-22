@@ -1367,13 +1367,13 @@
       <div class="gate-section">
         <div class="row-text">
           <b>强规划 · 轻执行</b>
-          <small>强模型定好方案后，划算时把纯改码交给内置轻量助手执行，省额度也更快；小改动和复杂排错自动留在主会话。</small>
+          <small>全自动模式优先由主会话完成小任务。明确且能独立交付的大任务才考虑派工，额外交接和复核也会消耗时间与额度。</small>
         </div>
         <details class="rule-fold">
           <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
           <div class="rule-fold-body">
             <p>仅派发官方内置 <code>self</code>（1× 原价，避开自定义 Agent 历史 4× 溢价），附带 <code>OWNS / DONE_WHEN</code> 边界与同错 2 次熔断。</p>
-            <p>全自动单文件需上下文达标（XHigh ≥60k / 常规 ≥100k）。选择 flash 或 flash_lite 时，有价差的多文件任务可直接派发，同价模型仅 ≥120k 才隔离。</p>
+            <p>小任务留在主会话。文件多或上下文长都不会单独触发派工。单文件需有实质开发和测试任务，并达到 XHigh ≥60k / 常规 ≥100k。同价模型仅 ≥120k 才隔离。</p>
             <p>本模型低思考只用当前模型的 Low 档。High 或更高档可降档，Medium / Low 仅在 ≥120k 时隔离，Minimal 留在主会话。没有匹配项时由主会话完成并说明原因。</p>
             <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
           </div>
@@ -1390,7 +1390,7 @@
           </button>
           <button class="seg-btn" data-light-exec-mode="auto" type="button">
             <strong>全自动一条龙</strong>
-            <span>定完方案直派</span>
+            <span>小改直接做，大任务按需派工</span>
           </button>
         </div>
 

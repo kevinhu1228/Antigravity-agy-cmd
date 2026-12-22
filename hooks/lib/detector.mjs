@@ -721,18 +721,17 @@ function buildLightExecutorInjectStep({
     reuse + launch + " For fixes/rechecks send_message the same worker (conversationId) with an updated brief. " +
     "If unavailable, allow ONE replacement total. Pending/uncertain delivery or work in progress: wait, no duplicate. Never reset retry limits.";
 
-  if (mode === "auto") {
-    return buildInjectStep({
-      uiOnly,
-      systemMessage:
-        `[agy-cmd] Start line 1 with "[agy-cmd → 强规划·轻执行]". Inspect read-only & draft internal plan (paths/edits/edge cases/checks). Pause ONLY on ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip if trivial (1-2 files and <30 lines), read-only, or tight debug.${preReviewClause} Else ${dispatchCall} ${briefContract("planned edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
-    });
-  }
-
+  const auto = mode === "auto";
+  const badge = auto ? "强规划·轻执行" : "轻模型执行";
+  const confirmed = reuse ? "confirmed by self launch or delivery to that worker" : "confirmed by self launch";
+  const prepare = auto
+    ? "Inspect read-only & draft internal plan (paths/edits/checks). Pause ONLY on ambiguity, destructive/contract breaks, or read-only Plan Mode. Skip if trivial (1-2 files and <30 lines), coupled or read-only."
+    : "If in read-only Plan Mode, use approved transition first. Skip delegation for trivial edits.";
   return buildInjectStep({
     uiOnly,
     systemMessage:
-      `[agy-cmd] Start line 1 with "[agy-cmd → 轻模型执行]". If in read-only Plan Mode, use approved transition first. Skip if trivial (1-2 files and <30 lines); else,${preReviewClause} ${dispatchCall} ${briefContract("approved edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
+      `[agy-cmd] ${prepare} Else${preReviewClause} ${dispatchCall} Only if ${confirmed} show "[agy-cmd → ${badge}]". ` +
+      `${briefContract(auto ? "planned edits" : "approved edits")} Verify diff/evidence on main thread.${gateClause} On error, finish in main session & note why.`
   });
 }
 
@@ -1452,8 +1451,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     coldReviewSuppression.reason !== "replan_override" &&
     (coldReviewSuppression.reason === "post_compact_resume" ||
       /^(?:继续|接着|continue|resume|go\s+on|proceed)(?:[，,。.!\s]*)$/i.test(intentProse.trim()));
+  const executionProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
   const declinesDelegation = hasFreshInput
-    ? DECLINES_DELEGATION_RE.test(intentProse)
+    ? DECLINES_DELEGATION_RE.test(executionProse)
     : Boolean(midTurnSignals?.declinesDelegation);
 
   // 3. Priority 1: Read-only Plan Mode blocked artifact write_file
@@ -1755,10 +1755,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const blockedByTailState =
     Boolean(transcriptTail?.tailRolledOverWithoutUserInput) ||
     (!isDirectUnflushedNotice && Boolean(transcriptTail?.hasPlannerResponseSinceUserInput));
-  const inheritedDeclinesDelegation = txPlanRequest
-    ? DECLINES_DELEGATION_RE.test(extractProseForIntent(txPlanRequest))
-    : Boolean(prevSavedSignals?.declinesDelegation);
-  const declinesPlanDelegation = DECLINES_DELEGATION_RE.test(intentProse) || inheritedDeclinesDelegation;
+  const declinesPlanDelegation = declinesDelegation || inheritedPlanSignals?.declinesDelegation;
   const paidPlanBoostEligible =
     paidBoostActive && effSettings.boostAfterPlanApproval && !declinesPlanDelegation;
   const lightPlanExecEligible =
@@ -2452,9 +2449,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   }
 
   // 6B. Priority 4.5: Unattended Plan-High / Execute-Light mode (opt-in via lightExecutorMode === "auto")
-  const explicitNoEditAtEntry = hasFreshInput
-    ? hasExplicitNoEditIntent(intentProse)
-    : Boolean(midTurnSignals?.explicitNoEdit);
+  // Use the complete request for dispatch, including mid-message restrictions.
   let lightExecAutoSkipReason = "";
   if (
     effSettings.lightExecutorMode === "auto" &&
@@ -2466,13 +2461,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     activeSlash.size === 0 &&
     !declinesDelegation &&
     !isDebugDiscussion &&
-    !explicitNoEditAtEntry &&
     !activePlanBlock &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
     !approval.isApproved &&
     !approval.isRevisionRequested &&
     nextState.lastLightExecTurn !== nextState.userTurnCount &&
-    hasSubstantiveExecutionIntent(intentProse)
+    hasSubstantiveExecutionIntent(executionProse)
   ) {
     const autoGate = evaluateLightExecutorGate({
       mode: "auto",
@@ -2484,9 +2478,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       prevDebugTurnStreak,
       debugTurnStreak: nextState.debugTurnStreak || 0,
       metrics,
-      intentProse,
-      rawText: rawLastUserInput,
-      planCheckText: ""
+      intentProse: executionProse
     });
     const fallback = autoGate.reasonCode === SAME_LOW_FALLBACK;
     if (autoGate.eligible || fallback) {
@@ -3965,7 +3957,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
      !stalePlanFailure && !staleGateFailure &&
      !((userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests)) && metrics.lastFailureIsVerify));
   const explicitNoEditInput = hasFreshInput
-    ? hasExplicitNoEditIntent(intentProse)
+    ? hasExplicitNoEditIntent(extractProseForIntent(rawLastUserInput, { full: true }))
     : Boolean(savedSignals?.explicitNoEdit);
   const directFixIntent = hasFreshInput
     ? hasDirectFixOrChangeIntent(intentProse)

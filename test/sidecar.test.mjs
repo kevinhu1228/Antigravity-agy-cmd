@@ -1751,7 +1751,9 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.equal(getEl("light-exec-box").hidden, true);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
 
-  // Panel copy reflects monotonic 60k/100k/120k ladder and native Orchestrator auto-skip
+  // Match the actual scope policy and avoid promising savings before any work runs.
+  assert.doesNotMatch(htmlSource, /省额度也更快|有价差的多文件任务可直接派发/);
+  assert.match(htmlSource, /小任务.*主会话/);
   assert.match(htmlSource, /XHigh ≥60k \/ 常规 ≥100k/);
   assert.match(htmlSource, /同价模型仅 ≥120k 才隔离/);
   assert.match(htmlSource, /原生 Orchestrator/);

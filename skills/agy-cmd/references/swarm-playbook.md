@@ -30,7 +30,7 @@
 
 | Swarm 角色 | 推荐模型（按账户可选） | 推荐思考深度 | 职责与经济性 |
 | --- | --- | --- | --- |
-| **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 默认 **`High`** 起步；仅架构攻坚 / 终审切 **`XHigh`**（单旗舰 `XHigh` 写机械码易烧额；轻执行对独立单模 `XHigh` 单文件放行阈值 `≥60k`，原生 Orchestrator 自动跳过） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
+| **Coordinator / Planner** | `Gemini 4 Neon`（经 Orchestrator 运行） | 默认 **`High`** 起步；仅架构攻坚 / 终审切 **`XHigh`**（单旗舰 `XHigh` 写机械码易烧额；全自动轻执行仅在单文件有开发与测试任务时考虑 `XHigh ≥60k`，原生 Orchestrator 自动跳过） | 只拆解、派 brief、判定与汇总，**不亲自改业务代码**；等汇报时零 Token 休眠 |
 | **Workers / Executors** | `Gemini Helium` / `Hydrogen` | **`Medium` / `High`**（机械批改可降 `Low`） | 并行读写、构建与跑测；共享稳定 `AGENTS.md` 前缀享隐式缓存折扣 |
 | **Verifier / Auditor** | `Gemini 4 Carbon`（或与 Worker 不同的模型） | **`High`**（高危安全 / 架构终审可切 **`XHigh`**） | 跨模型审 Diff、重跑测试、打回缺证据的 `[done]` 声明，消除自审盲区 |
 

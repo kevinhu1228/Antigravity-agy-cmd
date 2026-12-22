@@ -6433,6 +6433,138 @@ test("v2.8.3 (#1657): multi-workspace cwdAmbiguous preserves absolute attributio
   assert.equal(singleCmdDelivery.checked[0].runDir, path.resolve(repoA));
 });
 
+// Acceptance for automatic light execution. A routing hint is not proof of dispatch.
+const singleFileBuild = "重构 src/handler.mjs 的鉴权状态机并补齐单测";
+const multiFileBuild = "重构 src/auth.mjs 和 src/api.mjs 的鉴权状态机并补齐单测";
+const approvedLightNotice = "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.\n<USER_REQUEST>\n\n</USER_REQUEST>";
+
+function routeLightRequest(request, { model = "flash", mode = "auto", tokens = 10000,
+  main = "Gemini Neon (High)", approval = false, state = null } = {}) {
+  return evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: approval ? 5 : 1, lastUserInput: approval ? approvedLightNotice : request },
+    [], state, { nowMs: approval ? 2000 : 1000, settings: { lightExecutorMode: mode, lightExecutorModel: model },
+      transcriptTail: { latestModel: main, latestContextTokens: tokens, latestUserInputKey: approval ? "step:4" : "step:0",
+        ...(approval ? { planRequest: request } : {}) } });
+}
+
+function assertNoLightWork(result, label) {
+  assert.notEqual(result.reasonCode, "light_executor_auto", label);
+  assert.notEqual(result.reasonCode, "approved_plan_light_executor", label);
+  assert.doesNotMatch(result.injectStep?.systemMessage?.systemMessage || "", /TypeName='self'|强规划·轻执行|轻模型执行|send_message/, label);
+  assert.ok(!result.nextState.freePlan?.lightExecutorSuggested, label);
+}
+
+test("Auto dispatch: tiny and ambiguous fixes stay on main, even across model and context boundaries", () => {
+  for (const model of ["flash", "flash_lite", "same_low"]) {
+    for (const task of [
+      "检查修复一下", "帮我检查修复一下这两个 bug", "检查修复一下全部问题", "检查修复一下，补齐测试",
+      "修改 src/handler.mjs 里的返回结构", "检查修复一下 combat.js 和 plinko.js",
+      "检查修复一下两个文件的错别字", "小改一下 combat.js 和 plinko.js 的标题",
+      "Fix a typo in a.js and b.js and run tests", "修改 a.js 和 b.js 的标点，补齐测试",
+      "请修改 combat.js，不要修改 plinko.js", "修改 a.js。\n```text\n重构 b.js 和 c.js 并补单测\n```"
+    ]) {
+      for (const tokens of [10000, 150000]) {
+        const res = routeLightRequest(task, { tokens, model });
+        assertNoLightWork(res, task);
+        assert.equal(res.nextState.lastLightExecTurn, 0, task);
+      }
+    }
+  }
+  const fileList = "Fix src/pay.mjs, src/auth.mjs and src/a.mjs. Do not modify the database schema.";
+  assert.equal(hasSubstantiveExecutionIntent(fileList), true);
+  assertNoLightWork(startLight("Gemini Neon (High)", autoSameLow, fileList), fileList);
+  assertNoLightWork(flashFollow(flashHistory, "继续检查修复一下 src/pay.mjs 和 src/auth.mjs"), "existing worker");
+});
+
+test("Auto dispatch: only writable targets count, and a long context never supplies the task", () => {
+  for (const task of [singleFileBuild + "，不要修改 src/lock.mjs", singleFileBuild + "\n- 禁止修改 src/lock.mjs",
+    "Refactor src/handler.mjs with tests. Do not edit src/lock.mjs."]) {
+    const gate = evaluateLightExecutorGate({ mode: "auto", activeModel: "Neon (High)", rawText: task, intentProse: task });
+    assert.equal(gate.distinctFileCount, 1, task);
+    assert.equal(gate.eligible, false, task);
+    assertNoLightWork(routeLightRequest(task), task);
+    assert.equal(routeLightRequest(task, { tokens: 110000 }).reasonCode, "light_executor_auto", task);
+  }
+  for (const ctx of [60000, 100000, 120000]) {
+    assert.equal(evaluateLightExecutorGate({ mode: "auto", activeModel: "Neon (XHigh)", contextTokens: ctx }).eligible, false);
+  }
+});
+
+test("Auto dispatch: read-only and no-delegation instructions survive position, approval and saved turns", () => {
+  const head = multiFileBuild + "。" + "检查范围已列明。".repeat(55);
+  const rest = "验收结果要可核对。".repeat(26);
+  for (const veto of ["不要用子智能体", "只在主会话改", "不要用子代理", "不要委派", "不要使用轻模型",
+    "不要调用轻模型", "Do not delegate"]) {
+    for (const request of [veto + "。" + head + rest, head + veto + "。" + rest, head + rest + veto]) {
+      const first = routeLightRequest(request, { tokens: 150000 });
+      assertNoLightWork(first, veto);
+      assert.equal(first.nextState.lastTurnSignals.declinesDelegation, true, veto);
+      assertNoLightWork(routeLightRequest(request, { mode: "plan_approved", approval: true }), veto);
+      assertNoLightWork(routeLightRequest("", { mode: "auto", approval: true, state: first.nextState }), veto);
+    }
+  }
+  for (const request of ["只读审查 combat.js 和 plinko.js 的修复方案", "只读审查以下方案。" + multiFileBuild,
+    head + "不要修改任何代码，只做分析。" + rest, "Read-only review of the plan. Refactor a.js and b.js with tests."]) {
+    const res = routeLightRequest(request, { tokens: 150000 });
+    assertNoLightWork(res, request);
+    assert.equal(res.nextState.lastTurnSignals.explicitNoEdit, true, request);
+  }
+});
+
+test("Auto dispatch: keep substantial independent work and opt-in approval without broadening retries", () => {
+  for (const task of [multiFileBuild, multiFileBuild + "，但不要修改配置", "实现只读接口并补齐 src/a.mjs、src/b.mjs 的测试",
+    multiFileBuild + "\n```txt\n不要使用子代理\n```", "批量给 3 个模块补齐导出并补单测"]) {
+    const res = routeLightRequest(task);
+    assert.equal(res.reasonCode, "light_executor_auto", task);
+    assert.equal(res.nextState.lastLightExecTurn, 1);
+    assert.doesNotMatch(res.injectStep.systemMessage.systemMessage, /TypeName='research'/);
+  }
+  assertNoLightWork(routeLightRequest(multiFileBuild, { mode: "off" }), "off");
+  assertNoLightWork(routeLightRequest(multiFileBuild, { mode: "plan_approved" }), "waiting");
+  assertNoLightWork(routeLightRequest(multiFileBuild, { main: "Orchestrator (Neon + Hydrogen)" }), "native");
+  assert.equal(routeLightRequest("修改 src/a.mjs 里的返回结构", { mode: "plan_approved", approval: true }).reasonCode,
+    "approved_plan_light_executor");
+});
+
+test("Auto dispatch: work and optional risk review use the same positive scope", () => {
+  const route = (lastUserInput, cold = true) => evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput }, [], null, {
+      settings: { lightExecutorMode: "auto", prePlanReviewEnabled: cold },
+      transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini Neon (High)", latestContextTokens: 150000 }
+    });
+  for (const input of [
+    "检查修复一下 combat.js 和 plinko.js，不要重构，不用补测试",
+    "请修改 a.js，不要修改 b.js、c.js。",
+    "Fix a.js and b.js. Do not refactor. Do not add tests.",
+    "修复 a.js 和 b.js 的错别字，不要修改数据库结构。"
+  ]) {
+    for (const cold of [false, true]) {
+      const result = route(input, cold);
+      assertNoLightWork(result, input);
+      assert.doesNotMatch(result.injectStep?.systemMessage?.systemMessage || "", /TypeName='research'/, input);
+    }
+  }
+  const substantial = "重构 src/auth.mjs 和 src/api.mjs 的超时重试机制并补齐单测";
+  assert.equal(route(substantial).reasonCode, "light_executor_auto");
+  assert.equal(routeLightRequest(substantial, { approval: true }).reasonCode, "approved_plan_light_executor");
+  assert.equal(route("请修改 a.js、b.js 和 c.js。").reasonCode, "pre_plan_cold_review");
+});
+
+test("Auto dispatch: show a badge only on confirmed launch or successful Flash handoff", () => {
+  for (const model of ["flash", "flash_lite", "same_low"]) {
+    for (const approval of [false, true]) {
+      const res = routeLightRequest(multiFileBuild, { model, approval, mode: approval ? "plan_approved" : "auto" });
+      const msg = res.injectStep.systemMessage.systemMessage;
+      assert.doesNotMatch(msg, /Start line 1/);
+      assert.match(msg, /Only if (?:launched|confirmed).*show "\[agy-cmd →/);
+      assert.match(msg, approval ? /轻模型执行/ : /强规划·轻执行/);
+    }
+  }
+  const reuse = flashFollow().injectStep.systemMessage.systemMessage;
+  assert.match(reuse, /Only if .*delivery.*show "\[agy-cmd → 强规划·轻执行\]"/);
+  assert.doesNotMatch(reuse, /Start line 1/);
+});
+
 test("Plan-High / Execute-Light (built-in 1x self): settings validation, intent filter, plan_approved, auto, Boost priority, gate closure, and subagent isolation", async (t) => {
   const dir = makeTmpDir("agy-cmd-light-exec-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -6894,7 +7026,7 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
   assert.equal(coupled.reasonCode, "light_executor_skip_context_coupled");
   assert.equal(coupled.injectStep, null);
 
-  // 9. G5 (auto small scope vs >=100k high-context isolation)
+  // 9. More context cannot turn the same small request into a large task.
   const smallScopeShort = evaluatePreInvocation(
     { invocationNum: 0, initialNumSteps: 3, lastUserInput: "修改 src/handler.mjs 里的返回结构" },
     [],
@@ -6918,7 +7050,8 @@ test("Smart Light Executor routing gate: model price spread, context isolation, 
       transcriptTail: { latestUserInputKey: "step:50", latestModel: "gemini-4-neon-xhigh", latestContextTokens: 105000 }
     }
   );
-  assert.equal(samePromptHighCtx.reasonCode, "light_executor_auto");
+  assert.equal(samePromptHighCtx.reasonCode, "light_executor_skip_small_scope");
+  assert.equal(samePromptHighCtx.injectStep, null);
 
   // 10. flash_lite injection includes 2-failure early-stop guardrail; direct gate API matches
   const liteHit = evaluatePreInvocation(
@@ -6981,7 +7114,7 @@ test("same_low: Helium, Orchestrator, model identity and effort boundaries", asy
   assert.equal(resolveSameLowTarget("future-z", "Neon").supported, null);
   assert.equal(resolveSameLowTarget("", "Neon").family, "neon");
   const gate = (activeModel, contextTokens, extra = {}) =>
-    evaluateLightExecutorGate({ activeModel, contextTokens, targetModel: "same_low", ...extra });
+    evaluateLightExecutorGate({ activeModel, contextTokens, targetModel: "same_low", intentProse: singleFileBuild, ...extra });
   for (const planner of ["Neon", "Carbon"]) {
     const tail = lightTail({ type: "USER_INPUT", content: "start" },
       ...[planner, "Helium"].map(model => ({ type: "PLANNER_RESPONSE", model })));
@@ -7276,7 +7409,7 @@ test("same_low: local exclusions need a separate execution request and never can
     lightRequest + "，只允许修改 src/ 目录内的文件",
     lightRequest + "，不要修改 scratch 以外的文件",
     "实现只读接口并补齐 src/a.mjs、src/b.mjs、src/c.mjs 的测试，不要修改配置",
-    "Fix src/pay.mjs, src/auth.mjs and src/a.mjs. Do not modify the database schema."
+    "Refactor src/pay.mjs, src/auth.mjs and src/a.mjs with tests. Do not modify the database schema."
   ]) {
     assert.equal(hasSubstantiveExecutionIntent(request), true, request);
     assert.equal(startLight("Gemini Neon (High)", autoSameLow, request).reasonCode, "light_executor_auto", request);
@@ -7523,14 +7656,14 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
   assert.equal(classifyModelTier("slow-model").effort, "unknown");
   assert.equal(classifyModelTier("highlight-model").effort, "unknown");
 
-  // G5 gate: Neon (XHigh) @ 25k/55k skipped vs @ 65k eligible; Neon (High) @ 65k/85k skipped vs @ 105k eligible
+  // Substantial single-file work: Neon (XHigh) @ 25k/55k skipped vs @ 65k eligible; Neon (High) @ 65k/85k skipped vs @ 105k eligible
   for (const lowCtx of [25000, 55000]) {
     const xhighLow = evaluateLightExecutorGate({
       mode: "auto",
       targetModel: "flash",
       activeModel: "Gemini 4 Neon (XHigh)",
       contextTokens: lowCtx,
-      intentProse: "修改 src/handler.mjs 里的返回结构"
+      intentProse: singleFileBuild
     });
     assert.equal(xhighLow.eligible, false);
     assert.equal(xhighLow.reasonCode, "light_executor_skip_small_scope");
@@ -7542,7 +7675,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     targetModel: "flash",
     activeModel: "Gemini 4 Neon (XHigh)",
     contextTokens: 65000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(xhigh65k.eligible, true);
   assert.equal(xhigh65k.reasonCode, "eligible");
@@ -7554,7 +7687,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
       targetModel: "flash",
       activeModel: "Gemini 4 Neon (High)",
       contextTokens: midCtx,
-      intentProse: "修改 src/handler.mjs 里的返回结构"
+      intentProse: singleFileBuild
     });
     assert.equal(highMid.eligible, false);
     assert.equal(highMid.reasonCode, "light_executor_skip_small_scope");
@@ -7566,7 +7699,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     targetModel: "flash",
     activeModel: "Gemini 4 Neon (High)",
     contextTokens: 105000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(high105k.eligible, true);
   assert.equal(high105k.reasonCode, "eligible");
@@ -7590,7 +7723,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
       targetModel: "flash",
       activeModel: "Gemini 4 Hydrogen (XHigh)",
       contextTokens: hydroCtx,
-      intentProse: "修改 src/handler.mjs 里的返回结构"
+      intentProse: singleFileBuild
     });
     assert.equal(hydroFlash.eligible, false);
     assert.equal(hydroFlash.reasonCode, "light_executor_skip_no_spread");
@@ -7602,7 +7735,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     targetModel: "flash",
     activeModel: "Gemini 4 Hydrogen (XHigh)",
     contextTokens: 125000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(hydroFlash125k.eligible, true);
   assert.equal(hydroFlash125k.reasonCode, "eligible");
@@ -7612,7 +7745,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     targetModel: "flash_lite",
     activeModel: "Gemini 4 Hydrogen (XHigh)",
     contextTokens: 45000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(hydroLite45k.eligible, false);
   assert.equal(hydroLite45k.reasonCode, "light_executor_skip_small_scope");
@@ -7622,7 +7755,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     targetModel: "flash_lite",
     activeModel: "Gemini 4 Hydrogen (XHigh)",
     contextTokens: 65000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(hydroLite65k.eligible, true);
   assert.equal(hydroLite65k.reasonCode, "eligible");
@@ -7635,7 +7768,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     activeModel: "claude-opus-5-5",
     settingsModel: "Claude Opus 5.5 (XHigh)",
     contextTokens: 65000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(opusNoSuffix65k.eligible, true);
   assert.equal(opusNoSuffix65k.reasonCode, "eligible");
@@ -7647,7 +7780,7 @@ test("XHigh effort awareness: classifyModelTier effort parsing matrix and monoto
     activeModel: "gemini-4-hydrogen",
     settingsModel: "Gemini 4 Neon (XHigh)",
     contextTokens: 65000,
-    intentProse: "修改 src/handler.mjs 里的返回结构"
+    intentProse: singleFileBuild
   });
   assert.equal(crossTierNoLeak.eligible, false);
   assert.equal(crossTierNoLeak.reasonCode, "light_executor_skip_small_scope");

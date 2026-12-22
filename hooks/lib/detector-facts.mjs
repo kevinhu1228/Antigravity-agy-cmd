@@ -156,7 +156,7 @@ const DEBUG_ACTION_RE =
 const DEBUG_DISCUSSION_RE =
   /^(?:请问|(?:请|帮我)?(?:解释|介绍|举例|比较|翻译|总结)|什么是|如何|怎么(?:修复|排查)|(?:please\s+)?(?:what is|what are|explain|describe|translate|summarize|how (?:do|can|to))\b)|(?:是什么意思|最佳实践是什么)/i;
 const DECLINES_DELEGATION_RE =
-  /(?:不用|不要|不使用|别|无需|禁止|关闭)\s*(?:自动)?(?:调用|使用|启用|开启|用|派)?\s*(?:\/?boost|多智能体|子智能体)|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:\/?boost|subagents?|delegation)\b/i;
+  /(?:不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:\/?boost|多智能体|子智能体|子代理|子模型|轻(?:量)?模型|轻执行))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:\/?boost|sub[- ]?agents?|delegation|delegate|light(?:weight)? models?)\b/i;
 
 const UNATTENDED_GOAL_RE =
   /(?:无人值守|一直修|修到全绿|跑到全绿|直到(?:全部|所有)?(?:测试|编译|构建|检查)?(?:全部)?通过|修通(?:全部|所有)|中途别停|别停下来|死磕到底|自动修到|全绿为止|全部修好为止|\b(?:fix\s+(?:all|every(?:thing)?|until)\s+(?:tests?\s+)?(?:pass|green)|keep\s+(?:fixing|going|trying)\s+until\s+(?:all\s+)?(?:tests?|build|ci)\s+(?:pass|green|succeed)|don'?t\s+stop\s+until\s+(?:all\s+)?(?:tests?|build)\s+(?:pass|green)|unattended\s+(?:fix|loop|run))\b)/i;
@@ -197,16 +197,19 @@ const LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS = 60000;
 const LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS = 100000;
 
 const TRIVIAL_MICRO_EDIT_RE =
-  /(?:(?:改|修|调整|换|加|删|去掉)(?:一下|一个|个|掉)?\s*(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)|把[^\n，。；！？,;!?]{0,32}(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)[^\n，。；！？,;!?]{0,8}(?:改|修|调整|换|加|删|去掉|微调)|(?:微调|小改|顺手改)(?:一下|一点)?|\b(?:fix\s+(?:a\s+)?typo|typo|rename\s+(?:a|this|the)\s+(?:var|variable|label|title|constant)|tweak\s+(?:the\s+)?(?:copy|text|color|font|padding|margin|spacing|label|style)|one[- ]line\s+(?:fix|change|edit)|quick\s+(?:tweak|fix)|small\s+(?:tweak|edit|fix)|minor\s+(?:tweak|edit|fix|change)|update\s+(?:the\s+)?(?:comment|version|constant|label|copy|color))\b)/i;
+  /(?:(?:改|修|调整|换|加|删|去掉)\s*(?:一下|一个|个|掉)?\s*(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)|把[^\n，。；！？,;!?]{0,32}(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)[^\n，。；！？,;!?]{0,8}(?:改|修|调整|换|加|删|去掉|微调)|(?:错别字|拼写错误|标点|(?:提示)?文案|微调|小改|顺手改)(?:一下|一点)?|\b(?:fix\s+(?:a\s+)?typo|typo|rename\s+(?:a|this|the)\s+(?:var|variable|label|title|constant)|tweak\s+(?:the\s+)?(?:copy|text|color|font|padding|margin|spacing|label|style)|one[- ]line\s+(?:fix|change|edit)|quick\s+(?:tweak|fix)|small\s+(?:tweak|edit|fix)|minor\s+(?:tweak|edit|fix|change)|update\s+(?:the\s+)?(?:comment|version|constant|label|copy|color))\b)/i;
 
 const CONTEXT_COUPLED_FOLLOWUP_RE =
   /(?:(?:按|照|沿着|继续按)(?:刚才|刚刚|上面|前面|上次|之前)(?:说的|聊的|那套|那个)?|(?:把|将)(?:刚才|刚刚|上面|前面|那个|这个)(?:再|继续)?(?:改|调|优化|修|完善)|(?:再|继续)(?:改|调|优化|顺)(?:一下|一点|顺一点|顺些)|\b(?:as\s+discussed|like\s+we\s+talked\s+about|continue\s+(?:tweaking|adjusting|polishing)\s+(?:that|this|it)|polish\s+(?:that|this|it)\s+(?:a\s+bit|further))\b)/i;
 
+// Scope, implementation and verification are separate evidence. A generic
+// "all", a file list or a test keyword alone does not describe a handoff.
 const MULTI_SCOPE_RE =
-  /(?:多(?:个)?(?:文件|模块|组件|页面|接口|服务|目录|测试)|[2-9两三四五六七八九十]\s*个?(?:文件|模块|组件|页面|能力|功能|接口|测试)|(?:全部|所有|批量|全量|跨模块|跨文件|前后端|端到端|脚手架|重构|迁移|重写)|\b(?:multiple\s+(?:files?|modules?|components?|endpoints?)|across\s+(?:files?|modules?|the\s+codebase)|batch|refactor|rewrite|migrate|scaffold|end[- ]to[- ]end|all\s+\S+\s+files?)\b)/i;
-
-const SUBSTANTIAL_BUILD_WITH_VERIFY_RE =
-  /(?:(?:补齐|补全|补充|加上|新增|实现|编写|跑通|通过|集成|接入).{0,24}(?:单测|单元测试|测试|测试用例|验证|覆盖率|校验|门禁|接口|重试|幂等|鉴权|权限|路由|缓存|面板)|(?:单测|单元测试|测试用例|集成测试).{0,16}(?:补齐|补全|补充|覆盖|通过|跑通)|\b(?:unit\s+tests?|integration\s+tests?|test\s+suite|with\s+tests?|and\s+tests?|idempoten|retry|middleware|authentication|authorization|routing|caching)\b)/i;
+  /(?:(?:多个?|[2-9两三四五六七八九十]\s*个?)(?:文件|模块|组件|页面|接口|服务|目录|功能)|跨模块|跨文件|前后端|\b(?:multiple|[2-9])\s+(?:files|modules|components|endpoints)\b)/i;
+const IMPLEMENTATION_RE =
+  /(?:重构|重写|迁移|改造|实现|开发|集成|接入|(?:补齐|加上|新增).{0,20}(?:幂等|鉴权|重试|校验|缓存|接口|路由)|\b(?:refactor|rewrite|migrate|implement|integrate|build)\b)/i;
+const TEST_WORK_RE =
+  /(?:(?:补齐|补全|补充|补|加上|新增|编写|跑通|覆盖).{0,24}(?:单测|测试)|\b(?:with|and|add|write|run)\s+(?:(?:unit|integration)\s+)?tests?\b)/i;
 
 const CODE_FILE_TOKEN_RE =
   /(?:^|[\s"'`(\[（，,、:：;；])((?:[A-Za-z]:[\\/])?(?:[\w.-]+[\\/])*[\w.-]+\.(?:[cm]?[jt]sx?|py|go|rs|java|kt|rb|php|cs|cpp|cc|c|h|hpp|swift|vue|svelte|html|css|scss|less|json|ya?ml|toml|sql|sh|ps1|md))(?=$|[\s"'`)\]），,、。:：;；!?！？])/gi;
@@ -1375,13 +1378,14 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
   return [];
 }
 
-function extractProseForIntent(rawText) {
+function extractProseForIntent(rawText, { full = false } = {}) {
   if (typeof rawText !== "string" || !rawText.trim()) return "";
   // Remove fenced code blocks so pasted logs, rules, or docs do not false-trigger intent regexes
   // Unpunctuated bullet lists still need a boundary between a restriction and the next task.
   const withoutCode = rawText.replace(/```[\s\S]*?```/g, " ")
     .replace(/\s+/g, gap => gap.includes("\n") ? "\n" : " ").trim();
-  if (withoutCode.length <= 600) return withoutCode;
+  // Only sample for topic heuristics. Authorizations and work scope need every clause.
+  if (full || withoutCode.length <= 600) return withoutCode;
   return `${withoutCode.slice(0, 400)} ${withoutCode.slice(-200)}`;
 }
 
@@ -1406,7 +1410,7 @@ function deriveTurnSignals(rawText, wsRoots) {
   const cleaned = nonEmptyString(rawText);
   if (!cleaned) return null;
   const prose = extractProseForIntent(cleaned);
-  const stripped = cleaned.replace(/```[\s\S]*?```/g, " ");
+  const stripped = extractProseForIntent(cleaned, { full: true });
   const prefs = planPreferences(stripped);
   const directFixIntent = hasDirectFixOrChangeIntent(prose);
   return {
@@ -1414,11 +1418,11 @@ function deriveTurnSignals(rawText, wsRoots) {
     leadingSwarm: LEADING_SWARM_SLASH_RE.test(cleaned),
     leadingGoal: LEADING_GOAL_SLASH_RE.test(cleaned),
     leadingAutonomy: LEADING_AUTONOMY_SLASH_RE.test(cleaned),
-    declinesDelegation: DECLINES_DELEGATION_RE.test(prose),
+    declinesDelegation: DECLINES_DELEGATION_RE.test(stripped),
     debugDiscussion: DEBUG_DISCUSSION_RE.test(prose),
     allowFix: directFixIntent && !/只读|\bread[- ]only\b/i.test(prose),
     directFixIntent,
-    explicitNoEdit: hasExplicitNoEditIntent(prose),
+    explicitNoEdit: hasExplicitNoEditIntent(stripped),
     matchesHardTask: DEBUG_ACTION_RE.test(prose) && HARD_DEBUG_TASK_RE.test(prose),
     skipCheck: Boolean(prefs.skipCheck),
     skipReview: Boolean(prefs.skipReview),
@@ -1429,15 +1433,23 @@ function deriveTurnSignals(rawText, wsRoots) {
   };
 }
 
-// A scoped prohibition cannot supply its own positive verb ("不要修改" / "do not edit").
-// Keep the original request intact for the agent and use the remainder only for intent.
+const CLAUSE_BOUNDARY = /[\n，。；！？,;!?]|\.(?=\s|$)/;
+const EXCLUSION = /不要|不用|不必|禁止|不得|无需|请勿|别(?:改|动|修|重构|补)|不(?:修改|改动|重构|补)|\b(?:do not|don['’]t|without|never|skip)\b/i;
+
+// Estimate work from requested actions only. This projection cannot authorize
+// edits and never replaces the original text in the request or plan.
+function requestedWork(prose) {
+  if (!EXCLUSION.test(prose)) return prose;
+  return prose.split(CLAUSE_BOUNDARY).map(part => part.split(EXCLUSION, 1)[0]).join("，");
+}
+
 function hasExplicitNoEditIntent(prose) {
   if (DEFERRED_EDIT_INTENT_RE.test(prose.replace(/\n/g, " "))) return true;
-  if (!NEGATED_EDIT_INTENT_RE.test(prose)) return false;
   if (/只读(?:审查|审阅|检查|分析|模式)|(?:只|仅)(?:审查|审阅|检查)|\b(?:read[- ]only|only)\s+(?:review|inspect|check)\b/i.test(prose)) return true;
+  if (!NEGATED_EDIT_INTENT_RE.test(prose)) return false;
 
   let hasTask = false;
-  for (const clause of prose.split(/[\n，。；！？,;!?]|\.(?=\s|$)/)) {
+  for (const clause of prose.split(CLAUSE_BOUNDARY)) {
     const veto = NEGATED_EDIT_INTENT_RE.exec(clause);
     if (veto) {
       if (/^(?:只|仅|only)/i.test(veto[0])) return true;
@@ -1517,15 +1529,8 @@ export function flashContinuationId(worker, request) {
   return followUp.test(prose) || sameScope || prose === extractProseForIntent(worker.request).trim() ? worker.id : "";
 }
 
-/**
- * Community-backed 6-dimension ROI & context-isolation gate for built-in `self` light execution:
- *   G0: Native Orchestrator (Neon+Hydrogen in-session with shared KV cache) skips `self` to avoid double orchestration
- *   G1: Tight iterative debug loops stay in main thread (auto mode)
- *   G2: Trivial micro-edits stay in main thread
- *   G3: Context-coupled vague short follow-ups stay in main thread (auto mode)
- *   G4: Same-tier / lower-tier main model requires heavy context bloat (>=120k, ~100k net above baseline) to justify cold-start tax
- *   G5: Auto mode single-file/small-scope requires high context (>=60k for XHigh, >=100k otherwise); multi-scope clears directly
- */
+// Estimate whether there is an independent unit of work before considering cost.
+// Approved plans already have an explicit handoff and keep their own entry rules.
 function evaluateLightExecutorGate({
   mode = "plan_approved",
   targetModel = "flash",
@@ -1540,13 +1545,14 @@ function evaluateLightExecutorGate({
   rawText = "",
   planCheckText = ""
 } = {}) {
-  const prose = nonEmptyString(intentProse);
-  const raw = typeof rawText === "string" ? rawText : prose;
+  const prose = rawText ? extractProseForIntent(rawText, { full: true }) : intentProse;
+  const scope = mode === "auto" ? requestedWork(prose) : prose;
   const ctxTok = Number.isFinite(Number(contextTokens)) && Number(contextTokens) > 0 ? Math.floor(Number(contextTokens)) : 0;
-  const distinctFileCount = countDistinctFileRefs(mode === "plan_approved" ? `${raw}\n${planCheckText || ""}` : raw);
-  const hasMultiScope = MULTI_SCOPE_RE.test(prose);
-  const hasSubstantialBuild = SUBSTANTIAL_BUILD_WITH_VERIFY_RE.test(prose);
-  const hasHeavyScope = distinctFileCount >= 2 || hasMultiScope || hasSubstantialBuild;
+  const distinctFileCount = countDistinctFileRefs(mode === "plan_approved" ? scope + "\n" + planCheckText : scope);
+  const multiple = distinctFileCount >= 2 || MULTI_SCOPE_RE.test(scope);
+  const work = scope.replace(CODE_FILE_TOKEN_RE, " ");
+  const implementation = IMPLEMENTATION_RE.test(work);
+  const tests = TEST_WORK_RE.test(work);
   const mainTier = classifyModelTier(activeModel);
   const settingsTier = classifyModelTier(settingsModel);
   const effectiveEffort =
@@ -1587,8 +1593,8 @@ function evaluateLightExecutorGate({
     }
   }
 
-  // G2: Explicit trivial micro-edits stay in main thread unless paired with broad/multi-target scope
-  if (prose && TRIVIAL_MICRO_EDIT_RE.test(prose) && !hasHeavyScope) {
+  // G2: An explicit micro-edit overrides file count and context length.
+  if (TRIVIAL_MICRO_EDIT_RE.test(work)) {
     return { eligible: false, reasonCode: "light_executor_skip_trivial", distinctFileCount, contextTokens: ctxTok };
   }
 
@@ -1598,8 +1604,8 @@ function evaluateLightExecutorGate({
     prose &&
     CONTEXT_COUPLED_FOLLOWUP_RE.test(prose) &&
     distinctFileCount === 0 &&
-    !hasMultiScope &&
-    !hasSubstantialBuild &&
+    !multiple &&
+    !implementation &&
     prose.length < 80
   ) {
     return { eligible: false, reasonCode: "light_executor_skip_context_coupled", distinctFileCount, contextTokens: ctxTok };
@@ -1625,9 +1631,13 @@ function evaluateLightExecutorGate({
     };
   }
 
-  // G5: Auto mode single-file/small-scope requires high context (>=60k for XHigh, >=100k otherwise) to beat subagent cold-start overhead
+  // G5: across targets require real implementation or test work. A single
+  // target needs both, plus the original context threshold for a named file.
   const g5Threshold = effectiveEffort === "xhigh" ? LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS : LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS;
-  if (mode === "auto" && !hasHeavyScope && ctxTok < g5Threshold) {
+  const substantial = multiple
+    ? implementation || tests
+    : implementation && tests && (distinctFileCount === 1 ? ctxTok >= g5Threshold : /模块|组件|服务|\b(?:module|component|service)\b/i.test(work));
+  if (mode === "auto" && !substantial) {
     return {
       eligible: false,
       reasonCode: "light_executor_skip_small_scope",
@@ -1768,7 +1778,8 @@ function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", active
   });
   if (suppression.suppress) return false;
 
-  const hasExecutionIntent = hasSubstantiveExecutionIntent(prose);
+  const request = extractProseForIntent(raw, { full: true });
+  const hasExecutionIntent = hasSubstantiveExecutionIntent(request);
   if (suppression.reason === "explicit_request") {
     if ((FEASIBILITY_QUESTION_RE.test(prose) || DIAGNOSTIC_OR_CHECK_INQUIRY_RE.test(prose)) && !hasExecutionIntent) {
       return false;
@@ -1791,10 +1802,11 @@ function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", active
   }
 
   if (!hasExecutionIntent) return false;
-  const distinctFileCount = countDistinctFileRefs(raw);
-  const hasHighRiskOrMulti = distinctFileCount >= 3 || PRE_PLAN_HIGH_RISK_OR_MULTI_RE.test(prose);
+  const work = requestedWork(request);
+  const distinctFileCount = countDistinctFileRefs(work);
+  const hasHighRiskOrMulti = distinctFileCount >= 3 || PRE_PLAN_HIGH_RISK_OR_MULTI_RE.test(work);
   if (!hasHighRiskOrMulti) return false;
-  if (TRIVIAL_MICRO_EDIT_RE.test(prose) && distinctFileCount < 3) return false;
+  if (TRIVIAL_MICRO_EDIT_RE.test(work) && distinctFileCount < 3) return false;
   return true;
 }
 
