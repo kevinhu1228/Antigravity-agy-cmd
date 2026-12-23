@@ -11,6 +11,7 @@ import {
   applyEditReceipt,
   autoCheckCanonicalKey,
   filterTestWeakeningByAppliedFiles,
+  isTestFilePath,
   matchAppliedFileEntries,
   normalizeRunChecksLabel,
   pathKey,
@@ -707,11 +708,21 @@ function cmdScopeCoversFailure(passScope, failEntry, passStep, passTs, latestEdi
   return true;
 }
 
-function analyzeEventMetrics(events, turnFloorTs = 0) {
+function isEventInTurn(evStep, evTs, turnFloorTs = 0, turnFloorStep = -1) {
+  if (turnFloorStep >= 0 && evStep !== null) {
+    return evStep > turnFloorStep;
+  }
+  return turnFloorTs > 0 ? evTs >= turnFloorTs : true;
+}
+
+function analyzeEventMetrics(events, turnFloorTs = 0, turnFloorStep = -1) {
   let consecutiveCmdFailures = 0;
   let editFailOscillations = 0;
   let latestPassTs = 0;
+  let latestVerifyPassTs = 0;
+  let latestVerifyPassStep = null;
   let latestFailureTs = 0;
+  let latestFailureStep = null;
   let latestEventTs = 0;
   let latestPlanModeBlock = null;
   let lastFailureCmd = "";
@@ -720,11 +731,17 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
   let hasTurnEdit = false;
   let lastFailureIsVerify = false;
   let hasMutatingShellCmd = false;
-  const pendingEditedFiles = new Set();
+  let turnHadPriorVerifyFailure = false;
+  const pendingEditedPaths = new Map();
   const oscillatingFiles = new Map();
   const failedCmds = new Set();
   const unresolvedVerifyMap = new Map();
   const latestEditByDir = new Map();
+
+  const getTurnUnresolved = () =>
+    [...unresolvedVerifyMap.values()].filter((e) =>
+      isEventInTurn(e.stepIdx, e.ts, turnFloorTs, turnFloorStep)
+    );
 
   // Pre-scan planner turns whose edits all aborted with 0 writes so parallel old-code commands
   // dispatched in the exact same planner step don't inflate failure/oscillation escalation streaks.
@@ -754,6 +771,7 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
     if (!ev || typeof ev !== "object") continue;
     const evTs = Number(ev.ts) || i + 1;
     const evStep = parseNonNegInt(ev.stepIdx);
+    const inTurn = isEventInTurn(evStep, evTs, turnFloorTs, turnFloorStep);
     if (evTs > latestEventTs) latestEventTs = evTs;
 
     if (ev.planModeWriteBlocked) {
@@ -770,11 +788,6 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
       const isArtifactOrPlanEdit = Boolean(ev.hasArtifactMeta || ev.looksLikePlanPath);
       const isZeroWritePartial = Boolean(ev.partialReceipt?.isPartial && ev.partialReceipt.writtenCount === 0);
       if (!ev.failed && !ev.abortedNoWrite && !isArtifactOrPlanEdit && !isZeroWritePartial) {
-        if (evTs >= turnFloorTs) {
-          hasTurnEdit = true;
-        }
-        const files = Array.isArray(ev.files) && ev.files.length > 0 ? ev.files : ["(edited file)"];
-        for (const f of files) pendingEditedFiles.add(f);
         const delivEdited = Array.isArray(ev.deliveryEvidence?.edited) ? ev.deliveryEvidence.edited : [];
         if (delivEdited.length > 0) {
           for (const ed of delivEdited) {
@@ -782,6 +795,26 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
           }
         } else if (ev.editCwd) {
           recordEditDir(ev.editCwd, evStep, evTs);
+        }
+        if (inTurn) {
+          hasTurnEdit = true;
+          const rawPaths =
+            Array.isArray(ev.editPaths) && ev.editPaths.length > 0
+              ? ev.editPaths
+              : Array.isArray(ev.files)
+                ? ev.files
+                : [];
+          const editBaseDir = ev.editCwd || delivEdited[0]?.scope || "";
+          for (const p of rawPaths) {
+            if (!isSubstantiveSourcePath(p)) continue;
+            const label = shortFileLabel(p) || p;
+            const dir = path.isAbsolute(p)
+              ? path.dirname(p)
+              : editBaseDir && path.isAbsolute(editBaseDir)
+                ? path.dirname(path.resolve(editBaseDir, p))
+                : editBaseDir;
+            pendingEditedPaths.set(pathKey(p), { path: p, label, dirKey: normalizeDirKey(dir) });
+          }
         }
       }
       continue;
@@ -794,7 +827,7 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
       if (ev.isReadOnlyCmd || ev.backgroundRunning) {
         continue;
       }
-      if (ev.isMutatingShell && evTs >= turnFloorTs) {
+      if (ev.isMutatingShell && inTurn) {
         hasMutatingShellCmd = true;
       }
       const cmdKey = normalizeCmdKey(ev.cmd);
@@ -819,24 +852,6 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
             }
           }
         }
-        const evPlannerKey = typeof ev.plannerStepKey === "string" ? ev.plannerStepKey : "";
-        const abortedOnlyEditTurn = Boolean(
-          evPlannerKey &&
-            abortedEditPlannerKeys.has(evPlannerKey) &&
-            !succeededEditPlannerKeys.has(evPlannerKey)
-        );
-        const sameFailurePlannerTurn = Boolean(evPlannerKey && evPlannerKey === lastFailurePlannerKey);
-        if (!abortedOnlyEditTurn && !sameFailurePlannerTurn) {
-          consecutiveCmdFailures += 1;
-        }
-        if (!abortedOnlyEditTurn) {
-          lastFailurePlannerKey = evPlannerKey;
-        }
-        if (evTs >= latestFailureTs) {
-          latestFailureTs = evTs;
-          lastFailureIsVerify = Boolean(ev.isVerify);
-        }
-        if (ev.cmd) lastFailureCmd = ev.cmd;
         if (cmdKey) failedCmds.add(cmdKey);
         if (ev.isVerify) {
           for (const sc of resolveCmdVerifyScopes(ev)) {
@@ -856,23 +871,65 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
             });
           }
         }
+        if (!inTurn) {
+          continue;
+        }
+        const evPlannerKey = typeof ev.plannerStepKey === "string" ? ev.plannerStepKey : "";
+        const abortedOnlyEditTurn = Boolean(
+          evPlannerKey &&
+            abortedEditPlannerKeys.has(evPlannerKey) &&
+            !succeededEditPlannerKeys.has(evPlannerKey)
+        );
+        const sameFailurePlannerTurn = Boolean(evPlannerKey && evPlannerKey === lastFailurePlannerKey);
+        if (!abortedOnlyEditTurn && !sameFailurePlannerTurn) {
+          consecutiveCmdFailures += 1;
+        }
+        if (!abortedOnlyEditTurn) {
+          lastFailurePlannerKey = evPlannerKey;
+        }
+        const runDirKey = normalizeDirKey(ev.runDir || "");
+        const isTddFirstRed = Boolean(
+          !abortedOnlyEditTurn &&
+            editFailOscillations === 0 &&
+            !turnHadPriorVerifyFailure &&
+            ev.isVerify &&
+            pendingEditedPaths.size > 0 &&
+            [...pendingEditedPaths.values()].every(
+              (x) =>
+                isTestFilePath(x.path) &&
+                (!runDirKey ||
+                  !x.dirKey ||
+                  runDirKey === x.dirKey ||
+                  isSubPathKey(runDirKey, x.dirKey) ||
+                  isSubPathKey(x.dirKey, runDirKey))
+            )
+        );
+        if (evTs >= latestFailureTs) {
+          latestFailureTs = evTs;
+          latestFailureStep = evStep;
+          lastFailureIsVerify = Boolean(ev.isVerify);
+        }
+        if (ev.cmd) lastFailureCmd = ev.cmd;
+        if (ev.isVerify) turnHadPriorVerifyFailure = true;
         const curPhase = ev.failurePhase || "unknown";
-        if (!abortedOnlyEditTurn && pendingEditedFiles.size > 0) {
+        if (isTddFirstRed) {
+          pendingEditedPaths.clear();
+        } else if (!abortedOnlyEditTurn && pendingEditedPaths.size > 0) {
           if (lastFailurePhase === "compile" && curPhase === "runtime" && editFailOscillations >= 1) {
             // Compile/typecheck errors were fixed and execution graduated to runtime assertions:
             // count as the 1st failure of the new phase rather than oscillating in the old one.
             editFailOscillations = 1;
             oscillatingFiles.clear();
-            for (const f of pendingEditedFiles) {
-              oscillatingFiles.set(f, 1);
+            for (const x of pendingEditedPaths.values()) {
+              oscillatingFiles.set(x.label, 1);
             }
           } else {
             editFailOscillations += 1;
-            for (const f of pendingEditedFiles) {
-              oscillatingFiles.set(f, (oscillatingFiles.get(f) || 0) + 1);
+            for (const x of pendingEditedPaths.values()) {
+              oscillatingFiles.set(x.label, (oscillatingFiles.get(x.label) || 0) + 1);
             }
           }
-          pendingEditedFiles.clear();
+          pendingEditedPaths.clear();
         }
         if (!abortedOnlyEditTurn && !(sameFailurePlannerTurn && lastFailurePhase === "compile")) {
           lastFailurePhase = curPhase;
@@ -884,32 +941,50 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
         }
         const matchesPriorFailedCmd = Boolean(cmdKey && failedCmds.has(cmdKey));
         if (ev.isVerify || matchesPriorFailedCmd) {
-          const passScopes = resolveCmdVerifyScopes(ev);
-          for (const [uKey, failEntry] of [...unresolvedVerifyMap.entries()]) {
-            if (passScopes.some((ps) => cmdScopeCoversFailure(ps, failEntry, evStep, evTs, latestEditByDir))) {
-              unresolvedVerifyMap.delete(uKey);
+          if (ev.isVerify) {
+            const passScopes = resolveCmdVerifyScopes(ev);
+            for (const [uKey, failEntry] of [...unresolvedVerifyMap.entries()]) {
+              if (passScopes.some((ps) => cmdScopeCoversFailure(ps, failEntry, evStep, evTs, latestEditByDir))) {
+                unresolvedVerifyMap.delete(uKey);
+              }
             }
           }
-          if (unresolvedVerifyMap.size === 0) {
+          if (inTurn) {
+            const turnUnresolved = getTurnUnresolved();
+            if (turnUnresolved.length === 0) {
+              if (evTs > latestPassTs) latestPassTs = evTs;
+              if (
+                ev.isVerify &&
+                (evTs > latestVerifyPassTs ||
+                  (evTs === latestVerifyPassTs &&
+                    evStep !== null &&
+                    (latestVerifyPassStep === null || evStep > latestVerifyPassStep)))
+              ) {
+                latestVerifyPassTs = evTs;
+                latestVerifyPassStep = evStep;
+              }
+              consecutiveCmdFailures = 0;
+              lastFailureIsVerify = false;
+              lastFailurePlannerKey = "";
+              lastFailurePhase = "";
+              editFailOscillations = 0;
+              pendingEditedPaths.clear();
+              oscillatingFiles.clear();
+              failedCmds.clear();
+            } else {
+              // Unresolved verify failure(s) from THIS turn still remain in another scope or broader suite
+              const latestTurnUnresolved = turnUnresolved.sort((a, b) => b.ts - a.ts)[0];
+              if (latestTurnUnresolved) {
+                lastFailureCmd = latestTurnUnresolved.cmd || lastFailureCmd;
+                lastFailureIsVerify = true;
+                if (consecutiveCmdFailures === 0) consecutiveCmdFailures = 1;
+              }
+            }
+          } else if (unresolvedVerifyMap.size === 0) {
             if (evTs > latestPassTs) latestPassTs = evTs;
-            consecutiveCmdFailures = 0;
-            lastFailureIsVerify = false;
-            lastFailurePlannerKey = "";
-            lastFailurePhase = "";
-            editFailOscillations = 0;
-            pendingEditedFiles.clear();
-            oscillatingFiles.clear();
             failedCmds.clear();
-          } else {
-            // Unresolved verify failure(s) still remain in another scope or broader suite
-            const latestUnresolved = [...unresolvedVerifyMap.values()].sort((a, b) => b.ts - a.ts)[0];
-            if (latestUnresolved) {
-              lastFailureCmd = latestUnresolved.cmd || lastFailureCmd;
-              lastFailureIsVerify = true;
-              if (consecutiveCmdFailures === 0) consecutiveCmdFailures = 1;
-            }
           }
-        } else if (unresolvedVerifyMap.size === 0) {
+        } else if (inTurn && getTurnUnresolved().length === 0) {
           consecutiveCmdFailures = 0;
           lastFailureIsVerify = false;
           lastFailurePlannerKey = "";
@@ -926,13 +1001,19 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
     .slice(0, 2);
 
   const unresolvedVerifyFailures = [...unresolvedVerifyMap.values()].sort((a, b) => b.ts - a.ts);
+  const turnUnresolvedVerifyFailures = unresolvedVerifyFailures.filter((e) =>
+    isEventInTurn(e.stepIdx, e.ts, turnFloorTs, turnFloorStep)
+  );
 
   return {
     consecutiveCmdFailures,
     editFailOscillations,
-    hasUntestedEditAfterFailure: latestFailureTs > 0 && pendingEditedFiles.size > 0,
+    hasUntestedEditAfterFailure: latestFailureTs > 0 && pendingEditedPaths.size > 0,
     latestPassTs,
+    latestVerifyPassTs,
+    latestVerifyPassStep,
     latestFailureTs,
+    latestFailureStep,
     latestEventTs,
     latestPlanModeBlock,
     lastFailureCmd,
@@ -940,6 +1021,7 @@ function analyzeEventMetrics(events, turnFloorTs = 0) {
     lastFailureIsVerify,
     topOscillatingFiles,
     unresolvedVerifyFailures,
+    turnUnresolvedVerifyFailures,
     hasMutatingShellCmd
   };
 }
@@ -1214,5 +1296,6 @@ export {
   analyzeEventMetrics,
   collectActiveTestWeakening,
   collectTurnIntegrityFacts,
-  formatTestWeakeningDetailZh
+  formatTestWeakeningDetailZh,
+  isEventInTurn
 };

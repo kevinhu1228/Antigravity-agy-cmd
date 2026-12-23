@@ -145,7 +145,7 @@ const SOFT_CONTINUATION_RE =
   /(?:还是不行|依然不行|仍然不行|没修好|还没解决|还是没解决|还是没好|\b(?:didn'?t\s+fix|still\s+broken|still\s+doesn'?t\s+work|not\s+fixed(?:\s+yet)?)\b)/i;
 
 const DEBUG_INITIAL_RE =
-  /(?:报错|出错|失败|排查|调试|修一下.*(?:错|bug|问题)|异常(?!处理|兜底|边界|路径|分支|场景|情况|恢复|安全|校验|测试|用例|单测)|崩溃|死锁|竞态|卡死|跑不通|测不过|通不过|\b(?:error|exception|traceback|stack\s*trace|failing|failed|bug|crash|deadlock|race\s+condition|broken|debug|fix\s+(?:this|the)\s+(?:bug|error|issue|crash|failure))\b)/i;
+  /(?:报错|出错|失败|排查|调试(?!面板|器|工具|栏|窗口|信息|日志|选项|按钮|模式)|修一下.*(?:错|bug|问题)|异常(?!处理|兜底|边界|路径|分支|场景|情况|恢复|安全|校验|测试|用例|单测|重试|防|拦截|告警|监控|检测|日志|记录|捕获|回退|降级|隔离|自动)|崩溃|死锁|竞态|卡死|跑不通|测不过|通不过|\b(?:error|exception|traceback|stack\s*trace|failing|failed|bug|crash|deadlock|race\s+condition|broken|debug|fix\s+(?:this|the)\s+(?:bug|error|issue|crash|failure))\b)/i;
 
 const HARD_DEBUG_TASK_RE =
   /死锁|竞态|并发竞争|内存泄漏|(?:偶发|间歇性).{0,16}(?:失败|崩溃|超时)|(?:算法|性能).{0,8}瓶颈|\b(?:deadlocks?|(?:data|thread) races?|race conditions?|memory leaks?|(?:intermittent|flaky) (?:ci|tests?|crashes|failures?|timeouts?)|(?:algorithmic|performance) bottlenecks?)\b/i;
@@ -156,10 +156,75 @@ const DEBUG_ACTION_RE =
 const DEBUG_DISCUSSION_RE =
   /^(?:请问|(?:请|帮我)?(?:解释|介绍|举例|比较|翻译|总结)|什么是|如何|怎么(?:修复|排查)|(?:please\s+)?(?:what is|what are|explain|describe|translate|summarize|how (?:do|can|to))\b)|(?:是什么意思|最佳实践是什么)/i;
 const DECLINES_DELEGATION_RE =
-  /(?:不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:\/?boost|多智能体|子智能体|子代理|子模型|轻(?:量)?模型|轻执行))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:\/?boost|sub[- ]?agents?|delegation|delegate|light(?:weight)? models?)\b/i;
+  /(?:不得|不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:\/?boost|多智能体|子智能体|子代理|子模型|轻(?:量)?模型|轻执行))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:\/?boost|sub[- ]?agents?|delegation|delegate|light(?:weight)? models?)\b/i;
 
-const UNATTENDED_GOAL_RE =
-  /(?:无人值守|一直修|修到全绿|跑到全绿|直到(?:全部|所有)?(?:测试|编译|构建|检查)?(?:全部)?通过|修通(?:全部|所有)|中途别停|别停下来|死磕到底|自动修到|全绿为止|全部修好为止|\b(?:fix\s+(?:all|every(?:thing)?|until)\s+(?:tests?\s+)?(?:pass|green)|keep\s+(?:fixing|going|trying)\s+until\s+(?:all\s+)?(?:tests?|build|ci)\s+(?:pass|green|succeed)|don'?t\s+stop\s+until\s+(?:all\s+)?(?:tests?|build)\s+(?:pass|green)|unattended\s+(?:fix|loop|run))\b)/i;
+// Keep the legacy executor veto independent of mandatory review.
+const FORBIDS_SUBAGENTS_RE =
+  /(?:不得|不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:多智能体|子智能体|子代理|子模型))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:sub[- ]?agents?|delegation|delegate)\b/i;
+const DECLINES_MODEL_SWITCH_RE =
+  /(?:禁止|不要|不得|不允许|别|勿|无需)\s*(?:切换|更换|换|切)\s*(?:模型|model)|(?:保持|沿用|跟随)\s*(?:当前|本(?:次)?|原(?:来)?)\s*(?:窗口)?模型|(?:子智能体|子代理|子模型)\s*(?:模型)?\s*(?:跟随|沿用)\s*当前窗口|(?:全程|一直|继续|严格|统一)?\s*锁定\s*(?:(?:当前|本(?:次)?|原(?:来)?)\s*(?:窗口)?\s*(?:模型|model)|[`"'‘“]?(?:Gemini(?:\s*\d(?:\.\d)?)?|Neon|Carbon|Helium|Hydrogen|Claude|Opus|Sonnet|GPT(?:-\d(?:\.\d)?)?|Orchestrator)\b)|(?:绝不|决不|不要|不得|严禁|禁止|不许|别|勿)\s*(?:使用|用|切到?|换到?|降级(?:到|成|为)?)\s*(?:低等|低配|更低|较弱|弱|便宜|轻量?)\s*(?:模型|model)|(?:严禁|禁止|不要|不得|不允许|别|勿)\s*(?:模型|model)\s*降级|\b(?:inherit\s+(?:the\s+)?current\s+model|do\s+not\s+(?:switch|downgrade)\s+models?|no\s+model\s+(?:switch|downgrade)|lock(?:ed)?\s+(?:to|on)\s+(?:this|the\s+current)\s+model)\b/i;
+
+const UNATTENDED_GOAL_NON_ZH_KEYWORD_RE =
+  /(?:一直修|修到全绿|跑到全绿|直到(?:全部|所有)?(?:测试|编译|构建|检查)?(?:全部)?通过|修通(?:全部|所有)|中途别停|别停下来|死磕到底|自动修到|全绿为止|全部修好为止|\b(?:fix\s+(?:all|every(?:thing)?|until)\s+(?:tests?\s+)?(?:pass|green)|keep\s+(?:fixing|going|trying)\s+until\s+(?:all\s+)?(?:tests?|build|ci)\s+(?:pass|green|succeed)|don'?t\s+stop\s+until\s+(?:all\s+)?(?:tests?|build)\s+(?:pass|green)|unattended\s+(?:fix|loop|run))\b)/i;
+const UNATTENDED_GOAL_RE = new RegExp(`(?:无人值守|${UNATTENDED_GOAL_NON_ZH_KEYWORD_RE.source})`, "i");
+const UNATTENDED_NEGATED_RE =
+  /(?:不要|别|勿|无需|不用|禁止|不得|关闭|取消|退出|不(?:开启|启用|使用))\s*(?:开启|启用|进入|使用|用|走|跑|启动|运行)?\s*无人值守/;
+const UNATTENDED_PASSIVE_CONSTRAINT_RE =
+  /无人值守(?:模式|状态)?\s*(?:运行时|期间|下)[^\n。！？;；]{0,60}(?:仅记录|等待人工|严禁|禁止|不得|不要|勿|只读|跳过写操作)/;
+const UNATTENDED_POSITIVE_ZH_RE =
+  /(?:(?:开启|启用|进入|启动|使用|用|走|按)\s*无人值守(?:模式|执行|测试|修复|跑|运行)?|无人值守\s*(?:执行|测试|修复|修|跑|运行|推进|完成|开发|重构|排查|模式(?:下)?\s*(?:执行|测试|修复|修|跑|运行|推进|完成|开发|重构|排查)))/;
+
+const TECH_INLINE_CODE_RE = /`([^`\r\n]{1,120})`/g;
+const PURE_ASCII_TECH_IDENT_RE = /^[A-Za-z_][A-Za-z0-9_./:@-]*$/;
+const TECH_INLINE_MARKERS_RE = /(?:[\\/._]|--|\(\))/;
+const CODE_EDIT_VERB_RE =
+  /(?:修复|修好|修掉|修一下|修通|修改|改动|改一下|改好|改正|改掉|解决|重构|实现|编写|重写|优化|迁移|升级|改造|替换|删除|移除|清理|新增|添加|增加|集成|接入|补齐|补全|补上|加上|跑通|\b(?:fix|resolve|repair|patch|implement|build|create|add|integrate|refactor|rewrite|migrate|upgrade|update|modify|edit|change|remove|delete|extract|wire\s+up|hook\s+up)\b)/i;
+const ENGINEERING_OBJECT_RE =
+  /(?:bug|报错|出错|异常|失败|测试|单测|用例|断言|编译|构建|源码|代码|脚本|函数|方法|接口|api|组件|模块|配置|路由|钩子|插件|文件|目录|仓库|依赖|样式|页面|数据库|schema|校验逻辑|逻辑|\b(?:function|method|class|file|test|build|bug|error|issue|endpoint|route|config|hook|plugin|script|component|module|logic)\b)/i;
+const COPY_EDIT_MODIFIER_RE =
+  /(?:这段话|口播稿|文稿|文案|逐字稿|台词|正文|润色|语病|错别字)/;
+
+function sanitizeProseForDebugIntent(prose) {
+  return String(prose || "").replace(/《[^》]{1,40}》/g, " ");
+}
+
+function requestsUnattendedGoal(prose) {
+  if (typeof prose !== "string" || !prose.trim()) return false;
+  for (const rawSentence of prose.split(/[。！？\n;；]/)) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    if (UNATTENDED_GOAL_NON_ZH_KEYWORD_RE.test(sentence)) return true;
+    if (!sentence.includes("无人值守")) continue;
+    if (UNATTENDED_NEGATED_RE.test(sentence)) continue;
+    if (UNATTENDED_PASSIVE_CONSTRAINT_RE.test(sentence)) continue;
+    if (UNATTENDED_POSITIVE_ZH_RE.test(sentence)) return true;
+  }
+  return false;
+}
+
+function hasCodeEditTaskSignal(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return false;
+  if (distinctFileRefs(rawText).size > 0) return true;
+  const withoutFenced = rawText.replace(/```[\s\S]*?```/g, " ");
+  TECH_INLINE_CODE_RE.lastIndex = 0;
+  let m;
+  while ((m = TECH_INLINE_CODE_RE.exec(withoutFenced)) !== null) {
+    const inner = m[1].trim();
+    if (!inner || /[^\x00-\x7f]/.test(inner)) continue;
+    if (TECH_INLINE_MARKERS_RE.test(inner) || PURE_ASCII_TECH_IDENT_RE.test(inner)) {
+      return true;
+    }
+  }
+  const withoutCode = withoutFenced.replace(/`[^`\r\n]+`/g, " ");
+  for (const rawClause of withoutCode.split(/[，,。！？\n;；]/)) {
+    const clause = rawClause.trim();
+    if (!clause || COPY_EDIT_MODIFIER_RE.test(clause)) continue;
+    if (CODE_EDIT_VERB_RE.test(clause) && ENGINEERING_OBJECT_RE.test(clause)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 const NEGATED_EDIT_INTENT_RE =
   /(?:(?:先)?(?:别|不要|不用|不必|勿|禁止)(?:修改|改动|改代码|动代码|写代码|改(?!动|代码)|动(?!代码)|写(?!代码)|修(?!改))(?!\s*(?:别的|其他|其它|无关|其余))|只(?:看|查|分析|解释|排查|定位|跑|运行|看看)|仅(?:分析|排查|查看|解释|定位)|\b(?:do\s+not|don'?t)\s+(?:edit|modify|change|fix)(?!\s+(?:other|unrelated|any\s+other))|\bonly\s+(?:analyze|explain|check|inspect|diagnose|run)\b)/i;
@@ -198,6 +263,10 @@ const LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS = 100000;
 
 const TRIVIAL_MICRO_EDIT_RE =
   /(?:(?:改|修|调整|换|加|删|去掉)\s*(?:一下|一个|个|掉)?\s*(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)|把[^\n，。；！？,;!?]{0,32}(?:typo|拼写(?:错误)?|错别字|文案|措辞|标点|空格|缩进|格式|配色|颜色|字号|字体|边距|样式|注释|一行(?:日志|代码)?|常量|超时(?:时间|值)?|端口|版本号|标题|标签)[^\n，。；！？,;!?]{0,8}(?:改|修|调整|换|加|删|去掉|微调)|(?:错别字|拼写错误|标点|(?:提示)?文案|微调|小改|顺手改)(?:一下|一点)?|\b(?:fix\s+(?:a\s+)?typo|typo|rename\s+(?:a|this|the)\s+(?:var|variable|label|title|constant)|tweak\s+(?:the\s+)?(?:copy|text|color|font|padding|margin|spacing|label|style)|one[- ]line\s+(?:fix|change|edit)|quick\s+(?:tweak|fix)|small\s+(?:tweak|edit|fix)|minor\s+(?:tweak|edit|fix|change)|update\s+(?:the\s+)?(?:comment|version|constant|label|copy|color))\b)/i;
+
+const SAME_CONSTANT_MULTI_FILE_RE = /(?:同一(?:个)?|相同(?:的)?|同样(?:的)?|的一个)\s*(?:常量|端口|版本号|超时值)/i;
+const SHARED_CONTEXT_RE = /(?:必须|需要|要求|应当)?\s*(?:共享(?:同一)?|使用同一|保持同一)\s*(?:上下文|context|session|会话)/i;
+const SERIAL_DEPENDENCY_RE = /(?:强依赖|必须串行|串行(?:执行|处理|完成)|严格按顺序|前后依赖|有依赖关系)/i;
 
 const CONTEXT_COUPLED_FOLLOWUP_RE =
   /(?:(?:按|照|沿着|继续按)(?:刚才|刚刚|上面|前面|上次|之前)(?:说的|聊的|那套|那个)?|(?:把|将)(?:刚才|刚刚|上面|前面|那个|这个)(?:再|继续)?(?:改|调|优化|修|完善)|(?:再|继续)(?:改|调|优化|顺)(?:一下|一点|顺一点|顺些)|\b(?:as\s+discussed|like\s+we\s+talked\s+about|continue\s+(?:tweaking|adjusting|polishing)\s+(?:that|this|it)|polish\s+(?:that|this|it)\s+(?:a\s+bit|further))\b)/i;
@@ -1410,6 +1479,7 @@ function deriveTurnSignals(rawText, wsRoots) {
   const cleaned = nonEmptyString(rawText);
   if (!cleaned) return null;
   const prose = extractProseForIntent(cleaned);
+  const debugProse = sanitizeProseForDebugIntent(prose);
   const stripped = extractProseForIntent(cleaned, { full: true });
   const prefs = planPreferences(stripped);
   const directFixIntent = hasDirectFixOrChangeIntent(prose);
@@ -1419,11 +1489,14 @@ function deriveTurnSignals(rawText, wsRoots) {
     leadingGoal: LEADING_GOAL_SLASH_RE.test(cleaned),
     leadingAutonomy: LEADING_AUTONOMY_SLASH_RE.test(cleaned),
     declinesDelegation: DECLINES_DELEGATION_RE.test(stripped),
+    declinesModelSwitch: DECLINES_MODEL_SWITCH_RE.test(stripped),
+    forbidsSubagents: FORBIDS_SUBAGENTS_RE.test(stripped),
     debugDiscussion: DEBUG_DISCUSSION_RE.test(prose),
     allowFix: directFixIntent && !/只读|\bread[- ]only\b/i.test(prose),
     directFixIntent,
+    hasCodeEditTaskSignal: hasCodeEditTaskSignal(cleaned),
     explicitNoEdit: hasExplicitNoEditIntent(stripped),
-    matchesHardTask: DEBUG_ACTION_RE.test(prose) && HARD_DEBUG_TASK_RE.test(prose),
+    matchesHardTask: DEBUG_ACTION_RE.test(prose) && HARD_DEBUG_TASK_RE.test(debugProse),
     skipCheck: Boolean(prefs.skipCheck),
     skipReview: Boolean(prefs.skipReview),
     skipPrePlanReview: Boolean(skipsPrePlanReview(cleaned)),
@@ -1580,14 +1653,15 @@ function evaluateLightExecutorGate({
 
   // G1: Tight iterative debug loops stay in main thread (or escalate via Boost / research)
   if (mode === "auto") {
+    const debugProse = sanitizeProseForDebugIntent(prose);
     const hasActiveFailures =
       (metrics?.consecutiveCmdFailures || 0) >= 1 || (metrics?.editFailOscillations || 0) >= 1;
     const isOngoingDebugLoop =
       (prevDebugTurnStreak || 0) >= 1 ||
       (debugTurnStreak || 0) >= 2 ||
       hasActiveFailures ||
-      EXPLICIT_ERROR_CONTINUATION_RE.test(prose) ||
-      SOFT_CONTINUATION_RE.test(prose);
+      EXPLICIT_ERROR_CONTINUATION_RE.test(debugProse) ||
+      SOFT_CONTINUATION_RE.test(debugProse);
     if (isOngoingDebugLoop) {
       return { eligible: false, reasonCode: "light_executor_skip_tight_debug", distinctFileCount, contextTokens: ctxTok };
     }
@@ -1596,6 +1670,16 @@ function evaluateLightExecutorGate({
   // G2: An explicit micro-edit overrides file count and context length.
   if (TRIVIAL_MICRO_EDIT_RE.test(work)) {
     return { eligible: false, reasonCode: "light_executor_skip_trivial", distinctFileCount, contextTokens: ctxTok };
+  }
+
+  // Small shared-constant changes and tightly coupled work gain nothing from a
+  // second execution context, even when the request also mentions tests.
+  if (multiple && SAME_CONSTANT_MULTI_FILE_RE.test(scope)) {
+    return { eligible: false, reasonCode: "light_executor_skip_same_constant", distinctFileCount, contextTokens: ctxTok };
+  }
+  const constraints = scope.replace(/(?:没有|无|不存在|无需|不需要)\s*(?:强依赖|串行|共享(?:同一)?\s*(?:上下文|context|session|会话))/gi, " ");
+  if (SERIAL_DEPENDENCY_RE.test(constraints) || SHARED_CONTEXT_RE.test(constraints)) {
+    return { eligible: false, reasonCode: "light_executor_skip_coupled_scope", distinctFileCount, contextTokens: ctxTok };
   }
 
   // G3: Context-coupled vague short follow-ups without concrete scope stay in main thread (auto mode)
@@ -1822,6 +1906,8 @@ export {
   DEBUG_DISCUSSION_RE,
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
+  DECLINES_MODEL_SWITCH_RE,
+  FORBIDS_SUBAGENTS_RE,
   DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
   detectCompactConversationRequest,
@@ -1829,6 +1915,7 @@ export {
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,
   HARD_DEBUG_TASK_RE,
+  hasCodeEditTaskSignal,
   hasDirectFixOrChangeIntent,
   hasExplicitNoEditIntent,
   hasFreshTranscriptGoalActivity,
@@ -1850,7 +1937,9 @@ export {
   NEGATED_EDIT_INTENT_RE,
   parseNonNegInt,
   requestsMigration,
+  requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,
   UNATTENDED_GOAL_RE

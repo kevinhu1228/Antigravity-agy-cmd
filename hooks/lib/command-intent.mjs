@@ -708,7 +708,46 @@ function matchPsSuccessBlock(seg) {
   return blk;
 }
 
-function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _depth = 0 } = {}) {
+const UNSAFE_PRE_VERIFY_CONTROL_RE =
+  /\b(?:exit|return|throw|break|continue|try|catch|trap|if|for|foreach|while|switch|Start-Process|Invoke-Expression|iex)\b/i;
+
+function isSafePreVerifySetupStmt(stmt) {
+  const s = String(stmt || "").trim();
+  if (!s || /\$\(|`/.test(s)) return false;
+  const unquoted = stripQuotedShellArgs(s);
+  if (
+    UNSAFE_PRE_VERIFY_CONTROL_RE.test(unquoted) ||
+    /[`;]|\$\(|\|\|/.test(unquoted) ||
+    hasUnsafeOutputRedirect(unquoted)
+  ) {
+    return false;
+  }
+  if (/^\$env:[A-Za-z_]\w*\s*=\s*(?:'[^']*'|"[^"]*"|\$null)$/i.test(s)) {
+    return true;
+  }
+  if (unquoted.includes("|")) {
+    const pipeRes = splitTopLevelByDelims(s, { splitPipe: true });
+    if (!pipeRes.ok || !pipeRes.items || pipeRes.items.length < 2 || pipeRes.items.length > 3) return false;
+    const stages = pipeRes.items.map((it) => it.text.trim());
+    if (
+      !/^(?:Get-ChildItem|gci)\s+(?:-(?:Literal)?Path\s+)?(?:"Env:[^"]*"|'Env:[^']*'|Env:(?:[\\/]?[A-Za-z0-9_*?.-]*)?)$/i.test(
+        stages[0]
+      )
+    ) {
+      return false;
+    }
+    if (stages.length === 3 && !(READ_ONLY_WHERE_STAGE_RE.test(stages[1]) && isSafeWhereObjectStage(stages[1]))) {
+      return false;
+    }
+    return /^(?:Remove-Item|ri)(?:\s+-(?:Force|Recurse))*$/i.test(stages[stages.length - 1]);
+  }
+  return /^(?:Remove-Item|ri)\s+\S/i.test(s) && !/[&()$]/.test(unquoted);
+}
+
+function parseStrictChainWithPsFailFast(
+  rawCmd,
+  { maxParts = MAX_CHAIN_PARTS, allowSafePreVerifySetup = false, _depth = 0 } = {}
+) {
   if (_depth > 4) {
     return {
       ok: false,
@@ -751,12 +790,16 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
       };
     }
     if (ch === "|") {
-      return {
-        ok: false,
-        parts: null,
-        errorCode: "unsupported_syntax",
-        error: "自定义验证命令不支持管道（|）或逻辑或（||）"
-      };
+      if (!allowSafePreVerifySetup || s[i + 1] === "|") {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "自定义验证命令不支持管道（|）或逻辑或（||）"
+        };
+      }
+      cur += ch;
+      continue;
     }
     if (ch === "{") {
       braceDepth += 1;
@@ -866,6 +909,20 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
   for (let i = 0; i < items.length; i++) {
     const { text: seg, sepAfter } = items[i];
     const nextSeg = i + 1 < items.length ? items[i + 1].text : "";
+
+    if (allowSafePreVerifySetup && !hasExecCommand && !pendingUncapturedExec && isSafePreVerifySetupStmt(seg)) {
+      continue;
+    }
+
+    const tryFin = parsePsTryFinallyBlock(seg);
+    if (!tryFin && stripQuotedShellArgs(seg).includes("|")) {
+      return {
+        ok: false,
+        parts: null,
+        errorCode: "unsupported_syntax",
+        error: "自定义验证命令不支持管道（|）或逻辑或（||）"
+      };
+    }
 
     if (CD_SEGMENT_RE.test(seg)) {
       if (pendingUncapturedExec) {
@@ -1057,7 +1114,6 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
       continue;
     }
 
-    const tryFin = parsePsTryFinallyBlock(seg);
     if (tryFin) {
       if (sepAfter === "&&" || capturedRcVars.size > 0) {
         return {
@@ -1070,6 +1126,7 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
       const hasExitTail = sepAfter === ";" && matchPsExitPreservingTail(items, i + 1);
       const inner = parseStrictChainWithPsFailFast(tryFin.tryBody.replace(/;\s*$/, "").trim(), {
         maxParts: maxParts - parts.length,
+        allowSafePreVerifySetup: allowSafePreVerifySetup && !hasExecCommand,
         _depth: _depth + 1
       });
       if (!inner.ok || !inner.parts || inner.parts.length === 0 || !inner.hasExecCommand) {
@@ -1193,13 +1250,13 @@ function parseStrictChainWithPsFailFast(rawCmd, { maxParts = MAX_CHAIN_PARTS, _d
  */
 export function parseStrictAndChain(
   rawCmd,
-  { maxParts = MAX_CHAIN_PARTS, allowPowerShellFailFast = false } = {}
+  { maxParts = MAX_CHAIN_PARTS, allowPowerShellFailFast = false, allowSafePreVerifySetup = false } = {}
 ) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) {
     return { ok: true, parts: [], errorCode: "", error: "" };
   }
   if (allowPowerShellFailFast) {
-    return parseStrictChainWithPsFailFast(rawCmd, { maxParts });
+    return parseStrictChainWithPsFailFast(rawCmd, { maxParts, allowSafePreVerifySetup });
   }
   const s = rawCmd.trim();
   const parts = [];

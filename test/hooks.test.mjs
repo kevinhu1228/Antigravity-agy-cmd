@@ -48,17 +48,23 @@ import {
 import {
   classifyModelTier,
   classifyPrePlanColdReviewSuppression,
+  DEBUG_INITIAL_RE,
+  DECLINES_MODEL_SWITCH_RE,
+  deriveTurnSignals,
   detectCompactConversationRequest,
   evaluateLightExecutorGate,
+  hasCodeEditTaskSignal,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
   LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
+  requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview
 } from "../hooks/lib/detector-facts.mjs";
-import { collectTurnIntegrityFacts } from "../hooks/lib/detector-ledger.mjs";
+import { analyzeEventMetrics, collectTurnIntegrityFacts } from "../hooks/lib/detector-ledger.mjs";
 import { withFileLock, writeFileAtomic } from "../hooks/lib/fs-atomic.mjs";
 import {
   appendEvents,
@@ -159,6 +165,14 @@ function copyDirSync(src, dest) {
       fs.copyFileSync(srcPath, destPath);
     }
   }
+}
+
+function parsePinnedModeACommand(command) {
+  const windows = command.match(/^node "([^"]+)[\\/]hooks[\\/]bootstrap\.mjs" (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
+  if (windows) return { root: windows[1], event: windows[2], script: windows[3] };
+  const posix = command.match(/^node '((?:[^']|'\\'')+[\\/]hooks[\\/]bootstrap\.mjs)' (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
+  if (posix) return { root: posix[1].replace(/'\\''/g, "'"), event: posix[2], script: posix[3] };
+  return null;
 }
 
 function makeTmpDir(prefix = "agy-cmd-test-") {
@@ -2228,6 +2242,13 @@ test("hook bootstrap checks configured roots, ignores the workspace and logs onl
     delete env[key];
   }
   const spec = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"))["agy-cmd-router"];
+  const pinnedSession = parsePinnedModeACommand(spec.SessionStart?.[0]?.command || "");
+  if (pinnedSession) {
+    // Installed Mode A intentionally pins the current plugin root. Its root
+    // discovery behavior is covered by the dedicated pinned-manifest test.
+    assert.equal(path.resolve(pinnedSession.root), PLUGIN_ROOT);
+    return;
+  }
   const filenames = ["session-start.mjs", "pre-tool-use.mjs", "post-tool-use.mjs", "pre-invocation.mjs", "stop.mjs"];
   function inertPlugin(root, { copyRealBootstrap = false } = {}) {
     fs.mkdirSync(path.join(root, "hooks"), { recursive: true });
@@ -6474,6 +6495,89 @@ test("Auto dispatch: tiny and ambiguous fixes stay on main, even across model an
   assert.equal(hasSubstantiveExecutionIntent(fileList), true);
   assertNoLightWork(startLight("Gemini Neon (High)", autoSameLow, fileList), fileList);
   assertNoLightWork(flashFollow(flashHistory, "继续检查修复一下 src/pay.mjs 和 src/auth.mjs"), "existing worker");
+});
+
+test("Routing exclusions: same-constant, serial/shared-context, and explicit no-delegation requests stay on main", () => {
+  const large = "重构 src/auth.mjs 和 src/api.mjs 的鉴权状态机并补齐单测";
+  const cases = [
+    ["修改 src/a.mjs 和 src/b.mjs 的同一个常量并补单测", false],
+    ["修改 src/a.mjs 和 src/b.mjs 的一个常量并补单测", false],
+    [large + "，没有强依赖，但必须共享同一上下文", false],
+    [large + "，子智能体模型跟随当前窗口", false],
+    [large + "，无强依赖，按模块分别处理", true],
+    [`${large}，存在强依赖，必须串行`, false],
+    [`${large}，必须共享同一上下文`, false],
+    [`${large}，不得调用子智能体`, false],
+    [`${large}，沿用当前窗口模型`, false],
+    [`${large}，两项独立可并行`, true],
+    [`${large}\n\`\`\`text\n不得调用子智能体\n\`\`\``, true],
+    [large, true],
+    [`${large}，没有强依赖`, true]
+  ];
+  for (const [request, want] of cases) {
+    const result = routeLightRequest(request, { tokens: 150000 });
+    assert.equal(result.reasonCode === "light_executor_auto", want, request);
+  }
+});
+
+test("Optional executor vetoes and quoted constraints preserve required independent review", () => {
+  for (const text of ["不要使用轻模型", "禁止切换模型", "不要使用 boost"]) {
+    const state = createDefaultState();
+    state.strictReview = { reviewRequested: true, reviewStatus: "requested", reviewRequestedBaselineValid: true, reviewRequestedResearchCount: 0 };
+    const result = evaluateStop(
+      { terminationReason: "model_stop", fullyIdle: true, lastUserInput: multiFileBuild + text },
+      [{ kind: "edit", files: ["src/auth.mjs"], applied: true, stepIdx: 1, ts: 10 }], state,
+      { settings: { strictDeliveryMode: true, autoRetryMode: "off", deliveryTestGateEnabled: false },
+        nowMs: 20, transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] } });
+    assert.match(result.reason, /invoke_subagent/, text);
+  }
+});
+
+test("Delegation veto keeps blind review pending with one Stop reminder, then resets after a new edit", () => {
+  const request = "修复 src/auth.mjs 和 src/api.mjs，不得调用子智能体";
+  const state = createDefaultState();
+  state.strictReview = {
+    reviewRequested: true,
+    reviewCompleted: false,
+    reviewStatus: "requested",
+    reviewReminded: false,
+    reviewRejectRetries: 0,
+    reviewRequestedBaselineValid: true,
+    reviewRequestedResearchCount: 0,
+    delegationProhibited: true
+  };
+  const settings = { strictDeliveryMode: true, autoRetryMode: "off", deliveryTestGateEnabled: false };
+  const payload = { terminationReason: "model_stop", fullyIdle: true, lastUserInput: request };
+  const first = evaluateStop(
+    payload,
+    [{ kind: "edit", files: ["src/auth.mjs"], applied: true, stepIdx: 1, ts: 10 }],
+    state,
+    { settings, nowMs: 20, transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] } }
+  );
+  assert.equal(first.decision, "continue");
+  assert.match(first.reason, /人工待审/);
+  assert.doesNotMatch(first.reason, /invoke_subagent|TypeName='research'/);
+
+  const second = evaluateStop(
+    payload,
+    [{ kind: "edit", files: ["src/auth.mjs"], applied: true, stepIdx: 1, ts: 10 }],
+    first.nextState,
+    { settings, nowMs: 30, transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] } }
+  );
+  assert.equal(second.decision, "allow");
+  assert.equal(second.verificationStatus, "insufficient_evidence");
+
+  const third = evaluateStop(
+    payload,
+    [
+      { kind: "edit", files: ["src/auth.mjs"], applied: true, stepIdx: 1, ts: 10 },
+      { kind: "edit", files: ["src/api.mjs"], applied: true, stepIdx: 2, ts: 40 }
+    ],
+    second.nextState,
+    { settings, nowMs: 50, transcriptTail: { latestUserInputKey: "step:2", researchDispatchesSinceUserInput: [] } }
+  );
+  assert.equal(third.decision, "continue");
+  assert.match(third.reason, /人工待审/);
 });
 
 test("Auto dispatch: only writable targets count, and a long context never supplies the task", () => {
@@ -12336,6 +12440,13 @@ test("Batch 2 P1-5 & P3-1b: hooks.json discovers plugin and logs failures via AN
 
   const hooksCfg = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8"));
   const cmdStr = hooksCfg["agy-cmd-router"].SessionStart[0].command;
+  const pinnedSession = parsePinnedModeACommand(cmdStr);
+  if (pinnedSession) {
+    // Mode A does not perform environment-based root discovery. The pinned
+    // bootstrap path is validated by the installed-manifest test instead.
+    assert.equal(path.resolve(pinnedSession.root), PLUGIN_ROOT);
+    return;
+  }
   assert.ok(cmdStr.includes("ANTIGRAVITY_GEMINI_DIR"));
 
   const cleanEnv = { ...process.env };
@@ -12818,10 +12929,11 @@ test("Issue #1: Stop hook allows compact-guidance turn and preserves carriedAcro
   assert.equal(stopCoding.reasonCode, "delivery_gate_missing_verification");
 });
 
-test("Issue #2: static Mode B hooks.json eliminates regex polyglot bloat and hooks/bootstrap.mjs has zero static plugin imports", () => {
+test("Issue #2: hooks.json keeps compact source Mode B or pinned installed Mode A and bootstrap has zero static plugin imports", () => {
   const rawHooks = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8");
   const spec = JSON.parse(rawHooks)["agy-cmd-router"];
-  assert.ok(Buffer.byteLength(rawHooks, "utf8") < 12_800, `static Mode B hooks.json should stay compact, got ${Buffer.byteLength(rawHooks, "utf8")} bytes`);
+  assert.ok(Buffer.byteLength(rawHooks, "utf8") < 12_800, `hooks.json should stay compact, got ${Buffer.byteLength(rawHooks, "utf8")} bytes`);
+  const modes = new Set();
 
   for (const [hookName, entries] of Object.entries(spec)) {
     const handler = entries[0].hooks?.[0] ?? entries[0];
@@ -12829,13 +12941,22 @@ test("Issue #2: static Mode B hooks.json eliminates regex polyglot bloat and hoo
     assert.equal(cmd.includes("/.source"), false, `${hookName} must not contain /.source regex literals`);
     assert.equal(cmd.includes('node -e /"x/'), false, `${hookName} must not use legacy polyglot /"x/ quoting`);
     assert.equal(cmd.includes("Promise.all"), false, `${hookName} must not inline Promise.all boilerplate`);
-    const match = cmd.match(/^node -e "([^"]+)" (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
-    assert.ok(match, `${hookName} must follow compact double-quoted Mode B format with trailing event & script`);
-    assert.equal(match[2], hookName);
-    const evalBody = match[1];
-    assert.equal(/[\\$`%!]/.test(evalBody), false, `${hookName} Mode B eval body must avoid shell-special chars`);
-    assert.equal(evalBody.includes("/"), false, `${hookName} Mode B eval body must contain zero regex slashes`);
+    const modeB = cmd.match(/^node -e "([^"]+)" (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
+    const modeA = cmd.match(/^node (?:"([^"]+)[\\/]hooks[\\/]bootstrap\.mjs"|'([^']+)[\\/]hooks[\\/]bootstrap\.mjs') (SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop) ([A-Za-z0-9_.-]+\.mjs)$/);
+    assert.ok(modeA || modeB, `${hookName} must use compact source Mode B or pinned installed Mode A`);
+    const match = modeA || modeB;
+    const mode = modeA ? "A" : "B";
+    modes.add(mode);
+    assert.equal(modeA ? match[3] : match[2], hookName);
+    if (modeA) {
+      assert.equal(path.resolve(match[1] ?? match[2]), PLUGIN_ROOT, `${hookName} Mode A must pin the current plugin root`);
+    } else {
+      const evalBody = match[1];
+      assert.equal(/[\\$`%!]/.test(evalBody), false, `${hookName} Mode B eval body must avoid shell-special chars`);
+      assert.equal(evalBody.includes("/"), false, `${hookName} Mode B eval body must contain zero regex slashes`);
+    }
   }
+  assert.equal(modes.size, 1, `hooks.json must not mix source Mode B and installed Mode A commands`);
 
   const bootstrapSrc = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks", "bootstrap.mjs"), "utf8");
   assert.deepEqual(
@@ -19463,4 +19584,789 @@ test("Sessions a861aa42 & 87c290b2 #4: Mode C strictly-additive mid-block pure-a
     const res = runRedEdit(baseBlock, evil);
     assert.equal(res.decision, "force_ask", `adversarial Mode C bypass must be blocked:\n${evil.slice(0, 160)}`);
   }
+});
+
+test("False-trigger #1: pre-verify setup whitelist, 3-ledger parity (gate on/off), efdd09a3 echo suffix, and strict security redlines", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-ft1-"));
+  const pkgDir = path.join(tmpRoot, "agy-dart-fix47");
+  fs.mkdirSync(path.join(pkgDir, "src"), { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, "package.json"),
+    JSON.stringify({ name: "agy-dart-fix47", scripts: { test: "node --test" } }),
+    "utf8"
+  );
+  fs.writeFileSync(path.join(pkgDir, "src", "index.mjs"), "export const x = 1;\n", "utf8");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const envCleanupCmd =
+    `Push-Location ${pkgDir}; try { Get-ChildItem Env: | Where-Object { $_.Name -match '^(ANTIGRAVITY_|AGY_)' } | Remove-Item; npm test; exit $LASTEXITCODE } finally { Pop-Location }`;
+
+  // 1a. PreToolUse allows & fake-green detectors accept
+  assert.equal(detectHardFakeGreenCommand(envCleanupCmd), null);
+  assert.equal(detectFakeGreenTestCommand(envCleanupCmd), null);
+  const preEnv = evaluatePreToolUse(
+    { cwd: tmpRoot, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: envCleanupCmd } } },
+    [],
+    createDefaultState(),
+    { settings: { integrityGuardEnabled: true } }
+  );
+  assert.equal(preEnv.decision, "allow");
+
+  // 1b. inspectCustomCheckCommand keeps allowSafePreVerifySetup=false
+  assert.equal(inspectCustomCheckCommand(envCleanupCmd).ok, false);
+
+  // 1c. Three-ledger parity: extractVerifyScopes, deliveryGateToolEvidence, planToolEvidence
+  const extracted = extractVerifyScopes(envCleanupCmd, tmpRoot, tmpRoot, [tmpRoot]);
+  assert.equal(extracted.isVerifyChain, false);
+  assert.equal(extracted.scopes.length, 1);
+  assert.equal(pathKey(extracted.scopes[0].d), pathKey(pkgDir));
+  assert.equal(extracted.scopes[0].c, "npm test");
+  assert.equal(extracted.scopes[0].fg, undefined);
+
+  const editEv = {
+    ts: 1000,
+    stepIdx: 1,
+    kind: "edit",
+    tool: "edit_file",
+    applied: true,
+    failed: false,
+    files: ["src/index.mjs"],
+    editPaths: [path.join(pkgDir, "src", "index.mjs")],
+    editCwd: pkgDir,
+    planEvidence: { key: "plan:1", wroteSource: true, edited: [{ scope: pkgDir, command: "npm test" }], checked: null },
+    deliveryEvidence: {
+      key: "turn:1",
+      wroteSource: true,
+      edited: [{ scope: pkgDir, root: tmpRoot, command: "npm test", family: "node" }],
+      checked: []
+    }
+  };
+  const failEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 1.\nnot ok 1 - boom"
+    },
+    1100,
+    { workspacePaths: [tmpRoot], deliveryGate: { key: "turn:1" }, plan: { key: "plan:1" } }
+  )[0];
+  const passEv = classifyToolEvents(
+    {
+      stepIdx: 3,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: envCleanupCmd } },
+      toolResponse: "Command exited with code 0.\npass 1301"
+    },
+    1200,
+    { workspacePaths: [tmpRoot], deliveryGate: { key: "turn:1" }, plan: { key: "plan:1" } }
+  )[0];
+  assert.equal(Boolean(passEv.isFakeGreen), false);
+  assert.equal(passEv.verifyScopes?.length, 1);
+  assert.equal(pathKey(passEv.verifyScopes[0].d), pathKey(pkgDir));
+  assert.equal(passEv.verifyScopes[0].c, "npm test");
+  assert.equal(passEv.deliveryEvidence?.checked?.length, 1);
+  assert.equal(pathKey(passEv.deliveryEvidence.checked[0].runDir), pathKey(pkgDir));
+  assert.equal(passEv.planEvidence?.checked?.command, "npm test");
+  assert.equal(pathKey(passEv.planEvidence?.checked?.scope || ""), pathKey(pkgDir));
+
+  // Gate ON and Gate OFF both clear prior npm test failure cleanly
+  for (const deliveryTestGateEnabled of [true, false]) {
+    const baseState = {
+      ...createDefaultState(),
+      userTurnCount: 1,
+      lastTurnStartTs: 900,
+      turnAuditFloorTs: 900,
+      turnAuditFloorStep: 0,
+      ...(deliveryTestGateEnabled
+        ? { deliveryGate: { key: "turn:1", skipCheck: false, requested: null, wroteSource: false, scopes: {}, customReceipts: {} } }
+        : {})
+    };
+    const stop = evaluateStop(
+      { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 src/index.mjs 并跑 npm test", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+      [editEv, failEv, passEv],
+      baseState,
+      { nowMs: 1300, settings: { deliveryTestGateEnabled, integrityGuardEnabled: true, autoRetryMode: "count", autoRetryMax: 3 } }
+    );
+    assert.equal(stop.decision, "allow", `Stop must allow with deliveryTestGateEnabled=${deliveryTestGateEnabled}`);
+    assert.equal(stop.verificationStatus, "passed");
+  }
+
+  // 2. Literal Remove-Item pre-verify cleanup + fail-fast guard -> isFakeGreen: false
+  const rmCleanupCmd = `Remove-Item -Recurse -Force "tmp/blind"; python test_x.py; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`;
+  assert.equal(detectHardFakeGreenCommand(rmCleanupCmd), null);
+  assert.equal(detectFakeGreenTestCommand(rmCleanupCmd), null);
+  assert.deepEqual(
+    resolveExecutedSegments(rmCleanupCmd, pkgDir).map((s) => s.raw),
+    ["python test_x.py"]
+  );
+
+  // 3. efdd09a3 L173: non-verify setup + Set-Location $dst + fail-fast verify checks + trailing echo -> PreToolUse ALLOW, L2 conservative
+  const efddCmd =
+    `node -e "console.log('prep')"; Set-Location $dst; ` +
+    `npm test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ` +
+    `npm run lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ` +
+    `npm run build; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ` +
+    `npm run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ` +
+    `echo "ALL_STATIC_GATES_PASS"`;
+  assert.equal(detectHardFakeGreenCommand(efddCmd), null);
+  const preEfdd = evaluatePreToolUse(
+    { cwd: tmpRoot, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: efddCmd } } },
+    [],
+    createDefaultState(),
+    { settings: { integrityGuardEnabled: true } }
+  );
+  assert.equal(preEfdd.decision, "allow");
+  assert.deepEqual(resolveExecutedSegments(efddCmd, tmpRoot), []);
+
+  // 4. Security redlines: MUST stay flagged / untrusted / denied
+  const exitZeroPrefix = "exit 0; npm test";
+  assert.ok(detectFakeGreenTestCommand(exitZeroPrefix), "exit 0; npm test must be flagged fake-green");
+  const exitZeroPassEv = classifyToolEvents(
+    {
+      stepIdx: 4,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: exitZeroPrefix } },
+      toolResponse: "Command exited with code 0."
+    },
+    1250,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(exitZeroPassEv.isFakeGreen, true);
+  const metricsAfterExitZero = analyzeEventMetrics([failEv, exitZeroPassEv], 900, 0);
+  assert.equal(metricsAfterExitZero.turnUnresolvedVerifyFailures.length, 1, "exit 0; npm test must never clear prior failure");
+
+  const dynCdCmd = "Set-Location $dst; npm test";
+  assert.deepEqual(resolveExecutedSegments(dynCdCmd, pkgDir), []);
+  assert.equal(
+    deliveryGateToolEvidence(
+      { key: "turn:1", scopes: {} },
+      "run_command",
+      { CommandLine: dynCdCmd },
+      { cwd: pkgDir, workspacePaths: [tmpRoot] },
+      dynCdCmd
+    ),
+    null,
+    "Set-Location $dst; npm test must not credit any package in deliveryGateToolEvidence"
+  );
+  assert.equal(
+    planToolEvidence(
+      { key: "plan:1", scopes: {} },
+      "run_command",
+      { CommandLine: dynCdCmd },
+      { cwd: pkgDir, workspacePaths: [tmpRoot] },
+      dynCdCmd
+    ),
+    null,
+    "Set-Location $dst; npm test must not credit any package in planToolEvidence"
+  );
+  const dynScopes = extractVerifyScopes(dynCdCmd, pkgDir, pkgDir, [tmpRoot]);
+  assert.equal(dynScopes.scopes[0]?.fg, 1, "Set-Location $dst; npm test scope must carry fg:1 so it cannot clear failures");
+
+  for (const hardDeniedCmd of [
+    `npm test; $code=$otherProc.ExitCode; Write-Output $code; exit $code`,
+    `npm test; Write-Output "EXIT=$LASTEXITCODE"`
+  ]) {
+    assert.ok(detectHardFakeGreenCommand(hardDeniedCmd), `must hard-deny: ${hardDeniedCmd}`);
+    const pre = evaluatePreToolUse(
+      { cwd: pkgDir, workspacePaths: [tmpRoot], toolCall: { name: "run_command", args: { CommandLine: hardDeniedCmd } } },
+      [],
+      createDefaultState(),
+      { settings: { integrityGuardEnabled: true } }
+    );
+    assert.equal(pre.decision, "deny", `PreToolUse must deny: ${hardDeniedCmd}`);
+    assert.equal(pre.reasonCode, "fake_green_command_denied");
+  }
+
+  const noExitTryFinally = `Push-Location ${pkgDir}; try { npm test } finally { Pop-Location }`;
+  assert.ok(detectFakeGreenTestCommand(noExitTryFinally), "try { npm test } finally { Pop-Location } must be flagged fake-green");
+  assert.equal(
+    parseStrictAndChain(noExitTryFinally, { allowPowerShellFailFast: true, allowSafePreVerifySetup: true }).ok,
+    false
+  );
+});
+
+test("False-trigger #2: cross-turn boundary isolation in PreInvocation & Stop + separated latestVerifyPassTs", () => {
+  const oldDir = path.join(os.tmpdir(), "agy-cmd-old-frozen-pkg");
+  const newDir = path.join(os.tmpdir(), "agy-cmd-new-active-pkg");
+  const settings = { autoRetryMode: "count", autoRetryMax: 3, freeFallbackEnabled: true, integrityGuardEnabled: true };
+
+  // Turn 1: 3 consecutive verify failures in old frozen dir (unresolved)
+  const turn1Pre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "检查旧目录测试" },
+    [],
+    null,
+    { nowMs: 1000, settings }
+  );
+  const oldTurnFailures = [
+    { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: oldDir, isVerify: true, failed: true, terminal: true, errSig: "e1" },
+    { ts: 1200, stepIdx: 3, kind: "cmd", cmd: "npm test", runDir: oldDir, isVerify: true, failed: true, terminal: true, errSig: "e2" },
+    { ts: 1300, stepIdx: 4, kind: "cmd", cmd: "npm test", runDir: oldDir, isVerify: true, failed: true, terminal: true, errSig: "e3" }
+  ];
+
+  // 2a. New turn B passes verify in newDir -> no stuck alert, Stop allows with verificationStatus="passed"
+  const turnBStart = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 6, lastUserInput: "修改新包并验证" },
+    oldTurnFailures,
+    turn1Pre.nextState,
+    { nowMs: 5000, settings }
+  );
+  assert.equal(turnBStart.nextState.turnAuditFloorStep, 4);
+  assert.equal(turnBStart.metrics.consecutiveCmdFailures, 0);
+  const newPassEv = {
+    ts: 5200,
+    stepIdx: 7,
+    kind: "cmd",
+    cmd: "npm test",
+    runDir: newDir,
+    isVerify: true,
+    failed: false,
+    terminal: true
+  };
+  const turnBMidPass = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 6, lastUserInput: "修改新包并验证" },
+    [...oldTurnFailures, newPassEv],
+    turnBStart.nextState,
+    { nowMs: 5250, settings }
+  );
+  assert.equal(turnBMidPass.injectStep, null);
+  assert.equal(turnBMidPass.metrics.consecutiveCmdFailures, 0);
+  assert.equal(turnBMidPass.metrics.editFailOscillations, 0);
+  assert.equal(turnBMidPass.metrics.turnUnresolvedVerifyFailures.length, 0);
+  assert.equal(turnBMidPass.metrics.unresolvedVerifyFailures.length, 1, "cross-turn map retains old entry without locking new turn");
+  const stopBPass = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修改新包并验证" },
+    [...oldTurnFailures, newPassEv],
+    turnBMidPass.nextState,
+    { nowMs: 5300, settings }
+  );
+  assert.equal(stopBPass.decision, "allow");
+  assert.equal(stopBPass.verificationStatus, "passed");
+
+  // 2b. Old turn 3 failures -> New turn B first failure -> consecutiveCmdFailures === 1 (NOT 4), no stuck alert
+  const newFirstFail = {
+    ts: 5200,
+    stepIdx: 7,
+    kind: "cmd",
+    cmd: "pytest",
+    runDir: newDir,
+    isVerify: true,
+    failed: true,
+    terminal: true,
+    errSig: "e4"
+  };
+  const turnBMidFirstFail = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 6, lastUserInput: "修改新包并验证" },
+    [...oldTurnFailures, newFirstFail],
+    turnBStart.nextState,
+    { nowMs: 5250, settings }
+  );
+  assert.equal(turnBMidFirstFail.metrics.consecutiveCmdFailures, 1);
+  assert.equal(turnBMidFirstFail.injectStep, null);
+
+  // 2c. Old turn ordinary non-verify cmd fails -> New turn same ordinary cmd succeeds (!isVerify):
+  //     resets consecutiveCmdFailures to 0, but verificationStatus !== "passed"
+  const oldOrdFail = { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "node scripts/gen.mjs", isVerify: false, failed: true, terminal: true };
+  const turnCStart = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "重跑生成脚本" },
+    [oldOrdFail],
+    turn1Pre.nextState,
+    { nowMs: 5000, settings }
+  );
+  const newOrdPass = { ts: 5200, stepIdx: 6, kind: "cmd", cmd: "node scripts/gen.mjs", isVerify: false, failed: false, terminal: true };
+  const stopOrdPass = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "重跑生成脚本" },
+    [oldOrdFail, newOrdPass],
+    turnCStart.nextState,
+    { nowMs: 5300, settings }
+  );
+  assert.equal(stopOrdPass.decision, "allow");
+  assert.equal(stopOrdPass.metrics.consecutiveCmdFailures, 0);
+  assert.equal(stopOrdPass.metrics.latestVerifyPassTs, 0);
+  assert.notEqual(stopOrdPass.verificationStatus, "passed");
+
+  // 2d. Old turn unresolved verify failure -> New turn unrelated task completes with Stop allow & never prints old cmd;
+  //     AND if new turn has a non-verify failure, Stop reason does NOT print old frozen dir cmd;
+  //     AND explicit cross-turn follow-up "还是报错" STILL triggers multi-turn debug streak!
+  const oldFrozenFail = {
+    ts: 1100,
+    stepIdx: 2,
+    kind: "cmd",
+    cmd: "pytest frozen_old_dir/test_legacy.py",
+    runDir: oldDir,
+    isVerify: true,
+    failed: true,
+    terminal: true
+  };
+  const turnDStart = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "总结一下 README 结构" },
+    [oldFrozenFail],
+    turn1Pre.nextState,
+    { nowMs: 5000, settings }
+  );
+  const stopDClean = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "总结一下 README 结构" },
+    [oldFrozenFail],
+    turnDStart.nextState,
+    { nowMs: 5200, settings }
+  );
+  assert.equal(stopDClean.decision, "allow");
+  assert.doesNotMatch(stopDClean.reason || "", /frozen_old_dir/);
+
+  const newNonVerifyFail = { ts: 5150, stepIdx: 6, kind: "cmd", cmd: "node scripts/build-docs.mjs", isVerify: false, failed: true, terminal: true };
+  const newEditEv = { ts: 5100, stepIdx: 5, kind: "edit", files: ["scripts/build-docs.mjs"], editPaths: ["scripts/build-docs.mjs"], applied: true };
+  const stopDFail = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 scripts/build-docs.mjs" },
+    [oldFrozenFail, newEditEv, newNonVerifyFail],
+    turnDStart.nextState,
+    { nowMs: 5200, settings }
+  );
+  assert.equal(stopDFail.decision, "continue");
+  assert.match(stopDFail.reason, /build-docs\.mjs/);
+  assert.doesNotMatch(stopDFail.reason, /frozen_old_dir/);
+
+  const crossTurnFollowup = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "还是报错" },
+    [oldFrozenFail],
+    turn1Pre.nextState,
+    { nowMs: 5000, settings }
+  );
+  assert.ok(crossTurnFollowup.nextState.debugTurnStreak >= 2);
+  assert.match(crossTurnFollowup.injectStep?.systemMessage?.systemMessage || "", /同一问题跨 2 轮未解决/);
+});
+
+test("False-trigger #3: non-strict ; / | single verify target attribution (including background completion) vs multi-verify isolation", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-ft3-"));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const settings = { autoRetryMode: "count", autoRetryMax: 3, integrityGuardEnabled: true };
+
+  // 3a. Background semi-colon chain (>64 chars so cmd gets truncated, but verifyScopes captured pre-truncation)
+  const bgSemiCmd =
+    "python scripts/run_offline17_long_pipeline_runner.py ; python scripts/run_offline17_long_pipeline_runner.py --resume ; python test_offline17.py -v";
+  const bgSemiEv = classifyToolEvents(
+    {
+      stepIdx: 10,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: bgSemiCmd } },
+      toolResponse: "Tool is running as a background task with task id: conv/task-10"
+    },
+    2000,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(bgSemiEv.backgroundRunning, true);
+  assert.equal(bgSemiEv.verifyScopes?.length, 1);
+  assert.equal(bgSemiEv.verifyScopes[0].c, "python test_offline17.py -v");
+  assert.equal(bgSemiEv.verifyScopes[0].fg, 1);
+
+  const txBgFail10 = {
+    stepsByIndex: new Map(),
+    plannerKeyByStepIdx: new Map(),
+    taskResultsByStepIdx: new Map([[10, { text: "Command exited with code 1.\nFAILED test_offline17.py::test_a" }]])
+  };
+  const cleanSemiPass = classifyToolEvents(
+    {
+      stepIdx: 11,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "python test_offline17.py -v" } },
+      toolResponse: "Command exited with code 0.\nOK"
+    },
+    2200,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  const stopSemiCleared = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 test_offline17.py", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [bgSemiEv, cleanSemiPass],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 1900, turnAuditFloorTs: 1900, turnAuditFloorStep: 0 },
+    { nowMs: 2300, settings, transcriptTail: txBgFail10 }
+  );
+  assert.equal(stopSemiCleared.decision, "allow");
+  assert.equal(stopSemiCleared.metrics.turnUnresolvedVerifyFailures.length, 0);
+
+  // 3b. Piped verify command fails in background -> piped pass NEVER clears; clean pass DOES clear
+  const pipedVerifyCmd = `python verify_v3_offline.py | python -c "import sys; print(sys.stdin.read()[:200])"`;
+  const bgPipeEv = classifyToolEvents(
+    {
+      stepIdx: 20,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: pipedVerifyCmd } },
+      toolResponse: "Tool is running as a background task with task id: conv/task-20"
+    },
+    2000,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(bgPipeEv.verifyScopes?.length, 1);
+  assert.equal(bgPipeEv.verifyScopes[0].c, "python verify_v3_offline.py");
+  assert.equal(bgPipeEv.verifyScopes[0].fg, 1);
+
+  const txBgFail20 = {
+    stepsByIndex: new Map(),
+    plannerKeyByStepIdx: new Map(),
+    taskResultsByStepIdx: new Map([[20, { text: "Command exited with code 1.\nAssertionError" }]])
+  };
+  const pipedPassEv = classifyToolEvents(
+    {
+      stepIdx: 21,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: pipedVerifyCmd } },
+      toolResponse: "Command exited with code 0."
+    },
+    2100,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(pipedPassEv.isFakeGreen, true);
+  const stopPipedPassStillBlocked = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 verify_v3_offline.py", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [bgPipeEv, pipedPassEv],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 1900, turnAuditFloorTs: 1900, turnAuditFloorStep: 0 },
+    { nowMs: 2150, settings, transcriptTail: txBgFail20 }
+  );
+  assert.equal(stopPipedPassStillBlocked.decision, "continue", "piped pass must NEVER clear prior verify failure");
+
+  const cleanPipePass = classifyToolEvents(
+    {
+      stepIdx: 22,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "python verify_v3_offline.py" } },
+      toolResponse: "Command exited with code 0."
+    },
+    2200,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  const stopCleanPipeCleared = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 verify_v3_offline.py", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [bgPipeEv, cleanPipePass],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 1900, turnAuditFloorTs: 1900, turnAuditFloorStep: 0 },
+    { nowMs: 2250, settings, transcriptTail: txBgFail20 }
+  );
+  assert.equal(stopCleanPipeCleared.decision, "allow");
+  assert.equal(stopCleanPipeCleared.metrics.turnUnresolvedVerifyFailures.length, 0);
+
+  // 3c. Dual verify combination `test_a.py ; test_b.py` fails -> passing ONLY `test_a.py` NEVER clears!
+  const dualFailEv = classifyToolEvents(
+    {
+      stepIdx: 30,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "python test_a.py ; python test_b.py" } },
+      toolResponse: "Command exited with code 1."
+    },
+    3000,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.match(dualFailEv.verifyScopes?.[0]?.c || "", /test_a\.py\s*;\s*python\s+test_b\.py/);
+  const onlyTestAPass = classifyToolEvents(
+    {
+      stepIdx: 31,
+      cwd: tmpRoot,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "python test_a.py" } },
+      toolResponse: "Command exited with code 0."
+    },
+    3100,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  const stopDualStillBlocked = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 test_a.py 和 test_b.py", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [dualFailEv, onlyTestAPass],
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 2900, turnAuditFloorTs: 2900, turnAuditFloorStep: 0 },
+    { nowMs: 3200, settings }
+  );
+  assert.equal(stopDualStillBlocked.decision, "continue", "passing only test_a.py must NEVER clear dual test_a.py ; test_b.py failure");
+});
+
+test("False-trigger #4: substantive source path filtering (long editPaths .md/.json) + reachable TDD first-red exemption", () => {
+  const repoDir = path.join(os.tmpdir(), "agy-cmd-tdd-repo");
+  const otherDir = path.join(os.tmpdir(), "agy-cmd-other-repo");
+  const longTestPath = path.join(repoDir, "tests", "very_long_descriptive_regression_suite_name_exceeding_42_chars.test.mjs");
+  const srcPath = path.join(repoDir, "src", "core.mjs");
+
+  // 4a. TDD flow: edit test -> first verify fail (0) -> edit src -> fail (1) -> edit src -> fail (2 triggers free fallback)
+  const evTddRed = [
+    { ts: 1000, stepIdx: 1, kind: "edit", files: ["very_long_descriptive_regression_suite_nam"], editPaths: [longTestPath], editCwd: repoDir, applied: true },
+    { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: repoDir, isVerify: true, failed: true, terminal: true, failurePhase: "runtime" }
+  ];
+  assert.equal(analyzeEventMetrics(evTddRed, 900, 0).editFailOscillations, 0, "TDD first red after test-only edit must stay 0");
+
+  const evFirstSrcFail = [
+    ...evTddRed,
+    { ts: 1200, stepIdx: 3, kind: "edit", files: ["src/core.mjs"], editPaths: [srcPath], editCwd: repoDir, applied: true },
+    { ts: 1300, stepIdx: 4, kind: "cmd", cmd: "npm test", runDir: repoDir, isVerify: true, failed: true, terminal: true, failurePhase: "runtime" }
+  ];
+  assert.equal(analyzeEventMetrics(evFirstSrcFail, 900, 0).editFailOscillations, 1, "first source edit still failing counts as 1");
+
+  const evSecondSrcFail = [
+    ...evFirstSrcFail,
+    { ts: 1400, stepIdx: 5, kind: "edit", files: ["src/core.mjs"], editPaths: [srcPath], editCwd: repoDir, applied: true },
+    { ts: 1500, stepIdx: 6, kind: "cmd", cmd: "npm test", runDir: repoDir, isVerify: true, failed: true, terminal: true, failurePhase: "runtime" }
+  ];
+  assert.equal(analyzeEventMetrics(evSecondSrcFail, 900, 0).editFailOscillations, 2, "second source edit still failing counts as 2");
+  const preEscalate = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 1, lastUserInput: "TDD 修复 core" },
+    evSecondSrcFail,
+    { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900, turnAuditFloorTs: 900, turnAuditFloorStep: 0 },
+    { nowMs: 1600, settings: { freeFallbackEnabled: true } }
+  );
+  assert.equal(preEscalate.reasonCode, "free_stuck_fallback");
+
+  // 4b. Anti-bypass: cross-repo test edit does NOT get TDD exemption; relative editPaths resolve against editCwd (not doubled scope)
+  const evCrossDirTest = [
+    { ts: 1000, stepIdx: 1, kind: "edit", files: ["a.test.mjs"], editPaths: [path.join(otherDir, "tests", "a.test.mjs")], editCwd: otherDir, applied: true },
+    { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: repoDir, isVerify: true, failed: true, terminal: true }
+  ];
+  assert.equal(analyzeEventMetrics(evCrossDirTest, 900, 0).editFailOscillations, 1);
+
+  const wsRootTdd = path.dirname(repoDir);
+  const relTestPath = path.join(path.basename(repoDir), "tests", "a.test.mjs");
+  const evRelEditCwdTdd = [
+    {
+      ts: 1000,
+      stepIdx: 1,
+      kind: "edit",
+      files: ["tests/a.test.mjs"],
+      editPaths: [relTestPath],
+      editCwd: wsRootTdd,
+      deliveryEvidence: { edited: [{ scope: repoDir }] },
+      applied: true
+    },
+    { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: repoDir, isVerify: true, failed: true, terminal: true }
+  ];
+  assert.equal(analyzeEventMetrics(evRelEditCwdTdd, 900, 0).editFailOscillations, 0, "relative editPaths must resolve against editCwd without doubling package dir");
+
+  // 4c. Non-source .md / state .json writes (even with >42 char truncated files labels) NEVER count as code oscillation
+  const longMdPath = path.join(repoDir, "reports", "very_long_pipeline_analysis_report_2026_12_23_final_v6.md");
+  const longStateJsonPath = path.join(repoDir, "state", "very_long_pipeline_checkpoint_progress_tracker_v6_state.json");
+  const evNonSourceOsc = [
+    { ts: 1000, stepIdx: 1, kind: "edit", files: ["very_long_pipeline_analysis_report_2026_12"], editPaths: [longMdPath], editCwd: repoDir, applied: true },
+    { ts: 1100, stepIdx: 2, kind: "cmd", cmd: "pytest", runDir: repoDir, isVerify: true, failed: true, terminal: true },
+    { ts: 1200, stepIdx: 3, kind: "edit", files: ["very_long_pipeline_checkpoint_progress_tra"], editPaths: [longStateJsonPath], editCwd: repoDir, applied: true },
+    { ts: 1300, stepIdx: 4, kind: "cmd", cmd: "pytest", runDir: repoDir, isVerify: true, failed: true, terminal: true }
+  ];
+  const nonSrcMetrics = analyzeEventMetrics(evNonSourceOsc, 900, 0);
+  assert.equal(nonSrcMetrics.editFailOscillations, 0, ".md and state .json writes must never trigger code oscillation");
+  assert.deepEqual(nonSrcMetrics.topOscillatingFiles, []);
+});
+
+test("False-trigger #5: zero-edit false-completion guard /compact exemption, clause-level engineering gate, empty ledger immunity, and tail rollover parity", (t) => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agy-cmd-ft5-"));
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const doneTail = { latestPlannerText: "已完成全部修改，问题已解决。" };
+  const strictGateSettings = { integrityGuardEnabled: true, deliveryTestGateEnabled: true, strictDeliveryMode: true };
+
+  // 5a. `/compact 保留重构方案` (no continuation action) -> allow
+  const compactOnlyPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "/compact 保留重构方案", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    null,
+    { nowMs: 1000, settings: strictGateSettings }
+  );
+  const compactOnlyStop = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/compact 保留重构方案", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    compactOnlyPre.nextState,
+    { nowMs: 1100, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(compactOnlyStop.decision, "allow");
+
+  // 5b. `/compact 保留说明，然后修复 src/pay.mjs` (has continuation action + code signal, 0 writes) -> zero_edit_false_completion
+  const compactContPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 2, lastUserInput: "/compact 保留说明，然后修复 src/pay.mjs", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    null,
+    { nowMs: 2000, settings: strictGateSettings }
+  );
+  const compactContStop = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "/compact 保留说明，然后修复 src/pay.mjs", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    compactContPre.nextState,
+    { nowMs: 2100, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(compactContStop.decision, "continue");
+  assert.equal(compactContStop.reasonCode, "zero_edit_false_completion");
+
+  // 5c. Copywriting / voiceover script ("就算你一行代码没手敲，帮我修改这部分") with gate & strictDeliveryMode ON (empty deliveryGate) -> allow
+  const copyPrompt = "就算你一行代码没手敲，帮我修改这部分，顺便去掉 `[画面：演示界面]` 附近的口播稿语病";
+  assert.equal(hasCodeEditTaskSignal(copyPrompt), false);
+  const copyPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: copyPrompt, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    null,
+    { nowMs: 3000, settings: strictGateSettings }
+  );
+  assert.equal(copyPre.nextState.lastTurnSignals?.hasCodeEditTaskSignal, false);
+  const copyStopFresh = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: copyPrompt, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    copyPre.nextState,
+    { nowMs: 3100, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(copyStopFresh.decision, "allow");
+
+  // 5d. Same copywriting task when USER_INPUT rolled out of tail (relies on saved lastTurnSignals) -> still allow
+  const copyStopSaved = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    copyPre.nextState,
+    { nowMs: 3200, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(copyStopSaved.decision, "allow");
+
+  // 5e. Real code fix ("修复登录超时 bug", "把这段代码修复一下") & approved freePlan ("确认，按计划执行") with 0 writes -> STILL blocked
+  const realFixPrompt = "修复登录超时 bug";
+  assert.equal(hasCodeEditTaskSignal(realFixPrompt), true);
+  assert.equal(hasCodeEditTaskSignal("帮我把这段代码修复一下"), true);
+  assert.equal(hasCodeEditTaskSignal("重构这部分路由逻辑"), true);
+  assert.equal(hasCodeEditTaskSignal("把这段代码的文案润色一下"), false);
+
+  const approvedPlanZeroStop = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "确认，按计划修复", cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    {
+      ...createDefaultState(),
+      userTurnCount: 2,
+      lastTurnStartTs: 3900,
+      turnAuditFloorTs: 3900,
+      turnAuditFloorStep: 0,
+      freePlan: { key: "plan:1", hasApprovedPlanSpec: true, wroteSource: false, reminded: false, reviewRequested: false, scopes: {} }
+    },
+    { nowMs: 3950, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(approvedPlanZeroStop.decision, "continue");
+  assert.equal(approvedPlanZeroStop.reasonCode, "zero_edit_false_completion");
+  const realFixPre = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 4, lastUserInput: realFixPrompt, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    null,
+    { nowMs: 4000, settings: strictGateSettings }
+  );
+  assert.equal(realFixPre.nextState.lastTurnSignals?.hasCodeEditTaskSignal, true);
+  const realFixStopFresh = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: realFixPrompt, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    realFixPre.nextState,
+    { nowMs: 4100, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(realFixStopFresh.decision, "continue");
+  assert.equal(realFixStopFresh.reasonCode, "zero_edit_false_completion");
+
+  const realFixStopSaved = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, cwd: tmpRoot, workspacePaths: [tmpRoot] },
+    [],
+    realFixPre.nextState,
+    { nowMs: 4200, settings: strictGateSettings, transcriptTail: doneTail }
+  );
+  assert.equal(realFixStopSaved.decision, "continue");
+  assert.equal(realFixStopSaved.reasonCode, "zero_edit_false_completion");
+});
+
+test("False-trigger #6: unified debug prose sanitization (including paid Boost), requestsUnattendedGoal clauses, and precise DECLINES_MODEL_SWITCH_RE", () => {
+  // 6a. 《Deadlock》 title sanitized for Boost hard-task & debug initial; 调试面板 / 异常重试 / 异常自动 excluded; genuine debug still triggers
+  const deadlockVideoPrompt = "请优化《Deadlock》游戏视频的开场解说，并顺便介绍下游戏里的调试面板";
+  assert.equal(sanitizeProseForDebugIntent(deadlockVideoPrompt).includes("Deadlock"), false);
+  assert.equal(deriveTurnSignals(deadlockVideoPrompt, []).matchesHardTask, false);
+  assert.equal(DEBUG_INITIAL_RE.test(sanitizeProseForDebugIntent(deadlockVideoPrompt)), false);
+
+  const paidBoostSettings = { planTier: "paid", boostEnabled: true, surface: "app", hostBoostAvailable: true };
+  const boostVideoRes = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "请优化《Deadlock》游戏视频的开场解说" },
+    [],
+    null,
+    { nowMs: 1000, settings: paidBoostSettings }
+  );
+  assert.equal(boostVideoRes.injectStep, null);
+  assert.equal(boostVideoRes.nextState.debugTurnStreak, 0);
+
+  for (const benignArchPrompt of ["实现异常重试防限流机制", "增加运行期异常自动定点修复方案文档"]) {
+    assert.equal(DEBUG_INITIAL_RE.test(sanitizeProseForDebugIntent(benignArchPrompt)), false, benignArchPrompt);
+    const res = evaluatePreInvocation(
+      { invocationNum: 0, initialNumSteps: 1, lastUserInput: benignArchPrompt },
+      [],
+      null,
+      { nowMs: 1500, settings: paidBoostSettings }
+    );
+    assert.equal(res.nextState.debugTurnStreak, 0, benignArchPrompt);
+  }
+
+  const realBugTurn1 = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 1, lastUserInput: "接口抛异常了，帮我排查登录流程" },
+    [],
+    null,
+    { nowMs: 2000, settings: { freeFallbackEnabled: true } }
+  );
+  assert.equal(realBugTurn1.nextState.debugTurnStreak, 1);
+  const realBugTurn2 = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 3, lastUserInput: "接口抛异常了，帮我排查登录流程，再看下鉴权" },
+    [],
+    realBugTurn1.nextState,
+    { nowMs: 2500, settings: { freeFallbackEnabled: true } }
+  );
+  assert.equal(realBugTurn2.nextState.debugTurnStreak, 2);
+  assert.equal(realBugTurn2.reasonCode, "free_stuck_fallback");
+
+  // 6b. requestsUnattendedGoal negative vs positive cases + voice-lifelog end-to-end check
+  for (const negGoal of [
+    "不要开启无人值守模式",
+    "不要用无人值守模式",
+    "别用无人值守",
+    "无人值守模式下，写操作仅记录清单等待人工确认",
+    "无人值守运行时，严禁修改生产配置，仅记录清单等待人工确认"
+  ]) {
+    assert.equal(requestsUnattendedGoal(negGoal), false, `must be false: ${negGoal}`);
+  }
+  for (const posGoal of ["无人值守执行测试", "开启无人值守模式", "帮我一直修到全绿"]) {
+    assert.equal(requestsUnattendedGoal(posGoal), true, `must be true: ${posGoal}`);
+  }
+  const lifelogPre = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "整理今天的 voice-lifelog 摘要。注意：无人值守运行时，所有写操作仅记录清单等待人工确认。"
+    },
+    [],
+    null,
+    { nowMs: 3000, settings: { autoRetryMode: "smart" } }
+  );
+  assert.equal(lifelogPre.nextState.turnUnattendedGoal, false);
+  assert.equal(lifelogPre.injectStep, null);
+
+  // 6c. DECLINES_MODEL_SWITCH_RE negative vs every positive branch independently + auto light-exec veto
+  for (const negModel of ["锁定当前版本号", "禁止降级数据库", "不要降级 TLS 协议"]) {
+    assert.equal(DECLINES_MODEL_SWITCH_RE.test(negModel), false, `must be false: ${negModel}`);
+  }
+  for (const posModel of [
+    "全程锁定 Gemini 4 Neon Extra High",
+    "锁定当前窗口模型",
+    "绝不用低等模型",
+    "严禁模型降级",
+    "do not downgrade models",
+    "no model downgrade",
+    "locked to the current model",
+    "inherit the current model"
+  ]) {
+    assert.equal(DECLINES_MODEL_SWITCH_RE.test(posModel), true, `must be true: ${posModel}`);
+  }
+  const lockedModelPre = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "全程继续锁定 Gemini 4 Neon Extra High，绝不用低等模型，重构 src/auth.mjs 和 src/billing.mjs 并补齐单测"
+    },
+    [],
+    null,
+    {
+      nowMs: 4000,
+      settings: { lightExecutorMode: "auto", lightExecutorModel: "flash" },
+      transcriptTail: { latestUserInputKey: "step:1", latestModel: "gemini-4-neon-xhigh", latestContextTokens: 80000 }
+    }
+  );
+  assert.equal(lockedModelPre.nextState.lastTurnSignals?.declinesModelSwitch, true);
+  assert.notEqual(lockedModelPre.reasonCode, "light_executor_auto");
+  assert.equal(lockedModelPre.injectStep, null);
 });

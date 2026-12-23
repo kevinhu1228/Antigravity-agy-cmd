@@ -76,6 +76,8 @@ import {
   DEBUG_DISCUSSION_RE,
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
+  DECLINES_MODEL_SWITCH_RE,
+  FORBIDS_SUBAGENTS_RE,
   deriveTurnSignals,
   detectCompactConversationRequest,
   evaluateLightExecutorGate,
@@ -83,6 +85,7 @@ import {
   extractProseForIntent,
   flashContinuationId,
   HARD_DEBUG_TASK_RE,
+  hasCodeEditTaskSignal,
   hasDirectFixOrChangeIntent,
   hasExplicitNoEditIntent,
   hasFreshTranscriptGoalActivity,
@@ -100,10 +103,11 @@ import {
   mergeMonotonicClearPosition,
   parseNonNegInt,
   requestsMigration,
+  requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,
-  UNATTENDED_GOAL_RE,
   unwrapCliFilterCommand
 } from "./detector-facts.mjs";
 import {
@@ -111,6 +115,7 @@ import {
   collectActiveTestWeakening,
   collectTurnIntegrityFacts,
   formatTestWeakeningDetailZh,
+  isEventInTurn,
   reconcileEventsWithTranscript
 } from "./detector-ledger.mjs";
 
@@ -263,6 +268,25 @@ function reconcileReviewLedger(
 
   let next = ledger;
   let changed = false;
+
+  // A one-time Stop reminder is released by any later source edit so a new
+  // change gets a fresh review obligation. Without this reset, a prior manual
+  // reminder could incorrectly suppress the next review cycle.
+  if (next.reviewReminded) {
+    const remindedStep = Number.isSafeInteger(next.reviewRemindedEditStep)
+      ? next.reviewRemindedEditStep
+      : null;
+    const remindedTs = Number(next.reviewRemindedEditTs) || 0;
+    const editAfterReminder =
+      (stepped !== null &&
+        ((remindedStep !== null && stepped.stepIdx > remindedStep) ||
+          (remindedStep === null && remindedTs > 0 && stepped.ts > remindedTs))) ||
+      (unsteppedTs > 0 && (remindedTs === 0 || unsteppedTs > remindedTs));
+    if (editAfterReminder) {
+      next = { ...next, reviewReminded: false, reviewRemindedEditStep: null, reviewRemindedEditTs: 0 };
+      changed = true;
+    }
+  }
 
   // 1. Invalidate previously passed review if a newer stepped OR unstepped source edit landed after dispatch
   if (next.reviewCompleted === true || next.reviewStatus === "passed") {
@@ -895,8 +919,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     stateChanged = true;
   }
 
-  // Compute current event metrics BEFORE updating debugTurnStreak so soft-continuation check sees unresolved failures
-  const metrics = analyzeEventMetrics(effectiveEvents);
+  // Compute prior/current event metrics BEFORE updating debugTurnStreak so soft-continuation check sees prior unresolved failures
+  const priorTurnFloorTs = nextState.lastTurnStartTs > 0 ? nextState.lastTurnStartTs - 1000 : 0;
+  const priorTurnFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
+  const priorMetrics = analyzeEventMetrics(effectiveEvents, priorTurnFloorTs, priorTurnFloorStep);
+  let metrics = priorMetrics;
   const prevDebugTurnStreak = nextState.debugTurnStreak || 0;
 
   // Track active main-session model, Orchestrator mode, & context size for cost-aware light-executor routing (zero extra I/O)
@@ -1000,6 +1027,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     ? extractActiveSlashCommands(rawLastUserInput)
     : new Set(Array.isArray(midTurnSignals?.activeSlash) ? midTurnSignals.activeSlash : []);
   const intentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput) : "";
+  const debugIntentProse = sanitizeProseForDebugIntent(intentProse);
+  const fullIntentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
 
   // 2. Detect new user turn entry (excluding background-task, subagent, swarm, and Stop wakeups
   //    that carry no new USER_INPUT — Antigravity often runs PreInvocation before flushing the
@@ -1115,7 +1144,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.preToolInjectedCallIds = [];
     nextState.turnRetryOverride = parseTurnRetryOverride(intentProse);
     nextState.turnUnattendedGoal = Boolean(
-      UNATTENDED_GOAL_RE.test(intentProse) ||
+      requestsUnattendedGoal(fullIntentProse) ||
         (nextState.turnRetryOverride && nextState.turnRetryOverride.mode !== "off")
     );
     stateChanged = true;
@@ -1246,19 +1275,21 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     }
 
     const hadPriorUnresolvedFailure =
-      metrics.consecutiveCmdFailures >= 1 || metrics.editFailOscillations >= 1;
+      metrics.consecutiveCmdFailures >= 1 ||
+      metrics.editFailOscillations >= 1 ||
+      (metrics.turnUnresolvedVerifyFailures?.length || 0) >= 1;
     const prevStreak = nextState.debugTurnStreak || 0;
 
-    if (EXPLICIT_ERROR_CONTINUATION_RE.test(intentProse)) {
+    if (EXPLICIT_ERROR_CONTINUATION_RE.test(debugIntentProse)) {
       nextState.debugTurnStreak =
         nextState.userTurnCount >= 2 ? Math.max(2, prevStreak + 1) : 1;
-    } else if (SOFT_CONTINUATION_RE.test(intentProse)) {
+    } else if (SOFT_CONTINUATION_RE.test(debugIntentProse)) {
       if (prevStreak >= 1 || hadPriorUnresolvedFailure) {
         nextState.debugTurnStreak = Math.max(2, prevStreak + 1);
       } else {
         nextState.debugTurnStreak = 0;
       }
-    } else if (DEBUG_INITIAL_RE.test(intentProse)) {
+    } else if (DEBUG_INITIAL_RE.test(debugIntentProse)) {
       nextState.debugTurnStreak =
         prevStreak >= 1 || hadPriorUnresolvedFailure ? prevStreak + 1 : 1;
     } else {
@@ -1269,6 +1300,11 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState.boostDetected = false;
       }
     }
+
+    // Recompute metrics under the new turn's boundary so prior-turn failures do not leak into current-turn streaks
+    const curTurnFloorTs = nextState.lastTurnStartTs > 0 ? nextState.lastTurnStartTs - 1000 : 0;
+    const curTurnFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
+    metrics = analyzeEventMetrics(effectiveEvents, curTurnFloorTs, curTurnFloorStep);
   }
 
   // A fresh user task or plan revision ends the preceding plan. A replay of the same approval,
@@ -1455,6 +1491,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const declinesDelegation = hasFreshInput
     ? DECLINES_DELEGATION_RE.test(executionProse)
     : Boolean(midTurnSignals?.declinesDelegation);
+  const forbidsSubagents = hasFreshInput
+    ? FORBIDS_SUBAGENTS_RE.test(executionProse)
+    : Boolean(midTurnSignals?.forbidsSubagents);
+  const declinesModelSwitch = hasFreshInput
+    ? DECLINES_MODEL_SWITCH_RE.test(executionProse)
+    : Boolean(midTurnSignals?.declinesModelSwitch);
 
   // 3. Priority 1: Read-only Plan Mode blocked artifact write_file
   // Sources: (a) real Antigravity PreToolUse denial in transcript.jsonl, (b) PostToolUse event fallback.
@@ -1756,10 +1798,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     Boolean(transcriptTail?.tailRolledOverWithoutUserInput) ||
     (!isDirectUnflushedNotice && Boolean(transcriptTail?.hasPlannerResponseSinceUserInput));
   const declinesPlanDelegation = declinesDelegation || inheritedPlanSignals?.declinesDelegation;
+  const forbidsPlanSubagents = forbidsSubagents || inheritedPlanSignals?.forbidsSubagents;
+  const declinesPlanModelSwitch = declinesModelSwitch || inheritedPlanSignals?.declinesModelSwitch;
   const paidPlanBoostEligible =
-    paidBoostActive && effSettings.boostAfterPlanApproval && !declinesPlanDelegation;
+    paidBoostActive && effSettings.boostAfterPlanApproval && !declinesPlanDelegation && !declinesPlanModelSwitch;
   const lightPlanExecEligible =
-    !paidPlanBoostEligible && lightExecEnabledForPlan && !declinesPlanDelegation;
+    !paidPlanBoostEligible && lightExecEnabledForPlan && !declinesPlanDelegation && !declinesPlanModelSwitch;
   if (
     (paidPlanBoostEligible || lightPlanExecEligible || planLedgerActive) &&
     isNewUserTurn &&
@@ -1808,6 +1852,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         nextState.freePlan = {
           key: planBoostKey,
           ...prefs,
+          ...(forbidsPlanSubagents ? { delegationProhibited: true } : {}),
+          ...(declinesPlanModelSwitch ? { modelSwitchProhibited: true } : {}),
           ...(planAllowTestWeakening ? { allowTestWeakening: true } : {}),
           ...(hasApprovedPlanSpec ? { hasApprovedPlanSpec: true } : {}),
           ...(planArtifactLabel ? { planArtifactLabel } : {}),
@@ -2041,6 +2087,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const planReqForHash = txPlanRequest || rawLastUserInput || "";
     nextState.freePlan = {
       ...plan,
+      ...(forbidsSubagents ? { delegationProhibited: true } : {}),
+      ...(declinesModelSwitch ? { modelSwitchProhibited: true } : {}),
       reviewRequested: true,
       reviewReminded: false,
       reviewCompleted: false,
@@ -2063,7 +2111,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       : plan.reviewOnly
         ? "Main-session implementation finished; verify diff/checks first."
         : "Approved plan review; finish edits/checks first.";
-    const reviewPrefix = `[agy-cmd] ${reviewIntro} Call invoke_subagent once with TypeName='research' and Workspace='inherit'`;
+    const reviewPrefix = plan.delegationProhibited
+      ? `[agy-cmd] ${reviewIntro} 用户已明确禁止调用子智能体。独立盲审仍是必需门槛，不得跳过或将未复核改记为通过，请保留人工待审状态。`
+      : `[agy-cmd] ${reviewIntro} Call invoke_subagent once with TypeName='research' and Workspace='inherit'`;
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
     const planSpecLabel = plan.planArtifactLabel || "implementation_plan.md";
     const isolatedItem1 = hasApprovedSpec
@@ -2079,7 +2129,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
       injectStep: buildInjectStep({ systemMessage:
         reviewPrefix +
-        ` (1x; no custom/plugin agents; read-only, no edits/scope expansion). Isolation: no main/subagent/worker reasoning, justifications, thought traces, summaries, or history. Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) root/nested AGENTS.md/GEMINI.md paths, (4) check cmds & raw outputs.` +
+        (plan.delegationProhibited
+          ? ""
+          : ` (1x; no custom/plugin agents; read-only, no edits/scope expansion). Isolation: no main/subagent/worker reasoning, justifications, thought traces, summaries, or history. Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) root/nested AGENTS.md/GEMINI.md paths, (4) check cmds & raw outputs.`) +
         auditExtra +
         ` Audit: ${dimension1}; (2) API/deps, no deleted/skipped/weakened existing test assertions; (3) terminal evidence (unverified=证据不足; note missing /browser for UI); go beyond listed paths/diffs${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify (passing self-tests don't refute gaps unless testing that boundary). If unavailable/fails: note skipped; max 1; honor user skip.` })
     };
@@ -2179,7 +2231,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const multiTurnDebugHit =
     (isNewUserTurn && (nextState.debugTurnStreak || 0) >= 2) || pendingTurnDebugDetect;
   const matchesHardTask = hasFreshInput
-    ? DEBUG_ACTION_RE.test(intentProse) && HARD_DEBUG_TASK_RE.test(intentProse)
+    ? DEBUG_ACTION_RE.test(intentProse) && HARD_DEBUG_TASK_RE.test(debugIntentProse)
     : Boolean(midTurnSignals?.matchesHardTask);
   const pendingTurnHardDetect =
     !nextState.boostAlerted &&
@@ -2197,6 +2249,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   const dispatchEligible =
     activeSlash.size === 0 &&
     !declinesDelegation &&
+    !declinesModelSwitch &&
     !isBgTaskWakeup &&
     !activePlanBlock &&
     !approval.isRevisionRequested &&
@@ -2460,6 +2513,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     !uiOnly &&
     activeSlash.size === 0 &&
     !declinesDelegation &&
+    !declinesModelSwitch &&
     !isDebugDiscussion &&
     !activePlanBlock &&
     !transcriptTail?.awaitingUserApprovalOrQuestion &&
@@ -2477,7 +2531,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       contextTokens,
       prevDebugTurnStreak,
       debugTurnStreak: nextState.debugTurnStreak || 0,
-      metrics,
+      metrics: explicitNewTaskPivot ? metrics : priorMetrics,
       intentProse: executionProse
     });
     const fallback = autoGate.reasonCode === SAME_LOW_FALLBACK;
@@ -2604,6 +2658,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         armed: true,
         armedReason,
         wroteSource: true,
+        ...(forbidsSubagents ? { delegationProhibited: true } : {}),
+        ...(declinesModelSwitch ? { modelSwitchProhibited: true } : {}),
         skipReview: false,
         reviewRequested: true,
         reviewReminded: false,
@@ -2628,7 +2684,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         injectStep: buildInjectStep({
           uiOnly,
           systemMessage:
-            `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。改完源码并跑通测试后，交付前请调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，隔离聊天历史，宿主将自动注入原始需求与改动文件真值清单）。仅当 research 返回 Verdict: 通过且无遗漏/阻断项时方可交付；首次盲审 1 次，若未通过修完最多复审 2 次。用户说「跳过盲审」可豁免。`
+            nextState.strictReview?.delegationProhibited
+              ? `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。你已明确禁止调用子智能体，盲审门槛仍保留且不得记为通过。改完源码并跑通测试后请停留待人工复核，原测试失败、审查否决和审批要求仍有效。`
+              : `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。改完源码并跑通测试后，交付前请调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，隔离聊天历史，宿主将自动注入原始需求与改动文件真值清单）。仅当 research 返回 Verdict: 通过且无遗漏/阻断项时方可交付；首次盲审 1 次，若未通过修完最多复审 2 次。用户说「跳过盲审」可豁免。`
         }),
         shouldResetEvents,
         reasonCode: "strict_delivery_review",
@@ -2804,9 +2862,14 @@ function buildVerificationSummaryForReview(metrics, deliveryGate, deliveryTestCo
   if (Array.isArray(deliveryGate?.unattributedWrites) && deliveryGate.unattributedWrites.length > 0) {
     parts.push("UNATTRIBUTED_PARTIAL_WRITES: partial apply_edits omitted applied filenames");
   }
-  if (metrics?.unresolvedVerifyFailures?.length > 0) {
-    parts.push(`UNRESOLVED_FAILS: ${metrics.unresolvedVerifyFailures.map((f) => f.cmd).slice(0, 3).join("; ")}`);
-  } else if (parts.length === 0 && metrics?.latestPassTs > 0) {
+  const unresolvedForReview = Array.isArray(metrics?.turnUnresolvedVerifyFailures)
+    ? metrics.turnUnresolvedVerifyFailures
+    : metrics?.unresolvedVerifyFailures;
+  const verifyPassTsForReview =
+    metrics?.latestVerifyPassTs !== undefined ? metrics.latestVerifyPassTs : metrics?.latestPassTs;
+  if (unresolvedForReview?.length > 0) {
+    parts.push(`UNRESOLVED_FAILS: ${unresolvedForReview.map((f) => f.cmd).slice(0, 3).join("; ")}`);
+  } else if (parts.length === 0 && verifyPassTsForReview > 0) {
     parts.push("Latest verification command passed");
   }
   return parts.join(" | ") || "No verified test pass recorded yet";
@@ -2912,7 +2975,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       ? payload.workspacePaths ?? payload.workspace_paths
       : [];
     const preToolDefaultCwd = nonEmptyString(payload.cwd) || nonEmptyString(preToolWsRoots[0]);
-    const metrics = analyzeEventMetrics(resolvedEvents, floorTs);
+    const metrics = analyzeEventMetrics(resolvedEvents, floorTs, floorStep);
     const turnFacts = collectTurnIntegrityFacts(resolvedEvents, floorTs, floorStep, preToolDefaultCwd);
     const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
     const advancedGate =
@@ -3433,6 +3496,9 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       : prevState.lastUserInput
         ? deriveTurnSignals(prevState.lastUserInput, payload.workspacePaths ?? payload.workspace_paths)
         : null;
+  const stopDeclinesDelegation = hasFreshInput
+    ? FORBIDS_SUBAGENTS_RE.test(rawLastUserInput)
+    : Boolean(savedSignals?.forbidsSubagents);
 
   // Safety Brake 3: Do not double-continue when user explicitly invoked native `/goal`,
   // `/swarm`, `/teamwork`, `/boost`, `/run-workflow`, or when this conversation is an active Swarm coordinator.
@@ -3640,14 +3706,16 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
 
   const intentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput) : "";
+  const fullStopIntentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
   const turnOverride = nextState.turnRetryOverride ?? parseTurnRetryOverride(intentProse);
   const turnGoal = Boolean(
     nextState.turnUnattendedGoal ||
-      UNATTENDED_GOAL_RE.test(intentProse) ||
+      requestsUnattendedGoal(fullStopIntentProse) ||
       (turnOverride && turnOverride.mode !== "off")
   );
   const turnFloorTs = nextState.lastTurnStartTs > 0 ? nextState.lastTurnStartTs - 1000 : 0;
-  const metrics = analyzeEventMetrics(effectiveEvents, turnFloorTs);
+  const stopAuditFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
+  const metrics = analyzeEventMetrics(effectiveEvents, turnFloorTs, stopAuditFloorStep);
   const danglingAsk = transcriptTail?.danglingAskQuestion;
   if (danglingAsk && turnOverride?.mode !== "off") {
     // The bounded tail can lose the opening USER_INPUT between two Stop calls.
@@ -3702,7 +3770,6 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
   const planReviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
   const stopAuditFloorTs = nextState.turnAuditFloorTs || nextState.lastTurnStartTs || 0;
-  const stopAuditFloorStep = Number.isInteger(nextState.turnAuditFloorStep) ? nextState.turnAuditFloorStep : -1;
   const stopDefaultCwd =
     nonEmptyString(payload.cwd) ||
     (Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
@@ -3946,14 +4013,16 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     })
   );
   const hasScopedUnresolvedVerify = Boolean(
-    Array.isArray(metrics.unresolvedVerifyFailures) &&
-      metrics.unresolvedVerifyFailures.some((f) => (f.ts || 0) >= turnFloorTs) &&
+    Array.isArray(metrics.turnUnresolvedVerifyFailures) &&
+      metrics.turnUnresolvedVerifyFailures.length > 0 &&
       !stalePlanFailure &&
       !staleGateFailure &&
       !(userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests))
   );
   const hasUnresolvedTurnFailure = Boolean(scopedFailure) || hasScopedUnresolvedVerify ||
-    (metrics.consecutiveCmdFailures >= 1 && metrics.latestFailureTs >= turnFloorTs &&
+    (metrics.consecutiveCmdFailures >= 1 &&
+     metrics.latestFailureTs > 0 &&
+     isEventInTurn(metrics.latestFailureStep, metrics.latestFailureTs, turnFloorTs, stopAuditFloorStep) &&
      !stalePlanFailure && !staleGateFailure &&
      !((userSkippedPlanChecks || (effectiveDeliveryGate && userSkipTests)) && metrics.lastFailureIsVerify));
   const explicitNoEditInput = hasFreshInput
@@ -4054,13 +4123,32 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       turnIntegrityFacts.hasMutatingShellCmd ||
       metrics.hasMutatingShellCmd
   );
+  const hasCodeEditSignal = hasFreshInput
+    ? hasCodeEditTaskSignal(rawLastUserInput)
+    : Boolean(savedSignals?.hasCodeEditTaskSignal);
+  const hasSubstantiveEngineeringLedger = Boolean(
+    (plan?.key && !plan.reviewOnly) ||
+      plan?.wroteSource ||
+      Boolean(plan?.requested) ||
+      Object.keys(plan?.scopes || {}).length > 0 ||
+      deliveryGate?.wroteSource ||
+      Boolean(deliveryGate?.requested) ||
+      Object.keys(deliveryGate?.scopes || {}).length > 0 ||
+      strictReview?.wroteSource ||
+      strictReview?.reviewRequested
+  );
   const zeroEditFalseCompletionEligible = Boolean(
     effSettings.integrityGuardEnabled &&
       !nextState.zeroEditNudged &&
       directFixIntent &&
+      (hasCodeEditSignal || hasSubstantiveEngineeringLedger) &&
       !explicitNoEdit &&
       !isStopDebugDiscussion &&
       !userSkipTests &&
+      !(stopCompactCmd?.isCompact && !stopCompactCmd.hasContinuationAction) &&
+      !isCarriedCompactStop &&
+      !isCompactGuidanceCarriedStop &&
+      !nextState.postCompactCourtesyPending &&
       !metrics.hasTurnEdit &&
       !plan?.wroteSource &&
       !deliveryGate?.wroteSource &&
@@ -4108,7 +4196,10 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     };
   }
 
-  const hasTurnVerifyPass = Boolean(metrics.latestPassTs >= turnFloorTs && metrics.latestPassTs > 0);
+  const hasTurnVerifyPass = Boolean(
+    metrics.latestVerifyPassTs > 0 &&
+      isEventInTurn(metrics.latestVerifyPassStep, metrics.latestVerifyPassTs, turnFloorTs, stopAuditFloorStep)
+  );
   const hasUntestedScopes = Boolean(gateStatus.untestedScopes && gateStatus.untestedScopes.length > 0);
   const hasUnattributedPartialWrites = Boolean(
     turnIntegrityFacts.hasUnattributedPartialWrite ||
@@ -4409,7 +4500,14 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
 
   if (missingReview) {
-    const updatedLedger = { ...activeReviewLedger, reviewReminded: true };
+    const delegationProhibited = Boolean(activeReviewLedger.delegationProhibited || stopDeclinesDelegation);
+    const updatedLedger = {
+      ...activeReviewLedger,
+      ...(delegationProhibited ? { delegationProhibited: true } : {}),
+      reviewReminded: true,
+      reviewRemindedEditStep: turnIntegrityFacts.latestSourceEditStep ?? null,
+      reviewRemindedEditTs: turnIntegrityFacts.latestSourceEditTs || 0
+    };
     if (activeReviewKind === "freePlan") nextState.freePlan = updatedLedger;
     else nextState.strictReview = updatedLedger;
     const isStaleAfterEdit = activeReviewState === "stale_after_edit";
@@ -4418,11 +4516,16 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       : activeReviewKind === "freePlan"
         ? "approved_plan_missing_review"
         : "strict_review_missing";
-    const reason = isStaleAfterEdit
-      ? "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。请在跑通测试后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）核验最新改动并取得 Verdict: 通过后再交付。" +
+    const reason = delegationProhibited
+      ? (isStaleAfterEdit
+          ? "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。你已禁止调用子智能体，本次独立盲审不得跳过或记为通过，请在跑通测试后停下并保留人工待审状态。"
+          : "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但你已禁止调用子智能体。盲审门槛仍有效，不得跳过或记为通过，请在跑通测试后停下并保留人工待审状态。") +
         auditSuffix
-      : "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但尚未检测到调起内置只读 research 子智能体。请在最终交付前调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，严格隔离聊天历史，并要求其独立全局搜索所有被改动符号的跨文件引用方）完成独立盲审。若 research 不可用、超额或用户要求跳过，请直接在交付中说明原因并停下（无需再调用工具）。" +
-        auditSuffix;
+      : isStaleAfterEdit
+        ? "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。请在跑通测试后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）核验最新改动并取得 Verdict: 通过后再交付。" +
+          auditSuffix
+        : "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但尚未检测到调起内置只读 research 子智能体。请在最终交付前调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，严格隔离聊天历史，并要求其独立全局搜索所有被改动符号的跨文件引用方）完成独立盲审。若 research 不可用、超额或用户要求跳过，请直接在交付中说明原因并停下（无需再调用工具）。" +
+          auditSuffix;
     return finalizeStop(
       {
         decision: "continue",
@@ -4461,6 +4564,10 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     const v = activeReviewEval?.verdict;
     const detail = v?.summary ? `（${v.summary}）` : "";
     const contradictoryHint = v?.contradictoryPass ? "（Verdict 虽写通过但仍列有阻断或遗漏项，按未通过处理）" : "";
+    const delegationProhibited = Boolean(activeReviewLedger.delegationProhibited || stopDeclinesDelegation);
+    const reviewRetryInstruction = delegationProhibited
+      ? "你已禁止调用子智能体，盲审否决仍有效，不得跳过或记为通过。请逐项补齐实现、复跑完整验证命令，并停下保留人工待审状态。"
+      : "禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。";
     return finalizeStop(
       {
         decision: "continue",
@@ -4470,7 +4577,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         metrics,
         reason:
           `[agy-cmd 盲审未通过 ${nextRejectRetries}/${MAX_REVIEW_REJECT_RETRIES}] 独立盲审返回 ${v?.verdictRaw || activeReviewState}${contradictoryHint}${detail}。` +
-          `禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。` +
+          reviewRetryInstruction +
           auditSuffix
       },
       "failed"
@@ -4483,7 +4590,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       : `${nextRetryNum}/${retryPolicy.max}`;
   const failedCheckLabel = scopedFailure
     ? `${JSON.stringify(scopedFailure.dir)} → ${scopedFailure.command}`
-    : metrics.unresolvedVerifyFailures?.[0]?.cmd || metrics.lastFailureCmd;
+    : metrics.turnUnresolvedVerifyFailures?.[0]?.cmd || metrics.lastFailureCmd;
   const cmdHint = failedCheckLabel ? `（最近失败：${failedCheckLabel}）` : "";
   const reason =
     `[agy-cmd 自动续跑 ${progressTag}] 检测到验证/测试尚未全绿通过${cmdHint}。` +

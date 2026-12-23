@@ -1823,7 +1823,25 @@ export function detectHardFakeGreenCommand(rawCmd) {
   const unwrapped = unwrapSubshellCommands(rawCmd);
   if (!hasVerifyCommand(unwrapped)) return null;
   const unquoted = stripQuotedShellArgs(unwrapped);
-  const allowStrictPsPrint = parseStrictAndChain(unwrapped, { allowPowerShellFailFast: true }).ok;
+  const strictOpts = { allowPowerShellFailFast: true, allowSafePreVerifySetup: true };
+  let allowStrictPsPrint = parseStrictAndChain(unwrapped, strictOpts).ok;
+  if (!allowStrictPsPrint) {
+    const split = splitTopLevelByDelims(unwrapped, { splitNewline: true });
+    if (split.ok && split.items) {
+      const nonEmpty = split.items.filter((it) => it.text.trim());
+      const firstVerifyIdx = nonEmpty.findIndex((it) => hasVerifyCommand(it.text));
+      if (firstVerifyIdx > 0) {
+        const prefixUnquoted = stripQuotedShellArgs(unwrapped.slice(0, nonEmpty[firstVerifyIdx].start));
+        const verifySuffix = unwrapped.slice(nonEmpty[firstVerifyIdx].start).trim();
+        if (
+          !/\b(?:exit|return|throw|try|catch|trap)\b/i.test(prefixUnquoted) &&
+          parseStrictAndChain(verifySuffix, strictOpts).ok
+        ) {
+          allowStrictPsPrint = true;
+        }
+      }
+    }
+  }
   return scanScopedHardFakeGreen(unwrapped, unquoted, 0, { allowStrictPsPrint });
 }
 
@@ -1838,14 +1856,15 @@ export function detectFakeGreenTestCommand(rawCmd) {
   if (isReadOnlyInspectCommand(rawCmd)) return null;
   const unwrapped = unwrapSubshellCommands(rawCmd);
   if (!hasVerifyCommand(unwrapped)) return null;
+  const strictOpts = { allowPowerShellFailFast: true, allowSafePreVerifySetup: true };
+  // Strict `&&`, `cd;`, whitelisted pre-verify setup, and verified PowerShell 5.1 fail-fast chains preserve exit codes cleanly
+  const strictParsed = parseStrictAndChain(unwrapped, strictOpts);
+  if (strictParsed.ok) return null;
   const unquoted = stripQuotedShellArgs(unwrapped);
   // Check for unquoted pipe `|` (not `||`) or `||` when wrapping verify commands
   if (/\|\|/.test(unquoted) || /(?:^|[^|>])\|(?!\|)/.test(unquoted)) {
     return { reason: "测试命令通过管道或逻辑或掩盖退出码，不能作为有效通过回执", hard: false };
   }
-  // Strict `&&`, `cd;`, and verified PowerShell 5.1 fail-fast chains preserve exit codes cleanly
-  const strictParsed = parseStrictAndChain(unwrapped, { allowPowerShellFailFast: true });
-  if (strictParsed.ok) return null;
 
   // Check if any verify command is followed by unguarded `;`/newline statements (either top-level or inside `{ ... }`)
   const split = splitTopLevelByDelims(unwrapped, { splitNewline: true });
@@ -1853,8 +1872,14 @@ export function detectFakeGreenTestCommand(rawCmd) {
     const nonEmpty = split.items.filter((it) => it.text.trim());
     const firstVerifyIdx = nonEmpty.findIndex((it) => hasVerifyCommand(it.text));
     if (firstVerifyIdx >= 0) {
+      if (firstVerifyIdx > 0) {
+        const prefixUnquoted = stripQuotedShellArgs(unwrapped.slice(0, nonEmpty[firstVerifyIdx].start));
+        if (/\b(?:exit|return|throw|try|catch|trap)\b/i.test(prefixUnquoted)) {
+          return { reason: "测试命令前置语句包含可能提前退出或吞错的控制流，不能作为有效通过回执", hard: false };
+        }
+      }
       const verifySuffix = unwrapped.slice(nonEmpty[firstVerifyIdx].start).trim();
-      if (parseStrictAndChain(verifySuffix, { allowPowerShellFailFast: true }).ok) {
+      if (parseStrictAndChain(verifySuffix, strictOpts).ok) {
         return null;
       }
       const verifySuffixUnquoted = stripQuotedShellArgs(verifySuffix);
@@ -1933,7 +1958,7 @@ export function isFilteredTestSubsetCommand(rawCmd) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) return false;
   if (!hasVerifyCommand(rawCmd)) return false;
 
-  const chained = splitChainedCommands(rawCmd, { allowPowerShellFailFast: true });
+  const chained = splitChainedCommands(rawCmd, { allowPowerShellFailFast: true, allowSafePreVerifySetup: true });
   if (chained.length > 0) {
     const verifySegs = chained.filter((seg) => hasVerifyCommand(seg));
     if (verifySegs.length > 0) {

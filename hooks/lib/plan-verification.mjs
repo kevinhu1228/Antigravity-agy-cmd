@@ -18,6 +18,7 @@ import {
   POP_DIR_SEGMENT_RE,
   splitChainedCommands,
   splitStrictAndChain,
+  splitTopLevelByDelims,
   stripLeadingCdAndRedirect,
   stripTrailingStderrRedirect
 } from "./command-intent.mjs";
@@ -865,7 +866,10 @@ function unwrapSegmentPackageDirFlag(cleanSeg, curDir) {
  * can misattribute a check to the wrong package.
  */
 export function resolveExecutedSegments(rawCmd, initialDir) {
-  const parts = splitStrictAndChain(rawCmd, { allowPowerShellFailFast: true });
+  const parts = splitStrictAndChain(rawCmd, {
+    allowPowerShellFailFast: true,
+    allowSafePreVerifySetup: true
+  });
   if (!parts || !parts.length) return [];
   let curDir = initialDir;
   const dirStack = [];
@@ -1088,11 +1092,73 @@ export function extractVerifyScopes(
 
   const peeled = peelLeadingCdSegments(rawCmd, initialDir);
   const rest = !peeled.unsafe && peeled.rest ? peeled.rest : rawCmd.trim();
+  const baseDirForFallback = !peeled.unsafe && peeled.dir ? peeled.dir : initialDir;
   const matchesCustom = Boolean(
     deliveryTestCommand && matchesCustomCheckCommand(rawCmd, deliveryTestCommand)
   );
   if (!hasVerifyCommand(rest) && !matchesCustom) {
     return { scopes: [], isVerifyChain: false };
+  }
+  const split = splitTopLevelByDelims(rest, { splitNewline: true });
+  if (split.ok && split.items && split.items.length > 0) {
+    const candidates = [];
+    let curDir = baseDirForFallback;
+    let dirUnsafe = Boolean(peeled.unsafe);
+    for (const item of split.items) {
+      const stmt = item.text.trim();
+      if (!stmt) continue;
+      const cdTarget = parseCdTarget(stmt);
+      if (cdTarget === undefined) {
+        dirUnsafe = true;
+        continue;
+      }
+      if (cdTarget !== null) {
+        const nextDir = !dirUnsafe ? location(cdTarget, curDir) : "";
+        if (nextDir) curDir = nextDir;
+        else dirUnsafe = true;
+        continue;
+      }
+      const pipeSplit = splitTopLevelByDelims(stmt, { splitPipe: true });
+      if (
+        pipeSplit.ok &&
+        pipeSplit.items &&
+        pipeSplit.items.length > 1 &&
+        pipeSplit.items.slice(1).some((p) => hasVerifyCommand(p.text.trim()))
+      ) {
+        candidates.length = 0;
+        break;
+      }
+      const headRaw =
+        pipeSplit.ok && pipeSplit.items && pipeSplit.items.length > 0
+          ? pipeSplit.items[0].text.trim()
+          : stmt;
+      const candidate = stripTrailingStderrRedirect(headRaw);
+      if (!candidate) continue;
+      if (
+        hasVerifyCommand(candidate) ||
+        Boolean(deliveryTestCommand && matchesCustomCheckCommand(candidate, deliveryTestCommand))
+      ) {
+        candidates.push({ cmd: candidate, dir: dirUnsafe ? "" : curDir });
+      }
+    }
+    if (candidates.length === 1) {
+      const single = candidates[0];
+      const singlePkgDir = single.dir
+        ? resolveCommandPackageDir(single.cmd, single.dir, baseCwd, roots) || single.dir
+        : "";
+      const singleSub = Boolean(isFilteredTestSubsetCommand(single.cmd));
+      return {
+        scopes: [
+          {
+            ...(singlePkgDir ? { d: singlePkgDir } : {}),
+            c: sanitizeSnippet(single.cmd, 240),
+            ...(singleSub ? { sub: 1 } : {}),
+            fg: 1
+          }
+        ],
+        isVerifyChain: false
+      };
+    }
   }
   const pkgDir = resolveCommandPackageDir(rawCmd, rawDir, fallbackCwd, roots) || initialDir;
   const fg = Boolean(detectFakeGreenTestCommand(rawCmd));
@@ -1274,7 +1340,10 @@ export function detectDeliveryProject(fileDir, root, cache = new Map(), editedFi
 export function matchesCustomCheckCommand(rawCmd, customCommand) {
   const spec = parseCustomCheckSpec(customCommand);
   if (!spec || typeof rawCmd !== "string" || !rawCmd.trim()) return false;
-  const segs = splitChainedCommands(rawCmd, { allowPowerShellFailFast: true }).map(normalizeCustomSegment).filter(Boolean);
+  const segs = splitChainedCommands(rawCmd, {
+    allowPowerShellFailFast: true,
+    allowSafePreVerifySetup: true
+  }).map(normalizeCustomSegment).filter(Boolean);
   if (!segs.length) return false;
   const specKeys = new Set(spec.segments.map(s => s.key));
   return segs.some(k => specKeys.has(k));
