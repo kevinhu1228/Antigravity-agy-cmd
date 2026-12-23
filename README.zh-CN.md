@@ -29,12 +29,12 @@
 
 ```powershell
 # Windows（PowerShell 一行直装）
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.1/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.2/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux（一行直装）
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.1/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.2/install.sh | sh
 ```
 
 **装好即刻生效：** 默认开启**「免费版保护」**、**「自动重试 3 次」**与**「防偷懒/防伪绿守卫（0 额外额度）」**——改完代码测试仍红、试图写 `|| true` 造假通过或留下未实现假桩时自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18
 <summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
 
 - **离线稳定包（带 SHA-256 验签）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.18.1.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.18.1.zip --checksums ./SHA256SUMS.txt`。
+  - 先验签再装：Windows 运行 `.\install.ps1 --archive .\agy-cmd-v2.18.2.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v2.18.2.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -149,7 +149,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
-历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.1/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.1/docs/proposals/free-tier-v2.3.md)
+历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.2/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.2/docs/proposals/free-tier-v2.3.md)
 
 ### 5. 右侧面板与一键自更新
 
@@ -241,6 +241,26 @@ npm run pack:release
 ## 近期更新
 
 完整历史版本与安装包见 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases)。
+
+### v2.18.2
+
+#### 本次更新了什么
+
+- 同一常量微改、强依赖或共享上下文任务，以及明确禁止派工、锁定当前模型或禁止模型降级的请求留在主会话，同时保留必要的独立盲审门槛。
+- 测试前清理环境变量或临时目录、PowerShell 失败短路后打印结果，以及分号/管道包装的单个测试失败后干净单跑通过，不再被误判为伪绿或遗留失败。
+- 失败计数、震荡检测与「已验证通过」状态按当前轮次隔离，旧轮遗留失败不再跨轮触发误拦；首次写测试跑红与修改文档/状态文件不再计入代码震荡。
+- 零改动假完工核验放行纯 `/compact` 与口播稿等非改码文案任务，同时继续拦截真实改码或已批计划的零写入宣称完工。
+- 排除书名号标题、调试面板/异常重试等普通表述以及否定或只读约束下的「无人值守」措辞，避免误触发调试升级或自动续跑。
+
+#### 怎么更新
+
+已开启「自动静默更新」的 v2 用户可等待后台更新。其他用户请在右侧 agy-cmd 自动路由面板点击「检查更新」，再点「立即更新」。现有设置会保留。
+
+#### English Summary
+
+- Tighten delegation and model-lock constraints while preserving independent blind review.
+- Eliminate 6 classes of real-session false triggers across pre-test cleanup, cross-turn failure leaks, TDD/non-source oscillations, zero-edit checks, and intent matching.
+- Verify both source Mode B and installed pinned Mode A hook manifests with 291 passing tests.
 
 ### v2.18.1
 
