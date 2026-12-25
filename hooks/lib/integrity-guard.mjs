@@ -2153,39 +2153,8 @@ function isLegitimatePythonAbstractMethod(text, offset) {
  */
 function extractCommentSpans(text, filePath = "") {
   if (typeof text !== "string" || !text) return [];
-  const masked = maskCodeForAudit(text, filePath);
-  if (masked.length !== text.length) return [];
-  const ext = path.extname(stripQuotes(filePath)).toLowerCase();
-  const hashComment = ext === ".py" || ext === ".rb" || ext === ".ex" || ext === ".exs" || ext === ".sh" || ext === ".ps1";
   const comments = [];
-  const n = text.length;
-  let i = 0;
-  while (i < n) {
-    // Only consider positions that maskCodeForAudit actually masked to whitespace
-    if (!hashComment && text[i] === "/" && text[i + 1] === "/" && masked[i] === " " && masked[i + 1] === " ") {
-      const start = i;
-      i += 2;
-      while (i < n && text[i] !== "\n") i += 1;
-      comments.push(text.slice(start, i));
-      continue;
-    }
-    if (!hashComment && text[i] === "/" && text[i + 1] === "*" && masked[i] === " " && masked[i + 1] === " ") {
-      const start = i;
-      i += 2;
-      while (i < n && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
-      if (i < n) i += 2;
-      comments.push(text.slice(start, i));
-      continue;
-    }
-    if (hashComment && text[i] === "#" && masked[i] === " ") {
-      const start = i;
-      i += 1;
-      while (i < n && text[i] !== "\n") i += 1;
-      comments.push(text.slice(start, i));
-      continue;
-    }
-    i += 1;
-  }
+  maskCodeForAudit(text, filePath, { onComment: (span) => comments.push(span) });
   return comments;
 }
 

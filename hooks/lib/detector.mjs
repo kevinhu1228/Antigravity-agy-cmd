@@ -2111,7 +2111,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       : plan.reviewOnly
         ? "Main-session implementation finished; verify diff/checks first."
         : "Approved plan review; finish edits/checks first.";
-    const reviewPrefix = plan.delegationProhibited
+    const delegationProhibited = Boolean(nextState.freePlan.delegationProhibited);
+    const reviewPrefix = delegationProhibited
       ? `[agy-cmd] ${reviewIntro} 用户已明确禁止调用子智能体。独立盲审仍是必需门槛，不得跳过或将未复核改记为通过，请保留人工待审状态。`
       : `[agy-cmd] ${reviewIntro} Call invoke_subagent once with TypeName='research' and Workspace='inherit'`;
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
@@ -2127,13 +2128,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       : "Reply: Verdict: 通过 | 需修复 | 证据不足, Blocking: (repo-relative path:line 1-based line number/None), Missing Evidence: (cmd/None).";
     return {
       nextState, shouldResetEvents, stateChanged: true, metrics, reasonCode: "approved_free_plan_review",
-      injectStep: buildInjectStep({ systemMessage:
-        reviewPrefix +
-        (plan.delegationProhibited
-          ? ""
-          : ` (1x; no custom/plugin agents; read-only, no edits/scope expansion). Isolation: no main/subagent/worker reasoning, justifications, thought traces, summaries, or history. Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) root/nested AGENTS.md/GEMINI.md paths, (4) check cmds & raw outputs.`) +
-        auditExtra +
-        ` Audit: ${dimension1}; (2) API/deps, no deleted/skipped/weakened existing test assertions; (3) terminal evidence (unverified=证据不足; note missing /browser for UI); go beyond listed paths/diffs${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify (passing self-tests don't refute gaps unless testing that boundary). If unavailable/fails: note skipped; max 1; honor user skip.` })
+      injectStep: buildInjectStep({ systemMessage: delegationProhibited
+        ? reviewPrefix + auditExtra
+        : reviewPrefix +
+          ` (1x; no custom/plugin agents; read-only, no edits/scope expansion). Isolation: no main/subagent/worker reasoning, justifications, thought traces, summaries, or history. Send ONLY: (1) ${isolatedItem1}, (2) repo-relative paths & diff excerpts, (3) root/nested AGENTS.md/GEMINI.md paths, (4) check cmds & raw outputs.` +
+          auditExtra +
+          ` Audit: ${dimension1}; (2) API/deps, no deleted/skipped/weakened existing test assertions; (3) terminal evidence (unverified=证据不足; note missing /browser for UI); go beyond listed paths/diffs${CROSS_FILE_CALLER_SEARCH_SUFFIX} ${replyFormat} ${HARD_ADJUDICATION_CLAUSE} Fix blockers & verify (passing self-tests don't refute gaps unless testing that boundary). If unavailable/fails: note skipped; max 1; honor user skip.` })
     };
   }
 
@@ -3496,8 +3496,9 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       : prevState.lastUserInput
         ? deriveTurnSignals(prevState.lastUserInput, payload.workspacePaths ?? payload.workspace_paths)
         : null;
+  const fullStopIntentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
   const stopDeclinesDelegation = hasFreshInput
-    ? FORBIDS_SUBAGENTS_RE.test(rawLastUserInput)
+    ? FORBIDS_SUBAGENTS_RE.test(fullStopIntentProse)
     : Boolean(savedSignals?.forbidsSubagents);
 
   // Safety Brake 3: Do not double-continue when user explicitly invoked native `/goal`,
@@ -3706,7 +3707,6 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   }
 
   const intentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput) : "";
-  const fullStopIntentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
   const turnOverride = nextState.turnRetryOverride ?? parseTurnRetryOverride(intentProse);
   const turnGoal = Boolean(
     nextState.turnUnattendedGoal ||
@@ -3904,6 +3904,7 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         armed: true,
         armedReason,
         wroteSource: true,
+        ...(stopDeclinesDelegation ? { delegationProhibited: true } : {}),
         skipReview: false,
         reviewRequested: true,
         reviewReminded: false,
@@ -4547,8 +4548,10 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         : Number.isSafeInteger(activeReviewEval?.dispatch?.stepIdx)
           ? activeReviewEval.dispatch.stepIdx + 1
           : null;
+    const delegationProhibited = Boolean(activeReviewLedger.delegationProhibited || stopDeclinesDelegation);
     const updatedLedger = {
       ...activeReviewLedger,
+      ...(delegationProhibited ? { delegationProhibited: true } : {}),
       reviewCompleted: false,
       reviewReminded: false,
       reviewRejectRetries: nextRejectRetries,
@@ -4564,7 +4567,6 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     const v = activeReviewEval?.verdict;
     const detail = v?.summary ? `（${v.summary}）` : "";
     const contradictoryHint = v?.contradictoryPass ? "（Verdict 虽写通过但仍列有阻断或遗漏项，按未通过处理）" : "";
-    const delegationProhibited = Boolean(activeReviewLedger.delegationProhibited || stopDeclinesDelegation);
     const reviewRetryInstruction = delegationProhibited
       ? "你已禁止调用子智能体，盲审否决仍有效，不得跳过或记为通过。请逐项补齐实现、复跑完整验证命令，并停下保留人工待审状态。"
       : "禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。";

@@ -16,7 +16,7 @@ import {
   lookupConfirmedWorkerIdentity,
   recordConfirmedWorkerIdentity
 } from "./diagnostics.mjs";
-import { isPlanRevisionFeedback } from "./command-intent.mjs";
+import { confirmsPlanReply, isPlanRevisionFeedback } from "./command-intent.mjs";
 import { extractInvokeSubagentResearchTargets, parseResearchVerdict } from "./integrity-guard.mjs";
 
 const HEAD_READ_BYTES = 64 * 1024;
@@ -79,7 +79,86 @@ function extractMessageBody(content) {
   return text;
 }
 
-function extractSubagentIdsFromGeneric(body, dispatch, role = "research") {
+function isRejectedSubagentReceiptItem(item) {
+  return Boolean(item && typeof item === "object" && (item.error || item.success === false || item.status === "ERROR"));
+}
+
+function extractEmbeddedJsonValue(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed[0] === "{" || trimmed[0] === "[") {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object") return parsed;
+    } catch {}
+  }
+  const start = trimmed.search(/[\[{]/);
+  if (start < 0) return null;
+  const stack = [trimmed[start] === "{" ? "}" : "]"];
+  let inString = false;
+  let escaped = false;
+  for (let i = start + 1; i < trimmed.length; i++) {
+    const ch = trimmed[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "{") stack.push("}");
+    else if (ch === "[") stack.push("]");
+    else if (ch === "}" || ch === "]") {
+      if (stack[stack.length - 1] !== ch) return null;
+      stack.pop();
+      if (stack.length === 0) {
+        try {
+          const parsed = JSON.parse(trimmed.slice(start, i + 1));
+          return parsed && typeof parsed === "object" ? parsed : null;
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function extractSubagentReceiptList(parsed) {
+  if (!parsed || typeof parsed !== "object") return null;
+  if (Array.isArray(parsed)) return parsed;
+  return Array.isArray(parsed.subagents)
+    ? parsed.subagents
+    : Array.isArray(parsed.results)
+      ? parsed.results
+      : Array.isArray(parsed.agents)
+        ? parsed.agents
+        : null;
+}
+
+function matchesSubagentReceiptRole(item, index, role, dispatch, targetIdxSet) {
+  const itemType = normalizeSubagentRole(item.TypeName ?? item.typeName ?? item.type_name ?? item.type);
+  return (
+    itemType === role ||
+    (!itemType && dispatch.kind === "batch" && targetIdxSet?.has(index)) ||
+    (!itemType && dispatch.kind === "flat" && index === 0)
+  );
+}
+
+function isReceiptRejectedForRole(parsed, dispatch, role) {
+  if (!parsed || typeof parsed !== "object") return false;
+  if (isRejectedSubagentReceiptItem(parsed)) return true;
+  const list = extractSubagentReceiptList(parsed);
+  if (!list) return false;
+  const targetIdxSet = Array.isArray(dispatch?.targetIndices) ? new Set(dispatch.targetIndices) : null;
+  const targets = list.filter(
+    (item, i) => item && typeof item === "object" && matchesSubagentReceiptRole(item, i, role, dispatch, targetIdxSet)
+  );
+  return targets.length > 0 && targets.every(isRejectedSubagentReceiptItem);
+}
+
+function extractSubagentIdsFromGeneric(body, dispatch, role = "research", preParsed = undefined) {
   if (typeof body !== "string" || !body.trim() || !dispatch) return [];
   const trimmed = body.trim();
   const normalizeId = (raw) => {
@@ -88,42 +167,27 @@ function extractSubagentIdsFromGeneric(body, dispatch, role = "research") {
   };
   const targetIdxSet = Array.isArray(dispatch.targetIndices) ? new Set(dispatch.targetIndices) : null;
 
-  // 1. Structured JSON result (single object, array, or { subagents / results: [...] })
-  const jsonStart = trimmed.search(/[\[{]/);
-  if (jsonStart >= 0) {
-    try {
-      const parsed = JSON.parse(trimmed.slice(jsonStart));
-      if (parsed && typeof parsed === "object") {
-        const list = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed.subagents)
-            ? parsed.subagents
-            : Array.isArray(parsed.results)
-              ? parsed.results
-              : Array.isArray(parsed.agents)
-                ? parsed.agents
-                : null;
-        if (list) {
-          const ids = [];
-          for (let i = 0; i < list.length; i++) {
-            const item = list[i];
-            if (!item || typeof item !== "object") continue;
-            const itemType = normalizeSubagentRole(item.TypeName ?? item.typeName ?? item.type_name ?? item.type);
-            const isTarget =
-              itemType === role ||
-              (!itemType && dispatch.kind === "batch" && targetIdxSet?.has(i)) ||
-              (!itemType && dispatch.kind === "flat" && i === 0);
-            if (!isTarget) continue;
-            const id = normalizeId(item.conversationId ?? item.conversation_id ?? item.subagentId ?? item.id);
-            if (id && !ids.includes(id)) ids.push(id);
-          }
-          if (ids.length > 0) return ids;
-        } else if (dispatch.kind === "flat") {
-          const id = normalizeId(parsed.conversationId ?? parsed.conversation_id ?? parsed.subagentId ?? parsed.id);
-          if (id) return [id];
-        }
+  // 1. Structured JSON result (single object, array, or { subagents / results / agents: [...] })
+  const parsed = preParsed === undefined ? extractEmbeddedJsonValue(trimmed) : preParsed;
+  if (parsed && typeof parsed === "object") {
+    const list = extractSubagentReceiptList(parsed);
+    if (list) {
+      const ids = [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!item || typeof item !== "object" || isRejectedSubagentReceiptItem(item)) continue;
+        if (!matchesSubagentReceiptRole(item, i, role, dispatch, targetIdxSet)) continue;
+        const id = normalizeId(item.conversationId ?? item.conversation_id ?? item.subagentId ?? item.id);
+        if (id && !ids.includes(id)) ids.push(id);
       }
-    } catch {}
+      return ids;
+    } else if (dispatch.kind === "flat") {
+      if (isRejectedSubagentReceiptItem(parsed)) return [];
+      const itemType = normalizeSubagentRole(parsed.TypeName ?? parsed.typeName ?? parsed.type_name ?? parsed.type);
+      if (itemType && itemType !== role) return [];
+      const id = normalizeId(parsed.conversationId ?? parsed.conversation_id ?? parsed.subagentId ?? parsed.id);
+      if (id) return [id];
+    }
   }
 
   // 2. Multi-line text output with labeled lines (e.g. `research: conversationId=...` or indexed list)
@@ -980,13 +1044,14 @@ function recordExecutionReceipt(execution, body, failed) {
     else execution.delivered = true;
     return;
   }
-  const result = parseToolCallArgs(body);
-  const rejected = item => Boolean(item?.error || item?.success === false || item?.status === "ERROR");
+  const parsed = extractEmbeddedJsonValue(body);
+  const result = parsed ?? parseToolCallArgs(body);
+  const rejected = isRejectedSubagentReceiptItem;
   if (failed || rejected(result)) {
     execution.status = "failed";
     return;
   }
-  const items = Array.isArray(result) ? result : result.results ?? result.subagents ?? result.agents;
+  const items = extractSubagentReceiptList(result);
   if (Array.isArray(items)) {
     const accepted = i => items[i] != null && !rejected(items[i]);
     execution.otherLaunched = execution.roles.some((role, i) =>
@@ -998,7 +1063,7 @@ function recordExecutionReceipt(execution, body, failed) {
   }
   execution.status = "launched";
   if (execution.targetIndices.length) {
-    execution.ids = extractSubagentIdsFromGeneric(body, execution, "self").map(id => id.toLowerCase());
+    execution.ids = extractSubagentIdsFromGeneric(body, execution, "self", parsed).map(id => id.toLowerCase());
     if (execution.flash && execution.ids.length === 1 &&
         FLASH_CREATION_RE.exec(body)?.[1]?.toLowerCase() === execution.ids[0]) {
       execution.flashId = execution.ids[0];
@@ -1191,7 +1256,12 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   const currentFlash = () => {
     const id = confirmedFlash(executions);
     if (!id || !latestUserInputKey) return null;
-    const request = isPlanApprovalNotice(latestUserInput) ? planRequest : latestUserInput;
+    const request =
+      planRequest &&
+      (isPlanApprovalNotice(latestUserInput) ||
+        (latestInputFollowsPlan && confirmsPlanReply(unwrapUserRequestText(latestUserInput))))
+        ? planRequest
+        : latestUserInput;
     return { id, request: unwrapUserRequestText(request) };
   };
   let swarmLifecycle = "none";
@@ -1245,6 +1315,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     if (step.type === "USER_INPUT") {
       turnSawPremiumModel = false;
       turnSawMidFlashModel = false;
+      const prevFlash = currentFlash();
       const prevWasWaitingForPlan = waitingForPlanReply;
       latestInputFollowsPlan = prevWasWaitingForPlan;
       waitingForPlanReply = false;
@@ -1265,7 +1336,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       }
       // A draft may intervene before its approval click. Don't carry an
       // address across unrelated turns or a truncated launch history.
-      previousFlash = currentFlash() || (prevWasWaitingForPlan && !executions.length ? previousFlash : null);
+      previousFlash = prevFlash || (prevWasWaitingForPlan && !executions.length ? previousFlash : null);
       const createdAt = nonEmptyString(step.created_at);
       latestUserInputKey =
         idx !== null
@@ -1699,10 +1770,11 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
         if (execution) recordExecutionReceipt(execution, body, failed);
         if (dispatchRec) {
           dispatchRec.resolvedGeneric = true;
-          if (failed) {
+          const parsedReceipt = failed ? null : extractEmbeddedJsonValue(body);
+          if (failed || isReceiptRejectedForRole(parsedReceipt, dispatchRec, "research")) {
             dispatchRec.failed = true;
           } else {
-            const ids = extractSubagentIdsFromGeneric(body, dispatchRec);
+            const ids = extractSubagentIdsFromGeneric(body, dispatchRec, "research", parsedReceipt);
             dispatchRec.subagentIds = ids;
             for (const sid of ids) {
               researchSubagentIdMap.set(sid.toLowerCase(), dispatchRec);

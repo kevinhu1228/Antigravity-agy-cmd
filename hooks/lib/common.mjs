@@ -699,20 +699,36 @@ export function resolveRouterCliScriptPath(pluginRoot = "") {
   return path.join(root, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
 }
 
+function quoteCliArg(value, platform = process.platform) {
+  const str = String(value ?? "");
+  if (platform === "win32") {
+    // Windows CommandLineToArgvW rule: backslashes are literal unless directly
+    // before a double quote or the closing quote, where they must be doubled.
+    const escaped = str.replace(/\\+|"/g, (m, offset) => {
+      if (m === '"') return '\\"';
+      const next = str[offset + m.length];
+      return next === undefined || next === '"' ? m + m : m;
+    });
+    return `"${escaped}"`;
+  }
+  const escaped = str.replace(/[\\"]/g, (ch) => `\\${ch}`);
+  return `"${escaped}"`;
+}
+
 export function formatRouterCliCommand(
   subArgs = "--status",
   { platform = process.platform, scriptPath, pluginRoot, configDir, env = process.env } = {}
 ) {
   const resolvedScript = nonEmptyString(scriptPath) || resolveRouterCliScriptPath(pluginRoot);
   const bin = /\.py$/i.test(resolvedScript) ? (platform === "win32" ? "python" : "python3") : "node";
-  const quotedScript = `"${resolvedScript.replace(/"/g, '\\"')}"`;
+  const quotedScript = quoteCliArg(resolvedScript, platform);
   let suffix = nonEmptyString(subArgs);
   const explicitCfg = nonEmptyString(configDir);
   if (explicitCfg && !/(?:^|\s)--config-dir(?:\s|=|$)/.test(suffix)) {
     const homeOnlyEnv = { USERPROFILE: env?.USERPROFILE, HOME: env?.HOME };
     const defaultCfg = resolveConfigDir(homeOnlyEnv, { platform });
     if (!isSameFilePath(explicitCfg, defaultCfg)) {
-      const quotedCfg = `"${explicitCfg.replace(/"/g, '\\"')}"`;
+      const quotedCfg = quoteCliArg(explicitCfg, platform);
       suffix = suffix ? `${suffix} --config-dir ${quotedCfg}` : `--config-dir ${quotedCfg}`;
     }
   }

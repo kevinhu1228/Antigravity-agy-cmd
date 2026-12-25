@@ -924,7 +924,7 @@ export function resolveVerifyFamily(rawCmd, canonicalHint = "") {
     .replace(/^(?:npx|pnpx|bunx|uv\s+run|pnpm\s+exec|yarn\s+exec)(?:\.cmd|\.exe)?\s+/i, "")
     .trim();
   const npmScript = stripped.match(
-    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+(?:--prefix|--cwd|--dir|-C)(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+))*\s+(?:run\s+)?([A-Za-z0-9:_-]+)(?:\s|$)/i
+    /^(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?(?:\s+(?:--prefix|--cwd|--dir|-C)(?:=|\s+)(?:"[^"]+"|'[^']+'|[^\s"']+))*\s+(?:run\s+)?([A-Za-z0-9:_-]+)(?:\s|$)/i
   );
   if (npmScript) {
     const scriptName = npmScript[1].toLowerCase();
@@ -1107,6 +1107,10 @@ export function extractVerifyScopes(
     for (const item of split.items) {
       const stmt = item.text.trim();
       if (!stmt) continue;
+      if (POP_DIR_SEGMENT_RE.test(stmt)) {
+        dirUnsafe = true;
+        continue;
+      }
       const cdTarget = parseCdTarget(stmt);
       if (cdTarget === undefined) {
         dirUnsafe = true;
@@ -1147,13 +1151,19 @@ export function extractVerifyScopes(
         ? resolveCommandPackageDir(single.cmd, single.dir, baseCwd, roots) || single.dir
         : "";
       const singleSub = Boolean(isFilteredTestSubsetCommand(single.cmd));
+      const singleFg = Boolean(dirUnsafe || detectFakeGreenTestCommand(rawCmd));
+      const singleCov =
+        !singleFg && !singleSub && singlePkgDir
+          ? expandCompositePackageScriptKeys(singlePkgDir, single.cmd).families.slice(0, 12)
+          : [];
       return {
         scopes: [
           {
             ...(singlePkgDir ? { d: singlePkgDir } : {}),
             c: sanitizeSnippet(single.cmd, 240),
             ...(singleSub ? { sub: 1 } : {}),
-            fg: 1
+            ...(singleFg ? { fg: 1 } : {}),
+            ...(singleCov.length > 0 ? { cov: singleCov } : {})
           }
         ],
         isVerifyChain: false

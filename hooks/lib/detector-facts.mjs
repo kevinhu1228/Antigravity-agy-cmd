@@ -1466,7 +1466,7 @@ function parseNonNegInt(val) {
 }
 
 function hashText(val) {
-  return crypto.createHash("sha1").update(String(val || "")).digest("hex").slice(0, 16);
+  return crypto.createHash("sha256").update(String(val || "")).digest("hex").slice(0, 16);
 }
 
 function hashUserInput(val) {

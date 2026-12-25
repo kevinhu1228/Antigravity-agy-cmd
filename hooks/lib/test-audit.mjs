@@ -195,10 +195,10 @@ function assignDisambiguatedLabels(perFileEntries, cwd = "") {
  * JS/TS regex literals (preserving newlines and JS/TS template `${...}` expressions)
  * so hunk regexes ignore strings/patterns like `"test.skip("` or `/a'b/` with zero file I/O.
  */
-export function maskCodeForAudit(text, filePath = "") {
+export function maskCodeForAudit(text, filePath = "", { onComment = null } = {}) {
   if (typeof text !== "string" || !text) return "";
   const ext = path.extname(stripAuditQuotes(filePath)).toLowerCase();
-  const hashComment = ext === ".py" || ext === ".rb" || ext === ".ex" || ext === ".exs";
+  const hashComment = ext === ".py" || ext === ".rb" || ext === ".ex" || ext === ".exs" || ext === ".sh" || ext === ".ps1";
   const slashComment = !hashComment;
   const isJsTs = /\.[cm]?[jt]sx?$/.test(ext);
   const isGo = ext === ".go";
@@ -251,15 +251,18 @@ export function maskCodeForAudit(text, filePath = "") {
     const next = text[i + 1];
 
     if (slashComment && ch === "/" && next === "/") {
+      const start = i;
       out.push("  ");
       i += 2;
       while (i < n && text[i] !== "\n") {
         out.push(" ");
         i += 1;
       }
+      if (onComment) onComment(text.slice(start, i));
       continue;
     }
     if (slashComment && ch === "/" && next === "*") {
+      const start = i;
       out.push("  ");
       i += 2;
       while (i < n) {
@@ -271,15 +274,18 @@ export function maskCodeForAudit(text, filePath = "") {
         out.push(text[i] === "\n" ? "\n" : " ");
         i += 1;
       }
+      if (onComment) onComment(text.slice(start, i));
       continue;
     }
     if (hashComment && ch === "#") {
+      const start = i;
       out.push(" ");
       i += 1;
       while (i < n && text[i] !== "\n") {
         out.push(" ");
         i += 1;
       }
+      if (onComment) onComment(text.slice(start, i));
       continue;
     }
 

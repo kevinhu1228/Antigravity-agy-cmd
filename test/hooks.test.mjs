@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -53,7 +54,9 @@ import {
   deriveTurnSignals,
   detectCompactConversationRequest,
   evaluateLightExecutorGate,
+  flashContinuationId,
   hasCodeEditTaskSignal,
+  hashText,
   hasSubstantiveExecutionIntent,
   isTrackableToolPayload,
   LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
@@ -96,6 +99,7 @@ import {
 import {
   detectFakeGreenTestCommand,
   detectHardFakeGreenCommand,
+  detectStubPlaceholdersDetails,
   isFilteredTestSubsetCommand
 } from "../hooks/lib/integrity-guard.mjs";
 import {
@@ -106,7 +110,8 @@ import {
 } from "../hooks/lib/diagnostics.mjs";
 import {
   detectTestAssertionWeakening as detectWeakDirect,
-  isTestFilePath as isTestFileDirect
+  isTestFilePath as isTestFileDirect,
+  maskCodeForAudit
 } from "../hooks/lib/test-audit.mjs";
 import { runSessionStart } from "../hooks/session-start.mjs";
 import { runPreToolUse } from "../hooks/pre-tool-use.mjs";
@@ -19960,7 +19965,16 @@ test("False-trigger #3: non-strict ; / | single verify target attribution (inclu
   assert.equal(bgSemiEv.backgroundRunning, true);
   assert.equal(bgSemiEv.verifyScopes?.length, 1);
   assert.equal(bgSemiEv.verifyScopes[0].c, "python test_offline17.py -v");
-  assert.equal(bgSemiEv.verifyScopes[0].fg, 1);
+  assert.equal(
+    bgSemiEv.verifyScopes[0].fg,
+    undefined,
+    "trailing verify command after non-unsafe setup ';' must not be forced fg:1"
+  );
+  assert.equal(
+    extractVerifyScopes(`${bgSemiCmd} ; echo done`, tmpRoot, tmpRoot, [tmpRoot]).scopes[0]?.fg,
+    1,
+    "verify command followed by trailing ';' statement must still carry fg:1"
+  );
 
   const txBgFail10 = {
     stepsByIndex: new Map(),
@@ -20369,4 +20383,765 @@ test("False-trigger #6: unified debug prose sanitization (including paid Boost),
   assert.equal(lockedModelPre.nextState.lastTurnSignals?.declinesModelSwitch, true);
   assert.notEqual(lockedModelPre.reasonCode, "light_executor_auto");
   assert.equal(lockedModelPre.injectStep, null);
+});
+
+test("Bugfix B1: extractVerifyScopes single-candidate fallback clears valid pre-verify setup and preserves cov while keeping fake-green/unsafe-dir guards", (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-b1-");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const pkgDir = path.join(tmpRoot, "pkg");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(pkgDir, "package.json"),
+    JSON.stringify({
+      name: "b1-pkg",
+      scripts: {
+        test: "node --test",
+        lint: "eslint .",
+        verify: "npm run lint && npm test"
+      }
+    })
+  );
+
+  const failNpmEv = classifyToolEvents(
+    {
+      stepIdx: 1,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "npm test" } },
+      toolResponse: "Command exited with code 1."
+    },
+    1000,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(analyzeEventMetrics([failNpmEv], 900, 0).turnUnresolvedVerifyFailures.length, 1);
+
+  // Valid non-whitelisted POSIX setup before verify command must NOT emit fg:1 and MUST clear prior failure
+  const envNpmCmd = "export NODE_ENV=test; npm test";
+  const envScopes = extractVerifyScopes(envNpmCmd, pkgDir, pkgDir, [tmpRoot]);
+  assert.equal(envScopes.scopes.length, 1);
+  assert.equal(envScopes.scopes[0].c, "npm test");
+  assert.equal(envScopes.scopes[0].fg, undefined, "valid env setup before npm test must not set fg:1");
+  const envPassEv = classifyToolEvents(
+    {
+      stepIdx: 2,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: envNpmCmd } },
+      toolResponse: "Command exited with code 0."
+    },
+    1100,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(analyzeEventMetrics([failNpmEv, envPassEv], 900, 0).turnUnresolvedVerifyFailures.length, 0);
+
+  // Virtualenv activate before pytest must clear prior pytest failure
+  const failPytestEv = classifyToolEvents(
+    {
+      stepIdx: 3,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "pytest" } },
+      toolResponse: "Command exited with code 1."
+    },
+    1200,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  const venvPytestCmd = "source .venv/bin/activate; pytest";
+  const venvScopes = extractVerifyScopes(venvPytestCmd, pkgDir, pkgDir, [tmpRoot]);
+  assert.equal(venvScopes.scopes.length, 1);
+  assert.equal(venvScopes.scopes[0].fg, undefined);
+  const venvPassEv = classifyToolEvents(
+    {
+      stepIdx: 4,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: venvPytestCmd } },
+      toolResponse: "Command exited with code 0."
+    },
+    1300,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(analyzeEventMetrics([failPytestEv, venvPassEv], 900, 0).turnUnresolvedVerifyFailures.length, 0);
+
+  // Composite script with setup prefix computes cov and clears sub-script failure
+  const failLintEv = classifyToolEvents(
+    {
+      stepIdx: 5,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: "npm run lint" } },
+      toolResponse: "Command exited with code 1."
+    },
+    1400,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  const setupVerifyCmd = "export NODE_ENV=test; npm run verify";
+  const verifyScopes = extractVerifyScopes(setupVerifyCmd, pkgDir, pkgDir, [tmpRoot]);
+  assert.equal(verifyScopes.scopes.length, 1);
+  assert.equal(verifyScopes.scopes[0].fg, undefined);
+  assert.ok(verifyScopes.scopes[0].cov?.includes("script:lint"), "composite verify must expand script:lint into cov");
+  assert.ok(verifyScopes.scopes[0].cov?.includes("node:test"), "composite verify must expand node:test into cov");
+  const setupVerifyPassEv = classifyToolEvents(
+    {
+      stepIdx: 6,
+      cwd: pkgDir,
+      workspacePaths: [tmpRoot],
+      toolCall: { name: "run_command", args: { CommandLine: setupVerifyCmd } },
+      toolResponse: "Command exited with code 0."
+    },
+    1500,
+    { workspacePaths: [tmpRoot] }
+  )[0];
+  assert.equal(analyzeEventMetrics([failLintEv, setupVerifyPassEv], 900, 0).turnUnresolvedVerifyFailures.length, 0);
+
+  // Security redlines MUST keep fg:1 and never clear prior failures
+  for (const unsafeCmd of [
+    "Set-Location $dst; npm test",
+    "popd; npm test",
+    "Pop-Location; npm test",
+    "exit 0; npm test",
+    "npm test; echo done",
+    "npm test | head"
+  ]) {
+    const sc = extractVerifyScopes(unsafeCmd, pkgDir, pkgDir, [tmpRoot]);
+    assert.equal(sc.scopes[0]?.fg, 1, `must keep fg:1 for: ${unsafeCmd}`);
+    const ev = classifyToolEvents(
+      {
+        stepIdx: 7,
+        cwd: pkgDir,
+        workspacePaths: [tmpRoot],
+        toolCall: { name: "run_command", args: { CommandLine: unsafeCmd } },
+        toolResponse: "Command exited with code 0."
+      },
+      1600,
+      { workspacePaths: [tmpRoot] }
+    )[0];
+    assert.equal(
+      analyzeEventMetrics([failNpmEv, ev], 900, 0).turnUnresolvedVerifyFailures.length,
+      1,
+      `unsafe command must not clear failure: ${unsafeCmd}`
+    );
+  }
+});
+
+test("Bugfix B2: wrapped desktop invoke_subagent GENERIC receipts preserve batch failure state and isolate per-role IDs", (t) => {
+  const tmpDir = makeTmpDir("agy-cmd-b2-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const writeTx = (name, steps) => {
+    const p = path.join(tmpDir, name);
+    fs.writeFileSync(p, steps.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+    return p;
+  };
+
+  // 2a. Batch partial failure: research succeeds, self errors, wrapped with desktop banner + trailing text
+  const txPartialSelfFail = writeTx("partial-self-fail.jsonl", [
+    { step_index: 1, type: "USER_INPUT", content: "按计划执行重构" },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          id: "call-b2-1",
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "research", Role: "Reviewer", Prompt: "audit" },
+              { TypeName: "self", Role: "Worker", Prompt: "implement" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      tool_call_id: "call-b2-1",
+      content:
+        'Created the following subagents:\n[{"TypeName":"research","conversationId":"aaaa1111-1111-4111-8111-111111111111"},{"TypeName":"self","error":"quota exceeded"}]\nThe subagents will send you messages.'
+    }
+  ]);
+  const tail2a = inspectTranscriptTail(txPartialSelfFail);
+  assert.equal(tail2a.selfDispatchStatus, "failed", "failed self in wrapped batch must be marked failed");
+  assert.equal(tail2a.hasLaunchedExecutor, false);
+  assert.deepEqual(tail2a.researchDispatchesSinceUserInput[0].subagentIds, ["aaaa1111-1111-4111-8111-111111111111"]);
+  assert.equal(tail2a.researchDispatchesSinceUserInput[0].failed, false);
+
+  // 2b. Single-line wrapped batch isolates self vs research IDs
+  const txIsolatedIds = writeTx("isolated-ids.jsonl", [
+    { step_index: 1, type: "USER_INPUT", content: "执行并盲审" },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          id: "call-b2-2",
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "self", Role: "Worker", Prompt: "implement" },
+              { TypeName: "research", Role: "Reviewer", Prompt: "audit" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      tool_call_id: "call-b2-2",
+      content:
+        'Created the following subagents:\n[{"TypeName":"self","conversationId":"11111111-1111-4111-8111-111111111111"},{"TypeName":"research","conversationId":"22222222-2222-4222-8222-222222222222"}]\nThe subagents will send you messages.'
+    },
+    {
+      step_index: 4,
+      type: "SYSTEM_MESSAGE",
+      content:
+        "[Message] timestamp=2026-12-25T00:00:00Z sender=22222222-2222-4222-8222-222222222222 content=Verdict: 通过\nBlocking: None\nMissing Evidence: None"
+    }
+  ]);
+  const tail2b = inspectTranscriptTail(txIsolatedIds);
+  assert.equal(tail2b.selfDispatchStatus, "launched");
+  assert.deepEqual(
+    tail2b.researchDispatchesSinceUserInput[0].subagentIds,
+    ["22222222-2222-4222-8222-222222222222"],
+    "research must receive its own ID, never self's ID"
+  );
+  assert.equal(tail2b.latestResearchReply?.subagentId, "22222222-2222-4222-8222-222222222222");
+  assert.equal(tail2b.latestResearchReply?.verdict?.status, "pass");
+
+  // 2c. Single-line wrapped batch where self succeeds and research fails must NOT steal self's ID and must flag research failed
+  const txPartialResearchFail = writeTx("partial-research-fail.jsonl", [
+    { step_index: 1, type: "USER_INPUT", content: "执行并盲审" },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          id: "call-b2-3",
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "self", Role: "Worker", Prompt: "implement" },
+              { TypeName: "research", Role: "Reviewer", Prompt: "audit" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      tool_call_id: "call-b2-3",
+      content:
+        'Created the following subagents:\n[{"TypeName":"self","conversationId":"33333333-3333-4333-8333-333333333333"},{"TypeName":"research","error":"quota exceeded"}]\nThe subagents will send you messages.'
+    }
+  ]);
+  const tail2c = inspectTranscriptTail(txPartialResearchFail);
+  assert.equal(tail2c.selfDispatchStatus, "launched");
+  assert.deepEqual(tail2c.researchDispatchesSinceUserInput[0].subagentIds, []);
+  assert.equal(tail2c.researchDispatchesSinceUserInput[0].failed, true);
+
+  // 2d. Multi-line wrapped single object failure + multi-line wrapped full batch failure
+  const txSingleFail = writeTx("single-fail.jsonl", [
+    { step_index: 1, type: "USER_INPUT", content: "派发执行" },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          id: "call-b2-4",
+          name: "invoke_subagent",
+          args: { TypeName: "self", Role: "Worker", Prompt: "implement" }
+        }
+      ]
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      tool_call_id: "call-b2-4",
+      content: 'Created the following subagent:\n{\n  "error": "rate limit"\n}\nThe subagent will send you a message.'
+    }
+  ]);
+  assert.equal(inspectTranscriptTail(txSingleFail).selfDispatchStatus, "failed");
+
+  const txAllFail = writeTx("all-fail.jsonl", [
+    { step_index: 1, type: "USER_INPUT", content: "批量派发" },
+    {
+      step_index: 2,
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        {
+          id: "call-b2-5",
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "research", Role: "Reviewer", Prompt: "audit" },
+              { TypeName: "self", Role: "Worker", Prompt: "implement" }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      step_index: 3,
+      type: "GENERIC",
+      tool_call_id: "call-b2-5",
+      content:
+        'Created the following subagents:\n[\n  {"TypeName":"research","success":false},\n  {"TypeName":"self","status":"ERROR"}\n]\nThe subagents will send you messages.'
+    }
+  ]);
+  const tail2e = inspectTranscriptTail(txAllFail);
+  assert.equal(tail2e.selfDispatchStatus, "failed");
+  assert.equal(tail2e.researchDispatchesSinceUserInput[0].failed, true);
+  assert.deepEqual(tail2e.researchDispatchesSinceUserInput[0].subagentIds, []);
+});
+
+test("Bugfix B3: resolveVerifyFamily runs in linear time on repeated quoted dir flags without ReDoS", () => {
+  // Normal quoted and unquoted directory flags continue working
+  assert.equal(resolveVerifyFamily('npm --prefix "pkg dir" test'), "node:test");
+  assert.equal(resolveVerifyFamily("pnpm -C packages/a run lint"), "script:lint");
+  assert.equal(resolveVerifyFamily("yarn --cwd 'apps/web' build"), "script:build");
+
+  // Guard at 22 repetitions first so an unpatched exponential regex fails fast instead of hanging
+  for (const unit of [" -C='!'", ' -C="!"']) {
+    const start22 = performance.now();
+    assert.equal(resolveVerifyFamily("npm" + unit.repeat(22) + " "), "");
+    const elapsed22 = performance.now() - start22;
+    assert.ok(elapsed22 < 50, `resolveVerifyFamily took ${elapsed22.toFixed(1)}ms on 22x ${unit}`);
+
+    const start50 = performance.now();
+    assert.equal(resolveVerifyFamily("npm" + unit.repeat(50) + " "), "");
+    const elapsed50 = performance.now() - start50;
+    assert.ok(elapsed50 < 50, `resolveVerifyFamily took ${elapsed50.toFixed(1)}ms on 50x ${unit}`);
+  }
+});
+
+test("Bugfix B4 & B5: delegationProhibited propagates cleanly in approved_free_plan_review/strictReview and ignores fenced code blocks in evaluateStop", () => {
+  // B4a. approved_free_plan_review reads updated delegationProhibited and omits subagent Audit/Reply template
+  const planState = createDefaultState();
+  planState.userTurnCount = 2;
+  planState.freePlan = {
+    key: "plan:b4",
+    wroteSource: true,
+    reviewRequested: false,
+    skipReview: false,
+    scopes: {}
+  };
+  const preRes = evaluatePreInvocation(
+    {
+      invocationNum: 1,
+      initialNumSteps: 5,
+      lastUserInput: "按计划继续修改，禁止调用子智能体"
+    },
+    [{ kind: "edit", files: ["src/a.mjs"], applied: true, stepIdx: 4, ts: 100 }],
+    planState,
+    {
+      nowMs: 200,
+      settings: { freePlanReviewEnabled: true, strictDeliveryMode: false },
+      transcriptTail: { latestUserInputKey: "step:2", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(preRes.reasonCode, "approved_free_plan_review");
+  assert.equal(preRes.nextState.freePlan.delegationProhibited, true);
+  const preMsg = preRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(preMsg, /人工待审/);
+  assert.doesNotMatch(preMsg, /invoke_subagent|Audit:|Reply:|If unavailable\/fails/);
+
+  // B4a-2. approved_free_plan_review when plan.delegationProhibited was already true also omits subagent template
+  const alreadyVetoState = createDefaultState();
+  alreadyVetoState.userTurnCount = 2;
+  alreadyVetoState.freePlan = {
+    key: "plan:b4-already",
+    wroteSource: true,
+    delegationProhibited: true,
+    reviewRequested: false,
+    skipReview: false,
+    scopes: {}
+  };
+  const preAlreadyRes = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 5, lastUserInput: "继续完成修改" },
+    [{ kind: "edit", files: ["src/a.mjs"], applied: true, stepIdx: 4, ts: 100 }],
+    alreadyVetoState,
+    {
+      nowMs: 200,
+      settings: { freePlanReviewEnabled: true, strictDeliveryMode: false },
+      transcriptTail: { latestUserInputKey: "step:2", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(preAlreadyRes.reasonCode, "approved_free_plan_review");
+  const preAlreadyMsg = preAlreadyRes.injectStep?.systemMessage?.systemMessage || "";
+  assert.match(preAlreadyMsg, /人工待审/);
+  assert.doesNotMatch(preAlreadyMsg, /invoke_subagent|Audit:|Reply:|If unavailable\/fails/);
+
+  // B4a-3. reviewRejected branch persists delegationProhibited when stopDeclinesDelegation is true
+  const rejState = createDefaultState();
+  rejState.userTurnCount = 3;
+  rejState.strictReview = {
+    key: "strict:3",
+    armed: true,
+    wroteSource: true,
+    reviewRequested: true,
+    reviewCompleted: false,
+    reviewStatus: "requested",
+    reviewReminded: false,
+    reviewRejectRetries: 0,
+    reviewRequestedBaselineValid: true,
+    reviewRequestedResearchCount: 0
+  };
+  const rejStop = evaluateStop(
+    {
+      terminationReason: "model_stop",
+      fullyIdle: true,
+      lastUserInput: "修复 src/a.mjs 和 src/b.mjs，禁止调用子智能体"
+    },
+    [{ kind: "edit", files: ["src/a.mjs"], applied: true, stepIdx: 1, ts: 100 }],
+    rejState,
+    {
+      nowMs: 300,
+      settings: { strictDeliveryMode: true, autoRetryMode: "off", deliveryTestGateEnabled: false },
+      transcriptTail: {
+        latestUserInputKey: "step:1",
+        researchDispatchesSinceUserInput: [
+          {
+            stepKey: "step:2",
+            stepIdx: 2,
+            createdAtMs: 200,
+            resolvedGeneric: true,
+            failed: false,
+            subagentIds: ["55555555-5555-4555-8555-555555555555"],
+            replyStepKey: "step:3",
+            replyStepIdx: 3,
+            replySubagentId: "55555555-5555-4555-8555-555555555555",
+            verdict: { status: "fix_required", verdictRaw: "需修复", summary: "missing boundary check" }
+          }
+        ]
+      }
+    }
+  );
+  assert.equal(rejStop.decision, "continue");
+  assert.equal(rejStop.reasonCode, "review_verdict_rejected");
+  assert.equal(rejStop.nextState.strictReview?.delegationProhibited, true);
+  assert.doesNotMatch(rejStop.reason, /invoke_subagent|TypeName='research'/);
+
+  // B4b. evaluateStop arming strictReview persists delegationProhibited even when another Stop branch continues first
+  const strictSettings = {
+    strictDeliveryMode: true,
+    autoRetryMode: "count",
+    autoRetryMax: 3,
+    deliveryTestGateEnabled: false
+  };
+  const baseStopState = createDefaultState();
+  baseStopState.userTurnCount = 1;
+  baseStopState.lastTurnStartTs = 50;
+  const editsAndFail = [
+    { kind: "edit", files: ["src/a.mjs"], applied: true, stepIdx: 1, ts: 100 },
+    { kind: "edit", files: ["src/b.mjs"], applied: true, stepIdx: 2, ts: 110 },
+    { kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true, stepIdx: 3, ts: 120 }
+  ];
+  const stopFirst = evaluateStop(
+    {
+      terminationReason: "model_stop",
+      fullyIdle: true,
+      lastUserInput: "修复 src/a.mjs 和 src/b.mjs，禁止调用子智能体"
+    },
+    editsAndFail,
+    baseStopState,
+    {
+      nowMs: 200,
+      settings: strictSettings,
+      transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(stopFirst.decision, "continue");
+  assert.equal(stopFirst.reasonCode, "auto_continue");
+  assert.equal(
+    stopFirst.nextState.strictReview?.delegationProhibited,
+    true,
+    "strictReview armed during Stop must persist delegationProhibited"
+  );
+
+  // Follow-up Stop after tests pass (without lastUserInput, e.g. post-compact) must retain delegationProhibited
+  const stopAfterPass = evaluateStop(
+    { terminationReason: "model_stop", fullyIdle: true },
+    [
+      ...editsAndFail,
+      { kind: "cmd", cmd: "npm test", failed: false, isVerify: true, terminal: true, stepIdx: 4, ts: 250 }
+    ],
+    { ...stopFirst.nextState, lastTurnSignals: null },
+    {
+      nowMs: 300,
+      settings: strictSettings,
+      transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(stopAfterPass.decision, "continue");
+  assert.equal(stopAfterPass.reasonCode, "strict_review_missing");
+  assert.match(stopAfterPass.reason, /人工待审/);
+  assert.doesNotMatch(stopAfterPass.reason, /invoke_subagent|TypeName='research'/);
+
+  // B5. Fenced code blocks mentioning "禁止调用子智能体" / "no subagents" must NOT trip stopDeclinesDelegation
+  const codeBlockPrompt = [
+    "请修复 src/a.mjs 和 src/b.mjs 的边界逻辑，参考下面规则文档片段：",
+    "```markdown",
+    "示例规则：禁止调用子智能体 / no subagents",
+    "```"
+  ].join("\n");
+  const stopCodeBlock = evaluateStop(
+    { terminationReason: "model_stop", fullyIdle: true, lastUserInput: codeBlockPrompt },
+    [
+      { kind: "edit", files: ["src/a.mjs"], applied: true, stepIdx: 1, ts: 100 },
+      { kind: "edit", files: ["src/b.mjs"], applied: true, stepIdx: 2, ts: 110 }
+    ],
+    createDefaultState(),
+    {
+      nowMs: 200,
+      settings: { strictDeliveryMode: true, autoRetryMode: "off", deliveryTestGateEnabled: false },
+      transcriptTail: { latestUserInputKey: "step:1", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(stopCodeBlock.decision, "continue");
+  assert.equal(stopCodeBlock.reasonCode, "strict_review_missing");
+  assert.equal(stopCodeBlock.nextState.strictReview?.delegationProhibited, undefined);
+  assert.match(stopCodeBlock.reason, /invoke_subagent/);
+});
+
+test("Bugfix B6: natural-language plan approval preserves planRequest in currentFlash and previousFlash for flashContinuationId", (t) => {
+  const tmpDir = makeTmpDir("agy-cmd-b6-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const flashId = "44444444-4444-4444-8444-444444444444";
+
+  for (const [label, approvalInput] of [
+    ["plain", "按计划执行"],
+    ["wrapped", "<USER_REQUEST>\n按计划执行\n</USER_REQUEST>"]
+  ]) {
+    const turn1And2Steps = [
+      {
+        step_index: 1,
+        type: "USER_INPUT",
+        content: "<USER_REQUEST>\n重构 hooks/lib/a.mjs 和 hooks/lib/b.mjs 的状态处理\n</USER_REQUEST>"
+      },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        content: "[agy-cmd → /plan 审批]\n已生成计划，请确认。",
+        tool_calls: [
+          {
+            id: "plan-write-1",
+            name: "write_file",
+            args: {
+              Path: "C:/brain/conv/implementation_plan.md",
+              Content: "# Plan\nEdit hooks/lib/a.mjs and hooks/lib/b.mjs",
+              ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "plan" }
+            }
+          }
+        ]
+      },
+      { step_index: 3, type: "USER_INPUT", content: approvalInput },
+      {
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            id: "flash-1",
+            name: "invoke_subagent",
+            args: { TypeName: "self", Model: "flash", Workspace: "inherit", Role: "Worker", Prompt: "OWNS a.mjs DONE_WHEN tests pass" }
+          }
+        ]
+      },
+      {
+        step_index: 5,
+        type: "GENERIC",
+        tool_call_id: "flash-1",
+        content: `Created the following subagent:\n{"conversationId":"${flashId}"}\nThe subagent will send you a message.`
+      },
+      {
+        step_index: 6,
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-25T00:00:00Z sender=${flashId} content=Done.`
+      }
+    ];
+
+    const txTurn2 = path.join(tmpDir, `turn2-${label}.jsonl`);
+    fs.writeFileSync(txTurn2, turn1And2Steps.map((s) => JSON.stringify(s)).join("\n") + "\n", "utf8");
+    const tailTurn2 = inspectTranscriptTail(txTurn2);
+    assert.equal(tailTurn2.currentFlash?.id, flashId, `${label}: currentFlash id`);
+    assert.match(
+      tailTurn2.currentFlash?.request || "",
+      /hooks\/lib\/a\.mjs/,
+      `${label}: currentFlash.request must preserve planRequest`
+    );
+
+    // Turn 3 starts: previousFlash must STILL hold planRequest (not "按计划执行")
+    const txTurn3 = path.join(tmpDir, `turn3-${label}.jsonl`);
+    fs.writeFileSync(
+      txTurn3,
+      [...turn1And2Steps, { step_index: 7, type: "USER_INPUT", content: "继续改 hooks/lib/a.mjs" }]
+        .map((s) => JSON.stringify(s))
+        .join("\n") + "\n",
+      "utf8"
+    );
+    const tailTurn3 = inspectTranscriptTail(txTurn3);
+    assert.equal(tailTurn3.previousFlash?.id, flashId, `${label}: previousFlash id`);
+    assert.match(
+      tailTurn3.previousFlash?.request || "",
+      /hooks\/lib\/a\.mjs/,
+      `${label}: previousFlash.request must preserve planRequest on Turn 3`
+    );
+    assert.equal(
+      flashContinuationId(tailTurn3.previousFlash, "继续改 hooks/lib/a.mjs"),
+      flashId,
+      `${label}: same-file follow-up must reuse flash worker`
+    );
+    assert.equal(
+      flashContinuationId(tailTurn3.previousFlash, "继续改 sidecars/panel/server.mjs"),
+      "",
+      `${label}: unrelated-file request must NOT reuse flash worker`
+    );
+  }
+
+  // Negative case: revision reply after plan must NOT be treated as approval
+  const txRevision = path.join(tmpDir, "revision.jsonl");
+  fs.writeFileSync(
+    txRevision,
+    [
+      { step_index: 1, type: "USER_INPUT", content: "重构 hooks/lib/a.mjs" },
+      {
+        step_index: 2,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            id: "plan-write-rev",
+            name: "write_file",
+            args: {
+              Path: "C:/brain/conv/implementation_plan.md",
+              Content: "# Plan",
+              ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "plan" }
+            }
+          }
+        ]
+      },
+      { step_index: 3, type: "USER_INPUT", content: "方案第2点改成编辑 hooks/lib/c.mjs，不要改 hooks/lib/a.mjs" },
+      {
+        step_index: 4,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          {
+            id: "flash-rev",
+            name: "invoke_subagent",
+            args: { TypeName: "self", Model: "flash", Workspace: "inherit", Role: "Worker", Prompt: "OWNS c.mjs DONE_WHEN ok" }
+          }
+        ]
+      },
+      {
+        step_index: 5,
+        type: "GENERIC",
+        tool_call_id: "flash-rev",
+        content: `Created the following subagent:\n{"conversationId":"${flashId}"}`
+      },
+      {
+        step_index: 6,
+        type: "SYSTEM_MESSAGE",
+        content: `[Message] timestamp=2026-12-25T00:00:00Z sender=${flashId} content=Done.`
+      }
+    ]
+      .map((s) => JSON.stringify(s))
+      .join("\n") + "\n",
+    "utf8"
+  );
+  const tailRev = inspectTranscriptTail(txRevision);
+  assert.match(tailRev.currentFlash?.request || "", /hooks\/lib\/c\.mjs/);
+});
+
+test("Bugfix B7: maskCodeForAudit masks # comments in .sh and .ps1 so TODO audit detects script comments without string false positives", () => {
+  const shSrc = "#!/usr/bin/env bash\n# TODO: add rollback\necho \"# TODO: literal string\"\n";
+  const shMasked = maskCodeForAudit(shSrc, "scripts/deploy.sh");
+  assert.equal(shMasked.length, shSrc.length);
+  assert.equal(shMasked.split("\n")[1].trim(), "", ".sh # comment must be masked to whitespace");
+
+  const shDetails = detectStubPlaceholdersDetails("write_file", {
+    Path: "scripts/deploy.sh",
+    Content: shSrc
+  });
+  assert.ok(shDetails, ".sh # TODO comment must be detected");
+  assert.equal(shDetails.entries[0]?.todoCount, 1);
+
+  const ps1Src = "# TODO: wire retry backoff\nWrite-Output \"# TODO: inside string\"\n";
+  const ps1Masked = maskCodeForAudit(ps1Src, "scripts/deploy.ps1");
+  assert.equal(ps1Masked.length, ps1Src.length);
+  assert.equal(ps1Masked.split("\n")[0].trim(), "", ".ps1 # comment must be masked to whitespace");
+
+  const ps1Details = detectStubPlaceholdersDetails("write_file", {
+    Path: "scripts/deploy.ps1",
+    Content: ps1Src
+  });
+  assert.ok(ps1Details, ".ps1 # TODO comment must be detected");
+  assert.equal(ps1Details.entries[0]?.todoCount, 1);
+
+  // Negative: literal "# TODO" inside string must not trigger
+  assert.equal(
+    detectStubPlaceholdersDetails("write_file", {
+      Path: "scripts/clean.sh",
+      Content: 'echo "# TODO: not a comment"\n'
+    }),
+    null
+  );
+  assert.equal(
+    detectStubPlaceholdersDetails("write_file", {
+      Path: "scripts/clean.ps1",
+      Content: 'Write-Output "# TODO: not a comment"\n'
+    }),
+    null
+  );
+  assert.equal(
+    detectStubPlaceholdersDetails("write_file", {
+      Path: "src/clean.mjs",
+      Content: 'const msg = "// TODO: not a comment";\n'
+    }),
+    null
+  );
+});
+
+test("Bugfix B8: formatRouterCliCommand safely escapes trailing backslashes/quotes and hashText uses sha256", () => {
+  // Windows: keep regular paths readable while doubling trailing backslashes and backslashes before quotes
+  const winTrailing = formatRouterCliCommand("--status", {
+    platform: "win32",
+    scriptPath: "C:\\Users\\My User\\setup-auto-router.mjs",
+    configDir: "C:\\my cfg\\",
+    env: { USERPROFILE: "C:\\Users\\Other" }
+  });
+  assert.equal(
+    winTrailing,
+    'node "C:\\Users\\My User\\setup-auto-router.mjs" --status --config-dir "C:\\my cfg\\\\"'
+  );
+
+  const winDriveRoot = formatRouterCliCommand("--status", {
+    platform: "win32",
+    scriptPath: "C:\\agy\\setup-auto-router.mjs",
+    configDir: "D:\\",
+    env: { USERPROFILE: "C:\\Users\\Other" }
+  });
+  assert.equal(winDriveRoot, 'node "C:\\agy\\setup-auto-router.mjs" --status --config-dir "D:\\\\"');
+
+  const winQuoteBs = formatRouterCliCommand("--status", {
+    platform: "win32",
+    scriptPath: 'C:\\a\\"b\\setup.mjs'
+  });
+  assert.equal(winQuoteBs, 'node "C:\\a\\\\\\"b\\setup.mjs" --status');
+
+  // POSIX: escape both backslashes and double quotes
+  const posixEsc = formatRouterCliCommand("--status", {
+    platform: "linux",
+    scriptPath: '/tmp/a\\b"c/setup-auto-router.mjs',
+    configDir: '/tmp/cfg\\dir"',
+    env: { HOME: "/home/other" }
+  });
+  assert.equal(
+    posixEsc,
+    'node "/tmp/a\\\\b\\"c/setup-auto-router.mjs" --status --config-dir "/tmp/cfg\\\\dir\\""'
+  );
+
+  // hashText uses sha256 (16-char hex prefix)
+  const sample = "Comments on artifact URI: file:///plan.md";
+  const expectedSha256Prefix = createHash("sha256").update(sample).digest("hex").slice(0, 16);
+  assert.equal(hashText(sample), expectedSha256Prefix);
 });

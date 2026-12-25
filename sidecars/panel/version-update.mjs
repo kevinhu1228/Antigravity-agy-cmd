@@ -56,6 +56,8 @@ class InstallError extends UpdateError {
     const code = typeof error?.code === "string" && /^E[A-Z0-9_]{1,31}$/.test(error.code) ? error.code : undefined;
     const reason = error instanceof UpdateError ? error.reason : FILE_ERROR_REASONS[code] || "install";
     super(recovery ? "recovery" : reason);
+    this.cause = error;
+    this.failedPath = relPath;
     // Only expose plugin-relative paths to avoid leaking host usernames or absolute paths.
     this.diagnostics = { ...(code && { code }), ...(relPath && { path: relPath }), ...(restored && { restored }) };
   }
@@ -443,6 +445,7 @@ async function rollbackFromJournal(root, workDir, journal, move) {
     await removeEmptyDirsRecursive(root, root).catch(() => {});
 
     if (!journal.freshInstall && journal.previousVersion) {
+      activePath = "plugin.json";
       const restoredManifest = await readDiskJson(root, "plugin.json");
       if (parseVersion(restoredManifest?.version)?.version !== journal.previousVersion) {
         throw new UpdateError("recovery");

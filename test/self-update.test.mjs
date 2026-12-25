@@ -4670,3 +4670,66 @@ test("Review v2.14.12 & v2.14.11 UI regressions: check-error precedence, in-flig
   await inpDeliveryCmd.trigger("blur");
   assert.equal(inpDeliveryCmd.value, "pnpm test", "blurring non-dirty input must sync latest saved backend command");
 });
+
+test("Bugfix B9: double-fault during rollback preserves original OS error code and failing file path in recovery diagnostics", async (t) => {
+  const tmpBase = makeTmpDir("agy-cmd-b9-rollback-");
+  t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
+  const pluginsDir = path.join(tmpBase, "cfg", "plugins");
+  const installedRoot = path.join(pluginsDir, "agy-cmd");
+  writeBundleToDir(installedRoot, collectRepoBundleFiles("2.18.2"));
+  const zipNext = packBundleAsZip(collectRepoBundleFiles("2.18.3"), "agy-cmd-v2.18.3");
+  const shaNext = sha256Hex(zipNext);
+
+  let moveCalls = 0;
+  let injectedInitialFailure = false;
+  let failedRollbackRel = "";
+  const updater = createPluginUpdater({
+    sidecarDirectory: path.join(installedRoot, "sidecars", "panel"),
+    pluginsDirectory: pluginsDir,
+    checkVersion: async () => ({
+      ok: true,
+      status: "update",
+      currentVersion: "2.18.2",
+      latestVersion: "2.18.3",
+      releaseTag: "v2.18.3",
+      releaseUrl: `https://github.com/${REPO}/releases/tag/v2.18.3`,
+      assetName: "agy-cmd-v2.18.3.zip",
+      assetUrl: `https://github.com/${REPO}/releases/download/v2.18.3/agy-cmd-v2.18.3.zip`,
+      assetSha256: shaNext,
+      assetFormat: "zip"
+    }),
+    downloadOptions: {
+      fetchImpl: async () => ({ ok: true, status: 200, headers: new Map(), arrayBuffer: async () => zipNext })
+    },
+    move: async (from, to) => {
+      moveCalls += 1;
+      // Trigger initial failure after live files have started being replaced (mutatedLive = true)
+      if (!injectedInitialFailure && moveCalls === 4) {
+        injectedInitialFailure = true;
+        const err = new Error("EBUSY: initial replace lock");
+        err.code = "EBUSY";
+        throw err;
+      }
+      // During rollbackFromJournal, fail moving a backed-up file back into installedRoot with EPERM
+      if (injectedInitialFailure && !failedRollbackRel && from.includes(`${path.sep}backup${path.sep}prev${path.sep}`)) {
+        failedRollbackRel = path.relative(installedRoot, to).replace(/\\/g, "/");
+        const err = new Error("EPERM: rollback restore blocked");
+        err.code = "EPERM";
+        throw err;
+      }
+      return fs.promises.rename(from, to);
+    }
+  });
+
+  const res = await updater("2.18.3");
+  assert.equal(res.ok, false);
+  assert.equal(res.reason, "recovery");
+  assert.ok(failedRollbackRel, "expected rollback restore failure to target a live plugin file");
+  assert.equal(res.diagnostics?.code, "EPERM", "recovery diagnostics must preserve original OS error code");
+  assert.equal(
+    res.diagnostics?.path,
+    failedRollbackRel,
+    "recovery diagnostics must preserve the failing rollback file path instead of .update-in-progress"
+  );
+  assert.notEqual(res.diagnostics?.path, UPDATE_MARKER_NAME);
+});
