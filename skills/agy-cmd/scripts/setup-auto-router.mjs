@@ -1423,9 +1423,39 @@ const emitTxErr = (err, asJson) => {
   return err.reason === "busy" ? 3 : 2;
 };
 
+// Installed platform bundles keep the public script names for old callers.
+// Never silently repair a native slot with the portable Node entrypoints.
+const nativeFiles = ["hooks/agy-cmd", "hooks/agy-cmd.exe"];
+function hasNative(root) {
+  const declared = readJsonOrNull(path.join(root, BUNDLE_MANIFEST_REL))?.requiredFiles;
+  return nativeFiles.some(rel => (Array.isArray(declared) && declared.includes(rel)) || existsAny(path.join(root, rel)));
+}
+
+function nativeCLI() {
+  const rel = WIN ? nativeFiles[1] : nativeFiles[0];
+  const manifest = path.join(SELF_SOURCE_ROOT, BUNDLE_MANIFEST_REL);
+  const full = isFileNoLink(manifest);
+  const root = full ? SELF_SOURCE_ROOT : SELF_SKILL_DIR;
+  const binary = path.join(root, rel);
+  const receipt = full ? null : loadReceipt(path.join(SELF_SOURCE_ROOT, STANDALONE_RECEIPT_NAME));
+  if (!hasNative(root) && !nativeFiles.some(name => receipt?.[name])) return "";
+  const declared = full ? readJsonOrNull(manifest)?.requiredFiles : null;
+  if (!isFileNoLink(binary) || !isDirNoLink(path.dirname(binary)) ||
+      !(full ? Array.isArray(declared) && declared.includes(rel) : receipt[rel] === sha256File(binary))) {
+    throw new Error("原生程序与插件清单或安装记录不符，请从完整平台包重新安装：" + binary);
+  }
+  return binary;
+}
+
 export async function main(argv = process.argv.slice(2)) {
   let args;
   try { args = parseCliArgs(argv); } catch (e) { if (e instanceof CliError) { console.error(e.message); return e.exitCode; } throw e; }
+  const binary = nativeCLI();
+  if (binary) {
+    const r = spawnSync(binary, argv, { stdio: "inherit", windowsHide: true });
+    if (r.error) throw r.error;
+    return r.status ?? 1;
+  }
   if (args.help) { console.log(USAGE); return 0; }
 
   // Pre-import recovery BEFORE dynamic import() so damaged installed dirs boot & self-heal!
@@ -1434,6 +1464,9 @@ export async function main(argv = process.argv.slice(2)) {
   catch (e) { if (e instanceof CliError) { console.error(e.message); return e.exitCode; } throw e; }
 
   const pluginDir = path.join(configDir, "plugins", PLUGIN_NAME);
+  if (args.install && hasNative(args.standalone ? path.join(configDir, "skills", PLUGIN_NAME) : pluginDir)) {
+    return emitTxErr(new UpdateTransactionError("noVerifiedAsset", "目标为原生安装，请使用匹配系统的平台包。"), args.json);
+  }
   const preRec = {};
   if (args.install && !args.standalone && existsAny(path.join(pluginDir, UPDATE_MARKER_NAME)) &&
       (isSamePath(SELF_SOURCE_ROOT, pluginDir) || !isFile(path.join(SELF_SOURCE_ROOT, "plugin.json")))) {

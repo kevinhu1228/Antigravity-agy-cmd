@@ -25,16 +25,16 @@
 
 If the main branch is ahead of the [latest release](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest), use the installation commands for that release.
 
-Requires **Google Antigravity Desktop** and **Node.js 20+** (no Python). Run the pinned one-liner (verifies `SHA256SUMS.txt` before unpacking), then reload Antigravity:
+Use the pinned installer for **Windows, macOS or Linux on x64 or ARM64**. It selects the matching Go ZIP and verifies its SHA-256 checksum. macOS and Linux need `unzip`. Restart Antigravity after installation. The portable ZIP and source checkout still require Node.js 20+.
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.4/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.0.0/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.0.0/install.sh | sh
 ```
 
 **Active immediately after reload:** **Free-Tier Protection**, **Auto-Retry (3×)**, and the zero-quota **Anti-Shortcut Integrity Guard** turn on by default—failing tests, fake-green masking (`|| true`), or unimplemented stubs bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18
 <summary>Other install options (offline SHA-256 ZIP, Git clone, standalone rules, optional MCP stdio)</summary>
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Verify and install directly: `.\install.ps1 --archive .\agy-cmd-v2.18.4.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v2.18.4.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - The example uses the portable package. To install Go, substitute a matching filename such as `agy-cmd-v3.0.0-windows-amd64.zip` or `agy-cmd-v3.0.0-darwin-arm64.zip`. Run `.\install.ps1 --archive .\agy-cmd-v3.0.0.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v3.0.0.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 
@@ -67,9 +67,9 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 
 ## How to Update
 
-Already using `agy-cmd`? Upgrade in place with either option below — **no need to uninstall first; your retry caps, tier, gates, and custom check commands are preserved automatically**:
+**Moving from v2 to Go**  Finish active work, back up settings and sessions, rerun the [pinned installer](#quick-install), then restart Antigravity. Reuse any custom directory options and keep session data outside the plugin directory. Major versions require an explicit update. Updating from the v2 panel keeps the portable Node.js channel.
 
-- **Option 1: One-click update in the side panel (Recommended)**: Open the right-hand **agy-cmd Auto-Router** panel, click **Check Update**, and click **Update Now** when a newer version appears. Switch **Auto / Official / CN Mirror** if downloads are slow; background update checks are on by default, and **Silent Auto-Update** (same-major only) can be enabled on demand. Every manifest is verified with Ed25519 and every ZIP with SHA-256, with automatic rollback on failure.
+- **Option 1: One-click update in the side panel (Recommended)**: Open the right-hand **agy-cmd Auto-Router** panel, click **Check Update**, and click **Update Now** when a newer version appears. Switch **Auto / Official / CN Mirror** if downloads are slow; background update checks are on by default, and **Silent Auto-Update** (same-major only) can be enabled on demand. Silent updates require an Ed25519-signed manifest and a verified ZIP digest. Failed replacements trigger rollback.
 - **Option 2: Re-run the one-line install command**: Run the pinned PowerShell or Shell one-liner from [Quick Install](#quick-install) again to upgrade in place, then reload Antigravity.
 - **Special setups & fallbacks**:
   - **Manual `git clone` install**: When `.git` exists in `plugins/agy-cmd`, in-panel self-update disables itself to protect your checkout. Run `git pull` followed by `node skills/agy-cmd/scripts/setup-auto-router.mjs --install`.
@@ -149,7 +149,7 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 - **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 
-Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.4/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v2.18.4/docs/proposals/free-tier-v2.3.md)
+Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.0.0/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.0.0/docs/proposals/free-tier-v2.3.md)
 
 ### 5. Sidecar panel & verified self-updates
 
@@ -160,7 +160,7 @@ Historical design & architecture archive: [Routing research](https://github.com/
 
 ## CLI Management
 
-You can inspect and configure `agy-cmd` from the terminal with pure Node.js (`skills/agy-cmd/scripts/setup_auto_router.py` remains as a thin forwarding shim for legacy commands):
+**Native ZIP**  From the plugin root run `.\hooks\agy-cmd.exe --status` on Windows or `./hooks/agy-cmd --status` on macOS and Linux. Substitute that executable for `node skills/agy-cmd/scripts/setup-auto-router.mjs` in the examples below. The `mcp` subcommand starts the optional server. Legacy Node and Python commands still forward to the native runtime.
 
 ```bash
 # Fast read-only query for plan tier, Boost flag, and configRev (no directory scan)
@@ -221,7 +221,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check
 node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 ```
 
-Run the full pure-Node test suite and strict plugin validation (works from both a source checkout and an extracted release ZIP root, with no Python required):
+Run the Node compatibility tests and the official plugin validator. To test the native runtime from a source checkout, run `go test ./...` and follow the [verification guide](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.0.0/docs/go-runtime/verification.md).
 
 ```bash
 npm test
@@ -241,6 +241,29 @@ npm run pack:release
 ## Recent Updates
 
 See [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases) for full release history and verified packages.
+
+### v3.0.0
+
+#### What's changed
+
+- Five hooks launch directly through a single Go executable. The same program handles the existing side panel, CLI and optional MCP. The plugin adds no background hook service.
+- Delegation and model restrictions survive lock contention and delayed replies. Revision requests still require approval. A stale or partial test receipt cannot clear a later failure.
+
+#### How to update
+
+Back up active sessions and settings. Use the [pinned installer](#quick-install) to switch from v2 to Go, then restart Antigravity. A v2 panel update keeps the portable Node.js runtime. Silent updates stay within the installed major version.
+
+#### English Summary
+
+- Native ZIPs support Windows, macOS and Linux on x64 and ARM64.
+- The portable ZIP and the six platform ZIPs have independent signed records. See [release assets](https://github.com/zou172866/Antigravity-agy-cmd/releases/tag/v3.0.0).
+
+<details>
+<summary>Technical Details & Verification</summary>
+
+Process, race and rollback tests ran on Windows x64 and Linux x64 under WSL. macOS and ARM64 builds were cross-compiled and inspected. Native runs on those platforms remain unverified. See [rollout and rollback](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.0.0/docs/go-runtime/rollout.md). Include the OS, install method and a redacted reproducer in [bug reports](https://github.com/zou172866/Antigravity-agy-cmd/issues).
+
+</details>
 
 ### v2.18.4
 
