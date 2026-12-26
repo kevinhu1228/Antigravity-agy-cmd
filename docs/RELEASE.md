@@ -2,6 +2,14 @@
 
 本文档仅供本仓库维护者发版自查，不随插件运行时规则注入用户对话。
 
+## v3 平台包与兼容通道
+
+从 v3.0.0 开始，正式发布需要工作区统一流水线。先做[原生验收](go-runtime/verification.md)。在工作区根目录运行 `node scripts/release-pipeline.mjs ship agy-cmd --notes <file> --dry-run`，发布时经授权使用 `--execute`。演练与正式发布都保留严格预检。
+
+1. `pack:release` 继续生成旧客户端可读的通用 ZIP。`scripts/native/bundle.mjs` 在相同白名单上为 Windows、macOS 和 Linux 各生成 amd64 和 arm64 两个包。原生包只能额外包含对应目标的可执行文件。运行安装器后才会绑定五个 Hook 和面板。
+2. 七个原名 ZIP 共用一份 `SHA256SUMS.txt`。`latest.json` 根级保留原版签名记录，`platforms[goos-arch]` 各自包含完整的版本、资产、摘要和签名。逐个校验。不能用只生成根记录的旧式单包签名命令覆盖聚合清单。
+3. 对照标签、线上清单、全部发布资产和本地构建摘要。使用临时配置和真实下载包检查安装、管理命令、Hook、面板以及回退。跨主版本必须手动更新。详见[兼容通道与回退](go-runtime/rollout.md)。
+
 ---
 
 ## 1. 修改 `agents/cmd-verifier.md` frontmatter 必须分两版发布（硬规则）

@@ -1,17 +1,17 @@
 <#
 .SYNOPSIS
-  Pinned-release, SHA-256-verified Windows installer for agy-cmd (Node.js 20+, zero Python required).
+  Pinned-release, SHA-256-verified Windows installer for agy-cmd (platform bundle or Node.js 20+ portable).
   Supports:
     - Pinned remote release install:
-        irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.4/install.ps1 | iex
+        irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.0.0/install.ps1 | iex
     - Local checkout / extracted archive install:
         .\install.ps1
     - Offline SHA-256-verified ZIP install:
-        .\install.ps1 --archive .\agy-cmd-v2.18.4.zip --checksums .\SHA256SUMS.txt
+        .\install.ps1 --archive .\agy-cmd-v3.0.0.zip --checksums .\SHA256SUMS.txt
 #>
 $ErrorActionPreference = "Stop"
 $ScriptPath = $MyInvocation.MyCommand.Path
-$DefaultVersion = "v2.18.4"
+$DefaultVersion = "v3.0.0"
 $ReleaseDownloadBase = "https://github.com/zou172866/Antigravity-agy-cmd/releases/download"
 
 function Fail-Install([string]$Message, [int]$Code = 1) {
@@ -100,31 +100,22 @@ function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 6
   Fail-Install "Too many redirects downloading $Url"
 }
 
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-  Fail-Install "Node.js >= 20 is required. Install Node.js first: https://nodejs.org/"
-}
-$NodeMajorRaw = ""
-$NodeExit = 1
-$prevEap = $ErrorActionPreference
-try {
-  $ErrorActionPreference = "Continue"
-  $NodeMajorRaw = (& node -e "process.stdout.write(String(parseInt(process.versions.node,10)||0))" 2>$null)
-  $NodeExit = $LASTEXITCODE
-} finally {
-  $ErrorActionPreference = $prevEap
-}
-$NodeMajor = 0
-[void][int]::TryParse([string]$NodeMajorRaw, [ref]$NodeMajor)
-if ($NodeExit -ne 0 -or $NodeMajor -lt 20) {
-  $NodeVerStr = ""
-  $prevEap = $ErrorActionPreference
-  try {
-    $ErrorActionPreference = "Continue"
-    $NodeVerStr = (& node -v 2>$null | Out-String).Trim()
-  } finally {
-    $ErrorActionPreference = $prevEap
+# Local platform bundles always use their own executable. The portable
+# installer below is reserved for checkouts and the existing universal ZIP.
+if ($ScriptPath) {
+  $NativeDir = Split-Path -Parent $ScriptPath
+  $Native = Join-Path $NativeDir "hooks\agy-cmd.exe"
+  if (Test-Path -LiteralPath $Native -PathType Leaf) {
+    $ManifestPath = Join-Path $NativeDir "sidecars\panel\bundle-manifest.json"
+    $Payload = Get-Content -Raw -LiteralPath $ManifestPath -Encoding UTF8 | ConvertFrom-Json
+    if ($Payload.requiredFiles -cnotcontains "hooks/agy-cmd.exe" -or
+        ((Get-Item -LiteralPath $Native).Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        ((Get-Item -LiteralPath (Split-Path -Parent $Native)).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+      Fail-Install "Unexpected native executable. Use a complete platform package."
+    }
+    & $Native installer @args
+    exit $LASTEXITCODE
   }
-  Fail-Install "Node.js >= 20 is required (found: $NodeVerStr). Please upgrade Node.js: https://nodejs.org/"
 }
 
 $TargetVersion = if ($env:AGY_CMD_VERSION) { $env:AGY_CMD_VERSION } else { "" }
@@ -148,6 +139,56 @@ for ($i = 0; $i -lt $args.Count; $i++) {
   }
 }
 
+function Get-NativePlatform {
+  try { $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
+  catch { $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE } }
+  if ($arch -in "X64", "AMD64") { return "windows-amd64" }
+  if ($arch -eq "Arm64") { return "windows-arm64" }
+  return ""
+}
+
+function Get-NativeDigest([string]$Sums, [string]$Name) {
+  if (-not $Sums -or (Get-Item -LiteralPath $Sums).Length -gt 65536) { Fail-Install "Missing or oversized checksums file" }
+  $hash = ""
+  foreach ($line in [IO.File]::ReadLines((Resolve-Path -LiteralPath $Sums).Path)) {
+    if ($line.Trim() -match '^(\S+)\s+\*?(.+)$' -and [IO.Path]::GetFileName($Matches[2]) -ceq $Name) {
+      $item = $Matches[1]
+      if ($item -notmatch '^[a-f0-9]{64}$' -or ($hash -and $hash -ne $item)) { Fail-Install "Invalid or conflicting SHA-256 digests" }
+      $hash = $item
+    }
+  }
+  return $hash
+}
+
+function Require-Node {
+  if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+    Fail-Install "Node.js >= 20 is required. Install Node.js first: https://nodejs.org/"
+  }
+  $NodeMajorRaw = ""
+  $NodeExit = 1
+  $prevEap = $ErrorActionPreference
+  try {
+    $ErrorActionPreference = "Continue"
+    $NodeMajorRaw = (& node -e "process.stdout.write(String(parseInt(process.versions.node,10)||0))" 2>$null)
+    $NodeExit = $LASTEXITCODE
+  } finally {
+    $ErrorActionPreference = $prevEap
+  }
+  $NodeMajor = 0
+  [void][int]::TryParse([string]$NodeMajorRaw, [ref]$NodeMajor)
+  if ($NodeExit -ne 0 -or $NodeMajor -lt 20) {
+    $NodeVerStr = ""
+    $prevEap = $ErrorActionPreference
+    try {
+      $ErrorActionPreference = "Continue"
+      $NodeVerStr = (& node -v 2>$null | Out-String).Trim()
+    } finally {
+      $ErrorActionPreference = $prevEap
+    }
+    Fail-Install "Node.js >= 20 is required (found: $NodeVerStr). Please upgrade Node.js: https://nodejs.org/"
+  }
+}
+
 $ScriptDir = if ($ScriptPath) { Split-Path -Parent $ScriptPath } else { "" }
 $LocalMjs = if ($ScriptDir) { Join-Path $ScriptDir "skills\agy-cmd\scripts\setup-auto-router.mjs" } else { "" }
 $LocalPy = if ($ScriptDir) { Join-Path $ScriptDir "skills\agy-cmd\scripts\setup_auto_router.py" } else { "" }
@@ -157,6 +198,7 @@ $TempWorkDir = ""
 
 try {
   if ((-not $ArchivePath) -and (-not $TargetVersion) -and $LocalMjs -and (Test-Path -LiteralPath $LocalMjs -PathType Leaf)) {
+    Require-Node
     $SetupKind = "mjs"
     $SetupScript = $LocalMjs
   } elseif ((-not $ArchivePath) -and (-not $TargetVersion) -and $LocalPy -and (Test-Path -LiteralPath $LocalPy -PathType Leaf)) {
@@ -167,6 +209,8 @@ try {
     New-Item -ItemType Directory -Force -Path $TempWorkDir | Out-Null
 
     $SumsArg = ""
+    $Platform = Get-NativePlatform
+    $Expected = ""
     if ($ArchivePath) {
       if (-not (Test-Path -LiteralPath $ArchivePath -PathType Leaf)) { Fail-Install "Archive file not found: $ArchivePath" }
       if ((-not $ChecksumsPath) -and (-not $ExplicitSha256)) {
@@ -176,22 +220,59 @@ try {
       $SumsArg = $ChecksumsPath
     } else {
       $Tag = Normalize-ReleaseTag $TargetVersion
-      $AssetName = "agy-cmd-$Tag.zip"
-      $ZipUrl = "$ReleaseDownloadBase/$Tag/$AssetName"
       $SumsUrl = "$ReleaseDownloadBase/$Tag/SHA256SUMS.txt"
-      $ZipFile = Join-Path $TempWorkDir $AssetName
       $SumsFile = Join-Path $TempWorkDir "SHA256SUMS.txt"
 
       try {
         [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
       } catch {}
 
-      Write-Host "[agy-cmd] Downloading release $Tag ($AssetName) and SHA256SUMS.txt..."
       Download-HttpsFile -Url $SumsUrl -OutFile $SumsFile -TimeoutSec 30 -MaxBytes 65536
-      Download-HttpsFile -Url $ZipUrl -OutFile $ZipFile -TimeoutSec 60 -MaxBytes (16 * 1024 * 1024)
+      $TargetVersion = $Tag
+      $AssetName = "agy-cmd-$Tag-$Platform.zip"
+      if ($Platform) { $Expected = Get-NativeDigest $SumsFile $AssetName }
+      if (-not $Expected) {
+        Require-Node
+        $AssetName = "agy-cmd-$Tag.zip"
+      } elseif ($ExplicitSha256 -and $Expected -ne $ExplicitSha256.Trim()) {
+        Fail-Install "SHA-256 pin disagrees with release checksums"
+      }
+      $ZipFile = Join-Path $TempWorkDir $AssetName
+      Download-HttpsFile -Url "$ReleaseDownloadBase/$Tag/$AssetName" -OutFile $ZipFile -TimeoutSec 60 -MaxBytes (16 * 1024 * 1024)
       $SumsArg = $SumsFile
     }
 
+    # Only the fixed executable entry is extracted. It checks the whole
+    # package, digest and image architecture before starting the chosen CLI.
+    $FileName = [IO.Path]::GetFileName($ZipFile)
+    if ($FileName -cmatch '^(agy-cmd-v[0-9]+\.[0-9]+\.[0-9]+)-((?:windows|darwin|linux)-[a-z0-9]+)\.zip$') {
+      $BaseName = $Matches[1]
+      if ($Matches[2] -cne $Platform) { Fail-Install "Expected a matching platform archive" }
+      if ($ArchivePath) {
+        $Expected = $ExplicitSha256.Trim()
+        if (-not $Expected) { $Expected = Get-NativeDigest $SumsArg $FileName }
+      }
+      if ($Expected -notmatch '^[a-f0-9]{64}$' -or (Get-Item -LiteralPath $ZipFile).Length -gt 16777216) {
+        Fail-Install "Invalid SHA-256 or oversized archive"
+      }
+      $Snapshot = Join-Path $TempWorkDir $FileName
+      $CLI = Join-Path $TempWorkDir "agy-cmd.exe"
+      if ($ArchivePath) { [IO.File]::Copy($ZipFile, $Snapshot) }
+      if ((Get-FileHash -LiteralPath $Snapshot -Algorithm SHA256).Hash -ne $Expected) { Fail-Install "SHA-256 verification failed" }
+      Add-Type -AssemblyName System.IO.Compression.FileSystem
+      $Archive = [IO.Compression.ZipFile]::OpenRead($Snapshot)
+      try {
+        $Entry = $Archive.GetEntry("$BaseName/hooks/agy-cmd.exe")
+        if (-not $Entry -or $Entry.Length -le 0 -or $Entry.Length -gt 50331648) { Fail-Install "Missing or invalid native executable" }
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $CLI)
+      } finally { $Archive.Dispose() }
+      if ($TargetVersion) { $ForwardArgs += @("--version", $TargetVersion) }
+      & $CLI installer --archive $Snapshot --sha256 $Expected @ForwardArgs
+      if ($LASTEXITCODE -ne 0) { Fail-Install "Native installation failed" $LASTEXITCODE }
+      return
+    }
+
+    if ($ArchivePath) { Require-Node }
     $UnpackDir = Join-Path $TempWorkDir "unpacked"
     New-Item -ItemType Directory -Force -Path $UnpackDir | Out-Null
 

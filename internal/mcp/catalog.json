@@ -1,0 +1,761 @@
+{
+  "instructions": "agy-cmd guardrail & auto-router management MCP server for Google Antigravity Desktop / IDE. Use cmd_status first to inspect active retry caps, account tier, Boost and Light-Executor routing, delivery test gate, and session state without side effects. Use cmd_validate_check_command before saving custom verification commands via cmd_configure, cmd_route_guide to query official slash-command boundaries and Swarm/Workflow playbooks, and cmd_session_reset to recover normal guardrails or reset host diagnostics.",
+  "tools": [
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false,
+        "title": "Configure agy-cmd Routing & Stop-Hook Guardrails"
+      },
+      "description": "Atomically validate and apply a partial settings patch to local agy-cmd auto-router and Stop-hook guardrail state.\nUse when: changing tier, Boost, plan-review, Light-Executor, auto-retry, Delivery Test Gate, or update settings. Prefer cmd_validate_check_command to dry-check commands, cmd_status to inspect, and cmd_session_reset to clear sessions.\nParams: partial patch across 20 optional keys (omitted keys preserved; unknown keys fail). Couplings: planTier='free' forces boostEnabled=false; free->paid or boostEnabled=true alone sets paid+boost; strictDeliveryMode enables test gate without mutating deliveryTestGateEnabled; autoRetryMax applies with autoRetryMode='count', lightExecutorModel when lightExecutorMode!='off'; autoUpdateInstall=true enables autoUpdateCheck unless set; empty deliveryTestCommand restores auto-detection.\nBehavior & output: locks .settings.lock and validates all fields (including strict deliveryTestCommand && safety) before one atomic write—any error aborts with zero disk changes (isError:true; SETTINGS_LOCK_TIMEOUT retryable, SETTINGS_CORRUPT preserves existing file).",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "autoRetryMax": {
+            "description": "Maximum consecutive Stop-hook auto-retry attempts per turn when autoRetryMode is 'count' (integer from 1 to 50).",
+            "maximum": 50,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "autoRetryMode": {
+            "description": "Stop-hook auto-retry mode when verification fails: 'off' disables retries, 'count' retries up to autoRetryMax times, and 'infinite' loops until checks pass or no-progress brake trips.",
+            "enum": [
+              "off",
+              "count",
+              "infinite"
+            ],
+            "type": "string"
+          },
+          "autoRetryScope": {
+            "description": "Turn scope for Stop-hook auto-retry: 'smart' covers coding/fix turns while skipping pure Q&A, 'all_failures' retries any failing check, and 'goal_only' restricts retries to /goal turns.",
+            "enum": [
+              "smart",
+              "all_failures",
+              "goal_only"
+            ],
+            "type": "string"
+          },
+          "autoUpdateCheck": {
+            "description": "Whether the Sidecar panel checks signed latest.json release manifests in the background.",
+            "type": "boolean"
+          },
+          "autoUpdateInstall": {
+            "description": "Whether verified signed releases are automatically installed in the background when eligible.",
+            "type": "boolean"
+          },
+          "boostAfterPlanApproval": {
+            "description": "Whether approving an implementation plan triggers a single automatic Boost dispatch for implementation.",
+            "type": "boolean"
+          },
+          "boostEnabled": {
+            "description": "Whether to enable automatic Boost subagent dispatch on hard debugging tasks and repeated failures.",
+            "type": "boolean"
+          },
+          "deliveryTestCommand": {
+            "description": "Optional custom single-line verification command or strict && chain (up to 240 chars, e.g. 'npm run typecheck && npm test'); empty string reverts to auto-detected tests.",
+            "maxLength": 240,
+            "type": "string"
+          },
+          "deliveryTestGateEnabled": {
+            "description": "Whether substantive source-code edits require passing project tests (or deliveryTestCommand) after the final edit before the agent may stop.",
+            "type": "boolean"
+          },
+          "freeFallbackEnabled": {
+            "description": "Whether repeated failures in free-tier mode automatically dispatch a 1x read-only research subagent for fresh-perspective root-cause analysis.",
+            "type": "boolean"
+          },
+          "freePlanReviewEnabled": {
+            "description": "Whether to request a fresh-context read-only review after implementing an approved multi-file plan.",
+            "type": "boolean"
+          },
+          "integrityGuardEnabled": {
+            "description": "Whether deterministic anti-shortcut guards (default true, 0 extra quota) block fake-green commands, prompt on test/config tampering and red-phase test edits, and catch executable stubs.",
+            "type": "boolean"
+          },
+          "lightExecutorMode": {
+            "description": "Plan-High / Execute-Light mode: 'off' stays in main session, 'plan_approved' delegates approved plan execution, and 'auto' also delegates high-context routine edits via built-in 1x self subagent.",
+            "enum": [
+              "off",
+              "plan_approved",
+              "auto"
+            ],
+            "type": "string"
+          },
+          "lightExecutorModel": {
+            "description": "Built-in self target: flash (default), flash_lite, or same_low for the current model's Low effort. If unavailable, finish in the main session.",
+            "enum": [
+              "flash",
+              "flash_lite",
+              "same_low"
+            ],
+            "type": "string"
+          },
+          "planFallbackEnabled": {
+            "description": "Whether read-only Plan Mode write denials automatically enforce inline chat plan presentation and block exit_plan_mode bypasses.",
+            "type": "boolean"
+          },
+          "planTier": {
+            "description": "Subscription tier guard: 'free' blocks paid-only /boost and /teamwork commands; 'paid' unlocks Pro/Ultra multi-agent and Boost routing.",
+            "enum": [
+              "free",
+              "paid"
+            ],
+            "type": "string"
+          },
+          "prePlanReviewEnabled": {
+            "description": "Whether to run a read-only pre-plan risk check before presenting multi-file implementation plans.",
+            "type": "boolean"
+          },
+          "resetStats": {
+            "description": "When set to true, resets cumulative totalAutoRetries telemetry counters to zero during the atomic settings update.",
+            "type": "boolean"
+          },
+          "strictDeliveryMode": {
+            "description": "Whether Strict Delivery Mode (default false) activates the effective delivery test gate and blind review (1 initial research pass, up to 2 re-reviews) without altering saved deliveryTestGateEnabled.",
+            "type": "boolean"
+          },
+          "updateSource": {
+            "description": "Release download channel preference: 'auto' selects by locale, 'official' uses GitHub/jsDelivr directly, and 'cn' prioritizes mirror acceleration with SHA-256 verification.",
+            "enum": [
+              "auto",
+              "official",
+              "cn"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "cmd_configure",
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "activeSession": {
+            "description": "Matched session state summary (with 12-char truncated conversationId), or null when omitted or unmatched.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "autoUpdateCheckEffective": {
+            "description": "Effective background update-check flag after AGY_CMD_DISABLE_AUTO_UPDATE_CHECK overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateCheckOverrideReason": {
+            "description": "Environment override reason for update checks, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateInstallEffective": {
+            "description": "Effective background auto-install flag after AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateInstallOverrideReason": {
+            "description": "Environment override reason for auto-install, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateNotice": {
+            "description": "Details of the last verified automatic plugin update, or null when no notice is active.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "boostStatusZh": {
+            "description": "Human-readable summary of planTier and /boost routing status.",
+            "type": "string"
+          },
+          "deliveryCommandError": {
+            "description": "Validation error message for the saved deliveryTestCommand, or empty string when valid.",
+            "type": "string"
+          },
+          "deliveryGateStatusZh": {
+            "description": "Human-readable summary of the Delivery Test Gate configuration.",
+            "type": "string"
+          },
+          "hostDiagnostics": {
+            "description": "Aggregated host diagnostics counters by bucket read from diagnostics.json.",
+            "type": "object"
+          },
+          "integrityGuardStatusZh": {
+            "description": "Human-readable summary of the deterministic anti-shortcut Integrity Guard status (0 extra quota).",
+            "type": "string"
+          },
+          "lightExecutorStatusZh": {
+            "description": "Human-readable summary of Plan-High / Execute-Light delegation settings.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when the status, settings, or maintenance operation succeeded.",
+            "type": "boolean"
+          },
+          "planReviewStatusZh": {
+            "description": "Human-readable summary of post-plan review settings.",
+            "type": "string"
+          },
+          "prePlanReviewStatusZh": {
+            "description": "Human-readable summary of pre-plan risk-check settings.",
+            "type": "string"
+          },
+          "recoveryCliCommand": {
+            "description": "Suggested CLI recovery command when update recovery is available, or empty string.",
+            "type": "string"
+          },
+          "runningVersion": {
+            "description": "Active runtime SemVer version of the agy-cmd process.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "Effective normalized agy-cmd configuration object stored in settings.json.",
+            "type": "object"
+          },
+          "starPrompt": {
+            "description": "Read-only star-prompt milestone state.",
+            "type": "object"
+          },
+          "strictDeliveryStatusZh": {
+            "description": "Human-readable summary of Strict Delivery Mode (effective test gate + bounded blind review).",
+            "type": "string"
+          },
+          "summaryZh": {
+            "description": "Human-readable summary of Stop-hook auto-retry settings.",
+            "type": "string"
+          },
+          "trackedSessions": {
+            "description": "Count of tracked session state files in stateDir.",
+            "type": "integer"
+          },
+          "updateRecoveryHasJournal": {
+            "description": "True when a valid recovery journal exists to repair an interrupted update.",
+            "type": "boolean"
+          },
+          "updateRecoveryNeeded": {
+            "description": "True when an interrupted plugin update marker requires recovery.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Installed agy-cmd plugin SemVer version read from plugin.json.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "version",
+          "settings",
+          "trackedSessions",
+          "hostDiagnostics"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Query Antigravity Command & Multi-Agent Playbooks"
+      },
+      "description": "Query agy-cmd's bundled Antigravity Desktop/IDE slash-command matrix, free-tier rules, CLI flag reference, and agent playbooks.\nUse when: choosing between main-session work, Subagents, /plan, /grill-me, /boost, /swarm, /run-workflow, /goal, /teamwork, or /compact, or checking CLI flags. Prefer cmd_status for live state, cmd_configure for edits, cmd_validate_check_command for commands, and cmd_session_reset for resets.\nParams: query does case-insensitive substring matching on headings and bodies within the chosen topic (blank returns all sections); maxChars truncates post-filter content ('\\n...[truncated]') while keeping full headings.\nBehavior & output: reads static local Markdown (no network or state writes). Unmatched queries return ok:true, matchedSections:0, and available headings; output stays <=16 KB UTF-8. Invalid topic/maxChars or missing files return isError:true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "maxChars": {
+            "default": 6000,
+            "description": "Optional maximum character budget for the returned Markdown excerpt (integer from 400 to 12000).",
+            "maximum": 12000,
+            "minimum": 400,
+            "type": "integer"
+          },
+          "query": {
+            "description": "Optional case-insensitive keyword or slash command (e.g. 'swarm', 'compact', 'delivery-test-gate') to filter relevant sections.",
+            "maxLength": 120,
+            "type": "string"
+          },
+          "topic": {
+            "default": "overview",
+            "description": "Bundled reference card to inspect: 'overview' (routing rules), 'commands-matrix' (slash commands & free-tier parity), 'cli-config' (28 CLI flags), 'swarm-playbook', 'workflow-playbook', or 'goal-teamwork-playbook'.",
+            "enum": [
+              "overview",
+              "commands-matrix",
+              "cli-config",
+              "swarm-playbook",
+              "workflow-playbook",
+              "goal-teamwork-playbook"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "cmd_route_guide",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "content": {
+            "description": "Bounded Markdown excerpt (capped by maxChars and 16 KB UTF-8 budget), or available headings list when matchedSections is 0.",
+            "type": "string"
+          },
+          "headings": {
+            "description": "All section headings available in the selected topic.",
+            "items": {
+              "description": "Markdown section heading text.",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "matchedSections": {
+            "description": "Count of Markdown sections matching query (0 when no section matched).",
+            "type": "integer"
+          },
+          "ok": {
+            "description": "True when the bundled reference guide was loaded successfully.",
+            "type": "boolean"
+          },
+          "query": {
+            "description": "Normalized lowercase search query, or empty string when unfiltered.",
+            "type": "string"
+          },
+          "title": {
+            "description": "Human-readable title of the queried reference card.",
+            "type": "string"
+          },
+          "topic": {
+            "description": "Reference card topic that was queried.",
+            "enum": [
+              "overview",
+              "commands-matrix",
+              "cli-config",
+              "swarm-playbook",
+              "workflow-playbook",
+              "goal-teamwork-playbook"
+            ],
+            "type": "string"
+          },
+          "totalSections": {
+            "description": "Total count of Markdown sections in the selected topic.",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "ok",
+          "topic",
+          "title",
+          "query",
+          "matchedSections",
+          "totalSections",
+          "headings",
+          "content"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": false,
+        "title": "Resume Normal Session Guardrails or Reset Diagnostics"
+      },
+      "description": "Reset an agy-cmd session's /swarm or /goal exemption or zero local host diagnostics without altering guardrail settings.\nUse when: restoring Stop-hook/Plan-Mode checks after /swarm or /goal ('resume_normal') or clearing diagnostics buckets ('reset_diagnostics'). Prefer cmd_status to read state, cmd_configure to edit settings, and cmd_route_guide for playbooks.\nParams: 'resume_normal' requires non-empty conversationId (safe [A-Za-z0-9._-]+ <=96 chars maps directly; other IDs hash to h_<24hex>, creating a clean cleared state if absent). 'reset_diagnostics' clears all buckets globally; optional conversationId only sets activeSession.\nBehavior & output: local-only (needs stateDir write access, no auth/network). 'resume_normal' locks the session file and writes anti-revival step watermarks to block stale autonomy flags; 'reset_diagnostics' rewrites diagnostics.json atomically. Invalid args or busy locks fail atomically (isError:true, retryable:true when busy) with no partial writes.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "description": "Maintenance action to execute: 'resume_normal' exits /swarm or /goal exemption for conversationId; 'reset_diagnostics' zeroes all local host diagnostics counters.",
+            "enum": [
+              "resume_normal",
+              "reset_diagnostics"
+            ],
+            "type": "string"
+          },
+          "conversationId": {
+            "description": "Antigravity conversation ID (trimmed string, 1..128 chars; required for 'resume_normal', optional snapshot context for 'reset_diagnostics').",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "name": "cmd_session_reset",
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "action": {
+            "description": "Maintenance action executed by this call.",
+            "enum": [
+              "resume_normal",
+              "reset_diagnostics"
+            ],
+            "type": "string"
+          },
+          "activeSession": {
+            "description": "Matched session state summary (with 12-char truncated conversationId), or null when omitted or unmatched.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "autoUpdateCheckEffective": {
+            "description": "Effective background update-check flag after AGY_CMD_DISABLE_AUTO_UPDATE_CHECK overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateCheckOverrideReason": {
+            "description": "Environment override reason for update checks, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateInstallEffective": {
+            "description": "Effective background auto-install flag after AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateInstallOverrideReason": {
+            "description": "Environment override reason for auto-install, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateNotice": {
+            "description": "Details of the last verified automatic plugin update, or null when no notice is active.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "boostStatusZh": {
+            "description": "Human-readable summary of planTier and /boost routing status.",
+            "type": "string"
+          },
+          "deliveryCommandError": {
+            "description": "Validation error message for the saved deliveryTestCommand, or empty string when valid.",
+            "type": "string"
+          },
+          "deliveryGateStatusZh": {
+            "description": "Human-readable summary of the Delivery Test Gate configuration.",
+            "type": "string"
+          },
+          "hostDiagnostics": {
+            "description": "Aggregated host diagnostics counters by bucket read from diagnostics.json.",
+            "type": "object"
+          },
+          "integrityGuardStatusZh": {
+            "description": "Human-readable summary of the deterministic anti-shortcut Integrity Guard status (0 extra quota).",
+            "type": "string"
+          },
+          "lightExecutorStatusZh": {
+            "description": "Human-readable summary of Plan-High / Execute-Light delegation settings.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when the status, settings, or maintenance operation succeeded.",
+            "type": "boolean"
+          },
+          "planReviewStatusZh": {
+            "description": "Human-readable summary of post-plan review settings.",
+            "type": "string"
+          },
+          "prePlanReviewStatusZh": {
+            "description": "Human-readable summary of pre-plan risk-check settings.",
+            "type": "string"
+          },
+          "recoveryCliCommand": {
+            "description": "Suggested CLI recovery command when update recovery is available, or empty string.",
+            "type": "string"
+          },
+          "runningVersion": {
+            "description": "Active runtime SemVer version of the agy-cmd process.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "Effective normalized agy-cmd configuration object stored in settings.json.",
+            "type": "object"
+          },
+          "starPrompt": {
+            "description": "Read-only star-prompt milestone state.",
+            "type": "object"
+          },
+          "strictDeliveryStatusZh": {
+            "description": "Human-readable summary of Strict Delivery Mode (effective test gate + bounded blind review).",
+            "type": "string"
+          },
+          "summaryZh": {
+            "description": "Human-readable summary of Stop-hook auto-retry settings.",
+            "type": "string"
+          },
+          "trackedSessions": {
+            "description": "Count of tracked session state files in stateDir.",
+            "type": "integer"
+          },
+          "updateRecoveryHasJournal": {
+            "description": "True when a valid recovery journal exists to repair an interrupted update.",
+            "type": "boolean"
+          },
+          "updateRecoveryNeeded": {
+            "description": "True when an interrupted plugin update marker requires recovery.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Installed agy-cmd plugin SemVer version read from plugin.json.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "action",
+          "version",
+          "settings",
+          "trackedSessions",
+          "activeSession",
+          "hostDiagnostics"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Inspect agy-cmd Guardrail Status & Diagnostics"
+      },
+      "description": "Inspect effective agy-cmd guardrail settings, routing summaries, update recovery, session count, and host diagnostics without modifying disk state.\nUse when: checking config or diagnosing a conversationId before edits. Prefer cmd_configure for edits, cmd_validate_check_command for command checks, cmd_route_guide for playbooks, and cmd_session_reset to reset sessions/diagnostics.\nParams: conversationId is optional (activeSession:null if omitted or unmatched). Safe [A-Za-z0-9._-]+ IDs <=96 chars map to sessions/<id>.state.json; other IDs hash to h_<24hex>. Matched activeSession.conversationId truncates to 12 chars.\nBehavior & output: never mutates star-prompt or creates missing files (falls back to defaults). State precedence: AGY_CMD_STATE_DIR > plugin_data (or /tmp via --sandbox-tmp); honors AGY_CMD_DISABLE_AUTO_UPDATE_* env. Bad args return isError:true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "conversationId": {
+            "description": "Optional Antigravity conversation ID to include active turn retry count, debug streak, /swarm or /goal autonomy state, and last Stop-hook verification outcome.",
+            "maxLength": 128,
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "name": "cmd_status",
+      "outputSchema": {
+        "additionalProperties": true,
+        "properties": {
+          "activeSession": {
+            "description": "Matched session state summary (with 12-char truncated conversationId), or null when omitted or unmatched.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "autoUpdateCheckEffective": {
+            "description": "Effective background update-check flag after AGY_CMD_DISABLE_AUTO_UPDATE_CHECK overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateCheckOverrideReason": {
+            "description": "Environment override reason for update checks, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateInstallEffective": {
+            "description": "Effective background auto-install flag after AGY_CMD_DISABLE_AUTO_UPDATE_INSTALL overrides.",
+            "type": "boolean"
+          },
+          "autoUpdateInstallOverrideReason": {
+            "description": "Environment override reason for auto-install, or empty string when not overridden.",
+            "type": "string"
+          },
+          "autoUpdateNotice": {
+            "description": "Details of the last verified automatic plugin update, or null when no notice is active.",
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "boostStatusZh": {
+            "description": "Human-readable summary of planTier and /boost routing status.",
+            "type": "string"
+          },
+          "deliveryCommandError": {
+            "description": "Validation error message for the saved deliveryTestCommand, or empty string when valid.",
+            "type": "string"
+          },
+          "deliveryGateStatusZh": {
+            "description": "Human-readable summary of the Delivery Test Gate configuration.",
+            "type": "string"
+          },
+          "hostDiagnostics": {
+            "description": "Aggregated host diagnostics counters by bucket read from diagnostics.json.",
+            "type": "object"
+          },
+          "integrityGuardStatusZh": {
+            "description": "Human-readable summary of the deterministic anti-shortcut Integrity Guard status (0 extra quota).",
+            "type": "string"
+          },
+          "lightExecutorStatusZh": {
+            "description": "Human-readable summary of Plan-High / Execute-Light delegation settings.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when the status, settings, or maintenance operation succeeded.",
+            "type": "boolean"
+          },
+          "planReviewStatusZh": {
+            "description": "Human-readable summary of post-plan review settings.",
+            "type": "string"
+          },
+          "prePlanReviewStatusZh": {
+            "description": "Human-readable summary of pre-plan risk-check settings.",
+            "type": "string"
+          },
+          "recoveryCliCommand": {
+            "description": "Suggested CLI recovery command when update recovery is available, or empty string.",
+            "type": "string"
+          },
+          "runningVersion": {
+            "description": "Active runtime SemVer version of the agy-cmd process.",
+            "type": "string"
+          },
+          "settings": {
+            "description": "Effective normalized agy-cmd configuration object stored in settings.json.",
+            "type": "object"
+          },
+          "starPrompt": {
+            "description": "Read-only star-prompt milestone state.",
+            "type": "object"
+          },
+          "stateDir": {
+            "description": "Resolved absolute local state directory path inspected by this call.",
+            "type": "string"
+          },
+          "strictDeliveryStatusZh": {
+            "description": "Human-readable summary of Strict Delivery Mode (effective test gate + bounded blind review).",
+            "type": "string"
+          },
+          "summaryZh": {
+            "description": "Human-readable summary of Stop-hook auto-retry settings.",
+            "type": "string"
+          },
+          "trackedSessions": {
+            "description": "Count of tracked session state files in stateDir.",
+            "type": "integer"
+          },
+          "updateRecoveryHasJournal": {
+            "description": "True when a valid recovery journal exists to repair an interrupted update.",
+            "type": "boolean"
+          },
+          "updateRecoveryNeeded": {
+            "description": "True when an interrupted plugin update marker requires recovery.",
+            "type": "boolean"
+          },
+          "version": {
+            "description": "Installed agy-cmd plugin SemVer version read from plugin.json.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ok",
+          "version",
+          "settings",
+          "trackedSessions",
+          "activeSession",
+          "hostDiagnostics",
+          "stateDir"
+        ],
+        "type": "object"
+      }
+    },
+    {
+      "annotations": {
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false,
+        "readOnlyHint": true,
+        "title": "Validate Custom Delivery Verification Command"
+      },
+      "description": "Statically validate and normalize a candidate custom verification command for agy-cmd's Delivery Test Gate without modifying saved settings.\nUse when: dry-checking a command or && chain (e.g. 'cd packages/web && npm run lint && npm test') before saving via cmd_configure. Prefer cmd_configure to persist settings or cmd_status to read them.\nParams: blank input returns ok:true, empty:true (auto-detect tests). Schema allows <=512 chars so >240-char commands return structured errorCode:'too_long'. 'normalized' trims and collapses unquoted spaces/tabs while keeping quotes; segments[].key strips cd/2>&1, canonicalizes runner aliases (.exe/.cmd, python3->python, npm t->npm test), redacts secrets, and deduplicates (subDir, key).\nBehavior & output: purely static (no shell, disk, or network I/O). Deterministic error order: control_chars -> empty -> too_long (>240) -> syntax (rejects |, ||, &, backticks, $(), non-cd ;) -> unsupported_cd -> <=8 segments (too_many_segments/no_command_segment). Rejections return isError:false with ok:false + errorCode; only invalid arg types return isError:true.",
+      "inputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "command": {
+            "description": "Candidate single-line verification command or && chain to validate against agy-cmd Delivery Test Gate safety rules.",
+            "maxLength": 512,
+            "type": "string"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
+      "name": "cmd_validate_check_command",
+      "outputSchema": {
+        "additionalProperties": false,
+        "properties": {
+          "empty": {
+            "description": "True when the input was empty or whitespace-only (meaning auto-detect project tests).",
+            "type": "boolean"
+          },
+          "error": {
+            "description": "Human-readable validation failure reason, or empty string when valid.",
+            "type": "string"
+          },
+          "errorCode": {
+            "description": "Machine-readable rejection code (e.g. control_chars, too_long, unsupported_syntax, unsupported_cd, too_many_segments, no_command_segment), or empty string when valid.",
+            "type": "string"
+          },
+          "maxLength": {
+            "description": "Maximum permitted normalized command length in characters (240).",
+            "type": "integer"
+          },
+          "normalized": {
+            "description": "Trimmed command with unquoted spaces/tabs collapsed while preserving quoted substrings.",
+            "type": "string"
+          },
+          "ok": {
+            "description": "True when the candidate command passed all static safety checks.",
+            "type": "boolean"
+          },
+          "segmentCount": {
+            "description": "Count of deduplicated executable segments extracted from the command chain.",
+            "type": "integer"
+          },
+          "segments": {
+            "description": "Ordered deduplicated executable segments parsed from the chain.",
+            "items": {
+              "additionalProperties": false,
+              "description": "Parsed executable command segment with display form, normalized key, and subdirectory.",
+              "properties": {
+                "key": {
+                  "description": "Canonicalized, secret-redacted matching key for this executable segment.",
+                  "type": "string"
+                },
+                "raw": {
+                  "description": "Display form of the segment prefixed with its effective cd target when present.",
+                  "type": "string"
+                },
+                "subDir": {
+                  "description": "Effective subdirectory tracked from preceding cd/pushd/Set-Location steps, or empty string.",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "raw",
+                "key",
+                "subDir"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "ok",
+          "empty",
+          "maxLength",
+          "normalized",
+          "segmentCount",
+          "segments",
+          "errorCode",
+          "error"
+        ],
+        "type": "object"
+      }
+    }
+  ]
+}

@@ -1056,7 +1056,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v2.18.4</span>
+        <span class="ver-pill">v3.0.0</span>
       </div>
     </div>
 
@@ -2422,7 +2422,10 @@
         if (needsRecovery) {
           const recoveryDescEl = $("recovery-desc-text");
           if (recoveryDescEl) {
-            if (data.updateRecoveryHasJournal === false) {
+            if (data.updateRecoveryHasJournal === true && !data.recoveryCliCommand && data.recoveryPluginDir) {
+              const configHint = data.recoveryConfigDir ? `，并用 --config-dir 指定「${data.recoveryConfigDir}」` : "";
+              recoveryDescEl.textContent = `原生程序缺失。请退出所有 Antigravity 窗口，备份「${data.recoveryPluginDir}」及相邻的更新目录，保留原路径和事务日志。从新解压的同平台完整包运行安装脚本${configHint}。`;
+            } else if (data.updateRecoveryHasJournal === false) {
               const source = data.recoveryPluginDir ? `「${data.recoveryPluginDir}」` : "当前 agy-cmd 插件目录";
               const configHint = data.recoveryConfigDir ? `，并用 --config-dir 指定「${data.recoveryConfigDir}」` : "";
               recoveryDescEl.textContent = `事务日志缺失或无法读取。请先记下路径并退出所有 Antigravity 窗口，将${source}整个移到 plugins 目录外备份，再用原安装方式重新安装。使用发行包时，请从新解压的发行包运行安装脚本${configHint}。`;

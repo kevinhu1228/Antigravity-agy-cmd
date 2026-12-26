@@ -1,25 +1,33 @@
 #!/usr/bin/env sh
-# Pinned-release, SHA-256-verified POSIX installer for agy-cmd (Node.js 20+, zero Python required).
+# Pinned-release, SHA-256-verified POSIX installer for agy-cmd (platform bundle or Node.js 20+ portable).
 # Supports:
 #   - Pinned remote release install:
-#       curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v2.18.4/install.sh | sh
+#       curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.0.0/install.sh | sh
 #   - Local checkout / extracted archive install:
 #       sh ./install.sh
 #   - Offline SHA-256-verified ZIP install:
-#       sh ./install.sh --archive ./agy-cmd-v2.18.4.zip --checksums ./SHA256SUMS.txt
+#       sh ./install.sh --archive ./agy-cmd-v3.0.0.zip --checksums ./SHA256SUMS.txt
 set -eu
 
-DEFAULT_VERSION="v2.18.4"
+DEFAULT_VERSION="v3.0.0"
 RELEASE_DOWNLOAD_BASE="https://github.com/zou172866/Antigravity-agy-cmd/releases/download"
 
-if ! command -v node >/dev/null 2>&1; then
-  echo "Error: Node.js >= 20 is required. Install Node.js first: https://nodejs.org/" >&2
-  exit 1
-fi
-if ! node -e 'process.exit((parseInt(process.versions.node,10)||0)>=20?0:1)' >/dev/null 2>&1; then
-  NODE_VER="$(node -v 2>/dev/null || echo unknown)"
-  echo "Error: Node.js >= 20 is required (found: $NODE_VER). Please upgrade Node.js: https://nodejs.org/" >&2
-  exit 1
+SCRIPT_DIR=""
+case "${0:-}" in
+  */*|*.sh)
+    if [ -f "$0" ]; then
+      SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+    fi
+    ;;
+esac
+
+if [ -n "$SCRIPT_DIR" ] && [ -f "$SCRIPT_DIR/hooks/agy-cmd" ]; then
+  if [ -L "$SCRIPT_DIR/hooks" ] || [ -L "$SCRIPT_DIR/hooks/agy-cmd" ] ||
+     ! awk '/"hooks\/agy-cmd"/ {found=1} END {exit !found}' "$SCRIPT_DIR/sidecars/panel/bundle-manifest.json"; then
+    echo "Unexpected native executable. Use a complete platform package." >&2
+    exit 1
+  fi
+  exec "$SCRIPT_DIR/hooks/agy-cmd" installer "$@"
 fi
 
 find_legacy_python() {
@@ -89,17 +97,21 @@ while [ "$IDX" -lt "$ORIG_COUNT" ]; do
   esac
 done
 
-SCRIPT_DIR=""
-case "${0:-}" in
-  */*|*.sh)
-    if [ -f "$0" ]; then
-      SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-    fi
-    ;;
-esac
+require_node() {
+  if ! command -v node >/dev/null 2>&1; then
+    echo "Error: Node.js >= 20 is required. Install Node.js first: https://nodejs.org/" >&2
+    exit 1
+  fi
+  if ! node -e 'process.exit((parseInt(process.versions.node,10)||0)>=20?0:1)' >/dev/null 2>&1; then
+    NODE_VER="$(node -v 2>/dev/null || echo unknown)"
+    echo "Error: Node.js >= 20 is required (found: $NODE_VER). Please upgrade Node.js: https://nodejs.org/" >&2
+    exit 1
+  fi
+}
 
 if [ -z "$ARCHIVE_PATH" ] && [ -z "$TARGET_VERSION" ] && [ -n "$SCRIPT_DIR" ]; then
   if [ -f "$SCRIPT_DIR/skills/agy-cmd/scripts/setup-auto-router.mjs" ]; then
+    require_node
     exec node "$SCRIPT_DIR/skills/agy-cmd/scripts/setup-auto-router.mjs" --install "$@"
   elif [ -f "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" ]; then
     PY_BIN="$(find_legacy_python || true)"
@@ -110,6 +122,33 @@ if [ -z "$ARCHIVE_PATH" ] && [ -z "$TARGET_VERSION" ] && [ -n "$SCRIPT_DIR" ]; t
     exec "$PY_BIN" -B "$SCRIPT_DIR/skills/agy-cmd/scripts/setup_auto_router.py" --install "$@"
   fi
 fi
+
+# Native artifacts are advertised by the release checksums. An invalid
+# or unavailable advertised package must never trigger a portable fallback.
+platform_id() {
+  case "$(uname -m)" in
+    x86_64|amd64) ARCH=amd64 ;;
+    arm64|aarch64) ARCH=arm64 ;;
+    *) return ;;
+  esac
+  case "$(uname -s)" in
+    Linux) printf 'linux-%s' "$ARCH" ;;
+    Darwin) printf 'darwin-%s' "$ARCH" ;;
+  esac
+}
+
+checksum_for() {
+  if [ ! -f "$1" ] || [ "$(wc -c < "$1")" -gt 65536 ]; then
+    echo "Missing or oversized checksums file" >&2; exit 1
+  fi
+  LC_ALL=C awk -v name="$2" '{
+    sub(/^\357\273\277/, ""); gsub(/\r/, ""); sub(/^\*/,"",$2); sub(/^.*[\/\\]/,"",$2)
+    if ($2==name) {
+      if (NF!=2 || length($1)!=64 || $1 !~ /^[0-9A-Fa-f]+$/ || (length(sum) && sum!=tolower($1))) exit 1
+      sum=tolower($1)
+    }
+  } END { print sum }' < "$1"
+}
 
 download_file() {
   URL="$1"
@@ -131,32 +170,80 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+PLATFORM="$(platform_id)"
+EXPECTED=""
 if [ -n "$ARCHIVE_PATH" ]; then
   if [ ! -f "$ARCHIVE_PATH" ]; then
-    echo "Error: Archive file not found: $ARCHIVE_PATH" >&2
-    exit 1
+    echo "Error: Archive file not found: $ARCHIVE_PATH" >&2; exit 1
   fi
   if [ -z "$CHECKSUMS_PATH" ] && [ -z "$EXPLICIT_SHA256" ]; then
-    echo "Error: Offline archive install requires --checksums <SHA256SUMS.txt> or --sha256 <64-hex>." >&2
-    exit 1
+    echo "Error: Offline archive install requires --checksums <SHA256SUMS.txt> or --sha256 <64-hex>." >&2; exit 1
   fi
   ZIP_FILE="$ARCHIVE_PATH"
   SUMS_FILE="$CHECKSUMS_PATH"
+  NAME="${ARCHIVE_PATH##*/}"
 else
   RAW_VER="${TARGET_VERSION:-$DEFAULT_VERSION}"
-  TAG="$(node -e 'const raw=(process.argv[1]||"").trim();const m=/^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.exec(raw);if(m)process.stdout.write("v"+raw.replace(/^v/,""));' "$RAW_VER")"
+  TAG="$(printf '%s\n' "$RAW_VER" | awk '/^[[:space:]]*v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)[[:space:]]*$/ { gsub(/[[:space:]v]/, ""); tag="v"$0 } END { if (NR==1) print tag }')"
   if [ -z "$TAG" ]; then
     echo "Error: Invalid release version '$RAW_VER'. Expected a SemVer release tag such as '$DEFAULT_VERSION' (mutable branches like 'main' are not allowed)." >&2
     exit 1
   fi
-  ASSET_NAME="agy-cmd-${TAG}.zip"
-  ZIP_FILE="$TMP_DIR/$ASSET_NAME"
+  TARGET_VERSION="$TAG"
   SUMS_FILE="$TMP_DIR/SHA256SUMS.txt"
-  echo "[agy-cmd] Downloading release $TAG ($ASSET_NAME) and SHA256SUMS.txt..."
   download_file "$RELEASE_DOWNLOAD_BASE/$TAG/SHA256SUMS.txt" "$SUMS_FILE"
-  download_file "$RELEASE_DOWNLOAD_BASE/$TAG/$ASSET_NAME" "$ZIP_FILE"
+  if [ -n "$PLATFORM" ]; then
+    NAME="agy-cmd-$TAG-$PLATFORM.zip"
+    EXPECTED="$(checksum_for "$SUMS_FILE" "$NAME")"
+  fi
+  if [ -z "$EXPECTED" ]; then
+    require_node
+    NAME="agy-cmd-$TAG.zip"
+  elif [ -n "$EXPLICIT_SHA256" ] && [ "$(printf '%s' "$EXPLICIT_SHA256" | tr A-F a-f)" != "$EXPECTED" ]; then
+    echo "SHA-256 pin disagrees with release checksums" >&2; exit 1
+  fi
+  ZIP_FILE="$TMP_DIR/$NAME"
+  download_file "$RELEASE_DOWNLOAD_BASE/$TAG/$NAME" "$ZIP_FILE"
 fi
 
+# Read only a fixed entry from a private, digest-checked copy. The executable
+# independently validates the complete archive and its architecture.
+case "$NAME" in
+agy-cmd-v*-linux-*.zip|agy-cmd-v*-darwin-*.zip|agy-cmd-v*-windows-*.zip)
+  BASE="${NAME%-$PLATFORM.zip}"
+  if [ -z "$PLATFORM" ] || [ "$BASE" = "$NAME" ] || ! printf '%s\n' "$BASE" | awk '/^agy-cmd-v[0-9]+\.[0-9]+\.[0-9]+$/ {ok=1} END {exit !(NR==1 && ok)}'; then
+    echo "Expected a matching platform archive" >&2; exit 1
+  fi
+  if [ "$(wc -c < "$ZIP_FILE")" -gt 16777216 ]; then
+    echo "Oversized archive" >&2; exit 1
+  fi
+  if [ -n "$ARCHIVE_PATH" ]; then
+    EXPECTED="$EXPLICIT_SHA256"
+    if [ -z "$EXPECTED" ]; then EXPECTED="$(checksum_for "$SUMS_FILE" "$NAME")"; fi
+    ZIP="$TMP_DIR/$NAME"
+    cat < "$ZIP_FILE" > "$ZIP"
+  else
+    ZIP="$ZIP_FILE"
+  fi
+  if command -v sha256sum >/dev/null 2>&1; then
+    ACTUAL="$(sha256sum < "$ZIP")"
+  else
+    ACTUAL="$(shasum -a 256 < "$ZIP")"
+  fi
+  EXPECTED="$(printf '%s' "$EXPECTED" | tr A-F a-f)"
+  if [ "${#EXPECTED}" -ne 64 ] || [ "${ACTUAL%% *}" != "$EXPECTED" ]; then
+    echo "SHA-256 verification failed" >&2; exit 1
+  fi
+  command -v unzip >/dev/null 2>&1 || { echo "Install unzip or use the extracted platform bundle" >&2; exit 1; }
+  (ulimit -f 98304 2>/dev/null || :; unzip -p "$ZIP" "$BASE/hooks/agy-cmd" > "$TMP_DIR/agy-cmd")
+  chmod 700 "$TMP_DIR/agy-cmd"
+  if [ -n "$TARGET_VERSION" ]; then set -- --version "$TARGET_VERSION" "$@"; fi
+  "$TMP_DIR/agy-cmd" installer --archive "$ZIP" --sha256 "$EXPECTED" "$@"
+  exit $?
+  ;;
+esac
+
+if [ -n "$ARCHIVE_PATH" ]; then require_node; fi
 UNPACK_DIR="$TMP_DIR/unpacked"
 mkdir -p "$UNPACK_DIR"
 EXTRACT_JS="$TMP_DIR/extract.cjs"

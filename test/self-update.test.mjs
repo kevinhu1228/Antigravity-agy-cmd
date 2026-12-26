@@ -1510,7 +1510,7 @@ test("auto-update-install: 4 guardrails (opt-in default off, SHA-256 required, s
         }),
       updater,
       manifestPublicKeys: TEST_MANIFEST_PUBLIC_KEYS,
-      currentVersion: "2.4.0",
+      currentVersion: `${autoTargetVer}-rc.1`, // same-major predecessor, including the first stable X.0.0
       env: {},
       nowIso: "2026-11-26T16:05:00.000Z",
       onUpdated: () => {
