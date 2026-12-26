@@ -1,12 +1,12 @@
 # agy-cmd Repository Guide
 
 ## Architecture
-- Platform installers bind all five hooks and the existing side panel to one Go executable. The same binary provides management, optional MCP and update recovery. See [runtime boundaries](go-runtime/design.md), [compatibility matrix](go-runtime/matrix.md) and [reproduction instructions](go-runtime/verification.md).
-- The portable ZIP and the raw checkout retain Node.js ESM (>=20). Keep the JS reference, the standalone skill, and the legacy Python invocation working. Installed launchers forward to Go when bound to the native package.
-- Build with Go 1.24+ and the standard library. In an isolated checkout with a disposable home and temp directory, set `CGO_ENABLED=0` and run `go build -trimpath -buildvcs=false -ldflags="-s -w" -o <temporary-executable> ./cmd/agy-cmd`. Use Node 24 for the replay harness. Never run installation tests against a live plugin directory.
+- One Go executable serves all five hooks, the existing panel, CLI, optional MCP and update recovery. See [design](go-runtime/design.md) and [compatibility](go-runtime/matrix.md).
+- The portable ZIP and source checkout use Node.js 20+. Preserve the standalone skill and legacy Python CLI. Native launchers forward to Go.
+- Use Go 1.24+ (standard library, `CGO_ENABLED=0`) and Node 24 for replay. [Build and test](go-runtime/verification.md) in disposable directories with an isolated home. Never target a live installation.
 
 ## Directory Boundaries
-- `cmd/agy-cmd/` dispatches subcommands. `internal/` owns implementation and package tests. `scripts/native/` contains release candidate builders, measurement scripts and differential verification tools.
+- `cmd/agy-cmd/` dispatches commands. `internal/` holds Go packages and tests. `scripts/native/` covers builds, benchmarks and replay.
 - `rules/AGENTS.md`: End-user always-on prefix; must stay byte-identical to `RULE_BODY` in `setup-auto-router.mjs` and within `prefix:budget`. **Never** mix repo dev notes here.
 - `skills/agy-cmd/`: On-demand routing advisor, reference cards (`references/`), and CLI scripts. Never add `agents/` (`#1890` 4x quota trap).
 - `sidecars/panel/`: Panel UI/API, Ed25519 manifest verifier, and deterministic ZIP updater (`bundle-manifest.json` defines the strict release whitelist).
@@ -26,4 +26,4 @@ npm run prefix:budget
 npm run version:check
 agy plugin validate --strict --json .
 ```
-Run the [native verification suite](go-runtime/verification.md) for changes to native code or platform packaging. Release pre-check from `e:\work`: `node scripts/release-pipeline.mjs check agy-cmd --stage pre --allow-dirty`.
+For runtime and packaging changes, run the native suite above. From the workspace root run `node scripts/release-pipeline.mjs check agy-cmd --stage pre --allow-dirty`.
