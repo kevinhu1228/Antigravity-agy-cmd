@@ -9,7 +9,14 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { nonEmptyString, normalizeSubagentRole, parseMaybeJson, sanitizeSnippet } from "./common.mjs";
+import {
+  decodeQuotedScalar,
+  isDowngradedLightModel,
+  nonEmptyString,
+  normalizeSubagentRole,
+  parseMaybeJson,
+  sanitizeSnippet
+} from "./common.mjs";
 import {
   hasVerifyCommand,
   isReadOnlyInspectCommand,
@@ -2590,6 +2597,37 @@ export function detectZeroEditFalseCompletion(plannerText) {
 // ============================================================================
 // 5. Host-Verified Ground Truth Overwrite for invoke_subagent (P0 #1)
 // ============================================================================
+
+const LIGHT_EXEC_BADGE_RE = /\[agy-cmd\s*→\s*(?:强规划·轻执行|轻模型执行)\]/;
+
+export function extractInvokeSubagentItems(rawArgs) {
+  const args = typeof rawArgs === "string" ? parseMaybeJson(rawArgs) : rawArgs;
+  if (!args || typeof args !== "object") return [];
+  const toItem = (raw) => {
+    if (!raw || typeof raw !== "object") return null;
+    const typeName = normalizeSubagentRole(raw.TypeName ?? raw.typeName ?? raw.type_name);
+    const model = raw.Model ?? raw.model;
+    const prompt = decodeQuotedScalar(raw.Prompt ?? raw.prompt);
+    return { typeName, model, prompt };
+  };
+  for (const arrayKey of ["Subagents", "subagents"]) {
+    if (!Object.prototype.hasOwnProperty.call(args, arrayKey)) continue;
+    const parsedList = Array.isArray(args[arrayKey]) ? args[arrayKey] : parseMaybeJson(args[arrayKey]);
+    if (!Array.isArray(parsedList)) return [];
+    return parsedList.map(toItem).filter(Boolean);
+  }
+  const single = toItem(args);
+  return single ? [single] : [];
+}
+
+export function hasLightExecutorSelfTarget(rawArgs, { activeModel = "", settingsModel = "" } = {}) {
+  for (const item of extractInvokeSubagentItems(rawArgs)) {
+    if (item.typeName !== "self") continue;
+    if (isDowngradedLightModel(item.model, { activeModel, settingsModel })) return true;
+    if (LIGHT_EXEC_BADGE_RE.test(item.prompt)) return true;
+  }
+  return false;
+}
 
 export function extractInvokeSubagentResearchTargets(rawArgs) {
   const args = typeof rawArgs === "string" ? parseMaybeJson(rawArgs) : rawArgs;

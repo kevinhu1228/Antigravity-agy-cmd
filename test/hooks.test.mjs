@@ -27,8 +27,10 @@ import {
   formatRouterCliCommand,
   getUpdateMarkerStatus,
   isCompactSlashCommand,
+  isDowngradedLightModel,
   parseCompactSlashCommand,
   isSubagentPayload,
+  normalizeBareTool,
   resolveConfigDir,
   resolveConversationId,
   resolveHostSlashCapability,
@@ -62,8 +64,10 @@ import {
   LIGHT_EXEC_AUTO_HIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_AUTO_XHIGH_CONTEXT_TOKENS,
   LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
+  parseLeadingAuthorizedSlashCommand,
   requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  resolveSubagentPolicyDelta,
   sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview
 } from "../hooks/lib/detector-facts.mjs";
@@ -14099,7 +14103,11 @@ test("Anti-Shortcut P0 #1: PreToolUse stdin/stdout Ground Truth overwrite suppor
   fs.mkdirSync(stateDir, { recursive: true });
   t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
 
-  updateSettings(stateDir, { strictDeliveryMode: true, integrityGuardEnabled: true });
+  updateSettings(stateDir, {
+    strictDeliveryMode: true,
+    integrityGuardEnabled: true,
+    lightExecutorMode: "plan_approved"
+  });
   const convId = "conv-p0-1-gt";
   const oversizedReq = Array.from(
     { length: 70 },
@@ -14221,6 +14229,24 @@ test("Anti-Shortcut P0 #1: PreToolUse stdin/stdout Ground Truth overwrite suppor
   assert.equal(typeof flatOut.overwrite?.Prompt, "string");
   assert.doesNotMatch(flatOut.overwrite.Prompt, /fake trivial change/);
   assert.match(flatOut.overwrite.Prompt, /\[agy-cmd Host-Verified Review Ground Truth\]/);
+
+  // 4. With lightExecutorMode='off', the same mixed Subagents[] batch containing self(flash) is hard-denied
+  updateSettings(stateDir, { lightExecutorMode: "off" });
+  const offBatchOut = runRealPreTool({
+    conversationId: convId,
+    toolCall: {
+      id: "call-batch-off-3",
+      name: "invoke_subagent",
+      args: {
+        Subagents: [
+          { TypeName: "self", Role: "Helper", Model: "flash", Prompt: "keep untouched", Workspace: "inherit" },
+          { TypeName: "research", Role: "Blind Reviewer", Prompt: "Audit changes", Workspace: "inherit" }
+        ]
+      }
+    }
+  });
+  assert.equal(offBatchOut.decision, "deny");
+  assert.match(offBatchOut.reason, /强规划·轻执行拦截/);
 });
 
 test("Anti-Shortcut P0 #3 + Scoped Verification: strictDeliveryMode-only evidence collection, pkg-a/pkg-b/subset/bg scenario, run_checks, apply_edits.verify, and /compact carry vs new-task reset", async (t) => {
@@ -21144,4 +21170,637 @@ test("Bugfix B8: formatRouterCliCommand safely escapes trailing backslashes/quot
   const sample = "Comments on artifact URI: file:///plan.md";
   const expectedSha256Prefix = createHash("sha256").update(sample).digest("hex").slice(0, 16);
   assert.equal(hashText(sample), expectedSha256Prefix);
+});
+
+test("Subagent ban: session-sticky PreToolUse hard deny persists across turns, rollover, and /compact, covering all tools while allowing clean teardown", () => {
+  const paidSettings = {
+    planTier: "paid",
+    boostEnabled: true,
+    freeFallbackEnabled: true,
+    prePlanReviewEnabled: true,
+    freePlanReviewEnabled: true,
+    strictDeliveryMode: true,
+    lightExecutorMode: "auto",
+    lightExecutorModel: "flash"
+  };
+
+  // Expanded prohibition phrases all resolve to "forbid"
+  for (const phrase of [
+    "禁止调用子智能体",
+    "严禁起任何子智能体",
+    "不准再派子智能体",
+    "不许调用 invoke_subagent",
+    "切勿派生子代理",
+    "主会话自己做",
+    "never spawn any subagents",
+    "forbid delegation"
+  ]) {
+    assert.equal(resolveSubagentPolicyDelta(phrase), "forbid", phrase);
+  }
+
+  // Turn 1: user forbids subagents
+  const turn1 = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 1,
+      lastUserInput: "修复 src/auth.mjs 竞态死锁问题，严禁调用任何子智能体"
+    },
+    [],
+    null,
+    { nowMs: 1000, settings: paidSettings, transcriptTail: { latestUserInputKey: "step:0", latestModel: "Gemini Neon (XHigh)" } }
+  );
+  assert.equal(turn1.injectStep, null, "hard debug + auto_boost must be suppressed when subagents are forbidden");
+  assert.equal(turn1.nextState.sessionForbidsSubagents, true);
+
+  // Turn 2: ordinary follow-up without repeating the ban keeps sessionForbidsSubagents=true and suppresses auto_boost/light_executor/teamwork
+  const turn2 = evaluatePreInvocation(
+    {
+      invocationNum: 0,
+      initialNumSteps: 5,
+      lastUserInput: "继续修复这个竞态死锁并重构整个项目的仓库级迁移",
+      transcriptPath: "/home/u/.gemini/antigravity/brain/c1/.system_generated/logs/transcript.jsonl"
+    },
+    [],
+    turn1.nextState,
+    { nowMs: 2000, settings: paidSettings, transcriptTail: { tailRolledOverWithoutUserInput: true, latestModel: "Gemini Neon (XHigh)" } }
+  );
+  assert.equal(turn2.nextState.sessionForbidsSubagents, true);
+  assert.notEqual(turn2.reasonCode, "auto_boost");
+  assert.notEqual(turn2.reasonCode, "light_executor_auto");
+  assert.notEqual(turn2.reasonCode, "suggest_teamwork");
+
+  // PreToolUse hard-denies all subagent & multi-agent delegation tools even with empty lastUserInput (rollover/mid-turn)
+  const deniedTools = [
+    { name: "invoke_subagent", args: { TypeName: "research", Prompt: "explore" } },
+    { name: "invoke_subagent", args: { TypeName: "self", Model: "inherit", Prompt: "edit" } },
+    { name: "invoke_subagent", args: { TypeName: "DeepCoder", Prompt: "fix" } },
+    { name: "invoke_subagent", args: { TypeName: "browser", Prompt: "open page" } },
+    { name: "invoke_subagent", args: { TypeName: "image-generator", Prompt: "draw" } },
+    { name: "invoke_subagent", args: { Subagents: [{ TypeName: "research", Prompt: "a" }] } },
+    { name: "define_subagent", args: { Name: "helper", Description: "d", SystemPrompt: "p" } },
+    { name: "send_message", args: JSON.stringify({ Recipient: "worker-1", Message: "do work" }) },
+    { name: "run_workflow", args: { Script: "pass" } },
+    { name: "swarm", args: JSON.stringify({ action: "add", name: "w1", brief: "work" }) },
+    { name: "swarm", args: { action: "model", name: "w1", model: "flash" } },
+    { name: "post_message", args: JSON.stringify({ message: "@worker-1 implement feature B" }) },
+    { name: "post_board", args: { content: "please handle the remaining tasks" } },
+    { name: "post_message", args: { message: "[done] @worker-1 please also check tests" } }
+  ];
+  for (const tc of deniedTools) {
+    const res = evaluatePreToolUse(
+      { toolCall: tc },
+      [],
+      turn2.nextState,
+      { settings: paidSettings, transcriptTail: { tailRolledOverWithoutUserInput: true } }
+    );
+    assert.equal(res.decision, "deny", `${tc.name} must be denied`);
+    assert.equal(res.reasonCode, "subagent_forbidden_denied", tc.name);
+  }
+
+  // Teardown exceptions remain allowed (supporting JSON-string & desktop-quoted args)
+  for (const tc of [
+    { name: "swarm", args: JSON.stringify({ action: '"kill"', name: "w1" }) },
+    { name: "swarm", args: { action: "status" } },
+    { name: "post_message", args: JSON.stringify({ message: '"[done] all verified and finished"' }) },
+    { name: "post_board", args: { content: "[done] task complete" } }
+  ]) {
+    const res = evaluatePreToolUse({ toolCall: tc }, [], turn2.nextState, { settings: paidSettings });
+    assert.equal(res.decision, "allow", `${tc.name} teardown must remain allowed`);
+  }
+
+  // Subagent's own send_message back to parent is always exempted
+  const childReply = evaluatePreToolUse(
+    { isSubagent: true, toolCall: { name: "send_message", args: { Recipient: "parent", Message: "done" } } },
+    [],
+    turn2.nextState,
+    { settings: paidSettings }
+  );
+  assert.equal(childReply.decision, "allow");
+
+  // Bare /compact and /compact continuation preserve sessionForbidsSubagents
+  const bareCompact = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 10, lastUserInput: "/compact" },
+    [],
+    turn2.nextState,
+    { nowMs: 3000, settings: paidSettings }
+  );
+  assert.equal(bareCompact.nextState.sessionForbidsSubagents, true, "bare /compact must retain subagent ban");
+
+  const contCompact = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 11, lastUserInput: "/compact 保留鉴权上下文，然后继续修复" },
+    [],
+    bareCompact.nextState,
+    { nowMs: 4000, settings: paidSettings }
+  );
+  assert.equal(contCompact.nextState.sessionForbidsSubagents, true, "/compact continuation must retain subagent ban");
+  const afterCompactDeny = evaluatePreToolUse(
+    { toolCall: { name: "invoke_subagent", args: { TypeName: "research", Prompt: "scan" } } },
+    [],
+    contCompact.nextState,
+    { settings: paidSettings }
+  );
+  assert.equal(afterCompactDeny.decision, "deny");
+  assert.equal(afterCompactDeny.reasonCode, "subagent_forbidden_denied");
+
+  // test_assertion_weakening_audit omits research verifierSupplement when sessionForbidsSubagents is true
+  const weakAudit = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 12, lastUserInput: "继续修复" },
+    [
+      { ts: 4100, stepIdx: 11, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true },
+      {
+        ts: 4200,
+        stepIdx: 12,
+        kind: "edit",
+        files: ["test/a.test.mjs"],
+        applied: true,
+        testWeakening: { files: ["test/a.test.mjs"], addedSkip: 1, droppedAssert: 0 }
+      }
+    ],
+    {
+      ...contCompact.nextState,
+      turnAuditFloorTs: 4000,
+      turnAuditFloorStep: 10,
+      freePlan: {
+        key: "p1",
+        wroteSource: true,
+        reviewRequested: true,
+        reviewCompleted: false,
+        delegationProhibited: true,
+        scopes: {}
+      }
+    },
+    { nowMs: 4500, settings: paidSettings }
+  );
+  assert.equal(weakAudit.reasonCode, "test_assertion_weakening_audit");
+  assert.doesNotMatch(weakAudit.injectStep.systemMessage.systemMessage, /TypeName='research'/);
+});
+
+test("Subagent ban lift, conflict phrases, meta-discussion guards, single-turn slash scope, and stale transcript safety", () => {
+  // Negated allow stays forbid; last clause wins on conflict; meta-questions & usage queries return null
+  assert.equal(resolveSubagentPolicyDelta("不允许调用子智能体"), "forbid");
+  assert.equal(resolveSubagentPolicyDelta("不要允许调用子智能体"), "forbid");
+  assert.equal(resolveSubagentPolicyDelta("刚才禁止调用子智能体，现在允许调用子智能体"), "allow");
+  assert.equal(resolveSubagentPolicyDelta("刚才允许调用子智能体，现在禁止调用子智能体"), "forbid");
+  assert.equal(resolveSubagentPolicyDelta("为什么禁止调用子智能体后仍然执行？"), null);
+  assert.equal(resolveSubagentPolicyDelta("「禁止调用子智能体」怎么生效？"), null);
+  assert.equal(resolveSubagentPolicyDelta("讨论一下禁止调用子智能体的机制"), null);
+  assert.equal(resolveSubagentPolicyDelta("比如用户说「禁止调用子智能体」时怎么处理"), null);
+  assert.equal(resolveSubagentPolicyDelta("不要使用轻模型"), null);
+  assert.equal(resolveSubagentPolicyDelta("不要使用 boost"), null);
+
+  // Leading slash usage query vs execution authorization
+  assert.equal(parseLeadingAuthorizedSlashCommand("/swarm 怎么使用"), "");
+  assert.equal(parseLeadingAuthorizedSlashCommand("/boost 有什么用？"), "");
+  assert.equal(parseLeadingAuthorizedSlashCommand("/boost 排查竞态，禁止调用子智能体"), "");
+  assert.equal(parseLeadingAuthorizedSlashCommand("/boost 排查 auth 竞态"), "boost");
+  assert.equal(parseLeadingAuthorizedSlashCommand("/swarm 并行审阅模块"), "swarm");
+
+  const strictSettings = { strictDeliveryMode: true, freePlanReviewEnabled: true, integrityGuardEnabled: true };
+
+  // Start with active session ban + delegationProhibited on BOTH freePlan and strictReview
+  const bannedState = {
+    ...createDefaultState(),
+    userTurnCount: 1,
+    lastUserInputHash: "old-hash",
+    sessionForbidsSubagents: true,
+    lastTurnSignals: deriveTurnSignals("修复 src/a.mjs，禁止调用子智能体"),
+    freePlan: {
+      key: "plan:1",
+      wroteSource: true,
+      reviewRequested: true,
+      reviewCompleted: false,
+      reviewStatus: "fix_required",
+      reviewRejectRetries: 0,
+      delegationProhibited: true,
+      scopes: {}
+    },
+    strictReview: {
+      key: "strict:1",
+      armed: true,
+      wroteSource: true,
+      reviewRequested: true,
+      reviewCompleted: false,
+      delegationProhibited: true
+    }
+  };
+
+  // Querying /swarm usage or discussing the ban must NOT lift sessionForbidsSubagents or authorize tools
+  const discussTurn = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 4, lastUserInput: "为什么禁止调用子智能体后仍然执行？" },
+    [],
+    bannedState,
+    { nowMs: 2000, settings: strictSettings }
+  );
+  assert.equal(discussTurn.nextState.sessionForbidsSubagents, true);
+
+  const swarmQueryDeny = evaluatePreToolUse(
+    { lastUserInput: "/swarm 怎么使用", toolCall: { name: "swarm", args: { action: "add", name: "w1", brief: "hi" } } },
+    [],
+    bannedState,
+    { settings: strictSettings }
+  );
+  assert.equal(swarmQueryDeny.decision, "deny");
+
+  // Single-turn leading /boost authorizes ONLY DeepCoder/DeepInvestigator for this turn without lifting session ban
+  const boostAllowed = evaluatePreToolUse(
+    { lastUserInput: "/boost 排查 auth 竞态", toolCall: { name: "invoke_subagent", args: { TypeName: "DeepCoder", Prompt: "fix" } } },
+    [],
+    bannedState,
+    { settings: strictSettings }
+  );
+  assert.equal(boostAllowed.decision, "allow");
+  const boostBlocksOther = evaluatePreToolUse(
+    { lastUserInput: "/boost 排查 auth 竞态", toolCall: { name: "invoke_subagent", args: { TypeName: "self", Prompt: "edit" } } },
+    [],
+    bannedState,
+    { settings: strictSettings }
+  );
+  assert.equal(boostBlocksOther.decision, "deny");
+  const boostPreTurn = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 5, lastUserInput: "/boost 排查 auth 竞态" },
+    [],
+    bannedState,
+    { nowMs: 2500, settings: strictSettings }
+  );
+  assert.equal(boostPreTurn.nextState.sessionForbidsSubagents, true, "single-turn /boost must NOT permanently lift session ban");
+
+  // Explicit lift clears sessionForbidsSubagents + freePlan/strictReview.delegationProhibited while preserving review ledger
+  const liftTurn = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 6, lastUserInput: "现在允许调用子智能体，请完成盲审" },
+    [],
+    bannedState,
+    { nowMs: 3000, settings: strictSettings }
+  );
+  assert.equal(liftTurn.nextState.sessionForbidsSubagents, false);
+  assert.equal(liftTurn.nextState.freePlan.delegationProhibited, false);
+  assert.equal(liftTurn.nextState.freePlan.reviewRequested, true);
+  assert.equal(liftTurn.nextState.freePlan.reviewStatus, "fix_required");
+  assert.equal(liftTurn.nextState.strictReview.delegationProhibited, false);
+
+  // Even when transcriptTail still has stale unflushed Turn 1 ("禁止调用子智能体"), PreToolUse trusts lifted state & injects Ground Truth
+  const researchAfterLift = evaluatePreToolUse(
+    { toolCall: { id: "call-lift-1", name: "invoke_subagent", args: { TypeName: "research", Prompt: "Audit" } } },
+    [],
+    liftTurn.nextState,
+    {
+      settings: strictSettings,
+      transcriptTail: { latestUserInput: "修复 src/a.mjs，禁止调用子智能体" }
+    }
+  );
+  assert.equal(researchAfterLift.decision, "allow");
+  assert.match(researchAfterLift.overwrite?.Prompt || "", /Host-Verified Review Ground Truth/);
+
+  // Stop after explicit lift resumes normal invoke_subagent blind review prompt (no longer stuck in manual pending)
+  const stopAfterLift = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "现在允许调用子智能体，请完成盲审" },
+    [],
+    {
+      ...bannedState,
+      freePlan: { ...bannedState.freePlan, reviewStatus: "requested", reviewRequestedBaselineValid: true }
+    },
+    {
+      nowMs: 3500,
+      settings: strictSettings,
+      transcriptTail: { latestUserInputKey: "step:6", researchDispatchesSinceUserInput: [] }
+    }
+  );
+  assert.equal(stopAfterLift.decision, "continue");
+  assert.equal(stopAfterLift.nextState.sessionForbidsSubagents, false);
+  assert.equal(stopAfterLift.nextState.freePlan.delegationProhibited, false);
+  assert.match(stopAfterLift.reason, /invoke_subagent/);
+});
+
+test("Subagent ban: hook-denied research dispatch stays manual-pending review (never review_service_unavailable or passed)", (t) => {
+  const tmpDir = makeTmpDir("agy-cmd-hook-denied-review-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const txPath = path.join(tmpDir, "transcript.jsonl");
+  fs.writeFileSync(
+    txPath,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "修复 src/a.mjs 和 src/b.mjs，禁止调用子智能体" }),
+      JSON.stringify({
+        step_index: 3,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [{ id: "rc-deny-1", name: "invoke_subagent", args: { TypeName: "research", Prompt: "audit" } }]
+      }),
+      JSON.stringify({
+        step_index: 4,
+        type: "GENERIC",
+        tool_call_id: "rc-deny-1",
+        status: "ERROR",
+        error: "tool call denied by pre-tool hook: [agy-cmd 禁止子智能体拦截] 当前会话已禁止调用子智能体"
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+
+  const tail = inspectTranscriptTail(txPath);
+  assert.equal(tail.researchDispatchesSinceUserInput.length, 1);
+  assert.equal(tail.researchDispatchesSinceUserInput[0].hookDenied, true);
+  assert.equal(tail.researchDispatchesSinceUserInput[0].failed, false);
+
+  const stopRes = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "修复 src/a.mjs 和 src/b.mjs，禁止调用子智能体" },
+    [
+      { ts: 1000, stepIdx: 1, kind: "edit", files: ["src/a.mjs"], editPaths: ["src/a.mjs"], applied: true },
+      { ts: 1100, stepIdx: 2, kind: "edit", files: ["src/b.mjs"], editPaths: ["src/b.mjs"], applied: true }
+    ],
+    {
+      ...createDefaultState(),
+      userTurnCount: 1,
+      lastTurnStartTs: 900,
+      turnAuditFloorTs: 900,
+      turnAuditFloorStep: 0,
+      sessionForbidsSubagents: true,
+      strictReview: {
+        key: "strict:1",
+        armed: true,
+        wroteSource: true,
+        delegationProhibited: true,
+        reviewRequested: true,
+        reviewReminded: false,
+        reviewCompleted: false,
+        reviewStatus: "requested",
+        reviewRequestedBaselineValid: true,
+        reviewRequestedUserInputKey: "step:0",
+        reviewRequestedResearchCount: 0
+      }
+    },
+    { nowMs: 2000, settings: { strictDeliveryMode: true, autoRetryMode: "off" }, transcriptTail: tail }
+  );
+
+  assert.equal(stopRes.decision, "continue");
+  assert.equal(stopRes.reasonCode, "strict_review_missing");
+  assert.equal(stopRes.verificationStatus, "insufficient_evidence");
+  assert.notEqual(stopRes.reasonCode, "review_service_unavailable");
+  assert.equal(stopRes.nextState.strictReview.reviewCompleted, false);
+  assert.match(stopRes.reason, /人工待审/);
+  assert.doesNotMatch(stopRes.reason, /invoke_subagent/);
+});
+
+test("Light-executor OFF guard: blocks downgraded self & unreplied/batch/flash_lite/same_low workers while allowing normal self, explicit requests, and preserving post-work blind review", (t) => {
+  const tmpDir = makeTmpDir("agy-cmd-light-off-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. Model downgrade helper sanity
+  assert.equal(isDowngradedLightModel("flash"), true);
+  assert.equal(isDowngradedLightModel('"flash_lite"'), true);
+  assert.equal(isDowngradedLightModel("Gemini Neon (Low)", { activeModel: "Gemini Neon (XHigh)" }), true);
+  assert.equal(isDowngradedLightModel("Gemini Hydrogen (High)", { activeModel: "Gemini Neon (XHigh)" }), true);
+  assert.equal(isDowngradedLightModel("Gemini Hydrogen (High)", { activeModel: "Gemini Hydrogen (High)" }), false);
+  assert.equal(isDowngradedLightModel("Gemini Neon (Low)", { activeModel: "Gemini Neon (Low)" }), false);
+  assert.equal(isDowngradedLightModel("inherit", { activeModel: "Gemini Neon (XHigh)" }), false);
+  assert.equal(isDowngradedLightModel("", { activeModel: "Gemini Neon (XHigh)" }), false);
+
+  const offSettings = { lightExecutorMode: "off", freePlanReviewEnabled: true };
+  const mainState = {
+    ...createDefaultState(),
+    userTurnCount: 2,
+    lastActiveModel: "Gemini Neon (XHigh)",
+    lastLightExecTurn: 1 // previously suggested light-executor without dispatching
+  };
+
+  // 2. Downgraded self calls & light-executor badge prompts are hard-denied when lightExecutorMode='off'
+  for (const args of [
+    { TypeName: "self", Model: "flash", Prompt: "implement feature" },
+    { TypeName: '"self"', Model: '"flash_lite"', Prompt: "implement feature" },
+    { TypeName: "self", Model: "Gemini Neon (Low)", Prompt: "implement feature" },
+    { TypeName: "self", Model: "Gemini Hydrogen (High)", Prompt: "implement feature" },
+    { TypeName: "self", Model: "inherit", Prompt: "[agy-cmd → 强规划·轻执行] implement feature" },
+    { Subagents: [{ TypeName: "research", Prompt: "read" }, { TypeName: "self", Model: "flash", Prompt: "write" }] }
+  ]) {
+    const res = evaluatePreToolUse(
+      { lastUserInput: "修复 src/router.mjs 并补单测", toolCall: { name: "invoke_subagent", args } },
+      [],
+      mainState,
+      { settings: offSettings }
+    );
+    assert.equal(res.decision, "deny", JSON.stringify(args));
+    assert.equal(res.reasonCode, "light_executor_off_denied");
+  }
+
+  // 3. Normal same-model self (even with lastLightExecTurn > 0 and generic OWNS/DONE_WHEN prompt!) is NOT falsely blocked
+  const normalSelf = evaluatePreToolUse(
+    {
+      lastUserInput: "检查 src/router.mjs 边界",
+      toolCall: {
+        name: "invoke_subagent",
+        args: { TypeName: "self", Model: "inherit", Prompt: "OWNS: src/router.mjs\nDONE_WHEN: check invariants" }
+      }
+    },
+    [],
+    mainState,
+    { settings: offSettings }
+  );
+  assert.equal(normalSelf.decision, "allow", "normal same-model self must not be falsely denied");
+
+  // 4. Explicit user request for flash/self subagent in this turn is allowed when not forbidden
+  const explicitLight = evaluatePreToolUse(
+    {
+      lastUserInput: "用 flash 子智能体帮我重构 src/router.mjs",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Prompt: "refactor" } }
+    },
+    [],
+    mainState,
+    { settings: offSettings }
+  );
+  assert.equal(explicitLight.decision, "allow");
+
+  // 5. transcript.mjs detects unreplied flat flash, batch [self(inherit), self(flash)] (only flash ID!), flash_lite, and same_low
+  const txWorkers = path.join(tmpDir, "workers.jsonl");
+  fs.writeFileSync(
+    txWorkers,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "重构模块 A" }),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", metadata: { model: "Gemini Neon (XHigh)" }, tool_calls: [
+        { id: "c-unreplied", name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit", Prompt: "A" } }
+      ] }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", tool_call_id: "c-unreplied", status: "DONE", content: '{"conversationId":"w-unreplied-1"}' }),
+      JSON.stringify({ step_index: 3, type: "USER_INPUT", content: "重构模块 B" }),
+      JSON.stringify({ step_index: 4, type: "PLANNER_RESPONSE", tool_calls: [
+        {
+          id: "c-batch",
+          name: "invoke_subagent",
+          args: {
+            Subagents: [
+              { TypeName: "self", Model: "inherit", Prompt: "normal" },
+              { TypeName: "self", Model: "flash", Prompt: "light" }
+            ]
+          }
+        }
+      ] }),
+      JSON.stringify({
+        step_index: 5,
+        type: "GENERIC",
+        tool_call_id: "c-batch",
+        status: "DONE",
+        content: JSON.stringify({
+          results: [
+            { TypeName: "self", conversationId: "w-normal-keep" },
+            { TypeName: "self", conversationId: "w-batch-flash" }
+          ]
+        })
+      }),
+      JSON.stringify({ step_index: 6, type: "PLANNER_RESPONSE", tool_calls: [
+        { id: "c-lite", name: "invoke_subagent", args: { TypeName: "self", Model: "flash_lite", Prompt: "C" } },
+        { id: "c-low", name: "invoke_subagent", args: { TypeName: "self", Model: "Gemini Neon (Low)", Prompt: "D" } }
+      ] }),
+      JSON.stringify({ step_index: 7, type: "GENERIC", tool_call_id: "c-lite", status: "DONE", content: '{"conversationId":"w-lite-1"}' }),
+      JSON.stringify({ step_index: 8, type: "GENERIC", tool_call_id: "c-low", status: "DONE", content: '{"conversationId":"w-same-low-1"}' })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const wTail = inspectTranscriptTail(txWorkers);
+  assert.equal(wTail.currentFlash, null, "strict currentFlash still requires confirmed reply");
+  assert.deepEqual(
+    wTail.launchedLightExecutorIds.sort(),
+    ["w-batch-flash", "w-lite-1", "w-same-low-1", "w-unreplied-1"],
+    "launchedLightExecutorIds captures unreplied flash, batch flash only, flash_lite, and same_low"
+  );
+  assert.equal(wTail.launchedLightExecutorIds.includes("w-normal-keep"), false);
+
+  // send_message to any launched light worker is denied (object & JSON-string args), while normal worker is allowed
+  for (const wid of ["w-unreplied-1", "w-batch-flash", "w-lite-1", "w-same-low-1"]) {
+    const deniedSend = evaluatePreToolUse(
+      { lastUserInput: "继续改一下", toolCall: { name: "send_message", args: JSON.stringify({ Recipient: wid, Message: "next" }) } },
+      [],
+      createDefaultState(),
+      { settings: offSettings, transcriptTail: wTail }
+    );
+    assert.equal(deniedSend.decision, "deny", `send_message to ${wid} must be denied`);
+    assert.equal(deniedSend.reasonCode, "light_executor_off_send_denied");
+  }
+  const allowedNormalSend = evaluatePreToolUse(
+    { lastUserInput: "继续改一下", toolCall: { name: "send_message", args: { Recipient: "w-normal-keep", Message: "next" } } },
+    [],
+    createDefaultState(),
+    { settings: offSettings, transcriptTail: wTail }
+  );
+  assert.equal(allowedNormalSend.decision, "allow");
+
+  // 6. Toggling lightExecutorMode to 'off' emits one-time revocation notice AND preserves worker IDs & post-work blind review
+  const offNotice = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 9, lastUserInput: "继续处理下一步" },
+    [],
+    { ...createDefaultState(), userTurnCount: 1, lastLightExecTurn: 1, lastLightExecKey: "k1" },
+    { nowMs: 5000, settings: { lightExecutorMode: "off" }, transcriptTail: wTail }
+  );
+  assert.equal(offNotice.reasonCode, "light_executor_disabled_notice");
+  assert.equal(offNotice.nextState.lightExecOffNoticed, true);
+  assert.equal(offNotice.nextState.lastLightExecTurn, 1, "must preserve historical execution facts");
+  assert.ok(offNotice.nextState.lightExecWorkerIds.includes("w-unreplied-1"));
+
+  // Second turn stays steady_state (no repeated revocation spam), and send_message stays denied even after rollover!
+  const secondTurnOff = evaluatePreInvocation(
+    { invocationNum: 0, initialNumSteps: 10, lastUserInput: "看看测试输出" },
+    [],
+    offNotice.nextState,
+    { nowMs: 6000, settings: { lightExecutorMode: "off" }, transcriptTail: { tailRolledOverWithoutUserInput: true } }
+  );
+  assert.equal(secondTurnOff.injectStep, null);
+  const rolledOverSendDeny = evaluatePreToolUse(
+    { toolCall: { name: "send_message", args: { Recipient: "w-unreplied-1", Message: "follow up" } } },
+    [],
+    secondTurnOff.nextState,
+    { settings: { lightExecutorMode: "off" }, transcriptTail: { tailRolledOverWithoutUserInput: true } }
+  );
+  assert.equal(rolledOverSendDeny.decision, "deny");
+  assert.equal(rolledOverSendDeny.reasonCode, "light_executor_off_send_denied");
+
+  // 7. Completed light-executor worker STILL triggers approved_free_plan_review after toggling lightExecutorMode='off'
+  const txCompletedWorker = path.join(tmpDir, "completed-worker.jsonl");
+  fs.writeFileSync(
+    txCompletedWorker,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "按计划执行" }),
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", tool_calls: [
+        { id: "cw-1", name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Workspace: "inherit", Prompt: "implement" } }
+      ] }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", tool_call_id: "cw-1", status: "DONE", content: '{"conversationId":"cw-worker-1"}' }),
+      JSON.stringify({ step_index: 3, type: "SYSTEM_MESSAGE", content: "[Message] timestamp=2026-12-25 sender=cw-worker-1 content=done" })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const completedTail = inspectTranscriptTail(txCompletedWorker);
+  const postOffReview = evaluatePreInvocation(
+    { invocationNum: 1, initialNumSteps: 4, lastUserInput: "按计划执行" },
+    [],
+    {
+      ...createDefaultState(),
+      userTurnCount: 1,
+      lastTurnUserInputKey: "step:0",
+      freePlan: {
+        key: "plan:done",
+        wroteSource: false,
+        lightExecutorSuggested: true,
+        lightExecutorDispatched: false,
+        reviewRequested: false,
+        scopes: {}
+      }
+    },
+    { nowMs: 7000, settings: offSettings, transcriptTail: completedTail }
+  );
+  assert.equal(postOffReview.reasonCode, "approved_free_plan_review");
+  assert.equal(postOffReview.nextState.freePlan.lightExecutorSuggested, true);
+});
+
+test("PreToolUse resilience: normalizeBareTool parses string args, hooks.json covers all guard tools within <12800 B, and state-write/lock errors never downgrade deny to allow", async (t) => {
+  // 1. normalizeBareTool parses JSON-string args for all subagent/swarm guard tools
+  const normSend = normalizeBareTool("send_message", '{"Recipient":"w-1","Message":"hi"}');
+  assert.equal(normSend.bareTool, "send_message");
+  assert.equal(normSend.effectiveArgs.Recipient, "w-1");
+  const normSwarm = normalizeBareTool("swarm", '{"action":"kill","name":"w-1"}');
+  assert.equal(normSwarm.effectiveArgs.action, "kill");
+  const normBoard = normalizeBareTool("post_message", '{"message":"[done] ok"}');
+  assert.equal(normBoard.effectiveArgs.message, "[done] ok");
+
+  // 2. hooks.json byte budget (<12800 B) and PreToolUse matcher coverage
+  const rawHooks = fs.readFileSync(path.join(PLUGIN_ROOT, "hooks.json"), "utf8");
+  assert.ok(Buffer.byteLength(rawHooks, "utf8") < 12_800, `hooks.json exceeded 12800 B: ${Buffer.byteLength(rawHooks, "utf8")}`);
+  const preMatcher = new RegExp(`^(?:${JSON.parse(rawHooks)["agy-cmd-router"].PreToolUse[0].matcher})$`);
+  for (const toolName of [
+    "invoke_subagent",
+    "define_subagent",
+    "send_message",
+    "swarm",
+    "run_workflow",
+    "post_message",
+    "post_board"
+  ]) {
+    assert.ok(preMatcher.test(toolName), `hooks.json PreToolUse matcher must cover ${toolName}`);
+  }
+
+  // 3. State lock timeout & state write failure must NOT downgrade computed deny to allow
+  const tmpDir = makeTmpDir("agy-cmd-pretool-lock-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+  const stateDir = path.join(tmpDir, "state");
+  const convId = "conv-lock-deny";
+  writeState(stateDir, convId, { ...createDefaultState(), sessionForbidsSubagents: true });
+
+  // Hold the session lock with our own live PID so withSessionLock throws SessionLockTimeoutError
+  const lockPath = path.join(stateDir, "sessions", `${convId}.lock`);
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "held", ts: Date.now() }) + "\n", "utf8");
+  const lockFailOut = await runPreToolUse(
+    JSON.stringify({
+      conversationId: convId,
+      lastUserInput: "禁止调用子智能体，修一下 foo.mjs",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "research", Prompt: "scan" } }
+    }),
+    { ...process.env, AGY_CMD_STATE_DIR: stateDir, AGY_CMD_SESSION_LOCK_WAIT_MS: "10" }
+  );
+  assert.equal(lockFailOut.decision, "deny", "lock timeout must not downgrade deny to allow");
+
+  // Replace sessions dir with a file so writeState throws on a brand-new conversation with inline ban
+  const brokenStateDir = path.join(tmpDir, "broken-state");
+  fs.mkdirSync(brokenStateDir, { recursive: true });
+  fs.writeFileSync(path.join(brokenStateDir, "sessions"), "not-a-directory", "utf8");
+  const writeFailOut = await runPreToolUse(
+    JSON.stringify({
+      conversationId: "conv-write-fail",
+      lastUserInput: "禁止调用子智能体",
+      toolCall: { name: "invoke_subagent", args: { TypeName: "self", Model: "flash", Prompt: "do" } }
+    }),
+    { ...process.env, AGY_CMD_STATE_DIR: brokenStateDir }
+  );
+  assert.equal(writeFailOut.decision, "deny", "state persistence failure must not downgrade deny to allow");
 });

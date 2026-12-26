@@ -155,12 +155,74 @@ const DEBUG_ACTION_RE =
   /(?:^|[，。,:：.!！]\s*)(?:请帮我|帮我|请|先|只|仅|please\s+)?\s*(?:修复|修好|修一下|解决|排查|定位|诊断|优化|(?:fix|resolve|debug|investigate|diagnose|optimize)\b)/i;
 const DEBUG_DISCUSSION_RE =
   /^(?:请问|(?:请|帮我)?(?:解释|介绍|举例|比较|翻译|总结)|什么是|如何|怎么(?:修复|排查)|(?:please\s+)?(?:what is|what are|explain|describe|translate|summarize|how (?:do|can|to))\b)|(?:是什么意思|最佳实践是什么)/i;
-const DECLINES_DELEGATION_RE =
-  /(?:不得|不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:\/?boost|多智能体|子智能体|子代理|子模型|轻(?:量)?模型|轻执行))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:\/?boost|sub[- ]?agents?|delegation|delegate|light(?:weight)? models?)\b/i;
+const SUBAGENT_PROHIBITION_PREFIX_ZH =
+  "(?:不得|不能|不可|不用|不要|不使用|别|无需|禁止|严禁|不准|不许|切勿|关闭|不允许|勿)";
+const SUBAGENT_PROHIBITION_VERB_ZH =
+  "(?:调用|使用|启用|开启|启动|起|开|用|派|派遣|派发|派生|创建|拉起|调起|调|转给)";
+const SUBAGENT_PROHIBITION_MOD_ZH = "(?:再|去|擅自|私自|自动|随意|允许|放行|恢复)?";
+
+const DECLINES_DELEGATION_RE = new RegExp(
+  `${SUBAGENT_PROHIBITION_PREFIX_ZH}\\s*${SUBAGENT_PROHIBITION_MOD_ZH}(?:委派|派工|(?:${SUBAGENT_PROHIBITION_VERB_ZH}\\s*)?(?:任何\\s*)?(?:\\/?boost|多智能体|子智能体|子代理|子模型|invoke_subagent|轻(?:量)?模型|轻执行))|(?:仅|只)(?:用|在)?主(?:线程|会话)|主(?:会话|线程)自己做|\\b(?:no|without|skip|disable|forbid|ban|never|do\\s+not|don['’]t)\\s+(?:(?:use|call|invoke|spawn|launch|create|dispatch|start|run)\\s+)?(?:any\\s+)?(?:\\/?boost|sub[- ]?agents?|invoke_subagent|delegation|delegate|light(?:weight)?\\s+models?)\\b`,
+  "i"
+);
 
 // Keep the legacy executor veto independent of mandatory review.
-const FORBIDS_SUBAGENTS_RE =
-  /(?:不得|不用|不要|不使用|别|无需|禁止|关闭|不允许|勿)\s*(?:自动)?(?:委派|派工|(?:调用|使用|启用|开启|用|派|转给)?\s*(?:多智能体|子智能体|子代理|子模型))|(?:仅|只)(?:用|在)?主(?:线程|会话)|\b(?:no|without|skip|disable|do not|don['’]t)\s+(?:(?:use|call|invoke)\s+)?(?:sub[- ]?agents?|delegation|delegate)\b/i;
+const FORBIDS_SUBAGENTS_RE = new RegExp(
+  `${SUBAGENT_PROHIBITION_PREFIX_ZH}\\s*${SUBAGENT_PROHIBITION_MOD_ZH}(?:委派|派工|(?:${SUBAGENT_PROHIBITION_VERB_ZH}\\s*)?(?:任何\\s*)?(?:多智能体|子智能体|子代理|子模型|invoke_subagent))|(?:仅|只)(?:用|在)?主(?:线程|会话)|主(?:会话|线程)自己做|\\b(?:no|without|skip|disable|forbid|ban|never|do\\s+not|don['’]t)\\s+(?:(?:use|call|invoke|spawn|launch|create|dispatch|start|run)\\s+)?(?:any\\s+)?(?:sub[- ]?agents?|invoke_subagent|delegation|delegate)\\b`,
+  "i"
+);
+
+const ALLOWS_SUBAGENTS_RE =
+  /(?<!不要|不得|不能|不可|不准|不许|禁止|严禁|切勿|不|别|勿|禁|没|未)(?:允许|恢复|放开|放行|解除(?:禁止|限制)?|可以|重新(?:允许|开启|启用|使用|调用)|开启|启用)\s*(?:再|继续)?(?:调用|使用|启用|派发|派生|起|派|用)?\s*(?:多智能体|子智能体|子代理|子模型|invoke_subagent)|(?<!不要|不得|不能|不可|不准|不许|禁止|严禁|切勿|不|别|勿|禁|没|未)取消\s*(?:禁止|禁用)\s*(?:调用|使用)?\s*(?:多智能体|子智能体|子代理|子模型|invoke_subagent)|\b(?<!not\s)(?<!don't\s)(?<!don’t\s)(?<!never\s)(?:allow|re-?enable|enable|resume|permit|unblock|lift\s+(?:the\s+)?ban\s+on)\s+(?:(?:using|calling|invoking|spawning)\s+)?(?:sub[- ]?agents?|invoke_subagent|delegation)\b/i;
+
+const SUBAGENT_POLICY_META_CLAUSE_RE =
+  /^(?:请问|为什么|为何|怎么|如何|什么是|啥是|(?:请|帮我)?(?:解释|介绍|讨论|说明|聊聊|讲讲)|(?:please\s+)?(?:why|how|what\s+(?:is|are|does)|explain|describe|discuss)\b)|(?:后(?:还是|仍然|依然)(?:会)?(?:执行|调用|触发|生效)|是什么意思|什么意思|怎么生效|如何生效|有什么用|的作用)[？?]*$/i;
+
+const SUBAGENT_POLICY_QUOTED_EXAMPLE_RE =
+  /(?:(?:比如|例如|譬如|像|假设|当)\s*(?:用户)?(?:说|输入|发|写|提到)?|(?:用户)?(?:说|输入|发|提到)|讨论|解释|测试|检查|验证)\s*[「『"“'`][^「『」』"“”'`]*(?:子智能体|子代理|子模型|多智能体|invoke_subagent|sub[- ]?agents?|delegation)[^「『」』"“”'`]*[」』"”'`]/i;
+
+const EXPLICITLY_REQUESTS_LIGHT_SELF_RE =
+  /(?:(?:用|使用|调用|派|派遣|派发|启动|开一个?|开启|启用|切到|交给|让|通过)\s*(?:一个?|个)?\s*(?:flash(?:_lite)?|same_low|轻(?:量)?模型|轻执行|本模型低思考|self\s*(?:子智能体|子代理|模型)|子智能体|子代理|invoke_subagent)|\b(?:use|call|invoke|spawn|dispatch|delegate\s+to)\s+(?:an?\s+)?(?:flash(?:_lite)?|same_low|light(?:weight)?|self)\s*(?:sub[- ]?agent|worker|model)?\b)/i;
+
+const LEADING_SINGLE_TURN_AUTONOMY_RE = /^\s*\/(boost|swarm|run-workflow|teamwork)(?=$|\s)/i;
+const AUTONOMY_USAGE_QUERY_TAIL_RE =
+  /^(?:(?:命令|指令)\s*)?(?:有什么(?:用|作用|区别|效果|影响)|是什么(?:意思|作用|功能)?|什么意思|怎么(?:用|使用|开启|触发)|如何(?:用|使用|开启|触发)|干什么(?:的|用)?|用来干(?:嘛|什么)|介绍|解释|说明|用法|文档|和\s*\/?\w+|与\s*\/?\w+|vs\.?\s*\/?\w+|\b(?:what\s+(?:is|does)|how\s+(?:does|to)|explain|meaning|usage|help)\b)/i;
+const AUTONOMY_QUESTION_WORD_RE =
+  /(?:吗|呢|什么|怎么|如何|为何|为什么|是否|能否|可不可以|\b(?:what|why|how|does|can|is|are|should)\b)/i;
+
+function resolveSubagentPolicyDelta(prose) {
+  if (typeof prose !== "string" || !prose.trim()) return null;
+  let delta = null;
+  for (const rawClause of prose.split(/[。！？\n;；,，]+/)) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    if (SUBAGENT_POLICY_META_CLAUSE_RE.test(clause) || SUBAGENT_POLICY_QUOTED_EXAMPLE_RE.test(clause)) {
+      continue;
+    }
+    if (FORBIDS_SUBAGENTS_RE.test(clause)) {
+      delta = "forbid";
+    } else if (ALLOWS_SUBAGENTS_RE.test(clause)) {
+      delta = "allow";
+    }
+  }
+  return delta;
+}
+
+function parseLeadingAuthorizedSlashCommand(rawText) {
+  const s = nonEmptyString(rawText);
+  if (!s) return "";
+  const match = LEADING_SINGLE_TURN_AUTONOMY_RE.exec(s);
+  if (!match) return "";
+  const cmd = match[1].toLowerCase();
+  const tail = s.slice(match[0].length).trim();
+  if (tail) {
+    if (AUTONOMY_USAGE_QUERY_TAIL_RE.test(tail)) return "";
+    if (/[?？]\s*$/.test(tail) && AUTONOMY_QUESTION_WORD_RE.test(tail)) return "";
+  }
+  const prose = extractProseForIntent(s, { full: true });
+  if (resolveSubagentPolicyDelta(prose) === "forbid") return "";
+  return cmd;
+}
 const DECLINES_MODEL_SWITCH_RE =
   /(?:禁止|不要|不得|不允许|别|勿|无需)\s*(?:切换|更换|换|切)\s*(?:模型|model)|(?:保持|沿用|跟随)\s*(?:当前|本(?:次)?|原(?:来)?)\s*(?:窗口)?模型|(?:子智能体|子代理|子模型)\s*(?:模型)?\s*(?:跟随|沿用)\s*当前窗口|(?:全程|一直|继续|严格|统一)?\s*锁定\s*(?:(?:当前|本(?:次)?|原(?:来)?)\s*(?:窗口)?\s*(?:模型|model)|[`"'‘“]?(?:Gemini(?:\s*\d(?:\.\d)?)?|Neon|Carbon|Helium|Hydrogen|Claude|Opus|Sonnet|GPT(?:-\d(?:\.\d)?)?|Orchestrator)\b)|(?:绝不|决不|不要|不得|严禁|禁止|不许|别|勿)\s*(?:使用|用|切到?|换到?|降级(?:到|成|为)?)\s*(?:低等|低配|更低|较弱|弱|便宜|轻量?)\s*(?:模型|model)|(?:严禁|禁止|不要|不得|不允许|别|勿)\s*(?:模型|model)\s*降级|\b(?:inherit\s+(?:the\s+)?current\s+model|do\s+not\s+(?:switch|downgrade)\s+models?|no\s+model\s+(?:switch|downgrade)|lock(?:ed)?\s+(?:to|on)\s+(?:this|the\s+current)\s+model)\b/i;
 
@@ -1483,14 +1545,24 @@ function deriveTurnSignals(rawText, wsRoots) {
   const stripped = extractProseForIntent(cleaned, { full: true });
   const prefs = planPreferences(stripped);
   const directFixIntent = hasDirectFixOrChangeIntent(prose);
+  const subagentPolicyDelta = resolveSubagentPolicyDelta(stripped);
+  const forbidsSubagents = subagentPolicyDelta === "forbid";
+  const declinesDelegation =
+    forbidsSubagents ||
+    (subagentPolicyDelta !== "allow" &&
+      DECLINES_DELEGATION_RE.test(stripped) &&
+      !SUBAGENT_POLICY_META_CLAUSE_RE.test(stripped.trim()));
   return {
     activeSlash: [...extractActiveSlashCommands(cleaned)],
     leadingSwarm: LEADING_SWARM_SLASH_RE.test(cleaned),
     leadingGoal: LEADING_GOAL_SLASH_RE.test(cleaned),
     leadingAutonomy: LEADING_AUTONOMY_SLASH_RE.test(cleaned),
-    declinesDelegation: DECLINES_DELEGATION_RE.test(stripped),
+    leadingAuthorizedSlash: parseLeadingAuthorizedSlashCommand(cleaned),
+    declinesDelegation,
     declinesModelSwitch: DECLINES_MODEL_SWITCH_RE.test(stripped),
-    forbidsSubagents: FORBIDS_SUBAGENTS_RE.test(stripped),
+    forbidsSubagents,
+    subagentPolicyDelta,
+    requestsLightSelf: Boolean(!forbidsSubagents && EXPLICITLY_REQUESTS_LIGHT_SELF_RE.test(stripped)),
     debugDiscussion: DEBUG_DISCUSSION_RE.test(prose),
     allowFix: directFixIntent && !/只读|\bread[- ]only\b/i.test(prose),
     directFixIntent,
@@ -1895,6 +1967,7 @@ function shouldTriggerPrePlanColdReview({ rawText = "", intentProse = "", active
 }
 
 export {
+  ALLOWS_SUBAGENTS_RE,
   BG_RUNNING_RE,
   classifyCommandOutcome,
   classifyEditOutcome,
@@ -1907,6 +1980,7 @@ export {
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
   DECLINES_MODEL_SWITCH_RE,
+  EXPLICITLY_REQUESTS_LIGHT_SELF_RE,
   FORBIDS_SUBAGENTS_RE,
   DEFERRED_EDIT_INTENT_RE,
   deriveTurnSignals,
@@ -1935,10 +2009,12 @@ export {
   LIGHT_EXEC_CONTEXT_ISOLATION_TOKENS,
   mergeMonotonicClearPosition,
   NEGATED_EDIT_INTENT_RE,
+  parseLeadingAuthorizedSlashCommand,
   parseNonNegInt,
   requestsMigration,
   requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  resolveSubagentPolicyDelta,
   sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,

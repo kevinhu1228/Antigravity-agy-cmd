@@ -1376,13 +1376,14 @@
             <p>小任务留在主会话。文件多或上下文长都不会单独触发派工。单文件需有实质开发和测试任务，并达到 XHigh ≥60k / 常规 ≥100k。同价模型仅 ≥120k 才隔离。</p>
             <p>本模型低思考只用当前模型的 Low 档。High 或更高档可降档，Medium / Low 仅在 ≥120k 时隔离，Minimal 留在主会话。没有匹配项时由主会话完成并说明原因。</p>
             <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
+            <p>「关闭」仅禁用并硬拦截未经要求的降档 <code>self</code> 轻执行及旧轻执行 worker 续派，不影响上方 <code>/boost</code>、换视角排查或独立盲审；如需本会话禁止一切子智能体，直接在对话说「禁止调用子智能体」（跨 <code>/compact</code> 持续生效，说「允许调用子智能体」解除）。</p>
           </div>
         </details>
 
         <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
           <button class="seg-btn" data-light-exec-mode="off" type="button">
             <strong>关闭</strong>
-            <span>主会话自己做</span>
+            <span>仅关轻执行</span>
           </button>
           <button class="seg-btn" data-light-exec-mode="plan_approved" type="button">
             <strong>获批后派工</strong>
@@ -1482,7 +1483,7 @@
         </div>
       </details>
       <div class="hint-foot">
-        💡 单轮口令：消息里顺带说 <code>这次最多重试 5 次</code>、<code>这次不用重试</code>、<code>这次跳过测试</code> 或 <code>跳过计划审查</code>，仅本轮生效。
+        💡 口令：说 <code>这次最多重试 5 次</code>、<code>这次不用重试</code>、<code>这次跳过测试</code>、<code>跳过计划审查</code>（仅本轮）；说 <code>禁止调用子智能体</code>（本会话持续生效，跨 <code>/compact</code> 保留，说「允许调用子智能体」解除）。
       </div>
     </section>
   </div>

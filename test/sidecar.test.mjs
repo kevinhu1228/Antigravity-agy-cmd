@@ -580,6 +580,9 @@ test("Sidecar HTTP server: serves UI, persists settings, blocks CSRF/cross-origi
     assert.ok(html.includes('id="light-exec-box"'));
     assert.ok(html.includes('id="light-exec-boost-warn"'));
     assert.ok(html.includes('id="lbl-light-exec-status"'));
+    assert.ok(html.includes("仅关轻执行"));
+    assert.ok(html.includes("禁止调用子智能体"));
+    assert.ok(html.includes("允许调用子智能体"));
 
     // 2. Security: GET /api/state -> 405; missing CSRF -> 401; cross-site -> 403
     const getApi = await fetch(`${base}/api/state`);

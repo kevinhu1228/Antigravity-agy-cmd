@@ -22,10 +22,10 @@ import {
   resolveConversationId,
   resolvePluginRootDir,
   resolveStateDir,
+  SUBAGENT_GUARD_TOOLS,
   UPDATE_MARKER_NAME
 } from "./lib/common.mjs";
 import { evaluatePreToolUse } from "./lib/detector.mjs";
-import { extractInvokeSubagentResearchTargets } from "./lib/integrity-guard.mjs";
 import { readSettings } from "./lib/settings.mjs";
 import { createDefaultState, readEvents, readState, withSessionLock, writeState } from "./lib/state.mjs";
 import {
@@ -43,9 +43,7 @@ function isRelevantPreToolCall(payload) {
     return !(bareTool === "apply_edits" && effectiveArgs.dryRun === true);
   }
   if (CMD_TOOL_NAMES.has(bareTool)) return true;
-  if (bareTool === "invoke_subagent") {
-    return extractInvokeSubagentResearchTargets(effectiveArgs).kind !== "none";
-  }
+  if (SUBAGENT_GUARD_TOOLS.has(bareTool)) return true;
   return false;
 }
 
@@ -78,7 +76,7 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
     const settings = readSettings(stateDir);
     const transcriptTail = transcriptPath ? inspectTranscriptTail(transcriptPath, { preloadedTailRaw }) : null;
 
-    const runEval = () => {
+    const runEval = ({ persist = true } = {}) => {
       const prevState = convId ? readState(stateDir, convId) : createDefaultState();
       const events = convId ? readEvents(stateDir, convId, { compact: false }) : [];
       const verdict = evaluatePreToolUse(payload, events, prevState, {
@@ -88,13 +86,26 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
         transcriptPath,
         nowMs
       });
-      if (convId && verdict.stateChanged && verdict.nextState) {
-        writeState(stateDir, convId, verdict.nextState);
+      if (persist && convId && verdict.stateChanged && verdict.nextState) {
+        try {
+          writeState(stateDir, convId, verdict.nextState);
+        } catch {
+          // Persistence failure must never downgrade an already-computed deny/force_ask verdict to allow
+        }
       }
       return verdict;
     };
 
-    const verdict = convId ? withSessionLock(stateDir, convId, runEval) : runEval();
+    let verdict;
+    if (convId) {
+      try {
+        verdict = withSessionLock(stateDir, convId, () => runEval({ persist: true }));
+      } catch {
+        verdict = runEval({ persist: false });
+      }
+    } else {
+      verdict = runEval({ persist: false });
+    }
 
     const out = { decision: verdict.decision || "allow" };
     if (verdict.reason) {

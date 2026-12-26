@@ -79,6 +79,43 @@ export function classifyModelTier(modelName) {
   return { tier: "unknown", rank: 0, effort };
 }
 
+export function isDowngradedLightModel(rawModel, { activeModel = "", settingsModel = "" } = {}) {
+  const model = normalizeSubagentRole(rawModel);
+  if (!model || model === "inherit" || model === "pro") return false;
+  if (model === "flash" || model === "flash_lite") return true;
+  const targetTier = classifyModelTier(model);
+  const mainRaw = nonEmptyString(activeModel) || nonEmptyString(settingsModel);
+  const mainTier = classifyModelTier(mainRaw);
+  const mainEffort =
+    mainTier.effort !== "unknown"
+      ? mainTier.effort
+      : !nonEmptyString(activeModel) || isSameModelIdentity(activeModel, settingsModel)
+        ? classifyModelTier(settingsModel).effort
+        : "unknown";
+  if (targetTier.effort === "low" || targetTier.effort === "minimal") {
+    if (mainRaw && isSameModelIdentity(model, mainRaw) && mainEffort === targetTier.effort) {
+      return false;
+    }
+    return true;
+  }
+  if (targetTier.rank > 0) {
+    if (mainTier.rank > 0 && targetTier.rank < mainTier.rank) return true;
+    if (mainTier.rank === 0 && targetTier.tier === "lite") return true;
+  }
+  return false;
+}
+
+export function decodeQuotedScalar(value) {
+  let text = nonEmptyString(value);
+  if (text.startsWith('"')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (typeof parsed === "string") text = parsed.trim();
+    } catch {}
+  }
+  return text;
+}
+
 export function nonEmptyString(val) {
   return typeof val === "string" && val.trim().length > 0 ? val.trim() : "";
 }
@@ -182,6 +219,16 @@ export const EDIT_TOOL_NAMES = new Set([
 // Note: ctx_execute is intentionally excluded (it is a read/analysis sandbox, not a build/test runner)
 export const CMD_TOOL_NAMES = new Set(["run_command", "run_checks"]);
 
+export const SUBAGENT_GUARD_TOOLS = new Set([
+  "invoke_subagent",
+  "define_subagent",
+  "send_message",
+  "swarm",
+  "run_workflow",
+  "post_message",
+  "post_board"
+]);
+
 export function normalizeBareTool(rawName, args = {}) {
   const name = nonEmptyString(rawName);
   if (name === "call_mcp_tool") {
@@ -189,7 +236,7 @@ export function normalizeBareTool(rawName, args = {}) {
     const mcpArgs = parseMaybeJson(args.Arguments ?? args.arguments) || {};
     return { bareTool: mcpTool || "call_mcp_tool", effectiveArgs: mcpArgs };
   }
-  if (name === "invoke_subagent") {
+  if (SUBAGENT_GUARD_TOOLS.has(name)) {
     return { bareTool: name, effectiveArgs: parseMaybeJson(args) || {} };
   }
   const suffixMatch = name.match(/(?:^|[_:])(apply_edits|run_checks)$/);

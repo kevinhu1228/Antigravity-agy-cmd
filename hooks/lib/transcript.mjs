@@ -5,6 +5,7 @@ import {
   classifyModelTier,
   extractActiveSlashCommands,
   isCompactSlashCommand,
+  isDowngradedLightModel,
   isResumeNormalSessionRequest,
   nonEmptyString,
   normalizeSubagentRole,
@@ -322,6 +323,8 @@ const PLAN_MODE_DENY_RE =
 const PLAN_MODE_OFF_RE = /^Plan mode is off\.?$/i;
 const USER_PERMISSION_DENIED_RE =
   /(?:permission\s+check\s+failed\b[^\r\n]{0,240}\buser\s+denied\s+permission\b|\buser\s+denied\s+permission\s+for\b)/i;
+const PRE_TOOL_HOOK_DENIED_RE =
+  /(?:tool\s+call\s+denied\s+by\s+pre-tool\s+hook:|\[agy-cmd\s+(?:禁止子智能体拦截|强规划·轻执行拦截)\])/i;
 const HOST_STEP_ERROR_PREFIX_RE = /^Encountered error in step execution:\s*/i;
 const PLAN_WRITE_TOOL_RE = /\b(?:write_file|write_to_file)\b/i;
 const PLAN_ARTIFACT_PATH_RE = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i;
@@ -1037,7 +1040,7 @@ function isSubagentReceipt(body, error, status, concurrent) {
 }
 
 // The outer call can succeed even when only the read-only part of a batch launched.
-function recordExecutionReceipt(execution, body, failed) {
+function recordExecutionReceipt(execution, body, failed, launchedLightExecutorIds = null) {
   if (execution.wake) {
     // Delivery is not completion. Only a later reply from this worker counts.
     if (failed || FLASH_DELIVERY_RE.exec(body)?.[1]?.toLowerCase() !== execution.flashId) execution.status = "failed";
@@ -1067,6 +1070,30 @@ function recordExecutionReceipt(execution, body, failed) {
     if (execution.flash && execution.ids.length === 1 &&
         FLASH_CREATION_RE.exec(body)?.[1]?.toLowerCase() === execution.ids[0]) {
       execution.flashId = execution.ids[0];
+    }
+    if (launchedLightExecutorIds && Array.isArray(execution.lightTargetIndices) && execution.lightTargetIndices.length > 0) {
+      let lightIds = [];
+      if (execution.kind === "batch" && Array.isArray(items) && items.length === execution.totalBatchItems) {
+        for (const idx of execution.lightTargetIndices) {
+          const item = items[idx];
+          if (!item || typeof item !== "object" || rejected(item)) continue;
+          const rawId = nonEmptyString(item.conversationId ?? item.conversation_id ?? item.subagentId ?? item.id)
+            .replace(/^["'`(<[]+|["'`>)\],.;:]+$/g, "")
+            .toLowerCase();
+          if (rawId && rawId.length >= 4 && rawId.length <= 128 && !/\s/.test(rawId)) {
+            lightIds.push(rawId);
+          }
+        }
+      } else {
+        const lightDispatch =
+          execution.kind === "batch"
+            ? { ...execution, targetIndices: execution.lightTargetIndices }
+            : execution;
+        lightIds = extractSubagentIdsFromGeneric(body, lightDispatch, "self", parsed).map(id => id.toLowerCase());
+      }
+      for (const lid of lightIds) {
+        if (lid) launchedLightExecutorIds.add(lid);
+      }
     }
   }
 }
@@ -1153,6 +1180,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     selfDispatchStatus: "none",
     previousFlash: null,
     currentFlash: null,
+    launchedLightExecutorIds: [],
     hasLaunchedExecutor: false,
     invokedSelfSubagentSinceUserInput: false,
     invokedNonResearchSubagentSinceUserInput: false,
@@ -1252,6 +1280,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
   let hasBgTaskCompletionSinceUserInput = false;
   // A tool request alone does not confirm that a worker was launched.
   const executions = [];
+  const launchedLightExecutorIds = new Set();
   let previousFlash = null;
   const currentFlash = () => {
     const id = confirmedFlash(executions);
@@ -1526,14 +1555,25 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           const researchTarget = extractInvokeSubagentResearchTargets(cArgs);
           const batch = parseToolCallArgs(cArgs.Subagents ?? cArgs.subagents);
           const batchList = Array.isArray(batch) ? batch : null;
-          const roles = (batchList || [cArgs]).map(item =>
+          const itemList = batchList || [cArgs];
+          const roles = itemList.map(item =>
             normalizeSubagentRole(item?.TypeName ?? item?.typeName ?? item?.type_name));
+          const lightTargetIndices = itemList.flatMap((item, i) => {
+            if (roles[i] !== "self") return [];
+            const itemModel = item?.Model ?? item?.model;
+            const itemPrompt = typeof (item?.Prompt ?? item?.prompt) === "string" ? (item?.Prompt ?? item?.prompt) : "";
+            const isLight =
+              isDowngradedLightModel(itemModel, { activeModel: latestModel, settingsModel: latestSettingsModel }) ||
+              /\[agy-cmd\s*→\s*(?:强规划·轻执行|轻模型执行)\]/.test(itemPrompt);
+            return isLight ? [i] : [];
+          });
           const execution = roles.some(role => role && role !== "research") ? {
             kind: batchList ? "batch" : "flat",
             flash: !batchList && roles[0] === "self" && normalizeSubagentRole(cArgs.Model ?? cArgs.model) === "flash" &&
               normalizeSubagentRole(cArgs.Workspace ?? cArgs.workspace) === "inherit",
             roles, totalBatchItems: roles.length,
             targetIndices: roles.flatMap((role, i) => role === "self" ? [i] : []),
+            lightTargetIndices,
             status: "pending", ids: [], replied: false, otherLaunched: false
           } : null;
           const entry = queueDispatch(c, execution);
@@ -1556,6 +1596,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
               subagentIds: [],
               resolvedGeneric: false,
               failed: false,
+              hookDenied: false,
               replyStepKey: "",
               replyStepIdx: null,
               replySubagentId: "",
@@ -1766,12 +1807,17 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
           }
         }
         const failed = step.status === "ERROR" || Boolean(errText) || HOST_STEP_ERROR_PREFIX_RE.test(body);
+        const hookDenied =
+          failed && (PRE_TOOL_HOOK_DENIED_RE.test(errText) || PRE_TOOL_HOOK_DENIED_RE.test(body));
         const { execution, dispatchRec } = entry || {};
-        if (execution) recordExecutionReceipt(execution, body, failed);
+        if (execution) recordExecutionReceipt(execution, body, failed, launchedLightExecutorIds);
         if (dispatchRec) {
           dispatchRec.resolvedGeneric = true;
           const parsedReceipt = failed ? null : extractEmbeddedJsonValue(body);
-          if (failed || isReceiptRejectedForRole(parsedReceipt, dispatchRec, "research")) {
+          if (hookDenied) {
+            dispatchRec.hookDenied = true;
+            dispatchRec.failed = false;
+          } else if (failed || isReceiptRejectedForRole(parsedReceipt, dispatchRec, "research")) {
             dispatchRec.failed = true;
           } else {
             const ids = extractSubagentIdsFromGeneric(body, dispatchRec, "research", parsedReceipt);
@@ -1910,6 +1956,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
     hasBgTaskCompletionSinceUserInput,
     previousFlash,
     currentFlash: currentFlash(),
+    launchedLightExecutorIds: [...launchedLightExecutorIds],
     invokedSelfSubagentSinceUserInput: selfCalls.length > 0,
     invokedNonResearchSubagentSinceUserInput: executions.length > 0,
     selfDispatchStatus,

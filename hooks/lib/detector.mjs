@@ -6,6 +6,7 @@
 import {
   classifyModelTier,
   CMD_TOOL_NAMES,
+  decodeQuotedScalar,
   detectHostSurface,
   EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
@@ -17,9 +18,11 @@ import {
   isSubagentPayload,
   nonEmptyString,
   normalizeBareTool,
+  normalizeSubagentRole,
   parseMaybeJson,
   resolveHostSlashCapability,
   sanitizeSnippet,
+  SUBAGENT_GUARD_TOOLS,
   unwrapUserRequestText
 } from "./common.mjs";
 import { createDefaultState } from "./state.mjs";
@@ -33,10 +36,12 @@ import {
   detectHardFakeGreenCommand,
   detectShellTestFileTampering,
   detectZeroEditFalseCompletion,
+  extractInvokeSubagentItems,
   extractInvokeSubagentResearchTargets,
   formatEnhancedWeakeningZh,
   formatRedPhaseFileFingerprint,
   formatWeakeningHitSamplesZh,
+  hasLightExecutorSelfTarget,
   hasMultiItemRequirements,
   isTargetFilesInRedPhaseScope,
   isTestEditCoveredByUnbaselined,
@@ -77,6 +82,7 @@ import {
   DEBUG_INITIAL_RE,
   DECLINES_DELEGATION_RE,
   DECLINES_MODEL_SWITCH_RE,
+  EXPLICITLY_REQUESTS_LIGHT_SELF_RE,
   FORBIDS_SUBAGENTS_RE,
   deriveTurnSignals,
   detectCompactConversationRequest,
@@ -101,10 +107,12 @@ import {
   LEADING_GOAL_SLASH_RE,
   LEADING_SWARM_SLASH_RE,
   mergeMonotonicClearPosition,
+  parseLeadingAuthorizedSlashCommand,
   parseNonNegInt,
   requestsMigration,
   requestsUnattendedGoal,
   resolvePendingPlanApprovalState,
+  resolveSubagentPolicyDelta,
   sanitizeProseForDebugIntent,
   shouldTriggerPrePlanColdReview,
   SOFT_CONTINUATION_RE,
@@ -196,7 +204,7 @@ function findPostRequestResearchDispatches(ledger, transcriptTail) {
   const matched = [];
   for (let i = 0; i < all.length; i++) {
     const d = all[i];
-    if (!d) continue;
+    if (!d || d.hookDenied) continue;
     const dStep = Number.isSafeInteger(d.stepIdx) ? d.stepIdx : null;
     if (rolledOver) {
       // When USER_INPUT rolled out of the 256 KB tail, match strictly by monotonic step indices.
@@ -828,6 +836,90 @@ function parseStepKeyIdx(stepKey) {
   return match ? Number(match[1]) : null;
 }
 
+function syncSubagentProhibitionState(state, delta) {
+  if (!state || (delta !== "forbid" && delta !== "allow")) return false;
+  let changed = false;
+  const nextVal = delta === "forbid";
+  if (Boolean(state.sessionForbidsSubagents) !== nextVal) {
+    state.sessionForbidsSubagents = nextVal;
+    changed = true;
+  }
+  if (state.freePlan && (Boolean(state.freePlan.delegationProhibited) !== nextVal || (delta === "allow" && state.freePlan.reviewReminded))) {
+    state.freePlan = {
+      ...state.freePlan,
+      delegationProhibited: nextVal,
+      ...(delta === "allow" ? { reviewReminded: false } : {})
+    };
+    changed = true;
+  }
+  if (state.strictReview && (Boolean(state.strictReview.delegationProhibited) !== nextVal || (delta === "allow" && state.strictReview.reviewReminded))) {
+    state.strictReview = {
+      ...state.strictReview,
+      delegationProhibited: nextVal,
+      ...(delta === "allow" ? { reviewReminded: false } : {})
+    };
+    changed = true;
+  }
+  if (delta === "allow" && state.lastTurnSignals && (state.lastTurnSignals.forbidsSubagents || state.lastTurnSignals.declinesDelegation)) {
+    state.lastTurnSignals = {
+      ...state.lastTurnSignals,
+      forbidsSubagents: false,
+      declinesDelegation: false,
+      subagentPolicyDelta: "allow"
+    };
+    changed = true;
+  }
+  return changed;
+}
+
+function mergeLightExecWorkerIds(existingIds, transcriptTail) {
+  const prev = Array.isArray(existingIds)
+    ? existingIds.map((id) => nonEmptyString(id).toLowerCase()).filter(Boolean)
+    : [];
+  const next = [...prev];
+  const candidates = [
+    ...(Array.isArray(transcriptTail?.launchedLightExecutorIds) ? transcriptTail.launchedLightExecutorIds : []),
+    transcriptTail?.previousFlash?.id,
+    transcriptTail?.currentFlash?.id
+  ];
+  let changed = false;
+  for (const raw of candidates) {
+    const id = nonEmptyString(raw).toLowerCase();
+    if (!id || next.includes(id)) continue;
+    next.push(id);
+    changed = true;
+  }
+  const bounded = next.length > 8 ? next.slice(-8) : next;
+  return { ids: bounded, changed: changed || bounded.length !== prev.length };
+}
+
+function isBoardCleanDonePost(args) {
+  const text = decodeQuotedScalar(
+    args?.message ?? args?.Message ?? args?.content ?? args?.Content ?? args?.body ?? args?.Body
+  );
+  if (!text) return false;
+  return /^\[done\]/i.test(text) && !/(?:^|[\s(（[【,;，；])@[A-Za-z0-9_#-]/.test(text);
+}
+
+function isAllowedBySingleTurnSlash(singleTurnSlash, bareTool, effectiveArgs) {
+  if (!singleTurnSlash) return false;
+  if (singleTurnSlash === "swarm") {
+    return bareTool === "swarm" || bareTool === "post_message" || bareTool === "post_board";
+  }
+  if (singleTurnSlash === "run-workflow") {
+    return bareTool === "run_workflow";
+  }
+  if (singleTurnSlash === "boost" && bareTool === "invoke_subagent") {
+    const items = extractInvokeSubagentItems(effectiveArgs);
+    return items.length > 0 && items.every((i) => i.typeName === "deepcoder" || i.typeName === "deepinvestigator");
+  }
+  if (singleTurnSlash === "teamwork" && bareTool === "invoke_subagent") {
+    const items = extractInvokeSubagentItems(effectiveArgs);
+    return items.length > 0 && items.every((i) => i.typeName === "teamwork");
+  }
+  return false;
+}
+
 /** Pure PreInvocation decision engine. */
 export function evaluatePreInvocation(payload, events = [], prevStateInput = null, options = {}) {
   const nowMs = options.nowMs ?? Date.now();
@@ -1005,6 +1097,15 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.lastContextTokens = contextTokens;
     stateChanged = true;
   }
+  const mergedLightWorkers = mergeLightExecWorkerIds(nextState.lightExecWorkerIds, transcriptTail);
+  if (mergedLightWorkers.changed) {
+    nextState.lightExecWorkerIds = mergedLightWorkers.ids;
+    stateChanged = true;
+  }
+  if (effSettings.lightExecutorMode !== "off" && nextState.lightExecOffNoticed) {
+    nextState.lightExecOffNoticed = false;
+    stateChanged = true;
+  }
 
   // Reset boost alert & detection flags once a post-alert command/verify passes cleanly (invariant to log compaction)
   if (
@@ -1152,6 +1253,10 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
     const compactCmd = parseCompactSlashCommand(rawLastUserInput);
     if (compactCmd.isCompact) {
+      const compactPolicyDelta = resolveSubagentPolicyDelta(extractProseForIntent(rawLastUserInput, { full: true }));
+      if (compactPolicyDelta) {
+        syncSubagentProhibitionState(nextState, compactPolicyDelta);
+      }
       let carriedDeliveryGate = null;
       if (effectiveDeliveryGate && nextState.deliveryGate && !nextState.deliveryGate.skipCheck) {
         const advancedBeforeCompact = advanceDeliveryGate(
@@ -1360,12 +1465,31 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       !explicitNewTaskPivot &&
       postCompactContinueCue
   );
+  const executionProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
+  const turnSubagentDelta = hasFreshInput ? resolveSubagentPolicyDelta(executionProse) : null;
+  const preserveBlockedPlanOnLift = Boolean(
+    isNewUserTurn &&
+      turnSubagentDelta === "allow" &&
+      !explicitNewTaskPivot &&
+      nextState.freePlan?.delegationProhibited === true &&
+      nextState.freePlan?.reviewRequested === true &&
+      !nextState.freePlan?.reviewCompleted
+  );
+  const preserveBlockedStrictOnLift = Boolean(
+    isNewUserTurn &&
+      turnSubagentDelta === "allow" &&
+      !explicitNewTaskPivot &&
+      nextState.strictReview?.delegationProhibited === true &&
+      nextState.strictReview?.reviewRequested === true &&
+      !nextState.strictReview?.reviewCompleted
+  );
   if (
     nextState.freePlan &&
     (!planLedgerActive ||
       approval.isRevisionRequested ||
       (isNewUserTurn &&
         !approvedNotice &&
+        !preserveBlockedPlanOnLift &&
         !(nextState.freePlan.carriedAcrossCompact && (isPostCompactContinueInput || preserveCarriedForCompactGuidance || !hasFreshInput)) &&
         (!sameTxTurnKey || !confirmsPlan(rawLastUserInput))))
   ) {
@@ -1395,6 +1519,8 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     } else if (nextState.strictReview?.carriedAcrossCompact && isPostCompactContinueInput) {
       nextState.strictReview = { ...nextState.strictReview, carriedAcrossCompact: false };
       stateChanged = true;
+    } else if (preserveBlockedStrictOnLift) {
+      // Preserve review ledger parked by subagent ban when the user explicitly lifts the ban
     } else if (nextState.strictReview !== null) {
       nextState.strictReview = null;
       stateChanged = true;
@@ -1487,13 +1613,25 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     coldReviewSuppression.reason !== "replan_override" &&
     (coldReviewSuppression.reason === "post_compact_resume" ||
       /^(?:继续|接着|continue|resume|go\s+on|proceed)(?:[，,。.!\s]*)$/i.test(intentProse.trim()));
-  const executionProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
-  const declinesDelegation = hasFreshInput
-    ? DECLINES_DELEGATION_RE.test(executionProse)
-    : Boolean(midTurnSignals?.declinesDelegation);
-  const forbidsSubagents = hasFreshInput
-    ? FORBIDS_SUBAGENTS_RE.test(executionProse)
-    : Boolean(midTurnSignals?.forbidsSubagents);
+  if (isNewUserTurn && turnSubagentDelta && syncSubagentProhibitionState(nextState, turnSubagentDelta)) {
+    stateChanged = true;
+  }
+  const currentTurnSignals = isNewUserTurn
+    ? nextState.lastTurnSignals
+    : hasFreshInput
+      ? deriveTurnSignals(rawLastUserInput, wsRoots)
+      : midTurnSignals;
+  const forbidsSubagents =
+    turnSubagentDelta === "allow"
+      ? false
+      : Boolean(
+          turnSubagentDelta === "forbid" ||
+            nextState.sessionForbidsSubagents ||
+            currentTurnSignals?.forbidsSubagents
+        );
+  const declinesDelegation =
+    forbidsSubagents ||
+    (turnSubagentDelta !== "allow" && Boolean(currentTurnSignals?.declinesDelegation));
   const declinesModelSwitch = hasFreshInput
     ? DECLINES_MODEL_SWITCH_RE.test(executionProse)
     : Boolean(midTurnSignals?.declinesModelSwitch);
@@ -2417,7 +2555,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     stateChanged = true;
     const surface = detectHostSurface(payload);
     const teamworkCap = resolveHostSlashCapability(payload, "teamwork");
-    if (effSettings.planTier === "paid" && surface === "app" && teamworkCap !== "unavailable") {
+    if (effSettings.planTier === "paid" && surface === "app" && teamworkCap !== "unavailable" && !declinesDelegation) {
       const summary = sanitizeSnippet(intentProse, 36) || "仓库级迁移与重构";
       const capabilityGuard =
         teamworkCap === "unknown"
@@ -2764,7 +2902,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const filesLabel = activeTestWeakening.files.join("、");
     const detail = formatTestWeakeningDetailZh(activeTestWeakening);
     const hasPendingFreePlanReview = Boolean(
-      plan?.reviewRequested && planReviewEnabled && !plan.skipReview
+      plan?.reviewRequested && planReviewEnabled && !plan.skipReview && !plan.delegationProhibited && !forbidsSubagents
     );
     const planReconcileNote = plan?.hasApprovedPlanSpec
       ? ` Retain the approved implementation plan (${plan.planArtifactLabel || "implementation_plan.md"} / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).`
@@ -2811,6 +2949,41 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       }),
       shouldResetEvents,
       reasonCode: "todo_comment_soft_audit",
+      stateChanged,
+      metrics
+    };
+  }
+
+  const hasPriorLightExecActivity = Boolean(
+    nextState.lastLightExecTurn > 0 ||
+      nextState.lastLightExecKey ||
+      nextState.freePlan?.lightExecutorSuggested ||
+      nextState.freePlan?.lightExecutorDispatched ||
+      (Array.isArray(nextState.lightExecWorkerIds) && nextState.lightExecWorkerIds.length > 0) ||
+      (Array.isArray(transcriptTail?.launchedLightExecutorIds) && transcriptTail.launchedLightExecutorIds.length > 0) ||
+      transcriptTail?.previousFlash?.id ||
+      transcriptTail?.currentFlash?.id
+  );
+  if (
+    effSettings.lightExecutorMode === "off" &&
+    hasPriorLightExecActivity &&
+    !nextState.lightExecOffNoticed &&
+    !uiOnly &&
+    !isPostCompactCourtesyTurn &&
+    !activePlanBlock &&
+    !transcriptTail?.awaitingUserApprovalOrQuestion
+  ) {
+    nextState.lightExecOffNoticed = true;
+    stateChanged = true;
+    return {
+      nextState,
+      injectStep: buildInjectStep({
+        uiOnly,
+        systemMessage:
+          "[agy-cmd] 面板「强规划·轻执行」当前已关闭（仅关轻执行）。请忽略本会话早前的轻执行派工指令，不要再派发降档 self 轻执行子智能体、通过 send_message 复用旧轻执行 worker 或输出「[agy-cmd → 强规划·轻执行]」，直接在主会话完成后续修改（已发生的执行记录与盲审/测试门禁仍保留生效）。"
+      }),
+      shouldResetEvents,
+      reasonCode: "light_executor_disabled_notice",
       stateChanged,
       metrics
     };
@@ -2898,9 +3071,16 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     return { decision: "allow", reason: "", reasonCode: "non_target_tool" };
   }
 
-  const inputEnvelope =
-    nonEmptyString(payload.lastUserInput ?? payload.last_user_input) ||
-    nonEmptyString(transcriptTail?.latestUserInput);
+  const rawPayloadUserInput = nonEmptyString(payload.lastUserInput ?? payload.last_user_input);
+  const rawTxUserInput = nonEmptyString(transcriptTail?.latestUserInput);
+  const planInputEnvelope = rawPayloadUserInput || rawTxUserInput;
+  const txInputIsStale = Boolean(
+    !rawPayloadUserInput &&
+      rawTxUserInput &&
+      prevState.lastUserInputHash &&
+      hashUserInput(unwrapUserRequestText(rawTxUserInput)) !== prevState.lastUserInputHash
+  );
+  const inputEnvelope = rawPayloadUserInput || (txInputIsStale ? "" : rawTxUserInput);
   const rawUserText = unwrapUserRequestText(inputEnvelope);
 
   // 1. exit_plan_mode approval guard
@@ -2910,7 +3090,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     }
     const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
     const approval = resolvePendingPlanApprovalState(
-      inputEnvelope,
+      planInputEnvelope,
       transcriptTail,
       analyzeEventMetrics(resolvedEvents).latestPlanModeBlock,
       prevState.lastTurnStartTs,
@@ -2938,39 +3118,168 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     };
   }
 
-  // 2. invoke_subagent(research): inject Host-Verified Review Ground Truth via overwrite (P0 #1)
-  if (bareTool === "invoke_subagent") {
+  // 2. Subagent / multi-agent deterministic guardrails + invoke_subagent(research) Ground Truth overwrite
+  if (SUBAGENT_GUARD_TOOLS.has(bareTool)) {
+    const guardState = { ...prevState };
+    let guardStateChanged = false;
+    const mergedWorkers = mergeLightExecWorkerIds(guardState.lightExecWorkerIds, transcriptTail);
+    if (mergedWorkers.changed) {
+      guardState.lightExecWorkerIds = mergedWorkers.ids;
+      guardStateChanged = true;
+    }
+
+    const userProse = rawUserText ? extractProseForIntent(rawUserText, { full: true }) : "";
+    const policyDelta = userProse ? resolveSubagentPolicyDelta(userProse) : null;
+    if (policyDelta && syncSubagentProhibitionState(guardState, policyDelta)) {
+      guardStateChanged = true;
+    }
+    const sessionForbids =
+      policyDelta === "allow"
+        ? false
+        : Boolean(
+            policyDelta === "forbid" ||
+              guardState.sessionForbidsSubagents ||
+              prevState.lastTurnSignals?.forbidsSubagents ||
+              guardState.freePlan?.delegationProhibited ||
+              guardState.strictReview?.delegationProhibited
+          );
+    const singleTurnSlash = rawUserText
+      ? parseLeadingAuthorizedSlashCommand(rawUserText)
+      : nonEmptyString(prevState.lastTurnSignals?.leadingAuthorizedSlash);
+
+    // 2A. Session-sticky subagent ban (hard deny, runs before blind-review Ground Truth overwrite)
+    if (sessionForbids) {
+      if (bareTool === "swarm") {
+        const action = decodeQuotedScalar(effectiveArgs.action ?? effectiveArgs.Action).toLowerCase();
+        if (action === "kill" || action === "status") {
+          return {
+            decision: "allow",
+            reason: "",
+            reasonCode: "swarm_teardown_allowed",
+            ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+          };
+        }
+      }
+      if ((bareTool === "post_message" || bareTool === "post_board") && isBoardCleanDonePost(effectiveArgs)) {
+        return {
+          decision: "allow",
+          reason: "",
+          reasonCode: "swarm_done_post_allowed",
+          ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+        };
+      }
+      if (!isAllowedBySingleTurnSlash(singleTurnSlash, bareTool, effectiveArgs)) {
+        if (syncSubagentProhibitionState(guardState, "forbid")) {
+          guardStateChanged = true;
+        }
+        return {
+          decision: "deny",
+          reason:
+            "[agy-cmd 禁止子智能体拦截] 当前会话已禁止调用子智能体或多代理派工，已硬拒绝此次调用。请直接在主会话完成全部操作，不要尝试绕过或改用其他代理/板面派工工具；如需解除，请等待用户明确说「允许调用子智能体」。",
+          reasonCode: "subagent_forbidden_denied",
+          ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+        };
+      }
+    }
+
+    // 2B. Light-executor OFF deterministic guard (blocks unsolicited downgraded self & stale light worker reuse)
+    if (effSettings.lightExecutorMode === "off" && !sessionForbids) {
+      const nativeAutonomyTurn = Boolean(
+        guardState.swarmActive ||
+          guardState.goalActive ||
+          Boolean(singleTurnSlash) ||
+          (rawUserText ? LEADING_GOAL_SLASH_RE.test(rawUserText) : Boolean(prevState.lastTurnSignals?.leadingGoal))
+      );
+      const userRequestsLightSelf = rawUserText
+        ? Boolean(policyDelta !== "forbid" && EXPLICITLY_REQUESTS_LIGHT_SELF_RE.test(userProse))
+        : Boolean(prevState.lastTurnSignals?.requestsLightSelf);
+
+      if (!nativeAutonomyTurn && !userRequestsLightSelf) {
+        if (bareTool === "invoke_subagent") {
+          const activeModel =
+            nonEmptyString(transcriptTail?.latestModel) || nonEmptyString(prevState.lastActiveModel);
+          const settingsModel =
+            nonEmptyString(transcriptTail?.latestSettingsModel) || nonEmptyString(prevState.lastSettingsModel);
+          if (hasLightExecutorSelfTarget(effectiveArgs, { activeModel, settingsModel })) {
+            return {
+              decision: "deny",
+              reason:
+                "[agy-cmd 强规划·轻执行拦截] 面板「强规划·轻执行」当前为关闭（仅关轻执行），禁止未经用户明确要求私自派发降档/轻量 self 子智能体执行。请直接在主会话完成规划与修改，不要输出「[agy-cmd → 强规划·轻执行]」。",
+              reasonCode: "light_executor_off_denied",
+              ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+            };
+          }
+        } else if (bareTool === "send_message") {
+          const recipient = normalizeSubagentRole(effectiveArgs.Recipient ?? effectiveArgs.recipient);
+          const knownLightIds = new Set(mergedWorkers.ids);
+          if (recipient && knownLightIds.has(recipient)) {
+            return {
+              decision: "deny",
+              reason:
+                "[agy-cmd 强规划·轻执行拦截] 面板「强规划·轻执行」当前已关闭，禁止继续通过 send_message 向此前的轻执行 worker 派单。请直接在主会话完成本轮任务。",
+              reasonCode: "light_executor_off_send_denied",
+              ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+            };
+          }
+        }
+      }
+    }
+
+    if (bareTool !== "invoke_subagent") {
+      return {
+        decision: "allow",
+        reason: "",
+        reasonCode: "subagent_guard_allowed",
+        ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+      };
+    }
+
     const researchTargets = extractInvokeSubagentResearchTargets(effectiveArgs);
     if (researchTargets.kind === "none") {
-      return { decision: "allow", reason: "", reasonCode: "non_research_subagent" };
+      return {
+        decision: "allow",
+        reason: "",
+        reasonCode: "non_research_subagent",
+        ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+      };
     }
     const reviewEnabled = effSettings.freePlanReviewEnabled || effSettings.strictDeliveryMode;
     const activeLedgerKind =
-      prevState.freePlan?.reviewRequested && !prevState.freePlan?.reviewCompleted
+      guardState.freePlan?.reviewRequested && !guardState.freePlan?.reviewCompleted
         ? "freePlan"
-        : prevState.strictReview?.reviewRequested && prevState.strictReview?.reviewStatus !== "passed"
+        : guardState.strictReview?.reviewRequested && guardState.strictReview?.reviewStatus !== "passed"
           ? "strictReview"
           : "";
     const activeLedger =
       activeLedgerKind === "freePlan"
-        ? prevState.freePlan
+        ? guardState.freePlan
         : activeLedgerKind === "strictReview"
-          ? prevState.strictReview
+          ? guardState.strictReview
           : null;
     if (!reviewEnabled || !activeLedger) {
-      return { decision: "allow", reason: "", reasonCode: "no_active_blind_review" };
+      return {
+        decision: "allow",
+        reason: "",
+        reasonCode: "no_active_blind_review",
+        ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+      };
     }
 
     const toolCallId = nonEmptyString(toolCall.id);
-    const prevInjectedIds = Array.isArray(prevState.preToolInjectedCallIds) ? prevState.preToolInjectedCallIds : [];
+    const prevInjectedIds = Array.isArray(guardState.preToolInjectedCallIds) ? guardState.preToolInjectedCallIds : [];
     if (toolCallId && prevInjectedIds.includes(toolCallId)) {
-      return { decision: "allow", reason: "", reasonCode: "ground_truth_already_injected" };
+      return {
+        decision: "allow",
+        reason: "",
+        reasonCode: "ground_truth_already_injected",
+        ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+      };
     }
 
     const preToolNowMs = Number(options.nowMs) || Date.now();
-    const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, prevState.resolvedSteps);
-    const floorTs = prevState.turnAuditFloorTs || prevState.lastTurnStartTs || 0;
-    const floorStep = Number.isInteger(prevState.turnAuditFloorStep) ? prevState.turnAuditFloorStep : -1;
+    const { resolvedEvents } = reconcileEventsWithTranscript(events, transcriptTail, guardState.resolvedSteps);
+    const floorTs = guardState.turnAuditFloorTs || guardState.lastTurnStartTs || 0;
+    const floorStep = Number.isInteger(guardState.turnAuditFloorStep) ? guardState.turnAuditFloorStep : -1;
     const preToolWsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
       ? payload.workspacePaths ?? payload.workspace_paths
       : [];
@@ -2979,8 +3288,8 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     const turnFacts = collectTurnIntegrityFacts(resolvedEvents, floorTs, floorStep, preToolDefaultCwd);
     const effectiveDeliveryGate = isEffectiveDeliveryGateEnabled(effSettings);
     const advancedGate =
-      effectiveDeliveryGate && prevState.deliveryGate
-        ? advanceDeliveryGate(prevState.deliveryGate, resolvedEvents, effSettings.deliveryTestCommand)
+      effectiveDeliveryGate && guardState.deliveryGate
+        ? advanceDeliveryGate(guardState.deliveryGate, resolvedEvents, effSettings.deliveryTestCommand)
         : null;
     const activeWeak = collectActiveTestWeakening(resolvedEvents, floorTs, effectiveDeliveryGate, floorStep);
 
@@ -3041,7 +3350,12 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     });
     const overwrite = buildResearchPromptOverwrite(effectiveArgs, gt.text);
     if (!overwrite) {
-      return { decision: "allow", reason: "", reasonCode: "overwrite_not_applicable" };
+      return {
+        decision: "allow",
+        reason: "",
+        reasonCode: "overwrite_not_applicable",
+        ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
+      };
     }
     const snapRec = {
       toolCallId,
@@ -3065,7 +3379,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       lastDispatchSnap: snapRec
     };
     const nextState = {
-      ...prevState,
+      ...guardState,
       [activeLedgerKind]: updatedLedger,
       ...(toolCallId ? { preToolInjectedCallIds: [...prevInjectedIds.slice(-15), toolCallId] } : {})
     };
@@ -3497,9 +3811,18 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
         ? deriveTurnSignals(prevState.lastUserInput, payload.workspacePaths ?? payload.workspace_paths)
         : null;
   const fullStopIntentProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
-  const stopDeclinesDelegation = hasFreshInput
-    ? FORBIDS_SUBAGENTS_RE.test(fullStopIntentProse)
-    : Boolean(savedSignals?.forbidsSubagents);
+  const stopSubagentDelta = hasFreshInput ? resolveSubagentPolicyDelta(fullStopIntentProse) : null;
+  if (stopSubagentDelta && syncSubagentProhibitionState(nextState, stopSubagentDelta)) {
+    stateChanged = true;
+  }
+  const stopDeclinesDelegation =
+    stopSubagentDelta === "allow"
+      ? false
+      : Boolean(
+          stopSubagentDelta === "forbid" ||
+            nextState.sessionForbidsSubagents ||
+            savedSignals?.forbidsSubagents
+        );
 
   // Safety Brake 3: Do not double-continue when user explicitly invoked native `/goal`,
   // `/swarm`, `/teamwork`, `/boost`, `/run-workflow`, or when this conversation is an active Swarm coordinator.
