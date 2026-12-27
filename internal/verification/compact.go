@@ -278,9 +278,10 @@ func CarryPlanAcrossCompact(plan Object) Object {
 	next["carriedAcrossCompact"] = true
 	next["reminded"] = false
 	scopes := Object{}
+	prior := planScopes(plan["scopes"])
 	for _, item := range pending {
-		dir, cmd := raw(item["dir"]), raw(item["command"])
-		scope := clone(p.At(plan, "scopes", dir))
+		dir, cmd := audit.PathKey(raw(item["dir"])), raw(item["command"])
+		scope := clone(prior[dir])
 		scope["editStep"] = 0
 		scope["declared"] = cmd
 		checks := Object{}

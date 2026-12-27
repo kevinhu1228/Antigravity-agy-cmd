@@ -5,5 +5,12 @@ package fsx
 import "syscall"
 
 func IsAlive(pid int) bool {
-	return pid > 0 && pid <= 1<<31-1 && syscall.Kill(pid, 0) != syscall.ESRCH
+	if pid <= 0 || pid > 1<<31-1 {
+		return false
+	}
+	for {
+		if err := syscall.Kill(pid, 0); err != syscall.EINTR {
+			return err != syscall.ESRCH
+		}
+	}
 }

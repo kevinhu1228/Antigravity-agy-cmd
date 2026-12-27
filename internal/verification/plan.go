@@ -3,7 +3,9 @@ package verification
 import (
 	"cmp"
 	"slices"
+	"strings"
 
+	"github.com/zou172866/Antigravity-agy-cmd/internal/audit"
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
 )
 
@@ -18,23 +20,72 @@ func terminal(ev Object) bool {
 	return ev["kind"] == "cmd" && ev["terminal"] == true && ev["isFakeGreen"] != true
 }
 
+// Keep the original path for display, folding old Windows aliases into one
+// edit watermark and one receipt per command.
+func planScopes(value any) Object {
+	items := p.Obj(value)
+	out := Object{}
+	for _, dir := range keys(items) {
+		key := audit.PathKey(dir)
+		item := p.Obj(items[dir])
+		if item == nil {
+			continue
+		}
+		prev := p.Obj(out[key])
+		if prev == nil {
+			scope := clone(item)
+			if key != dir && scope["dir"] == nil {
+				scope["dir"] = dir
+			}
+			out[key] = scope
+			continue
+		}
+		if n, ok := index(item["editStep"]); ok {
+			if old, set := index(prev["editStep"]); !set || n >= old {
+				prev["editStep"], prev["declared"] = item["editStep"], item["declared"]
+			}
+		}
+		checks := clone(prev["checks"])
+		for cmd, v := range p.Obj(item["checks"]) {
+			checks[cmd] = mergePlanCheck(p.Obj(checks[cmd]), p.Obj(v))
+		}
+		prev["checks"] = checks
+	}
+	return out
+}
+
+// A carried failure predates step zero. Within the current timeline a
+// failure wins a same-step conflict in either callback order.
+func mergePlanCheck(old, next Object) Object {
+	n, ok := index(old["step"])
+	step, valid := index(next["step"])
+	if !valid {
+		return old
+	}
+	if ok && (n > step || n == step && old["carriedAcrossCompact"] != true && (old["passed"] == false || next["carriedAcrossCompact"] == true)) {
+		return old
+	}
+	if old["known"] == true && next["known"] != true {
+		next = clone(next)
+		next["known"] = true
+	}
+	return next
+}
+
 func recordPlanCheck(scopes, check Object, step int64, failed bool) {
 	dir, cmd := raw(check["scope"]), raw(check["command"])
 	if dir == "" || cmd == "" || failed && check["isChain"] == true {
 		return
 	}
-	prev := p.Obj(scopes[dir])
-	old := p.Obj(p.At(prev, "checks", cmd))
-	// A carried failure predates every step on the reset host timeline,
-	// including step zero. Conflicting callbacks on this timeline stay red.
-	if n, ok := index(old["step"]); ok && (n > step || n == step && old["passed"] == false && old["carriedAcrossCompact"] != true) {
-		return
+	key := audit.PathKey(dir)
+	scope := clone(scopes[key])
+	if key != dir && scope["dir"] == nil {
+		scope["dir"] = dir
 	}
-	scope := clone(prev)
 	checks := clone(scope["checks"])
-	checks[cmd] = Object{"step": step, "passed": !failed, "known": !failed || old["known"] == true}
+	checks[cmd] = mergePlanCheck(p.Obj(checks[cmd]), Object{"step": step, "passed": !failed, "known": !failed})
 	scope["checks"] = checks
-	scopes[dir] = scope
+	scopes[key] = scope
 }
 
 func AdvancePlan(plan Object, events any) Object {
@@ -42,7 +93,7 @@ func AdvancePlan(plan Object, events any) Object {
 		return nil
 	}
 	out := clone(plan)
-	scopes := clone(plan["scopes"])
+	scopes := planScopes(plan["scopes"])
 	out["scopes"] = scopes
 	for _, ev := range p.Objects(events) {
 		data := p.Obj(ev["planEvidence"])
@@ -63,11 +114,15 @@ func AdvancePlan(plan Object, events any) Object {
 				if dir == "" {
 					continue
 				}
-				scope := clone(scopes[dir])
+				key := audit.PathKey(dir)
+				scope := clone(scopes[key])
+				if key != dir && scope["dir"] == nil {
+					scope["dir"] = dir
+				}
 				if n, ok := index(scope["editStep"]); !ok || n <= step {
 					scope["editStep"] = step
 					scope["declared"] = edit["command"]
-					scopes[dir] = scope
+					scopes[key] = scope
 				}
 			}
 		}
@@ -131,7 +186,7 @@ func orderedKeys(items Object, orderField string, checks ...Object) []string {
 }
 func PendingPlanChecks(plan Object) []Object {
 	out := []Object{}
-	scopes := p.Obj(plan["scopes"])
+	scopes := planScopes(plan["scopes"])
 	for _, dir := range orderedKeys(scopes, "editStep") {
 		scope := p.Obj(scopes[dir])
 		step, ok := index(scope["editStep"])
@@ -151,13 +206,37 @@ func PendingPlanChecks(plan Object) []Object {
 		if cmd == "" {
 			continue
 		}
-		receipt := p.Obj(checks[planCheck(cmd)])
+		key := planCheck(cmd)
+		receipt := p.Obj(checks[key])
 		idx, known := index(receipt["step"])
 		recent := known && idx >= step
 		if recent && receipt["passed"] == true {
 			continue
 		}
-		out = append(out, Object{"dir": dir, "command": cmd, "failed": recent})
+		failed := recent
+		if parts := strings.Split(key, " && "); len(parts) > 1 {
+			if recent {
+				step = idx
+			}
+			var missing []string
+			for _, part := range parts {
+				r := p.Obj(checks[part])
+				if n, ok := index(r["step"]); ok && n >= step {
+					if r["passed"] == true {
+						continue
+					}
+					failed = true
+				}
+				missing = append(missing, part)
+			}
+			if len(missing) == 0 {
+				continue
+			}
+			if len(missing) < len(parts) {
+				cmd = strings.Join(missing, " && ")
+			}
+		}
+		out = append(out, Object{"dir": p.First(scope["dir"], dir), "command": cmd, "failed": failed})
 	}
 	return out
 }

@@ -7,7 +7,6 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/audit"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/evidence"
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
-	"github.com/zou172866/Antigravity-agy-cmd/internal/textutil"
 	v "github.com/zou172866/Antigravity-agy-cmd/internal/verification"
 )
 
@@ -61,8 +60,7 @@ func (c *Context) checkWrite(t p.Tool, waived bool) Object {
 	if t.Name == "apply_edits" && a["dryRun"] == true {
 		return allow("dry_run_skip")
 	}
-	meta := p.Pick(a, "ArtifactMetadata", "artifactMetadata")
-	if meta != nil && meta != "" && meta != false || textutil.Match(`(?i)implementation[_ -]?plan|plan\.md|[\\/]brain[\\/]`, p.Field(a, "Path", "path", "TargetFile", "targetFile")) {
+	if meta, plan := audit.ArtifactFlags(t); meta || plan {
 		return allow("edit_exempt")
 	}
 	cwd := p.First(a["cwd"], a["Cwd"], c.payload["cwd"])

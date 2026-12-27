@@ -277,9 +277,11 @@ func checkShell(t p.Tool, waived bool) Object {
 			return deny("fake_green_command_denied", "[agy-cmd 防伪绿拦截] "+hit.Reason+"。禁止用掩盖退出码的写法制造假通过，请去掉伪绿后缀按真实退出码运行测试。")
 		}
 	}
-	if !waived && t.Name == "run_command" {
-		if reason := testMutation(commands[0]); reason != "" {
-			return ask("shell_test_tamper_guard", "[agy-cmd 测试完整性保护] 检测到 "+reason+"。请确认是否允许通过 Shell 修改测试文件。")
+	if !waived {
+		for _, s := range commands {
+			if reason := testMutation(s); reason != "" {
+				return ask("shell_test_tamper_guard", "[agy-cmd 测试完整性保护] 检测到 "+reason+"。请确认是否允许通过 Shell 修改测试文件。")
+			}
 		}
 	}
 	return allow("cmd_integrity_ok")

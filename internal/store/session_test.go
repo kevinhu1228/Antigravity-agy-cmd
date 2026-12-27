@@ -15,6 +15,21 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
 )
 
+func TestCleanTempsLeavesReclaimFiles(t *testing.T) {
+	root := t.TempDir()
+	for _, name := range []string{"a.lock.reclaim.lock", "a.lock.reclaim.12.token.tmp", "ordinary.tmp"} {
+		if err := os.WriteFile(filepath.Join(root, name), nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := cleanTemps(root, time.Now().Add(2*ttl)); n != 1 {
+		t.Fatal(n)
+	}
+	if _, err := os.Stat(filepath.Join(root, "ordinary.tmp")); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
 func sample(kind string) Object {
 	switch kind {
 	case "fail":

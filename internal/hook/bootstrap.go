@@ -67,19 +67,19 @@ func guarded(event, root string, run func(string) Object) Object {
 	if !present {
 		return run(root)
 	}
-	if !blocked {
-		lock := filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-update.lock")
-		var result Object
-		err := fsx.WithLock(lock, 200*time.Millisecond, 2*time.Second, func() error {
-			if _, busy := updateMarker(root); !busy {
-				result = run(root)
-			}
-			return nil
-		})
-		if err == nil && result != nil {
-			return result
-		}
+	if !blocked && safeAfterLock(root) {
+		return run(root)
 	}
 	record("update_in_progress", event)
 	return neutral(event)
+}
+
+func safeAfterLock(root string) bool {
+	lock := filepath.Join(filepath.Dir(root), "."+filepath.Base(root)+"-update.lock")
+	var busy bool
+	err := fsx.WithLock(lock, 200*time.Millisecond, 2*time.Second, func() error {
+		_, busy = updateMarker(root)
+		return nil
+	})
+	return err == nil && !busy
 }

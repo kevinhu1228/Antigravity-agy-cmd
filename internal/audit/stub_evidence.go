@@ -151,52 +151,56 @@ func DetectStubPlaceholdersDetails(tool string, args, options Object) Object {
 	}
 	cwd := raw(options["cwd"])
 	entries := []Object{}
+	var files []editFile
 	if writeOnly(tool) {
 		name := target(args)
-		if !stubTarget(name) {
-			return nil
-		}
 		text, ok := content(args)
 		if !ok || text == "" {
 			return nil
 		}
-		f := editFile{name: name, key: CanonicalTestFileKey(name, cwd), label: NormalizeRelativeAuditPath(name)}
-		base := p.Obj(p.At(options, "turnStubBaselines", f.key))
-		overwrite := args["Append"] != true && args["append"] != true && (args["Overwrite"] == true || args["overwrite"] == true || base["existed"] == true)
-		after := countStubs(text, name)
-		var before stubCount
-		if overwrite {
-			// Without readable pre-write evidence a historical stub cannot be
-			// attributed to this turn. Preserve the evidence gap for Stop.
-			if !usableBase(base) {
-				return stubSummary(entries, len(after.hits()) > 0)
-			}
-			before.todos = p.Int(base["todoCount"])
-			for kind, details := range stubNames {
-				before.counts[kind] = p.Int(p.At(base, "counts", details.id))
-			}
+		files = []editFile{{name: name, key: CanonicalTestFileKey(name, cwd), label: NormalizeRelativeAuditPath(name),
+			whole: &WholeFileEdit{text, args["Overwrite"] == true || args["overwrite"] == true}}}
+	} else {
+		files, _ = edits(tool, args, cwd)
+	}
+	missing := false
+	for _, f := range files {
+		if !stubTarget(f.name) {
+			continue
 		}
 		var d stubDelta
-		d.compare(before, after)
-		if entry := d.entry(f, overwrite); entry != nil {
-			entries = append(entries, entry)
-		}
-	} else {
-		files, _ := edits(tool, args, cwd)
-		for _, f := range files {
-			if !stubTarget(f.name) {
-				continue
+		overwrite := false
+		if w := f.whole; w != nil {
+			base := p.Obj(p.At(options, "turnStubBaselines", f.key))
+			appendMode := writeOnly(tool) && (args["Append"] == true || args["append"] == true)
+			overwrite = !appendMode && (w.Overwrite || base["existed"] == true)
+			after := countStubs(w.Content, f.name)
+			var before stubCount
+			if overwrite {
+				// A historical stub cannot be attributed without a baseline.
+				if !usableBase(base) {
+					missing = missing || len(after.hits()) > 0
+					continue
+				}
+				before.todos = p.Int(base["todoCount"])
+				for kind, details := range stubNames {
+					before.counts[kind] = p.Int(p.At(base, "counts", details.id))
+				}
 			}
-			var d stubDelta
+			d.compare(before, after)
+		} else {
 			for _, h := range f.hunks {
 				d.compare(countStubs(h.before, f.name), countStubs(h.after, f.name))
 			}
-			if entry := d.entry(f, false); entry != nil {
-				entries = append(entries, entry)
+		}
+		if entry := d.entry(f, overwrite); entry != nil {
+			if abs := absolute(f.name, cwd); abs != "" {
+				entry["absPath"] = abs
 			}
+			entries = append(entries, entry)
 		}
 	}
-	return stubSummary(entries, false)
+	return stubSummary(entries, missing)
 }
 
 func FilterStubsByAppliedFiles(stubs, partial Object, cwd string) Object {
@@ -214,7 +218,7 @@ func VerifyActiveExecStubsOnDisk(entries any, cwd string, roots any, baselines O
 		if len(hits) == 0 {
 			continue
 		}
-		abs, root, allowed := resolve(p.Field(row, "rawFile", "path"), cwd, roots)
+		abs, root, allowed := resolve(p.Field(row, "absPath", "rawFile", "path"), cwd, roots)
 		if !allowed || abs == "" {
 			active = append(active, row)
 			continue

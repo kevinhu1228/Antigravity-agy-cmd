@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -119,10 +120,13 @@ func TestPruneLeavesNewContentsAndChangedPathsAlone(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(outside, link); err != nil {
-					if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
-						t.Skipf("symlink privilege unavailable: %v", err)
+					if runtime.GOOS != "windows" || !errors.Is(err, syscall.Errno(1314)) {
+						t.Fatal(err)
 					}
-					t.Fatal(err)
+					t.Log("testing parent replacement with a Windows junction (no symlink privilege)")
+					if err := exec.Command("node", "-e", `require("node:fs").symlinkSync(process.argv[1],process.argv[2],"junction")`, outside, link).Run(); err != nil {
+						t.Fatal(err)
+					}
 				}
 			}
 			tx := newTransaction(root, "2.2.0", "2.3.0")
@@ -214,12 +218,34 @@ func TestMarkerClassificationAndLocking(t *testing.T) {
 	if _, err := Recover(root); Reason(err) != "busy" {
 		t.Fatal("live marker ignored", err)
 	}
+	for _, phase := range []string{"staging", "replacing"} {
+		put(t, root, MarkerName, toJSON(t, marker{Phase: phase, PID: os.Getpid(), StartedAt: time.Now().Add(-time.Hour).UnixMilli()}))
+		if _, err := Recover(root); Reason(err) != "busy" {
+			t.Fatal("reclaimed old live transaction", phase, err)
+		}
+	}
 	put(t, root, MarkerName, toJSON(t, map[string]any{"phase": "committed", "pid": os.Getpid()}))
 	if state, err := Recover(root); state != "cleaned_committed" || err != nil {
 		t.Fatal(state, err)
 	}
-	put(t, root, MarkerName, []byte("legacy marker"))
 	then := time.Now().Add(-time.Hour)
+	put(t, root, MarkerName, []byte(`{"phase":"staging","pid":"unknown"}`))
+	if err := os.Chtimes(path, then, then); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Recover(root); Reason(err) != "pathConflict" {
+		t.Fatal("unknown owner reclaimed", err)
+	}
+	for _, data := range []string{`{"phase":"staging","schemaVersion":2}`, `{"phase":"staging","pid":0}`, `{"phase":"staging","pid":null}`} {
+		put(t, root, MarkerName, []byte(data))
+		if err := os.Chtimes(path, then, then); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Recover(root); Reason(err) != "busy" {
+			t.Fatal("reclaimed unknown owner", data, err)
+		}
+	}
+	put(t, root, MarkerName, []byte("legacy marker"))
 	if err := os.Chtimes(path, then, then); err != nil {
 		t.Fatal(err)
 	}

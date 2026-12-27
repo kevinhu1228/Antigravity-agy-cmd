@@ -61,7 +61,9 @@ func TestFrozenBundleAndStaticImports(t *testing.T) {
 		files[name] = save
 	}
 	for _, req := range []string{"../x", "docs/research.md", "hooks/future.mjs", "agents/a.md"} {
-		files[bundlePath] = toJSON(t, map[string]any{"requiredFiles": []string{req}})
+		m := minimum()
+		m.RequiredFiles = append(m.RequiredFiles, req)
+		files[bundlePath] = toJSON(t, m)
 		if _, err := prepare(files, v, root, false); Reason(err) != "incomplete" {
 			t.Errorf("%q allowed: %v", req, err)
 		}
@@ -198,5 +200,52 @@ func TestNativePlatformAndRequiredFiles(t *testing.T) {
 	}
 	if _, ok := service.staticRelease(signTestRelease(t, service, "2.5.0", strings.Repeat("a", 64))); ok {
 		t.Fatal("universal selected as native")
+	}
+}
+
+func TestNarrowedIncomingManifest(t *testing.T) {
+	root := t.TempDir()
+	files := sourceFiles(t)
+	v := LocalVersion(repoRoot)
+	m := minimum()
+	// A retired optional requirement from the installed bundle must not
+	// widen or veto a valid newer layout.
+	installed := minimum()
+	installed.RequiredFiles = append(installed.RequiredFiles, "test/retired.js")
+	put(t, root, bundlePath, toJSON(t, installed))
+	m.BundleDirs = m.BundleDirs[:len(m.BundleDirs)-1]
+	m.BundleRootFiles = []string{"plugin.json", "package.json", "hooks.json"}
+	files["test/retired.js"] = []byte("ignored")
+	files["LICENSE"] = []byte("ignored")
+	files[bundlePath] = toJSON(t, m)
+	got, err := prepare(files, v, root, false)
+	if err != nil || got["LICENSE"] != nil || got["test/retired.js"] != nil {
+		t.Fatal("layout widened", err)
+	}
+	delete(files, "test/retired.js")
+	if _, err = prepare(files, v, root, false); err != nil {
+		t.Fatal("stale installed requirements vetoed candidate", err)
+	}
+	files["test/retired.js"] = []byte("present but excluded")
+	m.RequiredFiles = append(m.RequiredFiles, "test/retired.js")
+	files[bundlePath] = toJSON(t, m)
+	if _, err = prepare(files, v, root, false); Reason(err) != "incomplete" {
+		t.Fatal(err)
+	}
+}
+
+func TestUntrustedNativeHookPin(t *testing.T) {
+	src := nativeSource(t)
+	files, err := sourceBundle(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files["hooks.json"] = PinHooks(files["hooks.json"], src)
+	if _, err := prepare(files, LocalVersion(src), slot(t), true); Reason(err) != "incomplete" {
+		t.Fatal("archive supplied a local pin", err)
+	}
+	put(t, src, "hooks.json", PinHooks(files["hooks.json"], nativeSource(t)))
+	if _, _, err = Sync(src, slot(t)); Reason(err) != "incomplete" {
+		t.Fatal("foreign hook pin", err)
 	}
 }

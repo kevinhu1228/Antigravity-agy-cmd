@@ -15,6 +15,10 @@ func TestReviewFindingsWin(t *testing.T) {
 		{"Verdict: pass\nBlocking:\n- 移除测试", "fix_required", true},
 		{"**Verdict**: approved\nPlan Reconciliation: A - 未实现", "fix_required", true},
 		{"Verdict: 通过\nMissing Evidence: 未测", "insufficient_evidence", true},
+		{"Verdict: 通过。\nBlocking: None\n\n总结", "pass", false},
+		{"Verdict: 通过（无阻断）\nMissing Evidence: 无\n\nAll tests pass", "pass", false},
+		{"Verdict: 通过。\nRequirement Reconciliation:\n- A：已实现\n\n- B：遗漏（边界）", "fix_required", true},
+		{"Verdict: 未能通过", "fix_required", false},
 		{"Verdict: 不通过", "fix_required", false},
 		{"随便说的 pass", "unknown", false},
 	} {
@@ -29,7 +33,7 @@ func TestNegativeAndIncompleteReview(t *testing.T) {
 		"Verdict: not passed", "Verdict: not approved", "Verdict: conditional pass",
 		"Verdict: ok so far, checking tests", "Verdict: 部分通过",
 		"Verdict: Pass\n## Blocking\n- 主线程锁丢失\n## Missing Evidence\n- 未跑单测",
-		"Verdict: Pass\nBlocking: None\n\n- 新增回归",
+		"Verdict: Pass\nBlocking: None\n- 新增回归",
 	} {
 		if v := Verdict(text); v["status"] == "pass" {
 			t.Errorf("%q: %+v", text, v)

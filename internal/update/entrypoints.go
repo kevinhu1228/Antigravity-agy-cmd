@@ -112,6 +112,10 @@ var handlerTail = sync.OnceValue(func() *regexp.Regexp {
 })
 
 func renderHooks(raw []byte, root string, native bool) ([]byte, bool) {
+	return bindHooks(raw, root, native, nil, root)
+}
+
+func bindHooks(raw []byte, root string, native bool, selected map[string][]byte, localSource string) ([]byte, bool) {
 	var doc map[string]any
 	if decode(raw, &doc) != nil {
 		return raw, false
@@ -121,11 +125,17 @@ func renderHooks(raw []byte, root string, native bool) ([]byte, bool) {
 		handler, _ := h.(map[string]any)
 		cmd, _ := handler["command"].(string)
 		if native && strings.HasSuffix(cmd, " hook "+event) {
+			if selected != nil && (!safeRoot(localSource) || cmd != quoted(NativePath(localSource))+" hook "+event) {
+				return false
+			}
 			handler["command"] = quoted(NativePath(root)) + " hook " + event
 			return true
 		}
 		m := handlerTail().FindStringSubmatch(cmd)
 		if m == nil || m[1] != event || strings.EqualFold(m[2], "bootstrap.mjs") || strings.Contains(m[2], "..") {
+			return false
+		}
+		if selected != nil && len(selected["hooks/"+m[2]]) == 0 {
 			return false
 		}
 		if native {

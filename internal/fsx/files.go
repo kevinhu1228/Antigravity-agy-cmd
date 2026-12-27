@@ -7,10 +7,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -108,64 +111,125 @@ func readOwner(path string) (owner, error) {
 	}
 	var o owner
 	if json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &o) != nil {
-		return owner{}, nil
+		// A malformed token or timestamp must not hide a readable live PID.
+		return owner{PID: o.PID}, nil
 	}
 	return o, nil
 }
 
-func abandoned(path string, stale, grace time.Duration) (owner, bool) {
+type staleLock struct {
+	owner
+	file os.FileInfo
+}
+
+func abandoned(path string, stale, grace time.Duration) (staleLock, bool) {
 	st, err := os.Lstat(path)
-	if err != nil || !st.Mode().IsRegular() {
-		return owner{}, false
-	}
-	age := time.Since(st.ModTime())
-	if age < grace {
-		return owner{}, false
+	if err != nil || !st.Mode().IsRegular() || time.Since(st.ModTime()) < grace {
+		return staleLock{}, false
 	}
 	o, err := readOwner(path)
 	if err != nil {
-		return owner{}, false
+		return staleLock{}, false
 	}
 	if o.PID > 0 {
-		return o, !IsAlive(o.PID)
+		return staleLock{o, st}, !IsAlive(o.PID)
 	}
-	return o, age > stale
+	return staleLock{o, st}, time.Since(st.ModTime()) > stale
 }
 
-// Reclaim serializes competing reclaimers. An ordinary acquisition always starts with
-// O_EXCL. Only a stale file needs a second claim and an ownership recheck.
+// Verify identity before and after moving, including tokenless legacy files.
+// Link never overwrites a successor. Preserve the moved file if restore fails.
+func retire(path string, expected staleLock, stale, grace time.Duration) bool {
+	same := func(name string) bool {
+		cur, ok := abandoned(name, stale, grace)
+		return ok && expected.owner == cur.owner && os.SameFile(expected.file, cur.file)
+	}
+	moved := path + ".reclaim." + strconv.Itoa(os.Getpid()) + "." + Token() + ".tmp"
+	if !same(path) || os.Rename(path, moved) != nil {
+		return false
+	}
+	if same(moved) && os.Remove(moved) == nil {
+		return true
+	}
+	if os.Link(moved, path) == nil {
+		_ = os.Remove(moved)
+	}
+	return false
+}
+
+func createLock(path, token string) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+	if err != nil {
+		return err
+	}
+	err = json.NewEncoder(f).Encode(owner{os.Getpid(), token, time.Now().UnixMilli()})
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(path)
+	}
+	return err
+}
+
+// Reclaim shares the JS guard protocol. Never age out a live owner.
 func Reclaim(path string, stale, grace time.Duration) bool {
 	expected, ok := abandoned(path, stale, grace)
 	if !ok {
 		return false
 	}
-	claim := path + ".reclaim.tmp"
-	f, err := os.OpenFile(claim, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil {
-		if st, e := os.Lstat(claim); e == nil && time.Since(st.ModTime()) > time.Minute {
-			os.Remove(claim)
+	guard, token := path+".reclaim.lock", Token()
+	retryUnlock(guard)
+	if err := createLock(guard, token); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return false
 		}
-		return false
+		const expiry = 5 * time.Second
+		old, ok := abandoned(guard, expiry, 0)
+		if !ok || !retire(guard, old, expiry, 0) || createLock(guard, token) != nil {
+			return false
+		}
 	}
-	f.Close()
-	defer os.Remove(claim)
-	current, ok := abandoned(path, stale, grace)
-	return ok && current == expected && os.Remove(path) == nil
+	defer unlock(guard, token)
+	return retire(path, expected, stale, grace)
 }
 
-// Check ownership again after every sharing violation: another writer may
-// have acquired the same path in the meantime.
+// Only completed callbacks can enqueue a release. Never use PID alone or
+// turn a successful commit into a failed write when cleanup is deferred.
+var pendingUnlocks sync.Map // path -> token
+
+func retryUnlock(path string) {
+	if token, ok := pendingUnlocks.LoadAndDelete(path); ok {
+		if err := release(path, token.(string)); err != nil {
+			pendingUnlocks.LoadOrStore(path, token)
+		}
+	}
+}
+
 func unlock(path, token string) {
+	if err := release(path, token); err != nil {
+		pendingUnlocks.Store(path, token)
+		log.Printf("lock release deferred (%s): %v", filepath.Base(path), errors.Unwrap(err))
+		// Give other processes a chance even if this panel stays idle. Later
+		// acquisitions also retry, without starting another timer.
+		time.AfterFunc(time.Second, func() { retryUnlock(path) })
+	}
+}
+
+func release(path, token string) error {
 	for i := 1; ; i++ {
 		o, err := readOwner(path)
 		if err == nil {
 			if o.Token != token {
-				return
+				return nil
 			}
 			err = os.Remove(path)
 		}
-		if err == nil || i >= 6 || !WindowsSharingError(err) {
-			return
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if i >= 6 || !WindowsSharingError(err) {
+			return err
 		}
 		time.Sleep(time.Duration(i) * 8 * time.Millisecond)
 	}
@@ -179,24 +243,15 @@ func WithLock(path string, wait, stale time.Duration, fn func() error) error {
 		return err
 	}
 	token := Token()
-	record, _ := json.Marshal(owner{os.Getpid(), token, time.Now().UnixMilli()})
-	record = append(record, '\n')
 	deadline := time.Now().Add(wait)
 	grace := 100 * time.Millisecond
 	if strings.HasSuffix(path, "-update.lock") {
 		grace = 200 * time.Millisecond
 	}
 	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
+		retryUnlock(path)
+		err := createLock(path, token)
 		if err == nil {
-			_, err = f.Write(record)
-			if closeErr := f.Close(); err == nil {
-				err = closeErr
-			}
-			if err != nil {
-				os.Remove(path)
-				return err
-			}
 			defer unlock(path, token)
 			return fn()
 		}

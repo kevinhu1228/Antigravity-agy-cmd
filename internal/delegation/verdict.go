@@ -34,11 +34,11 @@ func omission(rows []string) string {
 }
 func decision(raw string) string {
 	switch {
-	case textutil.Match(`(?i)需修复|需修订|不通过|未通过|fail(?:ed)?|fix_required|changes?\s+requested|rejected|\bnot\s+(?:pass(?:ed)?|approved|ok)\b`, raw):
+	case textutil.Match(`(?i)需修复|需修订|不通过|未能?通过|fail(?:ed)?|fix_required|changes?\s+requested|rejected|\bnot\s+(?:pass(?:ed)?|approved|ok)\b`, raw):
 		return "fix_required"
 	case textutil.Match(`(?i)证据不足|insufficient(?:_|\s+)evidence|inconclusive|unverified|\b(?:conditional|partial|pending|in progress|not yet|so far|checking)\b|有条件|部分通过|未完成|暂未`, raw):
 		return "insufficient_evidence"
-	case textutil.Match(`(?i)(?:^|\b)(?:通过|pass(?:ed)?|approved|ok)(?:\b|$)`, raw):
+	case textutil.Match(`(?i)(?:^|[\s\p{P}])通过(?:[\s\p{P}]|$)|\b(?:pass(?:ed)?|approved|ok)\b`, raw):
 		return "pass"
 	}
 	return "unknown"
@@ -62,7 +62,7 @@ func Verdict(reply string) Object {
 		}
 		if clean := strings.TrimSpace(line); clean != "" {
 			parts[current] = append(parts[current], clean)
-		} else if len(parts[current]) > 0 && current == "verdict" {
+		} else if len(parts[current]) > 0 && (current == "verdict" || current == "blocking" || current == "missing") {
 			current = ""
 		}
 	}

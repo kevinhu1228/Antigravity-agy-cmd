@@ -7,6 +7,11 @@ import (
 )
 
 func watchNative(ctx context.Context, _ string, files []string, ready, notify func()) {
+	watchQueue(ctx, files, ready, notify, syscall.Kevent)
+}
+
+func watchQueue(ctx context.Context, files []string, ready, notify func(),
+	kevent func(int, []syscall.Kevent_t, []syscall.Kevent_t, *syscall.Timespec) (int, error)) {
 	queue, err := syscall.Kqueue()
 	if err != nil {
 		return
@@ -27,12 +32,20 @@ func watchNative(ctx context.Context, _ string, files []string, ready, notify fu
 		defer syscall.Close(fd)
 		changes = append(changes, syscall.Kevent_t{Ident: uint64(fd), Filter: syscall.EVFILT_VNODE, Flags: syscall.EV_ADD | syscall.EV_CLEAR, Fflags: syscall.NOTE_WRITE | syscall.NOTE_RENAME | syscall.NOTE_DELETE})
 	}
-	if _, err := syscall.Kevent(queue, changes, nil, nil); err != nil {
+	submit := func(changes, events []syscall.Kevent_t) error {
+		for {
+			_, err := kevent(queue, changes, events, nil)
+			if err != syscall.EINTR {
+				return err
+			}
+		}
+	}
+	if err := submit(changes, nil); err != nil {
 		return
 	}
 	canceled := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
-		syscall.Kevent(queue, []syscall.Kevent_t{{Ident: 1, Filter: syscall.EVFILT_USER, Fflags: syscall.NOTE_TRIGGER}}, nil, nil)
+		_ = submit([]syscall.Kevent_t{{Ident: 1, Filter: syscall.EVFILT_USER, Fflags: syscall.NOTE_TRIGGER}}, nil)
 		close(canceled)
 	})
 	defer func() {
@@ -43,7 +56,7 @@ func watchNative(ctx context.Context, _ string, files []string, ready, notify fu
 	ready()
 	var events [8]syscall.Kevent_t
 	for ctx.Err() == nil {
-		if _, err := syscall.Kevent(queue, nil, events[:], nil); err != nil {
+		if err := submit(nil, events[:]); err != nil || ctx.Err() != nil {
 			return
 		}
 		notify()

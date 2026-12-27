@@ -86,6 +86,10 @@ func DetectTestAssertionWeakeningDetails(tool string, args, options Object) Obje
 	skipTotal, dropTotal := 0, 0
 	for _, f := range files {
 		skipped, dropped := 0, 0
+		if w := f.whole; w != nil && !w.Overwrite {
+			h := hunk{after: w.Content}
+			skipped = diff(h, f.name).analyze(h, f.name, "new").addedSkip
+		}
 		for _, h := range f.hunks {
 			d := diff(h, f.name)
 			skip := d.next.total() - d.old.total()

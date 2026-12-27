@@ -83,6 +83,48 @@ func TestLockOwnership(t *testing.T) {
 		}
 	}
 }
+
+func TestReclaimGuard(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.lock")
+	guard := path + ".reclaim.lock"
+	write := func(p string, data owner, age time.Duration) {
+		t.Helper()
+		b, _ := json.Marshal(data)
+		if err := os.WriteFile(p, b, 0600); err != nil {
+			t.Fatal(err)
+		}
+		then := time.Now().Add(-age)
+		if err := os.Chtimes(p, then, then); err != nil {
+			t.Fatal(err)
+		}
+	}
+	malformed, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "ts": "unknown"})
+	if err := os.WriteFile(path, malformed, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if Reclaim(path, -1, 0) {
+		t.Fatal("invalid timestamp hid a live owner")
+	}
+	dead := owner{PID: 2147483646, Token: "old"}
+	for _, tc := range []struct {
+		o    owner
+		age  time.Duration
+		want bool
+	}{
+		{owner{PID: os.Getpid(), Token: "live"}, time.Hour, false},
+		{owner{}, time.Second, false}, {owner{}, 6 * time.Second, true}, {dead, time.Second, true},
+	} {
+		write(path, dead, time.Hour)
+		write(guard, tc.o, tc.age)
+		if Reclaim(path, time.Minute, 0) != tc.want {
+			t.Fatalf("guard %+v", tc)
+		}
+		if _, err := os.Stat(guard); os.IsNotExist(err) != tc.want {
+			t.Fatalf("guard cleanup %+v: %v", tc, err)
+		}
+	}
+}
+
 func TestMutualExclusion(t *testing.T) {
 	var active atomic.Int32
 	var wg sync.WaitGroup

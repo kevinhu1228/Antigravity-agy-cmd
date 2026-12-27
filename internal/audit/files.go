@@ -80,6 +80,33 @@ func cleanPath(s string) string {
 	return s
 }
 
+func HasMeaningfulArtifactMeta(v any) bool {
+	meta := p.Maybe(v)
+	for _, key := range []string{"RequestFeedback", "requestFeedback", "UserFacing", "userFacing", "Summary", "summary", "ArtifactType", "artifactType"} {
+		switch value := meta[key].(type) {
+		case bool:
+			return true
+		case string:
+			if strings.TrimSpace(value) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func IsBrainArtifactPlanPath(name string) bool {
+	return matches(`(?i)(?:^|[\\/])\.gemini[\\/]antigravity(?:-(?:ide|cli))?[\\/]brain[\\/][^\\/]+[\\/][^\\/]+\.md$`, cleanPath(name))
+}
+
+func ArtifactFlags(t p.Tool) (meta, plan bool) {
+	if t.Name == "apply_edits" {
+		return false, false
+	}
+	name := cleanPath(p.Str(p.Pick(t.Args, "Path", "path", "TargetFile", "targetFile")))
+	return strings.HasSuffix(strings.ToLower(name), ".md") && HasMeaningfulArtifactMeta(p.Pick(t.Args, "ArtifactMetadata", "artifactMetadata")), IsBrainArtifactPlanPath(name)
+}
+
 func IsSourcePath(s string) bool {
 	return matches(`(?i)\.(?:[cm]?[jt]sx?|vue|svelte|py|go|rs|java|kt|cs|c(?:pp|xx)?|h(?:pp)?|rb|php|swift|dart|sh|ps1)$`, s)
 }
@@ -245,10 +272,35 @@ func content(args Object) (string, bool) {
 	return s, ok
 }
 
+type WholeFileEdit struct {
+	Content   string
+	Overwrite bool
+}
+
+// Hunks take priority. Only a boolean true modifies create; a standalone
+// overwrite string is legacy file content, except for serialized flags.
+func ExtractWholeFileEdit(edit Object) *WholeFileEdit {
+	if len(p.List(Decoded(edit["hunks"]))) > 0 {
+		return nil
+	}
+	if s, ok := SourceText(edit["create"]).(string); ok {
+		return &WholeFileEdit{s, edit["overwrite"] == true}
+	}
+	if s, ok := SourceText(edit["overwrite"]).(string); ok {
+		switch strings.ToLower(strings.TrimSpace(s)) {
+		case "false", "true":
+			return nil
+		}
+		return &WholeFileEdit{s, true}
+	}
+	return nil
+}
+
 type hunk struct{ before, after string }
 type editFile struct {
 	name, key, label string
 	hunks            []hunk
+	whole            *WholeFileEdit
 }
 
 // Group before/after pairs in first-seen order. Empty strings are valid;
@@ -280,6 +332,13 @@ func edits(tool string, args Object, cwd string) ([]editFile, bool) {
 		if name == "" {
 			continue
 		}
+		key := CanonicalTestFileKey(name, cwd)
+		if batch {
+			if whole := ExtractWholeFileEdit(e); whole != nil {
+				result = append(result, editFile{name: name, key: key, label: NormalizeRelativeAuditPath(name), whole: whole})
+				continue
+			}
+		}
 		hs := Decoded(e["hunks"])
 		if hs == nil {
 			hs = []Object{e}
@@ -288,7 +347,6 @@ func edits(tool string, args Object, cwd string) ([]editFile, bool) {
 		if pairs == nil {
 			continue
 		}
-		key := CanonicalTestFileKey(name, cwd)
 		i, ok := seen[key]
 		if !ok {
 			i = len(result)

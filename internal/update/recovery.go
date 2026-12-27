@@ -80,6 +80,9 @@ func readMarker(root string) (marker, string, error) {
 		return m, "pathConflict", err
 	}
 	if decode(raw, &m) != nil {
+		if strings.HasPrefix(strings.TrimLeft(string(raw), "\ufeff \t\r\n"), "{") {
+			return marker{}, "pathConflict", problem("pathConflict")
+		}
 		m = marker{}
 	}
 	switch m.Phase {
@@ -88,8 +91,8 @@ func readMarker(root string) (marker, string, error) {
 	case "committed":
 		return m, "committed_stale", nil
 	}
-	if m.PID > 0 {
-		if fsx.IsAlive(m.PID) && (m.StartedAt == 0 || time.Since(time.UnixMilli(m.StartedAt)) <= legacyExpiry) {
+	if m.PID != 0 {
+		if m.PID < 0 || m.PID > 1<<31-1 || fsx.IsAlive(m.PID) {
 			return m, "active", nil
 		}
 		if m.Phase == "replacing" {
@@ -97,7 +100,10 @@ func readMarker(root string) (marker, string, error) {
 		}
 		return m, "stale", nil
 	}
-	if time.Since(info.ModTime()) <= legacyExpiry {
+	// Only legacy markers with no PID field may expire by age.
+	var fields map[string]json.RawMessage
+	hasPID := decode(raw, &fields) == nil && fields["pid"] != nil
+	if m.SchemaVersion >= 2 || hasPID || time.Since(info.ModTime()) <= legacyExpiry {
 		return m, "active", nil
 	}
 	if m.Phase == "replacing" {

@@ -33,9 +33,8 @@ type Manifest struct {
 var bootstrapFiles = [...]string{"hooks/bootstrap.mjs", "skills/agy-cmd/scripts/setup-auto-router.mjs",
 	"skills/agy-cmd/scripts/setup_auto_router.py", "sidecars/panel/server.mjs", "plugin.json"}
 
-// The frozen minimum is needed when installing into a pre-manifest release
-// or recovering with a missing panel. The parity test checks it against the
-// source manifest. A new archive may add requirements but cannot relax these.
+// The client owns the layout ceiling and the fallback used to recognize
+// installed versions. Incoming packages carry their own required file list.
 func minimum() Manifest {
 	skill := strings.Fields(`SKILL.md references/cli-config.md references/desktop-commands-matrix.md
         references/multi-agent-playbooks.md references/swarm-playbook.md references/workflow-playbook.md
@@ -207,33 +206,52 @@ func prepareBundle(files map[string][]byte, v, root string, native bool, localSo
 	if err != nil {
 		return nil, err
 	}
-	hooks, ok := renderHooks(selected["hooks.json"], root, native)
-	if !ok {
-		return nil, incomplete
-	}
 	if native && !safeRoot(root) {
 		return nil, problem("pathConflict")
 	}
-	selected["hooks.json"] = hooks
 	selected[sidecarPath] = renderSidecar(selected[sidecarPath], root, native)
 	return selected, nil
 }
 
-// Select and validate the payload without binding future commands to a
-// temporary directory. Only an actual target must be safe for the host shell.
+func incomingLayout(data []byte) (Manifest, bool) {
+	limit := minimum()
+	// Older manifests can omit a layout list. Explicit lists may only narrow it.
+	incoming := Manifest{BundleRootFiles: slices.Clone(limit.BundleRootFiles), BundleDirs: slices.Clone(limit.BundleDirs)}
+	if decode(data, &incoming) != nil || incoming.SchemaVersion != 1 || len(incoming.RequiredFiles) == 0 {
+		return Manifest{}, false
+	}
+	for _, file := range incoming.BundleRootFiles {
+		if !slices.Contains(limit.BundleRootFiles, file) {
+			return Manifest{}, false
+		}
+	}
+	for _, dir := range incoming.BundleDirs {
+		if !slices.Contains(limit.BundleDirs, dir) {
+			return Manifest{}, false
+		}
+	}
+	incoming.PreservedHiddenFiles = limit.PreservedHiddenFiles
+	return incoming, true
+}
+
+// Stage uses an empty root to validate without pinning temporary paths.
+// Only an installed local source may provide already-pinned native commands.
 func selectBundle(files map[string][]byte, v, root string, native bool, localSource string) (map[string][]byte, error) {
-	m := Bundle(root)
-	var incoming Manifest
-	if decode(files[bundlePath], &incoming) != nil || incoming.RequiredFiles == nil {
+	incoming, ok := incomingLayout(files[bundlePath])
+	if !ok {
 		return nil, incomplete
 	}
 	selected := make(map[string][]byte, len(files))
 	for name, b := range files {
-		if m.includes(name) && len(b) > 0 {
+		if incoming.includes(name) && len(b) > 0 {
 			selected[name] = b
 		}
 	}
-	for _, name := range append(m.RequiredFiles, incoming.RequiredFiles...) {
+	// These roots and directories cannot be dropped even if the incoming
+	// manifest also removes them from requiredFiles.
+	boot := []string{"plugin.json", "package.json", "hooks.json", bundlePath, sidecarPath,
+		"sidecars/panel/server.mjs", "sidecars/panel/server-runtime.mjs", "hooks/bootstrap.mjs"}
+	for _, name := range append(boot, incoming.RequiredFiles...) {
 		if len(selected[name]) == 0 {
 			return nil, incomplete
 		}
@@ -247,6 +265,11 @@ func selectBundle(files map[string][]byte, v, root string, native bool, localSou
 			return nil, problem("version")
 		}
 	}
+	hooks, ok := bindHooks(selected["hooks.json"], root, native, selected, localSource)
+	if !ok {
+		return nil, incomplete
+	}
+	selected["hooks.json"] = hooks
 	var sc sidecar
 	if decode(selected[sidecarPath], &sc) != nil || !sc.valid(native, localSource) ||
 		native && !validPane(selected[sidecarPath]) {

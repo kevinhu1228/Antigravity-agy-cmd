@@ -132,6 +132,9 @@ func cleanTemps(root string, now time.Time) int {
 	n := 0
 	for _, e := range entries {
 		name := e.Name()
+		if strings.HasSuffix(name, ".reclaim.lock") || strings.Contains(name, ".reclaim.") && strings.HasSuffix(name, ".tmp") {
+			continue
+		}
 		lock := strings.HasSuffix(name, ".lock")
 		if !e.Type().IsRegular() || (!lock && !strings.HasSuffix(name, ".tmp")) {
 			continue

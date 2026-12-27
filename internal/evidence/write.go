@@ -159,9 +159,7 @@ func (o observation) edits() []Object {
 	t := o.tool
 	args := t.Args
 	cwd := p.First(args["cwd"], args["Cwd"], o.cwd)
-	meta := p.Pick(args, "ArtifactMetadata", "artifactMetadata")
-	artifact := meta != nil && meta != "" && meta != false
-	planPath := textutil.Match(`(?i)implementation[_ -]?plan|plan\.md|[\\/]brain[\\/]`, p.Field(args, "Path", "path", "TargetFile", "targetFile"))
+	artifact, planPath := audit.ArtifactFlags(t)
 	batch := t.Name == "apply_edits"
 	verify := batch && args["verify"] != nil && args["verify"] != "" && args["verify"] != false
 	result := o.result.edit(t.Name, artifact || planPath)

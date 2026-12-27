@@ -170,7 +170,7 @@ func (s *stopTurn) staleFailure() bool {
 		found = true
 		if s.plan != nil && ev["kind"] == "cmd" && p.At(ev, "planEvidence", "key") == s.plan["key"] {
 			scope := p.Str(p.At(ev, "planEvidence", "checked", "scope"))
-			if step := p.Int(ev["stepIdx"], -1); step >= 0 && p.Int(p.At(s.plan, "scopes", scope, "editStep"), -1) > step {
+			if step := p.Int(ev["stepIdx"], -1); step >= 0 && p.Int(p.At(s.plan, "scopes", audit.PathKey(scope), "editStep"), -1) > step {
 				return true
 			}
 		}

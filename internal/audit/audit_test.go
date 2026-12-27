@@ -128,3 +128,31 @@ func TestPartialReceiptsAndTightHunks(t *testing.T) {
 		t.Fatal("dry run should not be attributed")
 	}
 }
+
+func TestWholeFileBatchIntegrity(t *testing.T) {
+	dir := t.TempDir()
+	fixture(t, dir, "a.test.js", "test('a',()=>{ assert.equal(1,1) })")
+	fixture(t, dir, "package.json", `{"scripts":{"test":"node --test"}}`)
+	weak := "test.skip('a',()=>{})"
+	opts := Object{"cwd": dir, "workspaceRoots": []string{dir}, "allowDiskRead": true}
+	a := Object{"edits": []Object{
+		{"path": "a.test.js", "create": weak, "overwrite": true},
+		{"path": "b.test.js", "create": weak, "overwrite": "false", "hunks": []any{}},
+		{"path": "package.json", "overwrite": `{"scripts":{"test":"true"}}`},
+		{"path": "app.js", "create": `throw new Error("not implemented")`},
+	}}
+	got := AnalyzeEditIntegrity("apply_edits", a, opts)
+	if protocol.At(got, "weakening", "addedSkip") != 2 || protocol.At(got, "weakening", "droppedAssert") != 1 ||
+		len(protocol.List(got["newTestFiles"])) != 1 || len(protocol.List(got["existingTestFiles"])) != 1 || len(protocol.List(got["configTampering"])) != 1 {
+		t.Fatal(got)
+	}
+	if r := DetectTestAssertionWeakeningDetails("apply_edits", a, opts); r["addedSkip"] != 1 {
+		t.Fatal(r)
+	}
+	if r := DetectStubPlaceholdersDetails("apply_edits", a, opts); r["totalExec"] != 1 {
+		t.Fatal(r)
+	}
+	if r := AnalyzeEditIntegrity("apply_edits", a, nil); r["coverageIncomplete"] != true {
+		t.Fatal(r)
+	}
+}

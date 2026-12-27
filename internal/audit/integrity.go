@@ -115,17 +115,12 @@ func hashLines(lines []string) []string {
 	return out
 }
 
-func (r *integrity) write(args, options Object, cwd string) bool {
-	file := target(args)
+func (r *integrity) write(file, after string, overwrite, appendMode bool, options Object, cwd string) bool {
 	if file == "" || IsExamplePath(file) {
 		return false
 	}
 	test, config := IsTestFilePath(file), matches(configExpr, file)
 	if !test && !config {
-		return false
-	}
-	after, ok := content(args)
-	if !ok {
 		return false
 	}
 	abs, root, allowed := resolve(file, cwd, options["workspaceRoots"])
@@ -134,15 +129,14 @@ func (r *integrity) write(args, options Object, cwd string) bool {
 	if checked {
 		disk = readBaseline(abs, root, MaxAuditFileReadBytes)
 	}
-	overwrite := args["Overwrite"] == true || args["overwrite"] == true
 	mode := "new"
-	if args["Append"] == true || args["append"] == true {
+	if appendMode {
 		mode = "append"
 	} else if disk.exists || overwrite && !checked {
 		mode = "overwrite"
 	}
 	readable := mode != "overwrite" || checked && !disk.tooLarge && !disk.unreadable
-	r.incomplete = disk.tooLarge || disk.unreadable || !readable
+	r.incomplete = r.incomplete || disk.tooLarge || disk.unreadable || !readable
 	f := editFile{name: file, key: CanonicalTestFileKey(file, cwd), label: NormalizeRelativeAuditPath(file)}
 	h := hunk{after: after}
 	// An appended chunk must never be compared against the full prior file.
@@ -198,7 +192,8 @@ func AnalyzeEditIntegrity(tool string, args, options Object) Object {
 	cwd := raw(options["cwd"])
 	r := integrity{existing: []Object{}, created: []Object{}, config: []Object{}}
 	if writeOnly(tool) {
-		if !r.write(args, options, cwd) {
+		text, ok := content(args)
+		if !ok || !r.write(target(args), text, args["Overwrite"] == true || args["overwrite"] == true, args["Append"] == true || args["append"] == true, options, cwd) {
 			return nil
 		}
 	} else {
@@ -207,7 +202,11 @@ func AnalyzeEditIntegrity(tool string, args, options Object) Object {
 			return nil
 		}
 		for _, file := range files {
-			r.edit(file, cwd)
+			if w := file.whole; w != nil {
+				r.write(file.name, w.Content, w.Overwrite, false, options, cwd)
+			} else {
+				r.edit(file, cwd)
+			}
 		}
 	}
 	return r.result()

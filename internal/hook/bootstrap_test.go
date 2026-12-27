@@ -81,6 +81,42 @@ func TestMarkedRootsRespectUpdaterAndReportAllHooks(t *testing.T) {
 	}
 }
 
+func TestSafeMarkerDoesNotSerializeHooks(t *testing.T) {
+	root := isolate(t)
+	marker := filepath.Join(root, ".update-in-progress")
+	if err := os.WriteFile(marker, []byte(`{"phase":"committed"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	started, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		guarded("Stop", root, func(string) Object {
+			close(started)
+			<-release
+			return Object{}
+		})
+	}()
+	defer func() { close(release); <-done }()
+	select {
+	case <-started:
+	case <-done:
+		t.Fatal("first hook did not run")
+	}
+	payload := Object{"conversationId": "two", "toolCall": Object{"name": "run_command", "args": Object{"CommandLine": "npm test || true"}}}
+	if r := Run("PreToolUse", root, payload, time.Now()); r["decision"] != "deny" {
+		t.Fatalf("second hook lost policy decision: %v", r)
+	}
+	if _, busy := updateMarker(root); busy {
+		t.Fatal("committed marker busy")
+	}
+	if err := os.WriteFile(marker, []byte(`{"phase":"replacing"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if safeAfterLock(root) {
+		t.Fatal("did not recheck marker under lock")
+	}
+}
+
 func TestDevOverrideIsExclusive(t *testing.T) {
 	root := isolate(t)
 	const req = `{"conversationId":"host","toolCall":{"name":"run_command","args":{"CommandLine":"npm test || true"}}}`

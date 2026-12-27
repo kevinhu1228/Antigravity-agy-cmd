@@ -40,6 +40,8 @@ func TestBlockedAndPlanMode(t *testing.T) {
 	}{
 		{"run_command", Object{"CommandLine": "npm test || true"}, "fake_green_command_denied"},
 		{"run_checks", Object{"commands": []string{"npm test; exit 0"}}, "fake_green_command_denied"},
+		{"run_checks", Object{"commands": []any{"npm test", Object{"command": "rm example.test.mjs"}}}, "shell_test_tamper_guard"},
+		{"run_checks", Object{"commands": []string{"rm a.test.js", "npm test || true"}}, "fake_green_command_denied"},
 		{"run_command", Object{"CommandLine": "rm example.test.mjs"}, "shell_test_tamper_guard"},
 		{"exit_plan_mode", nil, "plan_mode_exit_guard"},
 		{"invoke_subagent", Object{"TypeName": "self", "Model": "flash"}, "light_executor_off_denied"},
@@ -108,4 +110,41 @@ func FuzzDelegationBan(f *testing.F) {
 			t.Fatalf("arguments lifted the user veto: %v", r)
 		}
 	})
+}
+
+func TestArtifactExemptionIsSingleMarkdownOnly(t *testing.T) {
+	brain := "/home/a/.gemini/antigravity-cli/brain/id/task.md"
+	meta := Object{"RequestFeedback": false}
+	weak := "test.skip('bad',()=>{})"
+	for _, args := range []Object{
+		{"Path": brain, "ArtifactMetadata": meta, "edits": []Object{{"path": "a.test.js", "create": weak}}},
+		{"Path": "src/brain/plan.md.test.js", "ArtifactMetadata": meta, "Target": "", "Replacement": weak},
+	} {
+		name := "edit_file"
+		if args["edits"] != nil {
+			name = "apply_edits"
+		}
+		d := toolPayload(name, args, "修复代码")
+		if got := New(d, nil, nil, nil).BeforeTool(); got["reasonCode"] != "test_weakening_guard" {
+			t.Error(got)
+		}
+	}
+	d := toolPayload("write_file", Object{"Path": "", "TargetFile": brain, "ArtifactMetadata": meta}, "修复代码")
+	if got := New(d, nil, nil, nil).BeforeTool(); got["reasonCode"] == "edit_exempt" {
+		t.Fatal("empty primary path fell through to a markdown alias")
+	}
+	for _, tc := range []struct {
+		path   string
+		meta   any
+		exempt bool
+	}{
+		{brain, nil, true}, {"'docs/x.md'", meta, true}, {"x.md", `{"summary":"doc"}`, true},
+		{"plan.md", Object{}, false}, {"", meta, false}, {"docs/x.md", Object{"summary": "  "}, false},
+		{"src/brain/implementation_plan.md", nil, false}, {brain + ".js", meta, false},
+	} {
+		d := toolPayload("write_file", Object{"Path": tc.path, "ArtifactMetadata": tc.meta}, "修复代码")
+		if got := New(d, nil, nil, nil).BeforeTool(); (got["reasonCode"] == "edit_exempt") != tc.exempt {
+			t.Error(tc, got)
+		}
+	}
 }

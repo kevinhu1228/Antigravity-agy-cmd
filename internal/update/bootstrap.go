@@ -168,9 +168,6 @@ func (s *Service) Stage(ctx context.Context, input Bootstrap, dir string) (strin
 	if err != nil {
 		return "", err
 	}
-	if _, ok := renderHooks(selected["hooks.json"], "", native); !ok {
-		return "", incomplete
-	}
 	if !native {
 		return "", problem("portableArchive")
 	}

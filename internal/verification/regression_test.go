@@ -5,6 +5,7 @@ import (
 	"maps"
 	"net/url"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestPlanToolChecksAfterSourceChanges(t *testing.T) {
 		checkEqual(t, PendingPlanChecks(test(first, 6, "npm test", more)), pending)
 	}
 	red := test(first, 5, "pnpm test", Object{"failed": true})
-	if p.At(red, "scopes", root, "checks", "npm test", "passed") != false {
+	if p.At(red, "scopes", audit.PathKey(root), "checks", "npm test", "passed") != false {
 		t.Fatal(red)
 	}
 	checkEqual(t, PendingPlanChecks(red), []Object{{"dir": root, "command": "pnpm test", "failed": true}})
@@ -63,7 +64,7 @@ func TestPlanToolChecksAfterSourceChanges(t *testing.T) {
 	}
 	for _, args := range []Object{
 		{"Path": "app.py", "Target": "x = 1\n# hi", "Replacement": "x = 1\n# changed"},
-		{"Path": "app.py", "Target": "x = 1 # old", "Replacement": "x = 2 # new"},
+		{"Path": "app.py", "Target": "x = 1 # old", "Replacement": "x = 1 # new"},
 		{"Path": "app.py", "Target": "x = 1", "Replacement": "x = 1"},
 	} {
 		if hit := PlanToolEvidence(plan, "edit_file", args, payload, ""); hit != nil {
@@ -187,5 +188,78 @@ func TestLongDirectoryIdentitySurvivesFileURIAndReceipt(t *testing.T) {
 	}
 	if location("file:///invalid%2fescape", "") != "" {
 		t.Fatal("encoded separator accepted")
+	}
+}
+
+func TestWholeSourceEdit(t *testing.T) {
+	for _, tc := range []struct {
+		create, overwrite, hunks any
+		wrote, canRequire        bool
+	}{
+		{"const x=1", true, nil, true, false}, {nil, "const x=1", nil, true, false},
+		{"const x=1", "false", nil, true, true}, {nil, "false", nil, false, false},
+		{"const x=1", false, `[{"target":"a","replacement":"b"}]`, false, false},
+		{"const x=1", false, "[]", true, true},
+	} {
+		edits := codePaths("apply_edits", Object{"edits": []Object{{"path": "a.js", "create": tc.create, "overwrite": tc.overwrite, "hunks": tc.hunks}}}, false)
+		if (len(edits) > 0) != tc.wrote || len(edits) > 0 && edits[0].canRequire != tc.canRequire {
+			t.Error(tc, edits)
+		}
+	}
+}
+
+func TestURLAndTrailingComments(t *testing.T) {
+	root := t.TempDir()
+	put(t, root, "package.json", nodePkg)
+	payload := Object{"cwd": root, "workspacePaths": []string{root}}
+	for _, c := range []struct {
+		tool string
+		args Object
+		want bool
+	}{
+		{"edit_file", Object{"Path": "a.js", "Target": `"https://a"`, "Replacement": `"https://b"`}, true},
+		{"edit_file", Object{"Path": "a.js", "Target": `const u="https://a/#x";`, "Replacement": `const u="https://b/#x";`}, true},
+		{"edit_file", Object{"Path": "a.py", "Target": "x=1 # old", "Replacement": "x=2 # new"}, true},
+		{"edit_file", Object{"Path": "a.js", "Target": "x=1\ny=2", "Replacement": "// header\nx=1\n// note\ny=2"}, false},
+		{"edit_file", Object{"Path": "a.js", "Target": "x=1 // old", "Replacement": "x=1 // new"}, false},
+		{"apply_edits", Object{"edits": []Object{{"path": "a.js", "create": `const u="https://a"; // tail`}}}, true},
+		{"write_file", Object{"Path": "a.js", "Content": "// const x=0"}, false},
+	} {
+		plan := PlanToolEvidence(newGate(), c.tool, c.args, payload, "")
+		gate := DeliveryGateToolEvidence(newGate(), c.tool, c.args, payload, "", "")
+		if (plan["wroteSource"] == true) != c.want || (gate["wroteSource"] == true) != c.want {
+			t.Error(c, plan, gate)
+		}
+	}
+}
+
+func TestPlanChainAndLegacyScope(t *testing.T) {
+	dir, alias := "Dir", "Dir"
+	if runtime.GOOS == "windows" {
+		alias = "DIR"
+	}
+	cmd := "go vet ./... && go test ./..."
+	plan := Object{"key": "p", "scopes": Object{dir: Object{"editStep": 2, "declared": cmd}}}
+	record := func(command string, step int, failed bool) {
+		plan = AdvancePlan(plan, []Object{{"terminal": true, "kind": "cmd", "stepIdx": step, "failed": failed, "planEvidence": Object{"key": "p", "checked": Object{"scope": alias, "command": command}}}})
+	}
+	record("go vet ./...", 3, false)
+	checkEqual(t, PendingPlanChecks(plan), []Object{{"dir": dir, "command": "go test ./...", "failed": false}})
+	record(cmd, 4, true)
+	record("go test ./...", 5, false)
+	checkEqual(t, PendingPlanChecks(plan), []Object{{"dir": dir, "command": "go vet ./...", "failed": true}})
+	record("go vet ./...", 6, false)
+	if len(PendingPlanChecks(plan)) != 0 || len(p.Obj(plan["scopes"])) != 1 {
+		t.Fatal(plan)
+	}
+	if runtime.GOOS == "windows" {
+		old := Object{"key": "p", "scopes": Object{"D": Object{"editStep": 0, "declared": "npm test", "checks": Object{"npm test": Object{"step": 0, "passed": false, "carriedAcrossCompact": true}}}, "d": Object{"checks": Object{"npm test": Object{"step": 0, "passed": true}}}}}
+		if len(PendingPlanChecks(old)) != 0 {
+			t.Fatal("carried failure beat fresh step zero")
+		}
+		delete(p.Obj(p.At(old, "scopes", "D", "checks", "npm test")), "carriedAcrossCompact")
+		if got := PendingPlanChecks(old); len(got) != 1 || got[0]["failed"] != true {
+			t.Fatal("lost same-step failure", got)
+		}
 	}
 }

@@ -96,3 +96,16 @@ func TestSubset(t *testing.T) {
 		}
 	}
 }
+
+func TestShortCircuitPrint(t *testing.T) {
+	for _, s := range []string{"npm test && echo ok && npm run build", "npm test && echo ok"} {
+		if m := Mask(s); m.Reason != "" || !Chain(s, true).OK {
+			t.Error(s, m)
+		}
+	}
+	for _, s := range []string{"npm test; echo ok", "npm test && echo ok; npm run build", "npm test; foo && echo ok", "npm test && echo ok || true"} {
+		if !Mask(s).Hard {
+			t.Error(s)
+		}
+	}
+}

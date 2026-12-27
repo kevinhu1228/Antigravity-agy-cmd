@@ -200,6 +200,9 @@ func (p *statusProof) sequence(s string, allowSetup bool, depth int) bool {
 			}
 			return false
 		}
+		if i > 0 && items[i-1].sep == "&&" && (item.sep == ";" || item.sep == "\n") && textutil.Match(printHead, item.raw) {
+			return p.reject("命令后存在无守卫的打印语句，可能掩盖失败退出码")
+		}
 		if p.exit || !p.statement(item, items[i+1:], allowSetup, depth) {
 			return false
 		}
@@ -272,7 +275,7 @@ func (p *statusProof) printStatement(item statement, masked string) bool {
 	if p.live {
 		return false
 	}
-	if item.sep == "&&" {
+	if item.sep == "&&" && (len(p.saved) > 0 || !p.guarded) {
 		return p.reject("命令后存在无守卫的打印语句，可能掩盖失败退出码")
 	}
 	return true

@@ -117,3 +117,28 @@ func TestBatchStubDeltasAndPartialReceipts(t *testing.T) {
 		t.Fatal("dry run")
 	}
 }
+
+func TestStubRecheckUsesOriginalPackageWithinWorkspace(t *testing.T) {
+	root := t.TempDir()
+	src := `throw new Error("stub")`
+	file := fixture(t, root, "sub/src/app.js", src)
+	fixture(t, root, "src/app.js", "return 42")
+	args := Object{"edits": []Object{{"path": "src/app.js", "create": src}}}
+	info := DetectStubPlaceholdersDetails("apply_edits", args, Object{"cwd": filepath.Join(root, "sub")})
+	rows := p.Objects(info["entries"])
+	if len(rows) != 1 || rows[0]["absPath"] != file {
+		t.Fatal(info)
+	}
+	active := func() int { return len(VerifyActiveExecStubsOnDisk(rows, root, []string{root}, nil)) }
+	if active() != 1 {
+		t.Fatal("wrong package")
+	}
+	fixture(t, root, "sub/src/app.js", "return 42")
+	if active() != 0 {
+		t.Fatal("fixed stub retained")
+	}
+	rows[0]["absPath"] = fixture(t, t.TempDir(), "src/app.js", "return 42")
+	if active() != 1 {
+		t.Fatal("outside path cleared the finding")
+	}
+}

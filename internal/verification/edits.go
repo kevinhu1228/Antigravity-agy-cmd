@@ -12,12 +12,11 @@ import (
 )
 
 const (
-	codePattern = `(?:[=;{}()[\]]|^\s*"[^"]+"\s*:|^\s*(?:break|continue|pass|return|raise|yield|debugger|fallthrough)\b\s*(?:(?://|#).*)?$|` +
+	codePattern = `(?:https?://|[=;{}()[\]]|^\s*"[^"]+"\s*:|^\s*(?:break|continue|pass|return|raise|yield|debugger|fallthrough)\b\s*(?:(?://|#).*)?$|` +
 		`^\s*(?:(?:async\s+)?(?:for|with)|if|elif|else|while|try|except|finally|match|case|default)\b[^#\r\n]*:\s*(?:(?://|#).*)?$|` +
 		`^\s*(?:raise|yield|del|assert|global|nonlocal|await|throw|delete|goto|defer)\s+\S|\b(?:return|import|export|def|function|class|const|let|var|package|func)\s+\S)`
-	commentPattern = `(?://|/\*|\*/|#|<!--|-->|'''|"""|^\s*\*)`
-	commentStart   = `^(?://|/\*|\*/|\*(?:\s|$)|<!--|-->|'''|""")`
-	hashCode       = `^#(?:\[|(?:include|define|ifdef|ifndef|endif|pragma|else|elif|undef)\b|[A-Za-z_$][\w$]*\s*(?:[=;(]))`
+	commentStart = `^(?://|/\*|\*/|\*(?:\s|$)|<!--|-->|'''|""")`
+	hashCode     = `^#(?:\[|(?:include|define|ifdef|ifndef|endif|pragma|else|elif|undef)\b|[A-Za-z_$][\w$]*\s*(?:[=;(]))`
 )
 
 func commentLine(s string) bool {
@@ -25,12 +24,50 @@ func commentLine(s string) bool {
 	return s == "" || textutil.Match(commentStart, s) || strings.HasPrefix(s, "#") && !textutil.Match(hashCode, s)
 }
 func sourceLines(text string) []string {
-	return strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	out := lines[:0]
+	for _, line := range lines {
+		if code := sourceLine(line); code != "" {
+			out = append(out, code)
+		}
+	}
+	return out
 }
 
-// The free-plan reminder ignores edits bearing comments. The opt-in delivery
-// gate only ignores pure comment lines so trailing comments cannot hide code.
-func changedCode(before, after any, delivery bool) bool {
+// Keep string contents (including URLs) when comparing edits. Only an
+// unquoted delimiter starts a trailing comment.
+func sourceLine(s string) string {
+	if commentLine(s) {
+		return ""
+	}
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if quote != 0 {
+			if c == '\\' {
+				i++
+			} else if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch c {
+		case '\'', '"', '`':
+			quote = c
+		case '#':
+			if i > 0 && (s[i-1] == ' ' || s[i-1] == '\t') && !textutil.Match(hashCode, s[i:]) {
+				return strings.TrimRight(s[:i], " \t")
+			}
+		case '/':
+			if i+1 < len(s) && (s[i+1] == '/' && (i == 0 || s[i-1] != ':') || s[i+1] == '*' && strings.HasSuffix(strings.TrimSpace(s), "*/")) {
+				return strings.TrimRight(s[:i], " \t")
+			}
+		}
+	}
+	return strings.TrimRight(s, " \t")
+}
+
+func changedCode(before, after any) bool {
 	a, ok := before.(string)
 	if !ok {
 		return false
@@ -41,33 +78,22 @@ func changedCode(before, after any, delivery bool) bool {
 	}
 	old, next := sourceLines(a), sourceLines(b)
 	for len(old) > 0 && len(next) > 0 && old[0] == next[0] {
-		old = old[1:]
-		next = next[1:]
+		old, next = old[1:], next[1:]
 	}
 	for len(old) > 0 && len(next) > 0 && old[len(old)-1] == next[len(next)-1] {
-		old = old[:len(old)-1]
-		next = next[:len(next)-1]
+		old, next = old[:len(old)-1], next[:len(next)-1]
 	}
-	code := false
 	for _, lines := range [][]string{old, next} {
 		for _, line := range lines {
-			if !delivery && textutil.Match(commentPattern, line) {
-				return false
-			}
-			if delivery && commentLine(line) {
-				continue
-			}
 			if textutil.Match(codePattern, line) {
-				if delivery {
-					return true
-				}
-				code = true
+				return true
 			}
 		}
 	}
-	return code
+	return false
 }
-func substantiveHunk(edit Object, delivery bool) bool {
+
+func substantiveHunk(edit Object) bool {
 	hunks := audit.Decoded(edit["hunks"])
 	if hunks == nil {
 		hunks = []Object{edit}
@@ -75,19 +101,7 @@ func substantiveHunk(edit Object, delivery bool) bool {
 	for _, h := range p.Objects(hunks) {
 		before := audit.SourceText(p.Pick(h, "target", "Target", "TargetContent", "old_text", "oldText", "find"))
 		after := audit.SourceText(p.Pick(h, "replacement", "Replacement", "ReplacementContent", "new_text", "newText", "replace"))
-		if changedCode(before, after, delivery) {
-			return true
-		}
-	}
-	return false
-}
-func substantiveCreate(value any, delivery bool) bool {
-	text, ok := value.(string)
-	if !ok {
-		return false
-	}
-	for _, s := range sourceLines(text) {
-		if textutil.Match(codePattern, s) && (delivery && !commentLine(s) || !delivery && !textutil.Match(commentPattern, s)) {
+		if changedCode(before, after) {
 			return true
 		}
 	}
@@ -99,7 +113,7 @@ type sourceEdit struct {
 	canRequire bool
 }
 
-func codePaths(tool string, args Object, allowConfig, delivery bool) []sourceEdit {
+func codePaths(tool string, args Object, allowConfig bool) []sourceEdit {
 	target := p.Pick(args, "Path", "path", "TargetFile", "targetFile", "filePath", "AbsolutePath")
 	edits := args["edits"]
 	if tool != "apply_edits" {
@@ -118,15 +132,19 @@ func codePaths(tool string, args Object, allowConfig, delivery bool) []sourceEdi
 		if file == "" || !(audit.IsSourcePath(file) || allowConfig && IsRuntimeConfig(file)) || audit.IsExamplePath(file) {
 			continue
 		}
-		changed := substantiveHunk(edit, delivery)
-		create, overwrite := edit["create"], edit["overwrite"]
+		changed := substantiveHunk(edit)
+		var create any
+		canRequire := changed
 		if native {
-			create = audit.SourceText(p.Pick(args, "CodeContent", "Content", "content"))
-			overwrite = p.Pick(args, "Overwrite", "overwrite")
+			create = audit.SourceText(p.Pick(args, "Content", "content", "CodeContent", "codeContent"))
+			canRequire = changed || audit.Decoded(p.Pick(args, "Overwrite", "overwrite")) == false
+		} else if tool == "apply_edits" {
+			if w := audit.ExtractWholeFileEdit(edit); w != nil {
+				create, canRequire = w.Content, !w.Overwrite
+			}
 		}
-		if changed || substantiveCreate(create, delivery) {
-			overwrite = audit.Decoded(overwrite)
-			out = append(out, sourceEdit{file, changed || native && overwrite == false || !native && overwrite != true})
+		if changed || changedCode("", create) {
+			out = append(out, sourceEdit{file, canRequire})
 		}
 	}
 	return out
@@ -188,7 +206,7 @@ func (c *evidenceContext) writes(state Object, tool string, args Object, deliver
 	editedIndex := map[string]int{}
 	files := []Object{}
 	wrote := false
-	for _, edit := range codePaths(tool, args, delivery || requested != nil, delivery) {
+	for _, edit := range codePaths(tool, args, delivery || requested != nil) {
 		file, root := inWorkspace(c.ws, edit.file, c.cwd)
 		if root == "" {
 			continue
@@ -205,12 +223,12 @@ func (c *evidenceContext) writes(state Object, tool string, args Object, deliver
 			key = scope + "\x00" + obligationKey(pkg)
 		} else {
 			pkg = projectFor(dir, root, c.cache, "", true)
-			if requested != nil && requested["scope"] == p.First(pkg["scope"], root) {
+			if requested != nil && audit.PathKey(raw(requested["scope"])) == audit.PathKey(p.First(pkg["scope"], root)) {
 				pkg = requested
 			} else if IsRuntimeConfig(file) {
 				continue
 			}
-			key = raw(pkg["scope"])
+			key = audit.PathKey(raw(pkg["scope"]))
 		}
 		wrote = true
 		scope := p.First(pkg["scope"], root)

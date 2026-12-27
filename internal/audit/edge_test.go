@@ -1,10 +1,13 @@
 package audit
 
 import (
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
@@ -66,8 +69,15 @@ func TestScopeLinksAndResolution(t *testing.T) {
 			t.Fatal(result)
 		}
 	}
-	if err := os.Symlink(outside, filepath.Join(root, "via-link")); err != nil {
-		t.Skipf("symlink unavailable: %v", err)
+	link := filepath.Join(root, "via-link")
+	if err := os.Symlink(outside, link); err != nil {
+		if runtime.GOOS != "windows" || !errors.Is(err, syscall.Errno(1314)) {
+			t.Fatal(err)
+		}
+		t.Log("testing directory escape with a Windows junction (no symlink privilege)")
+		if err := exec.Command("node", "-e", `require("node:fs").symlinkSync(process.argv[1],process.argv[2],"junction")`, outside, link).Run(); err != nil {
+			t.Fatal(err)
+		}
 	}
 	got := AnalyzeEditIntegrity("write_file", Object{"Path": "via-link/a.test.js", "Content": "x", "Overwrite": true}, analysisOptions(root))
 	if got["coverageIncomplete"] != true || got["weakening"] != nil {

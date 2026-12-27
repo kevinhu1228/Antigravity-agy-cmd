@@ -1,6 +1,10 @@
 package policy
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/zou172866/Antigravity-agy-cmd/internal/audit"
+)
 
 func TestStopDoesNotDebitTwiceOrForgetFailure(t *testing.T) {
 	f := Object{"kind": "cmd", "tool": "run_command", "cmd": "node --test", "stepIdx": 2, "ts": 101, "failed": true, "terminal": true, "isVerify": true}
@@ -74,5 +78,14 @@ func TestCustomIdleHonorsCurrentRevision(t *testing.T) {
 	}
 	if v := New(args, nil, Object{"rev": 4}, opts).Stop(); !on(v, "stateChanged") {
 		t.Fatal(v)
+	}
+}
+
+func TestPlanFailureBeforeRepair(t *testing.T) {
+	scope := "Project"
+	s := stopTurn{plan: Object{"key": "p", "scopes": Object{audit.PathKey(scope): Object{"editStep": 4}}},
+		metrics: Object{"latestFailureTs": 9}, events: []Object{{"ts": 9, "kind": "cmd", "stepIdx": 3, "failed": true, "planEvidence": Object{"key": "p", "checked": Object{"scope": scope}}}}}
+	if !s.staleFailure() {
+		t.Fatal("repair failed to supersede older failure")
 	}
 }

@@ -82,7 +82,7 @@ func (c *evidenceContext) planTarget(dir string, requested Object) bool {
 	if pkg == nil {
 		pkg = requested
 	}
-	return pkg != nil && raw(pkg["scope"]) == dir
+	return pkg != nil && audit.PathKey(raw(pkg["scope"])) == audit.PathKey(dir)
 }
 
 func PlanToolEvidence(plan Object, tool string, args, payload Object, cmd string) Object {
