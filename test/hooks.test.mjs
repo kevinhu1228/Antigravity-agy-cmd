@@ -91,6 +91,7 @@ import {
   inspectTranscriptTail,
   isHostRateLimitErrorStep,
   isSubagentTranscript,
+  readTranscriptHead,
   resolveWorkerTranscriptIdentity,
   stripTranscriptStepHeaders
 } from "../hooks/lib/transcript.mjs";
@@ -132,6 +133,7 @@ import {
 } from "../hooks/lib/settings.mjs";
 import {
   advanceDeliveryGate,
+  detectDeliveryProject,
   advancePlan,
   allowsTestWeakening,
   autoCheckCanonicalKey,
@@ -21803,4 +21805,55 @@ test("PreToolUse resilience: normalizeBareTool parses string args, hooks.json co
     { ...process.env, AGY_CMD_STATE_DIR: brokenStateDir }
   );
   assert.equal(writeFailOut.decision, "deny", "state persistence failure must not downgrade deny to allow");
+});
+
+test("Codex A6 & A7: UTF-8 BOM transcript head/tail/worker parsing and plan-verification readdir fallback", (t) => {
+  const tmpDir = makeTmpDir("agy-cmd-a6a7-");
+  t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+
+  // A6: UTF-8 BOM-prefixed JSONL transcript must parse line 0 cleanly (never malformed)
+  const bomMainTx = path.join(tmpDir, "bom-main.jsonl");
+  const bomBuf = Buffer.concat([
+    Buffer.from([0xef, 0xbb, 0xbf]),
+    Buffer.from(
+      JSON.stringify({ type: "USER_INPUT", step_index: 1, content: "hello" }) + "\n" +
+        JSON.stringify({ type: "PLANNER_RESPONSE", step_index: 2, status: "DONE", content: "ok" }) + "\n",
+      "utf8"
+    )
+  ]);
+  fs.writeFileSync(bomMainTx, bomBuf);
+  const headSteps = readTranscriptHead(bomMainTx);
+  assert.equal(headSteps.length, 2, "BOM-prefixed transcript head must parse all steps");
+  assert.equal(headSteps[0].type, "USER_INPUT");
+  const tailInfo = inspectTranscriptTail(bomMainTx);
+  assert.equal(tailInfo.latestUserInput, "hello", "BOM-prefixed transcript tail must parse USER_INPUT");
+
+  const bomWorkerTx = path.join(tmpDir, "bom-worker.jsonl");
+  fs.writeFileSync(
+    bomWorkerTx,
+    Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(
+        JSON.stringify({ type: "SYSTEM_MESSAGE", content: "<swarm_worker>assigned</swarm_worker>" }) + "\n",
+        "utf8"
+      )
+    ])
+  );
+  assert.equal(inspectSubagentTranscript(bomWorkerTx).isSubagent, true, "BOM-prefixed swarm worker transcript must be detected");
+
+  // A7: readdirSync error must fall back to existsSync probing instead of caching null as empty dir
+  const pkgDir = path.join(tmpDir, "pkg");
+  fs.mkdirSync(pkgDir, { recursive: true });
+  fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify({ name: "p", scripts: { test: "node --test" } }), "utf8");
+  const origReaddir = fs.readdirSync;
+  t.mock.method(fs, "readdirSync", (p, ...rest) => {
+    if (path.resolve(String(p)).toLowerCase() === path.resolve(pkgDir).toLowerCase()) {
+      const err = new Error("EACCES");
+      err.code = "EACCES";
+      throw err;
+    }
+    return origReaddir.call(fs, p, ...rest);
+  });
+  const proj = detectDeliveryProject(pkgDir, tmpDir);
+  assert.equal(proj.command, "npm test", "readdirSync EACCES must fall back to existsSync manifest probing");
 });

@@ -348,12 +348,12 @@ export function recordConfirmedWorkerIdentity(
  * Look up persisted positive Worker evidence for a session & transcript generation.
  * Automatically invalidates and clears stale evidence if the transcript was rewound or replaced.
  */
-export function lookupConfirmedWorkerIdentity(stateDir, convId, generation, nowMs = Date.now()) {
+export function lookupConfirmedWorkerIdentity(stateDir, convId, generationOrGetter, nowMs = Date.now()) {
   const safeId = sanitizeConversationId(convId);
-  if (!stateDir || !safeId || !generation?.pathHash || !generation?.headDigest) return null;
+  if (!stateDir || !safeId || !generationOrGetter) return null;
   const filePath = path.join(stateDir, WORKER_IDENTITIES_FILENAME);
   const readRes = readJsonWithStatus(filePath, { version: 1, entries: {} });
-  if (readRes.ioError) return null;
+  if (readRes.ioError || readRes.missing) return null;
   const store = readRes.data;
   const entries = store.entries && typeof store.entries === "object" && !Array.isArray(store.entries)
     ? store.entries
@@ -361,6 +361,9 @@ export function lookupConfirmedWorkerIdentity(stateDir, convId, generation, nowM
   const entry = entries[safeId];
   if (!entry || typeof entry !== "object") return null;
   if (nowMs - Number(entry.updatedAtMs || 0) > WORKER_TTL_MS) return null;
+
+  const generation = typeof generationOrGetter === "function" ? generationOrGetter() : generationOrGetter;
+  if (!generation?.pathHash || !generation?.headDigest) return null;
 
   const samePath = entry.pathHash === generation.pathHash;
   const sameHead = entry.headDigest === generation.headDigest;

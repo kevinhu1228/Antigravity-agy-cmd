@@ -13,7 +13,6 @@ import {
 } from "./common.mjs";
 import {
   computeTranscriptGeneration,
-  hasPersistedWorkerIdentities,
   lookupConfirmedWorkerIdentity,
   recordConfirmedWorkerIdentity
 } from "./diagnostics.mjs";
@@ -554,9 +553,13 @@ export function extractApprovedPlanArtifactLabel(input) {
   return sanitizePlanArtifactLabel(preamble[1]);
 }
 
-export function resolveTranscriptPath(payload = {}) {
+export function rawTranscriptPath(payload = {}) {
   if (!payload || typeof payload !== "object") return "";
-  const candidate = nonEmptyString(payload.transcriptPath ?? payload.transcript_path);
+  return nonEmptyString(payload.transcriptPath ?? payload.transcript_path);
+}
+
+export function resolveTranscriptPath(payload = {}) {
+  const candidate = rawTranscriptPath(payload);
   if (!candidate) return "";
   try {
     const st = fs.statSync(candidate);
@@ -799,7 +802,10 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
   try {
     fd = fs.openSync(transcriptPath, "r");
     const st = fs.fstatSync(fd);
-    if (!st.isFile() || st.size === 0) {
+    if (!st.isFile()) {
+      return { status: "not_applicable", isSubagent: false, source: "missing", rolledPastWindow: false };
+    }
+    if (st.size === 0) {
       return { status: "not_applicable", isSubagent: false, source: "empty", rolledPastWindow: false };
     }
     const fileSize = st.size;
@@ -986,7 +992,10 @@ export function inspectSubagentTranscript(transcriptPath, { includeTailRaw = fal
       rolledPastWindow: false,
       ...(fullFileTailRaw ? { _tailRaw: fullFileTailRaw } : {})
     };
-  } catch {
+  } catch (err) {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR" || err?.code === "EISDIR") {
+      return { status: "not_applicable", isSubagent: false, source: "missing", rolledPastWindow: false };
+    }
     return { status: "unknown", isSubagent: false, source: "unreadable", rolledPastWindow: false };
   } finally {
     if (fd !== null) {
@@ -1032,21 +1041,22 @@ export function resolveWorkerTranscriptIdentity(
   if (
     stateDir &&
     convId &&
-    (inspected.rolledPastWindow || inspected.status === "unknown") &&
-    hasPersistedWorkerIdentities(stateDir)
+    (inspected.rolledPastWindow || inspected.status === "unknown")
   ) {
-    const gen = computeTranscriptGeneration(transcriptPath, headGen);
-    if (gen) {
-      const persisted = lookupConfirmedWorkerIdentity(stateDir, convId, gen, nowMs);
-      if (persisted?.confirmed) {
-        return {
-          status: "confirmed",
-          isSubagent: true,
-          source: `persisted:${persisted.source}`,
-          rolledPastWindow: inspected.rolledPastWindow,
-          ...(includeTailRaw && inspected._tailRaw ? { _tailRaw: inspected._tailRaw } : {})
-        };
-      }
+    const persisted = lookupConfirmedWorkerIdentity(
+      stateDir,
+      convId,
+      () => computeTranscriptGeneration(transcriptPath, headGen),
+      nowMs
+    );
+    if (persisted?.confirmed) {
+      return {
+        status: "confirmed",
+        isSubagent: true,
+        source: `persisted:${persisted.source}`,
+        rolledPastWindow: inspected.rolledPastWindow,
+        ...(includeTailRaw && inspected._tailRaw ? { _tailRaw: inspected._tailRaw } : {})
+      };
     }
   }
 
