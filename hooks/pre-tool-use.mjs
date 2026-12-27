@@ -52,11 +52,20 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
     return { decision: "allow" };
   }
   const payload = parseHookPayload(rawInput);
-  if (!payload || isSubagentPayload(payload, env) || !isRelevantPreToolCall(payload)) {
+  if (!payload || !isRelevantPreToolCall(payload)) {
     return { decision: "allow" };
   }
 
   const stateDir = resolveStateDir(env);
+  const workerResult = () => {
+    const { bareTool } = normalizeBareTool(payload.toolCall.name, payload.toolCall.args);
+    if (SUBAGENT_GUARD_TOOLS.has(bareTool)) {
+      const verdict = evaluatePreToolUse(payload, [], null, { worker: true, settings: readSettings(stateDir) });
+      if (verdict.decision === "deny") return { decision: "deny", reason: verdict.reason };
+    }
+    return { decision: "allow" };
+  };
+  if (isSubagentPayload(payload, env)) return workerResult();
   const convId = resolveConversationId(payload, env);
   const transcriptPath = resolveTranscriptPath(payload);
   let preloadedTailRaw = null;
@@ -67,7 +76,7 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
       includeTailRaw: true
     });
     if (workerId.isSubagent) {
-      return { decision: "allow" };
+      return workerResult();
     }
     preloadedTailRaw = workerId._tailRaw || null;
   }

@@ -116,7 +116,9 @@ func continuation(prose, text string) bool {
 		textutil.Match(`(?i)\bctx_resume\s*\(`, text)
 }
 func (a *invocation) agentLift(row Object) bool {
-	return a.newTurn && a.delta == "allow" && !a.pivot && on(row, "delegationProhibited") && on(row, "reviewRequested") && !on(row, "reviewCompleted")
+	lift := a.delta == "allow" && on(row, "delegationProhibited")
+	review := a.settings.RequireExplicitSubagents && p.At(a.current, "explicitDelegation", "scope") == "research"
+	return a.newTurn && !a.pivot && (lift || review) && on(row, "reviewRequested") && !on(row, "reviewCompleted")
 }
 func (a *invocation) planCheck() Object {
 	if !a.approved() {
@@ -162,7 +164,7 @@ func (a *invocation) ledgers(pending bool) {
 		a.changed = true
 	}
 	a.forbid = a.delta != "allow" && (a.delta == "forbid" || on(a.next, "sessionForbidsSubagents") || on(a.current, "forbidsSubagents"))
-	a.declines = a.forbid || a.delta != "allow" && on(a.current, "declinesDelegation")
+	a.declines = a.settings.RequireExplicitSubagents || a.forbid || a.delta != "allow" && on(a.current, "declinesDelegation")
 	a.noSwitch = on(a.current, "declinesModelSwitch")
 	if on(a.approval, "requiresConfirmation") {
 		a.block = obj(a.approval, "activePlanBlock")

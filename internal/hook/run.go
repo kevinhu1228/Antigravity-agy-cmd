@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/zou172866/Antigravity-agy-cmd/internal/fsx"
+	"github.com/zou172866/Antigravity-agy-cmd/internal/policy"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/settings"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/transcript"
@@ -57,11 +58,24 @@ func Run(event, root string, p Object, now time.Time) (out Object) {
 		}
 	}()
 	return guarded(event, root, func(active string) Object {
-		if p == nil || protocol.Worker(p) {
+		if p == nil {
 			return neutral(event)
+		}
+		if protocol.Worker(p) {
+			return workerResult(event, protocol.ToolOf(p))
 		}
 		return dispatch(event, active, p, now)
 	})
+}
+
+func workerResult(event string, tool protocol.Tool) Object {
+	if event == "PreToolUse" && tool.Delegation() {
+		v := policy.WorkerTool(tool, settings.Read(fsx.StateDir()).RequireExplicitSubagents)
+		if v["decision"] == "deny" {
+			return Object{"decision": "deny", "reason": v["reason"]}
+		}
+	}
+	return neutral(event)
 }
 
 func dispatch(event, root string, p Object, now time.Time) Object {
@@ -87,7 +101,7 @@ func dispatch(event, root string, p Object, now time.Time) Object {
 	needTail := event != "SessionStart" && (event != "PostToolUse" || (inline == nil || inline == "") && protocol.Pick(p, "stepIdx", "step_idx") != nil)
 	source := transcript.Read(transcript.Path(p), dir, id, now.UnixMilli(), needTail)
 	if source.Worker {
-		return neutral(event)
+		return workerResult(event, tool)
 	}
 	if event == "SessionStart" {
 		if ok, err := settings.ClaimOnboarding(dir, protocol.ISO(now)); err == nil && ok {

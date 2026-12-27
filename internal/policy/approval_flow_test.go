@@ -27,6 +27,30 @@ func injectedText(result p.Object) string {
 const approvalNotice = "Comments on artifact URI: file:///tmp/implementation_plan.md\n" +
 	"The user has approved this document.\n<USER_REQUEST></USER_REQUEST>"
 
+func TestExplicitSubagentsKeepReviewPending(t *testing.T) {
+	settings := p.Object{"requireExplicitSubagents": true, "planTier": "paid", "boostEnabled": true,
+		"boostAfterPlanApproval": true, "strictDeliveryMode": true, "prePlanReviewEnabled": true, "lightExecutorMode": "auto"}
+	opts := p.Object{"nowMs": 2000, "settings": settings, "transcriptTail": p.Object{"latestModel": "Gemini Hydrogen (High)", "latestContextTokens": 381100}}
+	const work = "重构 src/pay.ts 和 src/cart.ts 并补单测"
+	for _, msg := range []string{work, approvalNotice, "修复并发竞态和死锁"} {
+		result := policy.New(p.Object{"lastUserInput": msg, "invocationNum": 0, "initialNumSteps": 4}, nil, nil, opts).BeforeInvocation()
+		if strings.Contains(injectedText(result), "invoke_subagent") || p.At(result, "nextState", "sessionForbidsSubagents") == true {
+			t.Fatal(msg, result["reasonCode"], injectedText(result))
+		}
+	}
+	edits := []p.Object{}
+	for i, file := range []string{"src/pay.ts", "src/cart.ts"} {
+		edits = append(edits, p.Object{"ts": 1000 + i, "stepIdx": i + 1, "kind": "edit", "files": []string{file}, "editPaths": []string{file}, "applied": true})
+	}
+	state := p.Object{"userTurnCount": 1, "lastTurnStartTs": 900}
+	stop := policy.New(p.Object{"terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "lastUserInput": work}, edits, state, opts).Stop()
+	review := p.Obj(p.At(stop, "nextState", "strictReview"))
+	if stop["verificationStatus"] != "insufficient_evidence" || review["reviewCompleted"] != false || review["delegationProhibited"] == true ||
+		!strings.Contains(p.Str(stop["reason"]), "人工待审") || strings.Contains(p.Str(stop["reason"]), "invoke_subagent") {
+		t.Fatal(stop["reasonCode"], stop["reason"], review)
+	}
+}
+
 func TestApprovalFlowPriority(t *testing.T) {
 	const (
 		swarm   = "获批执行轨 [agy-cmd → /swarm]"

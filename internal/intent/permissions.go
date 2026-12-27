@@ -141,6 +141,70 @@ func leadingSlash(s string) (name, tail string) {
 }
 func LeadingGoalSlash(s string) bool  { name, _ := leadingSlash(s); return name == "goal" }
 func LeadingSwarmSlash(s string) bool { name, _ := leadingSlash(s); return name == "swarm" }
+
+var agentCounts = map[string]int{"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+	"多": 0, "几": 0, "multiple": 0, "two": 2, "three": 3}
+
+// ExplicitDelegation accepts a task imperative, not a mention, model
+// preference or permission to use agents in the future. Keep the scope
+// instead of retaining the user's text for callbacks without a transcript.
+func ExplicitDelegation(text string) Object {
+	if slash := ParseLeadingAuthorizedSlashCommand(text); slash != "" {
+		return Object{"scope": slash}
+	}
+	prose := textutil.RE(policyQuote).ReplaceAllString(ExtractProseForIntent(text, true), " ")
+	for _, sentence := range textutil.RE(`[。！\n;；]+`).Split(prose, -1) {
+		if textutil.Match(`[?？]|吗\s*$|怎么|如何|用法|什么意思`, sentence) || textutil.Match(policyQuestion, strings.TrimSpace(sentence)) {
+			continue
+		}
+		for _, part := range textutil.RE(`[,，]+`).Split(sentence, -1) {
+			if grant := agentClause(strings.ToLower(strings.TrimSpace(part))); grant != nil {
+				return grant
+			}
+		}
+	}
+	return nil
+}
+
+func agentClause(s string) Object {
+	const request = `(?i)^(?:(?:调用|使用|派遣?|派发|启动|开|用|让|交给|安排|创建|拉起|调起)\s*(?:([1-9一二两三四五六七八九多几])?(?:个|名))?|(?:please\s+)?(?:use|call|invoke|spawn|launch|start|create|delegate to)\s+(?:(an?|one|two|three|multiple|[1-9])\s+)?)\s*(?:(research|self|deepcoder|deepinvestigator|flash_lite|flash)\s*)?(?:子智能体|子代理|invoke_subagent\b|sub[- ]?agents?\b)`
+	// Without a direct request marker, require a standalone command or an action.
+	const action = `^(?:$|[:：.!]|吧$|去|来|帮|负责|做|并行|分别|独立|继续|处理|完成|执行|实现|排查|检查|查|看|找|分析|定位|调试|修|改|写|开发|审|复核|复查|测试|跑|验证|调查|研究|搜索|整理|总结|(?:to|for|on|with|and|now|please)\b)`
+	task := textutil.RE(`^(?:(?:这次|本次|本轮|现在|请你?|帮我|麻烦|直接|先|再|并行?|继续)\s*){0,4}`).ReplaceAllString(s, "")
+	reuse := textutil.RE(`^(?:(?:复用|联系|让)\s*(?:原来?的?|之前的|上次的|已有的?)(?:子代理|子智能体)|(?:please\s+)?(?:message|reuse) (?:the )?(?:previous |existing )?sub[- ]?agent\b)`).FindString(task)
+	define := textutil.RE(`^(?:定义(?:一个)?子(?:代理|智能体)|(?:please\s+)?define a sub[- ]?agent\b)`).FindString(task)
+	direct := textutil.Match(`请|帮我|麻烦`, strings.TrimSuffix(s, task)) || strings.HasPrefix(task, "please ")
+	isRequest := func(head string) bool {
+		return head != "" && (direct || textutil.Match(action, strings.TrimSpace(task[len(head):])))
+	}
+	if isRequest(reuse) {
+		return Object{"scope": "send_message"}
+	}
+	if isRequest(define) {
+		return Object{"scope": "define_subagent"}
+	}
+	m := textutil.RE(request).FindStringSubmatch(task)
+	if m == nil || !isRequest(m[0]) {
+		return nil
+	}
+	// A plural without a count permits one batch only.
+	count := m[1] + m[2]
+	limit, known := agentCounts[count]
+	if !known {
+		limit = 1
+		if count == "" && strings.HasSuffix(m[0], "agents") {
+			limit = 0
+		} else if n := strings.Index("123456789", count); count != "" && n >= 0 {
+			limit = n + 1
+		}
+	}
+	scope := m[3]
+	if scope == "" {
+		scope = "agent"
+	}
+	return Object{"scope": scope, "limit": limit}
+}
+
 func LeadingAutonomySlash(s string) bool {
 	name, _ := leadingSlash(s)
 	switch name {

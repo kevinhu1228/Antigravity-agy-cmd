@@ -58,6 +58,7 @@ export function createDefaultSettings() {
     planTier: "free",
     boostEnabled: false,
     boostAfterPlanApproval: false,
+    requireExplicitSubagents: false,
     prePlanReviewEnabled: false,
     freePlanReviewEnabled: false,
     lightExecutorMode: "off",
@@ -335,6 +336,7 @@ export function normalizeSettings(raw = {}) {
       !isLegacyPlanBoost && typeof src.boostAfterPlanApproval === "boolean"
         ? src.boostAfterPlanApproval
         : def.boostAfterPlanApproval,
+    requireExplicitSubagents: src.requireExplicitSubagents === true,
     prePlanReviewEnabled: src.prePlanReviewEnabled === true,
     freePlanReviewEnabled: src.freePlanReviewEnabled === true,
     lightExecutorMode,
@@ -563,6 +565,15 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         throw err;
       }
       next.boostAfterPlanApproval = patch.boostAfterPlanApproval;
+    }
+
+    if (Object.hasOwn(patch, "requireExplicitSubagents")) {
+      if (typeof patch.requireExplicitSubagents !== "boolean") {
+        const err = new Error("requireExplicitSubagents must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.requireExplicitSubagents = patch.requireExplicitSubagents;
     }
 
     if (Object.hasOwn(patch, "prePlanReviewEnabled")) {

@@ -1056,7 +1056,7 @@
           aria-pressed="false"
           title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
         >自动更新：关</button>
-        <span class="ver-pill">v3.0.0</span>
+        <span class="ver-pill">v3.1.0</span>
       </div>
     </div>
 
@@ -1289,6 +1289,23 @@
       </div>
 
       <div class="toggle-list">
+        <div class="toggle-item" id="row-explicit-subagents">
+          <label class="toggle-head" for="chk-explicit-subagents">
+            <div class="row-text">
+              <b id="explicit-subagents-label">禁止自动调用子智能体</b>
+              <small id="explicit-subagents-help">只有你在本轮明确要求时才派工。同模型助手、失败后重派和向已有助手续派都受限制。</small>
+            </div>
+            <input id="chk-explicit-subagents" type="checkbox" role="switch" aria-labelledby="explicit-subagents-label" aria-describedby="explicit-subagents-help">
+          </label>
+          <details class="rule-fold">
+            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
+            <div class="rule-fold-body">
+              <p>默认关闭。开启后优先于轻执行、Boost、卡壳排查和独立审查，也限制团队协作和工作流派工。仅批准计划不会授权派工。</p>
+              <p>说「请派一个子智能体检查测试」只授权一次，失败后由主会话接手。其他设置会保留，必跑测试仍生效，未完成的盲审保留待审状态。</p>
+            </div>
+          </details>
+        </div>
+
         <div class="toggle-item" id="row-pre-plan-review">
           <label class="toggle-head" for="chk-pre-plan-review">
             <div class="row-text">
@@ -1376,7 +1393,7 @@
             <p>小任务留在主会话。文件多或上下文长都不会单独触发派工。单文件需有实质开发和测试任务，并达到 XHigh ≥60k / 常规 ≥100k。同价模型仅 ≥120k 才隔离。</p>
             <p>本模型低思考只用当前模型的 Low 档。High 或更高档可降档，Medium / Low 仅在 ≥120k 时隔离，Minimal 留在主会话。没有匹配项时由主会话完成并说明原因。</p>
             <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
-            <p>「关闭」仅禁用并硬拦截未经要求的降档 <code>self</code> 轻执行及旧轻执行 worker 续派，不影响上方 <code>/boost</code>、换视角排查或独立盲审；如需本会话禁止一切子智能体，直接在对话说「禁止调用子智能体」（跨 <code>/compact</code> 持续生效，说「允许调用子智能体」解除）。</p>
+            <p>「关闭」仅拦截未经要求的降档 <code>self</code> 轻执行和向旧轻执行助手续派。要限制所有自动派工，请开启上方「禁止自动调用子智能体」。仅想限制本会话时，可说「禁止调用子智能体」（跨 <code>/compact</code> 持续生效，说「允许调用子智能体」解除）。</p>
           </div>
         </details>
 
@@ -1426,6 +1443,9 @@
       <div class="status-bar">
         <div class="status-line">
           <span><span class="dot"></span><strong id="lbl-summary">加载中…</strong></span>
+        </div>
+        <div class="status-line" id="row-explicit-subagents-status" hidden>
+          <strong>已禁止自动调用子智能体。下列派工设置仅保留偏好。</strong>
         </div>
         <div class="status-line">
           <span class="status-muted" id="lbl-boost-status">—</span>
@@ -1626,6 +1646,7 @@
       const scopeAll = $("scope-all");
       const freeNote = $("free-note");
       const chkBoost = $("chk-boost");
+      const chkExplicitSubagents = $("chk-explicit-subagents");
       const chkPlanBoost = $("chk-plan-boost");
       const chkPrePlanReview = $("chk-pre-plan-review");
       const chkFreePlanReview = $("chk-free-plan-review");
@@ -2465,6 +2486,9 @@
         freeNote.hidden = !isFree;
         $("row-boost").hidden = isFree;
         $("row-plan-boost").hidden = isFree;
+        const explicitOnly = s.requireExplicitSubagents === true;
+        chkExplicitSubagents.checked = explicitOnly;
+        setElementHidden($("row-explicit-subagents-status"), !explicitOnly);
         if (chkPrePlanReview) chkPrePlanReview.checked = s.prePlanReviewEnabled === true;
         chkFreePlanReview.checked = s.freePlanReviewEnabled === true;
         chkBoost.checked = !isFree && Boolean(s.boostEnabled);
@@ -2483,7 +2507,7 @@
         });
         setElementHidden(lightExecBox, lightMode === "off");
         const paidBoostPlanConflict =
-          !isFree && Boolean(s.boostEnabled) && s.boostAfterPlanApproval === true && lightMode !== "off";
+          !explicitOnly && !isFree && Boolean(s.boostEnabled) && s.boostAfterPlanApproval === true && lightMode !== "off";
         setElementHidden(lightExecBoostWarn, !paidBoostPlanConflict);
         const checkEffective =
           typeof data.autoUpdateCheckEffective === "boolean"
@@ -2696,6 +2720,11 @@
               : "已切回免费安全模式（关闭 Boost 防报错）";
           return savePatch({ planTier: tier }, msg);
         });
+      });
+
+      chkExplicitSubagents.addEventListener("change", () => {
+        const on = chkExplicitSubagents.checked;
+        return savePatch({ requireExplicitSubagents: on }, on ? "已禁止自动调用子智能体" : "已恢复原有派工设置");
       });
 
       chkBoost.addEventListener("change", () => {

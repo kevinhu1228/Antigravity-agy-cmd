@@ -65,6 +65,9 @@ func (s *stopTurn) continueTurn(a action, budget retry, n int, stubs []Object) O
 	}
 	return s.finish("auto_continue", "failed", fmt.Sprintf("[agy-cmd 自动续跑 %s] 检测到验证/测试尚未全绿通过%s。", tag, label)+"请勿提前收工，继续定位根因、修改代码并重新运行验证命令；若遇到必须由用户确认的阻塞问题而无法自行推进，请直接说明原因并停下（无需再运行命令）。"+s.auditNote())
 }
+
+const manualReview = "面板已禁止自动调用子智能体。请在主会话完成修改和测试，保留人工待审状态，不得将未复核记为通过。"
+
 func (s *stopTurn) reviewMessage(a action) Object {
 	ledger := copyWith(s.active.ledger, nil)
 	forbid := s.forbid || on(ledger, "delegationProhibited")
@@ -91,6 +94,9 @@ func (s *stopTurn) reviewMessage(a action) Object {
 				msg = "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。你已禁止调用子智能体，本次独立盲审不得跳过或记为通过，请在跑通测试后停下并保留人工待审状态。"
 			}
 		}
+		if s.settings.RequireExplicitSubagents {
+			msg = "[agy-cmd 盲审补验] " + manualReview
+		}
 		return s.finish(code, "insufficient_evidence", msg+s.auditNote())
 	}
 	n := num(ledger, "reviewRejectRetries") + 1
@@ -115,6 +121,9 @@ func (s *stopTurn) reviewMessage(a action) Object {
 	instruction := "禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。"
 	if forbid {
 		instruction = "你已禁止调用子智能体，盲审否决仍有效，不得跳过或记为通过。请逐项补齐实现、复跑完整验证命令，并停下保留人工待审状态。"
+	}
+	if s.settings.RequireExplicitSubagents {
+		instruction = "请逐项补齐实现并复跑完整验证命令。" + manualReview
 	}
 	desc := fmt.Sprintf("[agy-cmd 盲审未通过 %d/%d] 独立盲审返回 %s%s。", n, reviewRetries, p.First(v["verdictRaw"], s.active.state), detail)
 	return s.finish("review_verdict_rejected", "failed", desc+instruction+s.auditNote())

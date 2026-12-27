@@ -21172,6 +21172,115 @@ test("Bugfix B8: formatRouterCliCommand safely escapes trailing backslashes/quot
   assert.equal(hashText(sample), expectedSha256Prefix);
 });
 
+test("Explicit subagents: only a direct, scoped request permits delegation, independent of model and mode", () => {
+  const settings = { requireExplicitSubagents: true, lightExecutorMode: "auto", integrityGuardEnabled: false };
+  const state = { lastActiveModel: "Gemini Hydrogen (High)", goalActive: true, swarmActive: true };
+  const self = { TypeName: "self", Model: state.lastActiveModel };
+  const research = { TypeName: "research" };
+  const check = (lastUserInput, name = "invoke_subagent", args = self, prev = state, transcriptTail) =>
+    evaluatePreToolUse({ lastUserInput, toolCall: { name, args } }, [], prev, { settings, transcriptTail });
+  for (const [name, args] of [
+    ["invoke_subagent", self], ["invoke_subagent", { ...self, Model: "inherit" }],
+    ["invoke_subagent", { Subagents: [self, research] }], ["invoke_subagent", research],
+    ["define_subagent", {}], ["send_message", { Recipient: "old" }], ["swarm", { action: "start" }],
+    ["run_workflow", {}], ["post_board", { message: "@worker fix" }], ["post_message", { message: "fix" }],
+    ["call_mcp_tool", { ToolName: "invoke_subagent", Arguments: JSON.stringify(self) }]
+  ]) {
+    const r = check("按计划执行", name, args);
+    assert.equal(r.decision, "deny", name);
+    assert.match(r.reason, /禁止自动调用子智能体/);
+    assert.ok(!r.nextState?.sessionForbidsSubagents);
+  }
+  for (const text of ["", "继续", "/goal 解决所有问题", "/boost 怎么用？", "为什么会调用子智能体？",
+    "可以调用子智能体吗？", "用户说「请调用子智能体」", "示例：请调用子智能体", "不要派一个子代理",
+    "调用子智能体失败了，帮我看看原因", "使用子代理后，为什么还在派？", "请添加一个使用子智能体的开关",
+    "调用子智能体太贵了", "调用子智能体，怎么关", "用户反馈，派一个子智能体又派了第二个",
+    "我没有要求，调用子智能体干什么", "Use a subagent costs too much",
+    "请解释如何使用子代理", "只用主会话，调用子智能体", "```\n请使用子智能体\n```", "use flash", "do not use a subagent"]) {
+    assert.equal(check(text).decision, "deny", text);
+  }
+  for (const input of ["这次请派一个子智能体排查", "用子代理检查", "请派一个子智能体，跑完测试", "Please use a subagent to test"]) {
+    assert.equal(check(input).decision, "allow", input);
+    assert.equal(check(input, "swarm", { action: "start" }).decision, "deny");
+  }
+  assert.equal(check("请调用 research 子智能体", "invoke_subagent", research).decision, "allow");
+  assert.equal(check("请调用 research 子智能体", "invoke_subagent", { Subagents: [research, self] }).decision, "deny");
+  assert.equal(check("请派一个子代理", "invoke_subagent", { Subagents: [self, self] }).decision, "deny");
+  assert.equal(check("请派两个子代理", "invoke_subagent", { Subagents: [self, research] }).decision, "allow");
+  assert.equal(check("请派两个子代理", "invoke_subagent", { Subagents: [self, research, self] }).decision, "deny");
+  const partial = check("请派两个子代理").nextState;
+  const second = check("请派两个子代理", "invoke_subagent", research, partial);
+  assert.equal(second.decision, "allow");
+  assert.equal(check("请派两个子代理", "invoke_subagent", self, second.nextState).decision, "deny");
+  assert.equal(check("/boost 排查", "invoke_subagent", { TypeName: "DeepCoder" }).decision, "allow");
+  assert.equal(check("/boost 排查").decision, "deny");
+  assert.equal(check("/run-workflow 处理", "run_workflow", {}).decision, "allow");
+  assert.equal(check("请复用原子代理继续检查", "send_message", { Recipient: "old" }).decision, "allow");
+  assert.equal(check("复用已有的子代理失败了", "send_message", { Recipient: "old" }).decision, "deny");
+  assert.equal(check("继续", "swarm", { action: "kill" }).decision, "allow");
+  assert.equal(check("继续", "post_board", { message: "[done] ok" }).decision, "allow");
+  assert.equal(check("请调用子智能体", "invoke_subagent", self, { sessionForbidsSubagents: true }).decision, "deny");
+  assert.equal(check("", "invoke_subagent", self, { lastUserInputHash: "new" }, { latestUserInput: "请调用子智能体" }).decision, "deny");
+});
+
+test("Explicit subagents: one launch per request, no nested launch, retry, stale grant or sticky panel veto", async t => {
+  const dir = makeTmpDir("agy-explicit-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = { AGY_CMD_STATE_DIR: dir };
+  const settings = enabled => fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ requireExplicitSubagents: enabled }));
+  const conversationId = "explicit";
+  const turn = (lastUserInput, initialNumSteps) => runPreInvocation(JSON.stringify({
+    conversationId, lastUserInput, initialNumSteps, invocationNum: 0
+  }), env);
+  const invoke = async (extra = {}, name = "invoke_subagent") => (await runPreToolUse(JSON.stringify({
+    conversationId, toolCall: { name, args: { TypeName: "self", Model: "inherit" } }, ...extra
+  }), env)).decision;
+  settings(true);
+  await turn("请调用子智能体修复", 1);
+  assert.equal(await invoke({ isSubagent: true, lastUserInput: "请调用子智能体修复" }), "deny");
+  assert.equal(await invoke({ isSubagent: true }, "run_command"), "allow");
+  assert.equal(await invoke(), "allow");
+  assert.equal(await invoke({ lastUserInput: "请调用子智能体修复" }), "deny");
+  await turn("请调用子智能体修复", 5);
+  assert.equal(await invoke(), "allow");
+  await turn("继续", 10);
+  assert.equal(await invoke(), "deny");
+  const request = "请调用子智能体排查失败原因";
+  assert.equal(await invoke({ lastUserInput: request }), "allow");
+  await turn(request, 15);
+  assert.equal(await invoke(), "deny", "late PreInvocation must not grant the same launch twice");
+  settings(false);
+  assert.equal(await invoke(), "allow");
+});
+
+test("Explicit subagents: suppress automatic execution and recovery, preserve pending review without persisting a ban", () => {
+  const settings = { requireExplicitSubagents: true, lightExecutorMode: "auto", prePlanReviewEnabled: true, freeFallbackEnabled: true };
+  const lastUserInput = "重构 src/pay.ts 和 src/cart.ts 并补单测";
+  const failures = [2000, 2020].flatMap(ts => [
+    { ts, kind: "edit", files: ["src/pay.ts"], applied: true },
+    { ts: ts + 10, kind: "cmd", cmd: "npm test", failed: true, isVerify: true, terminal: true }
+  ]);
+  for (const events of [[], failures]) {
+    const r = evaluatePreInvocation({ invocationNum: events.length ? 1 : 0, initialNumSteps: 10, lastUserInput },
+      events, null, { nowMs: 2100, settings, transcriptTail: { latestModel: "Gemini Hydrogen (High)", latestContextTokens: 381100 } });
+    assert.doesNotMatch(r.injectStep?.systemMessage.systemMessage || "", /invoke_subagent|send_message/);
+    assert.equal(r.nextState.sessionForbidsSubagents, false);
+  }
+  const edits = ["src/pay.ts", "src/cart.ts"].map((file, i) => ({
+    ts: 1000 + i, stepIdx: i + 1, kind: "edit", files: [file], editPaths: [file], applied: true
+  }));
+  const stop = evaluateStop({ terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput }, edits,
+    { userTurnCount: 1, lastTurnStartTs: 900 }, { nowMs: 2000, transcriptTail: {}, settings: { ...settings, strictDeliveryMode: true } });
+  assert.equal(stop.verificationStatus, "insufficient_evidence");
+  assert.match(stop.reason, /人工待审/);
+  assert.doesNotMatch(stop.reason, /invoke_subagent/);
+  assert.ok(!stop.nextState.strictReview.delegationProhibited);
+  assert.equal(stop.nextState.strictReview.reviewCompleted, false);
+  const reviewTurn = evaluatePreInvocation({ lastUserInput: "请调用 research 子智能体复核刚才的修改", invocationNum: 0,
+    initialNumSteps: 6 }, [], stop.nextState, { nowMs: 3000, settings: { ...settings, strictDeliveryMode: true } });
+  assert.deepEqual(reviewTurn.nextState.strictReview?.editedFiles, stop.nextState.strictReview.editedFiles);
+});
+
 test("Subagent ban: session-sticky PreToolUse hard deny persists across turns, rollover, and /compact, covering all tools while allowing clean teardown", () => {
   const paidSettings = {
     planTier: "paid",

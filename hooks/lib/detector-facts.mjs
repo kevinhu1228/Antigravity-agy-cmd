@@ -208,6 +208,42 @@ function resolveSubagentPolicyDelta(prose) {
   return delta;
 }
 
+// A direct task request is narrower than lifting the session ban or choosing a model.
+const REQUEST_AGENT = /^(?:(?:调用|使用|派遣?|派发|启动|开|用|让|交给|安排|创建|拉起|调起)\s*(?:([1-9一二两三四五六七八九多几])?(?:个|名))?|(?:please\s+)?(?:use|call|invoke|spawn|launch|start|create|delegate to)\s+(?:(an?|one|two|three|multiple|[1-9])\s+)?)\s*(?:(research|self|deepcoder|deepinvestigator|flash_lite|flash)\s*)?(?:子智能体|子代理|invoke_subagent\b|sub[- ]?agents?\b)/i;
+const AGENT_COUNTS = { 一: 1, 二: 2, 两: 2, 三: 3, 四: 4, 五: 5, 六: 6, 七: 7, 八: 8, 九: 9,
+  多: 0, 几: 0, multiple: 0, two: 2, three: 3 };
+// Without a direct request marker, require a standalone command or an action.
+const AGENT_TASK = /^(?:$|[:：.!]|吧$|去|来|帮|负责|做|并行|分别|独立|继续|处理|完成|执行|实现|排查|检查|查|看|找|分析|定位|调试|修|改|写|开发|审|复核|复查|测试|跑|验证|调查|研究|搜索|整理|总结|(?:to|for|on|with|and|now|please)\b)/;
+
+export function explicitDelegation(text) {
+  const slash = parseLeadingAuthorizedSlashCommand(text);
+  if (slash) return { scope: slash };
+  const prose = extractProseForIntent(text, { full: true })
+    .replace(/「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|‘[^’\r\n]+’|"[^"\r\n]+"|'[^'\r\n]+'|`[^`\r\n]+`/g, " ");
+  for (const sentence of prose.split(/[。！\n;；]+/)) {
+    if (/[?？]|吗\s*$|怎么|如何|用法|什么意思/.test(sentence) || SUBAGENT_POLICY_META_CLAUSE_RE.test(sentence.trim())) continue;
+    for (const part of sentence.split(/[,，]+/)) {
+      const grant = agentClause(part.trim().toLowerCase());
+      if (grant) return grant;
+    }
+  }
+  return null;
+}
+
+function agentClause(s) {
+  const task = s.replace(/^(?:(?:这次|本次|本轮|现在|请你?|帮我|麻烦|直接|先|再|并行?|继续)\s*){0,4}/, "");
+  const reuse = /^(?:(?:复用|联系|让)\s*(?:原来?的?|之前的|上次的|已有的?)(?:子代理|子智能体)|(?:please\s+)?(?:message|reuse) (?:the )?(?:previous |existing )?sub[- ]?agent\b)/.exec(task);
+  const define = /^(?:定义(?:一个)?子(?:代理|智能体)|(?:please\s+)?define a sub[- ]?agent\b)/.exec(task);
+  const match = reuse || define || REQUEST_AGENT.exec(task);
+  const direct = /请|帮我|麻烦/.test(s.slice(0, s.length - task.length)) || task.startsWith("please ");
+  if (!match || (!direct && !AGENT_TASK.test(task.slice(match[0].length).trim()))) return null;
+  if (reuse || define) return { scope: reuse ? "send_message" : "define_subagent" };
+  // A plural without a count permits one batch only.
+  const count = match[1] || match[2];
+  const limit = AGENT_COUNTS[count] ?? (Number(count) || (!count && match[0].endsWith("agents") ? 0 : 1));
+  return { scope: match[3] || "agent", limit };
+}
+
 function parseLeadingAuthorizedSlashCommand(rawText) {
   const s = nonEmptyString(rawText);
   if (!s) return "";

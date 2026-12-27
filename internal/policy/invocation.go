@@ -233,6 +233,15 @@ func (a *invocation) begin() {
 	}
 	d["userTurnCount"] = a.count() + 1
 	delete(d, "guardInputHash")
+	// A tool callback can precede the first invocation of the same turn.
+	if a.inputHash == str(d, "lastUserInputHash") || a.inputHash != str(obj(d, "explicitDispatch"), "hash") {
+		delete(d, "explicitDispatch")
+	}
+	if a.settings.RequireExplicitSubagents {
+		if grant := intent.ExplicitDelegation(a.user); grant != nil {
+			a.current = copyWith(a.current, Object{"explicitDelegation": grant})
+		}
+	}
 	d["lastUserInputHash"] = a.inputHash
 	// Paid plans may have no review ledger. Keep the approved task's model
 	// constraint in the turn itself for subsequent tool callbacks.

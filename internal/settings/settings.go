@@ -51,6 +51,9 @@ type Settings struct {
 	Stats                   Stats           `json:"stats"`
 	StarPrompt              StarPrompt      `json:"starPrompt"`
 	UpdatedAt               string          `json:"updatedAt"`
+
+	// This restriction leaves the user's individual routing preferences intact.
+	RequireExplicitSubagents bool `json:"requireExplicitSubagents"`
 }
 
 type Stats struct {
@@ -209,6 +212,7 @@ func Normalize(raw map[string]any) Settings {
 	s.PlanTier = choice(raw["planTier"], "free", "paid")
 	s.BoostEnabled = s.PlanTier == "paid" && raw["boostEnabled"] == true
 	s.BoostAfterPlanApproval = (!exists || v >= Version) && raw["boostAfterPlanApproval"] == true
+	s.RequireExplicitSubagents = raw["requireExplicitSubagents"] == true
 	s.PrePlanReviewEnabled = raw["prePlanReviewEnabled"] == true
 	s.FreePlanReviewEnabled = raw["freePlanReviewEnabled"] == true
 	s.LightExecutorMode = choice(raw["lightExecutorMode"], s.LightExecutorMode, "auto", "plan_approved")

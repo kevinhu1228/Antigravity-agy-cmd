@@ -157,7 +157,8 @@ func TestResumeWatermarksAndSettings(t *testing.T) {
 		payload object
 		status  int
 	}{
-		{"/api/settings", object{"planTier": "paid", "strictDeliveryMode": true}, 200},
+		{"/api/settings", object{"planTier": "paid", "strictDeliveryMode": true, "requireExplicitSubagents": true}, 200},
+		{"/api/settings", object{"requireExplicitSubagents": "false"}, 400},
 		{"/api/settings", object{"lightExecutorModel": "invalid"}, 400},
 		{"/api/settings", object{"deliveryTestCommand": "npm test; echo ok"}, 400},
 		{"/api/dismiss-onboarding", object{}, 200},
@@ -177,7 +178,7 @@ func TestResumeWatermarksAndSettings(t *testing.T) {
 		}
 	}
 	saved := settings.Read(state)
-	if !saved.BoostEnabled || !saved.StrictDeliveryMode || !saved.GateEnabled() || saved.DeliveryTestGateEnabled || saved.StarPrompt.State != "copied_cli" {
+	if !saved.RequireExplicitSubagents || !saved.BoostEnabled || !saved.StrictDeliveryMode || !saved.GateEnabled() || saved.DeliveryTestGateEnabled || saved.StarPrompt.State != "copied_cli" {
 		t.Fatal(saved)
 	}
 }

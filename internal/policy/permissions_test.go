@@ -6,6 +6,49 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/intent"
 )
 
+func TestExplicitSubagentScope(t *testing.T) {
+	opts := Object{"settings": Object{"requireExplicitSubagents": true, "lightExecutorMode": "auto"}}
+	state := Object{"swarmActive": true, "goalActive": true, "lastActiveModel": "Gemini Hydrogen (High)"}
+	self := Object{"TypeName": "self", "Model": "inherit"}
+	research := Object{"TypeName": "research"}
+	pair := Object{"Subagents": []any{self, research}}
+	check := func(msg, name string, args Object, decision string) {
+		t.Helper()
+		r := New(toolPayload(name, args, msg), nil, state, opts).BeforeTool()
+		if r["decision"] != decision || on(obj(r, "nextState"), "sessionForbidsSubagents") {
+			t.Errorf("%s %q: want %s got %v", name, msg, decision, r["reasonCode"])
+		}
+	}
+	for _, name := range []string{"define_subagent", "invoke_subagent", "send_message", "run_workflow", "swarm", "post_board", "post_message"} {
+		check("按计划执行", name, self, "deny")
+	}
+	for _, msg := range []string{"", "继续", "/goal 修复", "/boost 怎么用？", "为什么会调用子智能体？", "示例：请调用子智能体", "用户说「请调用子智能体」", "请解释如何使用子代理", "use flash", "do not use a subagent"} {
+		check(msg, "invoke_subagent", self, "deny")
+	}
+	for _, msg := range []string{"调用子智能体太贵了", "调用子智能体，怎么关", "用户反馈，派一个子智能体又派了第二个", "我没有要求，调用子智能体干什么", "Use a subagent costs too much"} {
+		check(msg, "invoke_subagent", self, "deny")
+	}
+	check("复用已有的子代理失败了", "send_message", nil, "deny")
+	for _, msg := range []string{"这次请派一个子智能体排查", "用子代理检查", "请派一个子智能体，跑完测试", "Please use a subagent to test"} {
+		check(msg, "invoke_subagent", self, "allow")
+		check(msg, "swarm", Object{"action": "start"}, "deny")
+	}
+	check("请调用 research 子智能体", "invoke_subagent", research, "allow")
+	check("请调用 research 子智能体", "invoke_subagent", pair, "deny")
+	check("请派一个子代理", "invoke_subagent", pair, "deny")
+	check("请派两个子代理", "invoke_subagent", pair, "allow")
+	check("请派两个子代理", "invoke_subagent", Object{"Subagents": []any{self, research, self}}, "deny")
+	check("调用子智能体失败了，帮我看看原因", "invoke_subagent", self, "deny")
+	check("使用子代理后，为什么还在派？", "invoke_subagent", self, "deny")
+	check("请复用原子代理继续检查", "send_message", nil, "allow")
+	check("/boost 排查", "invoke_subagent", Object{"TypeName": "DeepCoder"}, "allow")
+	check("/boost 排查", "invoke_subagent", self, "deny")
+	check("/run-workflow 处理", "run_workflow", nil, "allow")
+	check("继续", "post_board", Object{"message": "[done] ok"}, "allow")
+	check("继续", "swarm", Object{"action": "kill"}, "allow")
+	check("继续", "call_mcp_tool", Object{"ToolName": "invoke_subagent", "Arguments": self}, "deny")
+}
+
 func TestPlanFeedbackFromFreshTranscript(t *testing.T) {
 	state := Object{"lastTurnUserInputKey": "step:10", "lastUserInputHash": intent.HashUserInput("先写计划")}
 	tail := Object{"latestUserInputKey": "step:12", "latestInputFollowsPlan": true}

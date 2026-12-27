@@ -87,6 +87,7 @@ import {
   deriveTurnSignals,
   detectCompactConversationRequest,
   evaluateLightExecutorGate,
+  explicitDelegation,
   EXPLICIT_ERROR_CONTINUATION_RE,
   extractProseForIntent,
   flashContinuationId,
@@ -128,6 +129,8 @@ import {
 } from "./detector-ledger.mjs";
 
 export { classifyToolEvents, reconcileEventsWithTranscript, unwrapCliFilterCommand };
+
+const MANUAL_REVIEW = "面板已禁止自动调用子智能体。请在主会话完成修改和测试，保留人工待审状态，不得将未复核记为通过。";
 
 const APPROVED_MULTI_AGENT_BADGE_RE = /\[agy-cmd\s*→\s*\/(?:swarm|run-workflow)\]/i;
 const APPROVED_MULTI_AGENT_NEGATED_RE =
@@ -901,6 +904,25 @@ function isBoardCleanDonePost(args) {
   return /^\[done\]/i.test(text) && !/(?:^|[\s(（[【,;，；])@[A-Za-z0-9_#-]/.test(text);
 }
 
+function explicitOnly() {
+  return {
+    decision: "deny",
+    reasonCode: "subagent_explicit_required",
+    reason: "[agy-cmd 禁止子智能体拦截] 面板已开启「禁止自动调用子智能体」。仅执行用户本轮明确要求的派工，不得自动补派或续派。请在主会话继续。"
+  };
+}
+
+function explicitTarget(scope, name, args, items) {
+  if (!scope) return false;
+  if (name === "invoke_subagent") {
+    if (!items.length) return false;
+    if (scope === "agent") return items.every(i => ["self", "research"].includes(i.typeName));
+    if (scope === "flash" || scope === "flash_lite") return items.every(i => i.typeName === "self" && normalizeSubagentRole(i.model) === scope);
+    if (["self", "research", "deepcoder", "deepinvestigator"].includes(scope)) return items.every(i => i.typeName === scope);
+  }
+  return isAllowedBySingleTurnSlash(scope, name, args) || (["send_message", "define_subagent"].includes(scope) && name === scope);
+}
+
 function isAllowedBySingleTurnSlash(singleTurnSlash, bareTool, effectiveArgs) {
   if (!singleTurnSlash) return false;
   if (singleTurnSlash === "swarm") {
@@ -1214,6 +1236,12 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     nextState.userTurnCount = (nextState.userTurnCount || 0) + 1;
     nextState.lastUserInputHash = rawInputHash;
     nextState.lastTurnSignals = deriveTurnSignals(rawLastUserInput, wsRoots);
+    // A tool callback may have already consumed this new request.
+    if (sameAsPrevInput || nextState.explicitDispatch?.hash !== rawInputHash) delete nextState.explicitDispatch;
+    if (effSettings.requireExplicitSubagents && nextState.lastTurnSignals) {
+      const grant = explicitDelegation(rawLastUserInput);
+      if (grant) nextState.lastTurnSignals.explicitDelegation = grant;
+    }
     const txKeyBelongsToNewTurn =
       latestTxMatchesCurrentInput && latestTxUserKey !== prevTurnUserInputKey;
     nextState.lastTurnUserInputKey = txKeyBelongsToNewTurn ? latestTxUserKey : "";
@@ -1467,19 +1495,18 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
   );
   const executionProse = hasFreshInput ? extractProseForIntent(rawLastUserInput, { full: true }) : "";
   const turnSubagentDelta = hasFreshInput ? resolveSubagentPolicyDelta(executionProse) : null;
+  const explicitReview = effSettings.requireExplicitSubagents && nextState.lastTurnSignals?.explicitDelegation?.scope === "research";
   const preserveBlockedPlanOnLift = Boolean(
     isNewUserTurn &&
-      turnSubagentDelta === "allow" &&
+      (explicitReview || (turnSubagentDelta === "allow" && nextState.freePlan?.delegationProhibited)) &&
       !explicitNewTaskPivot &&
-      nextState.freePlan?.delegationProhibited === true &&
       nextState.freePlan?.reviewRequested === true &&
       !nextState.freePlan?.reviewCompleted
   );
   const preserveBlockedStrictOnLift = Boolean(
     isNewUserTurn &&
-      turnSubagentDelta === "allow" &&
+      (explicitReview || (turnSubagentDelta === "allow" && nextState.strictReview?.delegationProhibited)) &&
       !explicitNewTaskPivot &&
-      nextState.strictReview?.delegationProhibited === true &&
       nextState.strictReview?.reviewRequested === true &&
       !nextState.strictReview?.reviewCompleted
   );
@@ -1630,6 +1657,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
             currentTurnSignals?.forbidsSubagents
         );
   const declinesDelegation =
+    effSettings.requireExplicitSubagents ||
     forbidsSubagents ||
     (turnSubagentDelta !== "allow" && Boolean(currentTurnSignals?.declinesDelegation));
   const declinesModelSwitch = hasFreshInput
@@ -2249,8 +2277,10 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
       : plan.reviewOnly
         ? "Main-session implementation finished; verify diff/checks first."
         : "Approved plan review; finish edits/checks first.";
-    const delegationProhibited = Boolean(nextState.freePlan.delegationProhibited);
-    const reviewPrefix = delegationProhibited
+    const delegationProhibited = effSettings.requireExplicitSubagents || Boolean(nextState.freePlan.delegationProhibited);
+    const reviewPrefix = effSettings.requireExplicitSubagents
+      ? `[agy-cmd] ${reviewIntro} ${MANUAL_REVIEW}`
+      : delegationProhibited
       ? `[agy-cmd] ${reviewIntro} 用户已明确禁止调用子智能体。独立盲审仍是必需门槛，不得跳过或将未复核改记为通过，请保留人工待审状态。`
       : `[agy-cmd] ${reviewIntro} Call invoke_subagent once with TypeName='research' and Workspace='inherit'`;
     const hasApprovedSpec = Boolean(plan.hasApprovedPlanSpec);
@@ -2822,7 +2852,9 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
         injectStep: buildInjectStep({
           uiOnly,
           systemMessage:
-            nextState.strictReview?.delegationProhibited
+            effSettings.requireExplicitSubagents
+              ? `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。${MANUAL_REVIEW}`
+              : nextState.strictReview?.delegationProhibited
               ? `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。你已明确禁止调用子智能体，盲审门槛仍保留且不得记为通过。改完源码并跑通测试后请停留待人工复核，原测试失败、审查否决和审批要求仍有效。`
               : `[agy-cmd 严格交付盲审] 已触发（${reasonLabelZh}）。改完源码并跑通测试后，交付前请调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'，隔离聊天历史，宿主将自动注入原始需求与改动文件真值清单）。仅当 research 返回 Verdict: 通过且无遗漏/阻断项时方可交付；首次盲审 1 次，若未通过修完最多复审 2 次。用户说「跳过盲审」可豁免。`
         }),
@@ -2902,7 +2934,7 @@ export function evaluatePreInvocation(payload, events = [], prevStateInput = nul
     const filesLabel = activeTestWeakening.files.join("、");
     const detail = formatTestWeakeningDetailZh(activeTestWeakening);
     const hasPendingFreePlanReview = Boolean(
-      plan?.reviewRequested && planReviewEnabled && !plan.skipReview && !plan.delegationProhibited && !forbidsSubagents
+      plan?.reviewRequested && planReviewEnabled && !plan.skipReview && !plan.delegationProhibited && !forbidsSubagents && !effSettings.requireExplicitSubagents
     );
     const planReconcileNote = plan?.hasApprovedPlanSpec
       ? ` Retain the approved implementation plan (${plan.planArtifactLabel || "implementation_plan.md"} / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).`
@@ -3061,12 +3093,20 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
   const effSettings = normalizeSettings(options.settings || {});
   const prevState = { ...createDefaultState(), ...(prevStateInput || {}) };
 
-  if (!payload || typeof payload !== "object" || isSubagentPayload(payload, env)) {
+  const worker = options.worker || isSubagentPayload(payload, env);
+  if (!payload || typeof payload !== "object" || (worker && !effSettings.requireExplicitSubagents)) {
     return { decision: "allow", reason: "", reasonCode: "subagent_or_empty" };
   }
 
   const toolCall = payload.toolCall && typeof payload.toolCall === "object" ? payload.toolCall : {};
   const { bareTool, effectiveArgs } = normalizeBareTool(toolCall.name, toolCall.args || {});
+  if (worker) {
+    const action = decodeQuotedScalar(effectiveArgs.action ?? effectiveArgs.Action).toLowerCase();
+    const cleanup = (bareTool === "swarm" && ["kill", "status"].includes(action)) ||
+      (["post_message", "post_board"].includes(bareTool) && isBoardCleanDonePost(effectiveArgs));
+    return SUBAGENT_GUARD_TOOLS.has(bareTool) && !cleanup ? explicitOnly() :
+      { decision: "allow", reason: "", reasonCode: "subagent_or_empty" };
+  }
   if (!bareTool) {
     return { decision: "allow", reason: "", reasonCode: "non_target_tool" };
   }
@@ -3148,7 +3188,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       : nonEmptyString(prevState.lastTurnSignals?.leadingAuthorizedSlash);
 
     // 2A. Session-sticky subagent ban (hard deny, runs before blind-review Ground Truth overwrite)
-    if (sessionForbids) {
+    if (sessionForbids || effSettings.requireExplicitSubagents) {
       if (bareTool === "swarm") {
         const action = decodeQuotedScalar(effectiveArgs.action ?? effectiveArgs.Action).toLowerCase();
         if (action === "kill" || action === "status") {
@@ -3168,7 +3208,7 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
           ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
         };
       }
-      if (!isAllowedBySingleTurnSlash(singleTurnSlash, bareTool, effectiveArgs)) {
+      if (sessionForbids && !isAllowedBySingleTurnSlash(singleTurnSlash, bareTool, effectiveArgs)) {
         if (syncSubagentProhibitionState(guardState, "forbid")) {
           guardStateChanged = true;
         }
@@ -3180,6 +3220,23 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
           ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {})
         };
       }
+    }
+
+    let dispatch = null;
+    if (effSettings.requireExplicitSubagents) {
+      const grant = rawUserText ? explicitDelegation(rawUserText)
+        : rawPayloadUserInput || rawTxUserInput ? null : prevState.lastTurnSignals?.explicitDelegation;
+      const hash = rawUserText ? hashUserInput(rawUserText) : prevState.lastUserInputHash;
+      const board = bareTool === "post_message" || bareTool === "post_board";
+      const items = bareTool === "invoke_subagent" ? extractInvokeSubagentItems(effectiveArgs) : [];
+      const used = hash && guardState.explicitDispatch?.hash === hash ? guardState.explicitDispatch.used : 0;
+      const total = used + Math.max(1, items.length);
+      const limit = grant?.limit ?? 1;
+      const exceeded = limit === 0 ? used > 0 : total > limit;
+      if (!hash || !explicitTarget(grant?.scope, bareTool, effectiveArgs, items) || (!board && exceeded)) {
+        return { ...explicitOnly(), ...(guardStateChanged ? { nextState: guardState, stateChanged: true } : {}) };
+      }
+      if (!board) dispatch = { hash, used: total };
     }
 
     // 2B. Light-executor OFF deterministic guard (blocks unsolicited downgraded self & stale light worker reuse)
@@ -3225,6 +3282,10 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       }
     }
 
+    if (dispatch) {
+      guardState.explicitDispatch = dispatch;
+      guardStateChanged = true;
+    }
     if (bareTool !== "invoke_subagent") {
       return {
         decision: "allow",
@@ -4840,7 +4901,9 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       : activeReviewKind === "freePlan"
         ? "approved_plan_missing_review"
         : "strict_review_missing";
-    const reason = delegationProhibited
+    const reason = effSettings.requireExplicitSubagents
+      ? "[agy-cmd 盲审补验] " + MANUAL_REVIEW + auditSuffix
+      : delegationProhibited
       ? (isStaleAfterEdit
           ? "[agy-cmd 审后复核] 检测到你在上次盲审派发之后又修改了源码，原盲审结论已失效。你已禁止调用子智能体，本次独立盲审不得跳过或记为通过，请在跑通测试后停下并保留人工待审状态。"
           : "[agy-cmd 盲审补验] 本次任务已开启完工独立盲审，但你已禁止调用子智能体。盲审门槛仍有效，不得跳过或记为通过，请在跑通测试后停下并保留人工待审状态。") +
@@ -4890,7 +4953,9 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
     const v = activeReviewEval?.verdict;
     const detail = v?.summary ? `（${v.summary}）` : "";
     const contradictoryHint = v?.contradictoryPass ? "（Verdict 虽写通过但仍列有阻断或遗漏项，按未通过处理）" : "";
-    const reviewRetryInstruction = delegationProhibited
+    const reviewRetryInstruction = effSettings.requireExplicitSubagents
+      ? "请逐项补齐实现并复跑完整验证命令。" + MANUAL_REVIEW
+      : delegationProhibited
       ? "你已禁止调用子智能体，盲审否决仍有效，不得跳过或记为通过。请逐项补齐实现、复跑完整验证命令，并停下保留人工待审状态。"
       : "禁止带遗漏或阻断项收工，请逐项补齐实现、复跑完整验证命令，并在修复后重新调用 1 次 invoke_subagent（TypeName='research', Workspace='inherit'）取得 Verdict: 通过后再交付。";
     return finalizeStop(

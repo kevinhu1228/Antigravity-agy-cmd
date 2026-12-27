@@ -84,6 +84,7 @@ func (s *Settings) apply(patch map[string]any, markConfigured bool) error {
 		{"integrityGuardEnabled", &s.IntegrityGuardEnabled},
 		{"strictDeliveryMode", &s.StrictDeliveryMode},
 		{"boostAfterPlanApproval", &s.BoostAfterPlanApproval},
+		{"requireExplicitSubagents", &s.RequireExplicitSubagents},
 		{"prePlanReviewEnabled", &s.PrePlanReviewEnabled},
 		{"freePlanReviewEnabled", &s.FreePlanReviewEnabled},
 		{"freeFallbackEnabled", &s.FreeFallbackEnabled},

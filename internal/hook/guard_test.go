@@ -10,6 +10,49 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/store"
 )
 
+func TestExplicitSubagents(t *testing.T) {
+	root := isolate(t)
+	if err := os.MkdirAll(fsx.StateDir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	set := func(data string) {
+		if err := os.WriteFile(filepath.Join(fsx.StateDir(), "settings.json"), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	set(`{"requireExplicitSubagents":true,"lightExecutorMode":"auto"}`)
+	now := time.Now()
+	turn := func(msg string, step int) {
+		Run("PreInvocation", root, Object{"conversationId": "main", "invocationNum": 0, "initialNumSteps": step, "lastUserInput": msg}, now)
+	}
+	check := func(msg string, worker bool, decision string) {
+		t.Helper()
+		tool := Object{"name": "invoke_subagent", "args": Object{"TypeName": "self", "Model": "Gemini Hydrogen (High)"}}
+		r := Run("PreToolUse", root, Object{"conversationId": "main", "isSubagent": worker, "lastUserInput": msg, "toolCall": tool}, now)
+		if r["decision"] != decision {
+			t.Fatalf("msg=%q worker=%t want %s got %v", msg, worker, decision, r)
+		}
+	}
+	const request = "请调用子智能体修复"
+	turn(request, 1)
+	check(request, true, "deny")
+	check("", false, "allow")
+	check(request, false, "deny")
+	turn(request, 5)
+	check("", false, "allow")
+	turn("继续", 9)
+	check("", false, "deny")
+	check("请调用子智能体排查失败原因", false, "allow")
+	turn("请调用子智能体排查失败原因", 15)
+	check("", false, "deny")
+	turn("请派两个子代理", 20)
+	check("", false, "allow")
+	check("", false, "allow")
+	check("", false, "deny")
+	set("{}")
+	check("", false, "allow")
+}
+
 func TestBanOutlivesBusySession(t *testing.T) {
 	for _, hook := range []string{"PreToolUse", "PreInvocation", "Stop"} {
 		t.Run(hook, func(t *testing.T) {

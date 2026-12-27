@@ -55,6 +55,23 @@ func TestReadMigrateAndWrite(t *testing.T) {
 	}
 }
 
+func TestRequireExplicitSubagents(t *testing.T) {
+	dir := t.TempDir()
+	seed(t, dir, `{"version":3,"lightExecutorMode":"auto","freePlanReviewEnabled":true,"strictDeliveryMode":true}`)
+	if Read(dir).RequireExplicitSubagents || Normalize(map[string]any{"requireExplicitSubagents": "true"}).RequireExplicitSubagents {
+		t.Fatal("expected missing and non-boolean settings to default off")
+	}
+	for _, enabled := range []bool{true, false} {
+		if _, err := Update(dir, map[string]any{"requireExplicitSubagents": enabled}, true); err != nil {
+			t.Fatal(err)
+		}
+		got := Read(dir)
+		if got.RequireExplicitSubagents != enabled || got.LightExecutorMode != "auto" || !got.FreePlanReviewEnabled || !got.StrictDeliveryMode {
+			t.Fatal(got)
+		}
+	}
+}
+
 func TestConflictsAndValidation(t *testing.T) {
 	dir := t.TempDir()
 	for _, tc := range []struct {
@@ -207,6 +224,7 @@ func TestNodeSettingsParity(t *testing.T) {
 		t.Skip("differential tests require Node 20+")
 	}
 	cases := []map[string]any{
+		{"requireExplicitSubagents": true, "freePlanReviewEnabled": true}, {"requireExplicitSubagents": "true"},
 		{}, {"version": nil, "autoRetryMax": nil, "autoRetryScope": "goal_only", "boostAfterPlanApproval": true},
 		{"version": "1", "configuredByUser": false, "autoRetryScope": "goal_only", "deliveryTestGateEnabled": true, "deliveryTestCommand": "  npm run test && go test ./... "},
 		{"planTier": "paid", "boostEnabled": true, "boostAfterPlanApproval": true, "autoRetryMode": "infinite", "autoRetryMax": 800, "strictDeliveryMode": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "prePlanReviewEnabled": true, "freePlanReviewEnabled": true},

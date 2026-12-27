@@ -232,6 +232,7 @@ export const SUBAGENT_GUARD_TOOLS = new Set([
 export function normalizeBareTool(rawName, args = {}) {
   const name = nonEmptyString(rawName);
   if (name === "call_mcp_tool") {
+    args = parseMaybeJson(args) || {};
     const mcpTool = nonEmptyString(args.ToolName ?? args.toolName);
     const mcpArgs = parseMaybeJson(args.Arguments ?? args.arguments) || {};
     return { bareTool: mcpTool || "call_mcp_tool", effectiveArgs: mcpArgs };

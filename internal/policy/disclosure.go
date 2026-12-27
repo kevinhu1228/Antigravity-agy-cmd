@@ -73,6 +73,9 @@ func (a *invocation) reviewPlan() Object {
 		intro = "Main-session implementation finished; verify diff/checks first."
 	}
 	const code = "approved_free_plan_review"
+	if a.settings.RequireExplicitSubagents {
+		return a.result(code, "[agy-cmd] "+intro+" "+manualReview+extra)
+	}
 	if on(record, "delegationProhibited") {
 		return a.result(code, fmt.Sprintf("[agy-cmd] %s 用户已明确禁止调用子智能体。独立盲审仍是必需门槛，不得跳过或将未复核改记为通过，请保留人工待审状态。", intro)+extra)
 	}
@@ -132,6 +135,9 @@ func (a *invocation) deliveryNotice(plan Object) Object {
 			} else if reason == "multi_req" {
 				label = "多条需求清单逐项核销"
 			}
+			if a.settings.RequireExplicitSubagents {
+				return a.result("strict_delivery_review", fmt.Sprintf("[agy-cmd 严格交付盲审] 已触发（%s）。%s", label, manualReview))
+			}
 			if a.forbid {
 				return a.result("strict_delivery_review", fmt.Sprintf("[agy-cmd 严格交付盲审] 已触发（%s）。你已明确禁止调用子智能体，盲审门槛仍保留且不得记为通过。改完源码并跑通测试后请停留待人工复核，原测试失败、审查否决和审批要求仍有效。", label))
 			}
@@ -158,7 +164,7 @@ func (a *invocation) testNotice(plan Object) Object {
 	files := p.TrimmedStrings(a.weak["files"])
 	detail := audit.FormatEnhancedWeakeningZh(a.weak)
 	msg := fmt.Sprintf("[agy-cmd 测试断言审计] 检测到在近期测试失败或交付门禁开启期间，对测试文件（%s）存在疑似弱化校验的改动（%s）。", strings.Join(files, "、"), detail) + "请自查是否为强行跑绿而删改/跳过断言；若属于合法测试重构，请在最终交付回复中向用户明确列出删改/跳过的用例与原因（本次仅做软审计提醒，不阻断正常交付）。"
-	if on(plan, "reviewRequested") && a.reviewEnabled() && !on(plan, "skipReview") && !on(plan, "delegationProhibited") && !a.forbid {
+	if on(plan, "reviewRequested") && a.reviewEnabled() && !on(plan, "skipReview") && !on(plan, "delegationProhibited") && !a.forbid && !a.settings.RequireExplicitSubagents {
 		note := ""
 		if on(plan, "hasApprovedPlanSpec") {
 			note = fmt.Sprintf(" Retain the approved implementation plan (%s / approved plan clauses verbatim) for clause-by-clause reconciliation (已实现 / 遗漏 / 偏离原方案).", p.First(plan["planArtifactLabel"], "implementation_plan.md"))

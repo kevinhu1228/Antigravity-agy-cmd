@@ -29,7 +29,7 @@ func withState(result, state Object, changed bool) Object {
 
 func (c *Context) BeforeTool() Object {
 	if c.payload == nil || p.Worker(c.payload) {
-		return allow("subagent_or_empty")
+		return WorkerTool(p.ToolOf(c.payload), c.settings.RequireExplicitSubagents)
 	}
 	t := p.ToolOf(c.payload)
 	if t.Name == "" {
@@ -77,6 +77,44 @@ func donePost(t p.Tool) bool {
 	s := p.Unquote(p.Pick(t.Args, "message", "Message", "content", "Content", "body", "Body"))
 	return p.OneOf(t.Name, "post_message", "post_board") && textutil.Match(`(?i)^\[done\]`, s) && !textutil.Match(`(?:^|[\s(（\[【,;，；])@[A-Za-z0-9_#-]`, s)
 }
+
+func cleanup(t p.Tool) bool {
+	return donePost(t) || t.Name == "swarm" && p.OneOf(strings.ToLower(p.Unquote(p.Pick(t.Args, "action", "Action"))), "kill", "status")
+}
+
+func explicitOnly() Object {
+	return deny("subagent_explicit_required", "[agy-cmd 禁止子智能体拦截] 面板已开启「禁止自动调用子智能体」。仅执行用户本轮明确要求的派工，不得自动补派或续派。请在主会话继续。")
+}
+
+// Workers receive task briefs, not fresh user authorization.
+func WorkerTool(t p.Tool, restricted bool) Object {
+	if restricted && t.Delegation() && !cleanup(t) {
+		return explicitOnly()
+	}
+	return allow("subagent_or_empty")
+}
+
+func explicitTarget(scope string, t p.Tool, req delegation.Request) bool {
+	if scope == "" {
+		return false
+	}
+	if t.Name == "invoke_subagent" {
+		if len(req.Items) == 0 {
+			return false
+		}
+		if scope == "agent" {
+			return !slices.ContainsFunc(req.Items, func(x delegation.Item) bool { return !p.OneOf(x.Role, "self", "research") })
+		}
+		if p.OneOf(scope, "flash", "flash_lite") {
+			return !slices.ContainsFunc(req.Items, func(x delegation.Item) bool { return x.Role != "self" || p.Role(x.Model) != scope })
+		}
+		if p.OneOf(scope, "research", "self", "deepcoder", "deepinvestigator") {
+			return !slices.ContainsFunc(req.Items, func(x delegation.Item) bool { return x.Role != scope })
+		}
+	}
+	return delegatedBySlash(scope, t, req) || p.OneOf(scope, "send_message", "define_subagent") && scope == t.Name
+}
+
 func delegatedBySlash(slash string, t p.Tool, req delegation.Request) bool {
 	switch slash {
 	case "swarm":
@@ -121,13 +159,11 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 	}
 	finish := func(d Object) Object { return withState(d, state, changed) }
 	unavailable := on(c.options, "stateUnavailable")
-	if forbidden || unavailable {
-		if t.Name == "swarm" && p.OneOf(strings.ToLower(p.Unquote(p.Pick(t.Args, "action", "Action"))), "kill", "status") {
+	if (forbidden || unavailable || c.settings.RequireExplicitSubagents) && cleanup(t) {
+		if t.Name == "swarm" {
 			return finish(allow("swarm_teardown_allowed"))
 		}
-		if donePost(t) {
-			return finish(allow("swarm_done_post_allowed"))
-		}
+		return finish(allow("swarm_done_post_allowed"))
 	}
 	if forbidden {
 		if !delegatedBySlash(slash, t, req) {
@@ -135,11 +171,37 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 			return finish(deny("subagent_forbidden_denied", "[agy-cmd 禁止子智能体拦截] 当前会话已禁止调用子智能体或多代理派工，已硬拒绝此次调用。请直接在主会话完成全部操作，不要尝试绕过或改用其他代理/板面派工工具；如需解除，请等待用户明确说「允许调用子智能体」。"))
 		}
 	}
+	var dispatch Object
+	if c.settings.RequireExplicitSubagents {
+		grant, hash := obj(signals, "explicitDelegation"), str(state, "lastUserInputHash")
+		if user != "" {
+			grant, hash = intent.ExplicitDelegation(user), intent.HashUserInput(user)
+		} else if c.input() != "" || str(c.tail, "latestUserInput") != "" {
+			grant = nil // A stale transcript or empty approval cannot revive an old grant.
+		}
+		if !explicitTarget(str(grant, "scope"), t, req) || hash == "" {
+			return finish(explicitOnly())
+		}
+		if !p.OneOf(t.Name, "post_message", "post_board") {
+			used, limit := 0, p.Int(grant["limit"], 1)
+			if prior := obj(state, "explicitDispatch"); str(prior, "hash") == hash {
+				used = num(prior, "used")
+			}
+			total := used + max(1, len(req.Items))
+			if limit == 0 && used > 0 || limit > 0 && total > limit {
+				return finish(explicitOnly())
+			}
+			dispatch = Object{"hash": hash, "used": total}
+		}
+	}
 	if block := c.lightGuard(t, req, workers, signals, user, prose, slash); block != nil {
 		return finish(block)
 	}
 	if unavailable {
 		return ask("subagent_state_unavailable", "[agy-cmd 派工确认] 无法读取既有会话限制，请确认用户已授权本次派工。未确认时请在主会话内继续。")
+	}
+	if dispatch != nil {
+		state["explicitDispatch"], changed = dispatch, true
 	}
 	if t.Name != "invoke_subagent" {
 		return finish(allow("subagent_guard_allowed"))

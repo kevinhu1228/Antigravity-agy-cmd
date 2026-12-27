@@ -1603,7 +1603,25 @@ test("v2.8.4 (#1663): host-liveness guard state machine, parseLoopbackPort, env 
   }
 });
 
-test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, model selector, Boost conflict notice, and 1x self validation", async (t) => {
+test("Sidecar settings: explicit-only subagents default off and reject non-boolean changes atomically", (t) => {
+  const dir = makeTmpDir("agy-cmd-explicit-subagents-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const patch = (body) => dispatchPanelApi("/api/settings", body, { stateDir: dir });
+  assert.equal(readSettings(dir).requireExplicitSubagents, false);
+  for (const legacy of [{}, { requireExplicitSubagents: "true" }]) {
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ version: 3, ...legacy }));
+    assert.equal(readSettings(dir).requireExplicitSubagents, false);
+  }
+  assert.equal(patch({ requireExplicitSubagents: true }).body.settings.requireExplicitSubagents, true);
+  const original = readSettings(dir);
+  assert.equal(patch({ requireExplicitSubagents: "false", planTier: "paid" }).status, 400);
+  assert.deepEqual(readSettings(dir), original);
+  assert.equal(patch({ freeFallbackEnabled: false }).body.settings.requireExplicitSubagents, true);
+  assert.equal(patch({ requireExplicitSubagents: false }).body.settings.requireExplicitSubagents, false);
+  assert.equal(readSettings(dir).freeFallbackEnabled, false);
+});
+
+test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, explicit-only subagents, model selector, Boost conflict notice, and 1x self validation", async (t) => {
   const dir = makeTmpDir("agy-cmd-light-exec-ui-");
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
 
@@ -1619,6 +1637,8 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
 
   // 2. VM UI test of Card 2 light-executor controls & Card 3 status line
   const htmlSource = renderPanelHtml("vm-csrf-light");
+  assert.match(htmlSource, /禁止自动调用子智能体/);
+  assert.match(htmlSource, /id="chk-explicit-subagents" type="checkbox" role="switch"/);
   const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
   const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
 
@@ -1695,6 +1715,15 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   await new Promise((r) => setTimeout(r, 15));
 
   // Initial render: OFF, sub-box hidden, warning hidden, plan-review visible on free tier
+  const explicit = getEl("chk-explicit-subagents");
+  assert.equal(explicit.checked, false);
+  explicit.checked = true;
+  await explicit.trigger("change");
+  assert.equal(readSettings(dir).requireExplicitSubagents, true);
+  assert.equal(getEl("row-explicit-subagents-status").hidden, false);
+  explicit.checked = false;
+  await explicit.trigger("change");
+  assert.equal(getEl("row-explicit-subagents-status").hidden, true);
   assert.equal(modeBtns[0].classList.contains("active"), true);
   assert.equal(getEl("light-exec-box").hidden, true);
   assert.equal(getEl("light-exec-boost-warn").hidden, true);
@@ -1739,6 +1768,21 @@ test("Sidecar API & UI index.html: Plan-High / Execute-Light 3-mode switch, mode
   assert.deepEqual(modelBtns.map(b => b.classList.contains("active")), [false, false, true]);
   assert.equal(getEl("row-free-plan-review").hidden, false);
   assert.match(getEl("lbl-plan-review-status").textContent, /完工后独立盲审：已开启/);
+
+  // The master switch suppresses automatic routing without erasing the user's choices.
+  explicit.checked = true;
+  await explicit.trigger("change");
+  const protectedSettings = readSettings(dir);
+  assert.equal(protectedSettings.requireExplicitSubagents, true);
+  assert.equal(protectedSettings.freePlanReviewEnabled, true);
+  assert.equal(protectedSettings.boostAfterPlanApproval, true);
+  assert.equal(protectedSettings.lightExecutorMode, "plan_approved");
+  assert.equal(protectedSettings.lightExecutorModel, "same_low");
+  assert.equal(getEl("light-exec-boost-warn").hidden, true);
+  explicit.checked = false;
+  await explicit.trigger("change");
+  assert.equal(readSettings(dir).requireExplicitSubagents, false);
+  assert.equal(getEl("light-exec-boost-warn").hidden, false);
 
   // Toggle chk-free-plan-review off on paid tier -> updates status without changing paid/boost
   getEl("chk-free-plan-review").checked = false;
@@ -2085,7 +2129,7 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
 
   const html = renderPanelHtml("csrf-rule-fold");
   const folds = [...html.matchAll(/<details class="rule-fold">[\s\S]*?<\/details>/g)];
-  assert.equal(folds.length, 7, "Expected 7 collapsible rule-fold sections across Card 1 and Card 2");
+  assert.equal(folds.length, 8, "Expected 8 collapsible rule-fold sections across Card 1 and Card 2");
 
   // None of the <details class="rule-fold"> elements may be nested inside a <label>,
   // otherwise clicking "详细规则" would toggle the associated switch.
@@ -2098,6 +2142,7 @@ test("Sidecar UI index.html: collapsible rule-fold blocks stay outside <label> a
     ["row-integrity-guard", "chk-integrity-guard"],
     ["row-strict-delivery", "chk-strict-delivery"],
     ["row-delivery-gate", "chk-delivery-gate"],
+    ["row-explicit-subagents", "chk-explicit-subagents"],
     ["row-pre-plan-review", "chk-pre-plan-review"],
     ["row-free-plan-review", "chk-free-plan-review"],
     ["row-plan-boost", "chk-plan-boost"]
