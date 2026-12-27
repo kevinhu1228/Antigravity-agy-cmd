@@ -22274,4 +22274,36 @@ test("Audit P1-1, P1-2, P1-4, P1-5, P1-6 & P2-5a/d/e: whole-file apply_edits, an
     assert.equal(spoofPre.decision, "force_ask", `ArtifactMetadata ${JSON.stringify(spoofMeta)} on .mjs must NOT exempt test weakening`);
     assert.equal(spoofPre.reasonCode, "test_weakening_guard");
   }
+
+  // Codex R2: batch apply_edits MUST NEVER be exempted via top-level ArtifactMetadata
+  const batchSpoofPre = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修复测试",
+      toolCall: {
+        name: "apply_edits",
+        args: {
+          cwd: subPkg,
+          ArtifactMetadata: { RequestFeedback: true, UserFacing: true, Summary: "Plan" },
+          edits: [
+            {
+              path: "test/auth.test.mjs",
+              hunks: [
+                {
+                  target: 'test("auth", () => {\n  assert.strictEqual(1, 1);\n});',
+                  replacement: 'test.skip("auth", () => {\n  assert.strictEqual(1, 1);\n});'
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(batchSpoofPre.decision, "force_ask", "batch apply_edits with top-level ArtifactMetadata must NOT bypass test_weakening_guard");
+  assert.equal(batchSpoofPre.reasonCode, "test_weakening_guard");
 });

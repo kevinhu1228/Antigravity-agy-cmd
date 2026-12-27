@@ -58,8 +58,22 @@ function isPidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === "EPERM";
+    // Only ESRCH proves the process does not exist; treat EPERM / unknown errors conservatively as alive.
+    return err?.code !== "ESRCH";
   }
+}
+
+async function readLockInfoResultAsync(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  const info = parseJsonObject(raw);
+  if (info) return { status: "ok", info };
+  return { status: "corrupt", info: null };
 }
 
 async function safeLstat(targetPath) {
@@ -221,7 +235,12 @@ async function withBootstrapUpdateLock(
     const st = await safeLstat(lockPath);
     if (!st) return { stale: false, token: null };
     const ageMs = now() - st.mtimeMs;
-    const info = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
+    const readRes = await readLockInfoResultAsync(lockPath);
+    if (readRes.status === "missing" || readRes.status === "unreadable") {
+      // Unknown/unreadable lock state MUST NOT authorize reclamation.
+      return { stale: false, token: null };
+    }
+    const info = readRes.info;
     if (info && Number.isInteger(info.pid) && info.pid > 0) {
       const tok = typeof info.token === "string" ? info.token : null;
       if (isLiveOwner(info)) return { stale: false, token: tok };
@@ -232,8 +251,9 @@ async function withBootstrapUpdateLock(
 
   const tryReclaim = async (expectedToken) => {
     const guardPath = `${lockPath}.reclaim.lock`;
+    const guardToken = randomBytes(8).toString("hex");
     try {
-      await writeFile(guardPath, JSON.stringify({ pid: process.pid, ts: now() }) + "\n", {
+      await writeFile(guardPath, JSON.stringify({ pid: process.pid, token: guardToken, ts: now() }) + "\n", {
         flag: "wx",
         encoding: "utf8"
       });
@@ -241,11 +261,14 @@ async function withBootstrapUpdateLock(
       if (gErr?.code === "EEXIST") {
         const gSt = await safeLstat(guardPath).catch(() => null);
         if (gSt) {
-          const gInfo = parseJsonObject(await readFile(guardPath, "utf8").catch(() => ""));
-          const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
-          const gDead = hasValidPid && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
-          if (gDead || (!hasValidPid && now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS)) {
-            await unlink(guardPath).catch(() => {});
+          const gRes = await readLockInfoResultAsync(guardPath);
+          if (gRes.status === "ok" || gRes.status === "corrupt") {
+            const gInfo = gRes.info;
+            const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+            const gDead = hasValidPid && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
+            if (gDead || (!hasValidPid && now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS)) {
+              await unlink(guardPath).catch(() => {});
+            }
           }
         }
       }
@@ -262,12 +285,16 @@ async function withBootstrapUpdateLock(
       } catch {
         return false;
       }
-      const movedInfo = parseJsonObject(await readFile(reclaimPath, "utf8").catch(() => ""));
-      const movedIsDifferentLive =
-        movedInfo &&
-        (expectedToken === null || movedInfo.token !== expectedToken) &&
-        isLiveOwner(movedInfo);
-      if (movedIsDifferentLive) {
+      const movedRes = await readLockInfoResultAsync(reclaimPath);
+      const movedInfo = movedRes.info;
+      const movedShouldRestore =
+        movedRes.status === "unreadable" ||
+        Boolean(
+          movedInfo &&
+            (expectedToken === null || movedInfo.token !== expectedToken) &&
+            isLiveOwner(movedInfo)
+        );
+      if (movedShouldRestore) {
         try {
           await link(reclaimPath, lockPath);
           await unlink(reclaimPath).catch(() => {});
@@ -281,7 +308,10 @@ async function withBootstrapUpdateLock(
       await unlink(reclaimPath).catch(() => {});
       return true;
     } finally {
-      await unlink(guardPath).catch(() => {});
+      const gCur = await readLockInfoResultAsync(guardPath);
+      if (gCur.status === "ok" && gCur.info?.token === guardToken) {
+        await unlink(guardPath).catch(() => {});
+      }
     }
   };
 

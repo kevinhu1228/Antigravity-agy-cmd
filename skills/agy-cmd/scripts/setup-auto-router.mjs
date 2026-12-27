@@ -96,7 +96,7 @@ export const normalizeLf = (t) => String(t || "").replace(/\r\n/g, "\n").replace
 const sleepMs = (ms) => { if (ms > 0) try { Atomics.wait(WAIT_BUF, 0, 0, ms | 0); } catch {} };
 const isPidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code !== "ESRCH"; }
 };
 const lstatOrNull = (p) => { try { return fs.lstatSync(p); } catch (e) { if (e?.code === "ENOENT") return null; throw e; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
@@ -167,10 +167,25 @@ function isCliLockLiveOwner(info, aliveFn) {
   return Boolean(aliveFn(info.pid));
 }
 
+function readLockInfoResultSync(p) {
+  let raw;
+  try { raw = fs.readFileSync(p, "utf8"); } catch (e) {
+    if (e?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return { status: "ok", info: parsed };
+  } catch {}
+  return { status: "corrupt", info: null };
+}
+
 function checkLockStale(lockPath, staleMs, graceMs, aliveFn) {
   let st; try { st = fs.statSync(lockPath); } catch { return { stale: false, token: null }; }
   const age = Date.now() - st.mtimeMs;
-  const info = readJsonOrNull(lockPath);
+  const res = readLockInfoResultSync(lockPath);
+  if (res.status === "missing" || res.status === "unreadable") return { stale: false, token: null };
+  const info = res.info;
   if (info && typeof info === "object" && Number.isInteger(info.pid) && info.pid > 0) {
     const token = typeof info.token === "string" ? info.token : null;
     if (isCliLockLiveOwner(info, aliveFn)) return { stale: false, token };
@@ -181,18 +196,22 @@ function checkLockStale(lockPath, staleMs, graceMs, aliveFn) {
 
 function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn) {
   const guardPath = `${lockPath}.reclaim.lock`;
+  const guardToken = crypto.randomBytes(8).toString("hex");
   try {
     const gfd = fs.openSync(guardPath, "wx");
-    try { fs.writeFileSync(gfd, JSON.stringify({ pid: process.pid, ts: Date.now() }) + "\n", "utf8"); }
+    try { fs.writeFileSync(gfd, JSON.stringify({ pid: process.pid, token: guardToken, ts: Date.now() }) + "\n", "utf8"); }
     finally { try { fs.closeSync(gfd); } catch {} }
   } catch (e) {
     if (e?.code === "EEXIST") {
       try {
         const gst = fs.statSync(guardPath);
-        const gInfo = readJsonOrNull(guardPath);
-        const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
-        const gDead = hasValidPid && gInfo.pid !== process.pid && !aliveFn(gInfo.pid);
-        if (gDead || (!hasValidPid && Date.now() - gst.mtimeMs > RECLAIM_GUARD_STALE_MS)) fs.unlinkSync(guardPath);
+        const gRes = readLockInfoResultSync(guardPath);
+        if (gRes.status === "ok" || gRes.status === "corrupt") {
+          const gInfo = gRes.info;
+          const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+          const gDead = hasValidPid && gInfo.pid !== process.pid && !aliveFn(gInfo.pid);
+          if (gDead || (!hasValidPid && Date.now() - gst.mtimeMs > RECLAIM_GUARD_STALE_MS)) fs.unlinkSync(guardPath);
+        }
       } catch {}
     }
     return false;
@@ -202,8 +221,12 @@ function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn) {
     if (!c2.stale || (expectedToken !== null && c2.token !== expectedToken)) return false;
     const tmp = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try { fs.renameSync(lockPath, tmp); } catch { return false; }
-    const moved = readJsonOrNull(tmp);
-    if (moved && (expectedToken === null || moved.token !== expectedToken) && isCliLockLiveOwner(moved, aliveFn)) {
+    const movedRes = readLockInfoResultSync(tmp);
+    const moved = movedRes.info;
+    const shouldRestore =
+      movedRes.status === "unreadable" ||
+      Boolean(moved && (expectedToken === null || moved.token !== expectedToken) && isCliLockLiveOwner(moved, aliveFn));
+    if (shouldRestore) {
       try {
         fs.linkSync(tmp, lockPath);
         try { fs.unlinkSync(tmp); } catch {}
@@ -217,7 +240,8 @@ function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn) {
     try { fs.unlinkSync(tmp); } catch {}
     return true;
   } finally {
-    try { fs.unlinkSync(guardPath); } catch {}
+    const gCur = readLockInfoResultSync(guardPath);
+    if (gCur.status === "ok" && gCur.info?.token === guardToken) try { fs.unlinkSync(guardPath); } catch {}
   }
 }
 

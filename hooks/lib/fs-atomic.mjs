@@ -95,19 +95,32 @@ export function isPidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === "EPERM";
+    // Only ESRCH proves the process does not exist; EPERM or unexpected errors
+    // are treated conservatively as alive/unknown so live owners are never stolen.
+    return err?.code !== "ESRCH";
   }
 }
 
-export function readLockInfo(lockPath) {
+function readLockInfoResult(lockPath) {
+  let raw;
   try {
-    const raw = fs.readFileSync(lockPath, "utf8");
+    raw = fs.readFileSync(lockPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  try {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
+      return { status: "ok", info: parsed };
     }
   } catch {}
-  return null;
+  return { status: "corrupt", info: null };
+}
+
+export function readLockInfo(lockPath) {
+  const res = readLockInfoResult(lockPath);
+  return res.status === "ok" ? res.info : null;
 }
 
 export function resolveLockWaitMs({ optionWaitMs, envVarName = "", defaultWaitMs = 1000 } = {}) {
@@ -136,7 +149,12 @@ function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn, nowFn) {
     return { stale: false, token: null };
   }
   const ageMs = nowFn() - st.mtimeMs;
-  const info = readLockInfo(lockPath);
+  const readRes = readLockInfoResult(lockPath);
+  if (readRes.status === "missing" || readRes.status === "unreadable") {
+    // Unknown/unreadable lock state MUST NOT authorize reclamation.
+    return { stale: false, token: null };
+  }
+  const info = readRes.info;
   if (info && Number.isInteger(info.pid) && info.pid > 0) {
     const token = typeof info.token === "string" ? info.token : null;
     if (isLockInfoLiveOwner(info, pidAliveFn)) {
@@ -151,31 +169,45 @@ function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn, nowFn) {
 }
 
 function tryAcquireReclaimGuardSync(guardPath, pidAliveFn, nowFn) {
+  const guardToken = crypto.randomBytes(8).toString("hex");
   try {
     const fd = fs.openSync(guardPath, "wx");
     try {
-      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: nowFn() }) + "\n", "utf8");
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token: guardToken, ts: nowFn() }) + "\n", "utf8");
     } finally {
       try {
         fs.closeSync(fd);
       } catch {}
     }
-    return true;
+    return guardToken;
   } catch (err) {
     if (err?.code === "EEXIST") {
       try {
         const st = fs.statSync(guardPath);
         const ageMs = nowFn() - st.mtimeMs;
-        const info = readLockInfo(guardPath);
-        const hasValidPid = Boolean(info && Number.isInteger(info.pid) && info.pid > 0);
-        const dead = hasValidPid && info.pid !== process.pid && !pidAliveFn(info.pid);
-        if (dead || (!hasValidPid && ageMs > RECLAIM_GUARD_STALE_MS)) {
-          fs.unlinkSync(guardPath);
+        const readRes = readLockInfoResult(guardPath);
+        if (readRes.status === "ok" || readRes.status === "corrupt") {
+          const info = readRes.info;
+          const hasValidPid = Boolean(info && Number.isInteger(info.pid) && info.pid > 0);
+          const dead = hasValidPid && info.pid !== process.pid && !pidAliveFn(info.pid);
+          if (dead || (!hasValidPid && ageMs > RECLAIM_GUARD_STALE_MS)) {
+            fs.unlinkSync(guardPath);
+          }
         }
       } catch {}
     }
-    return false;
+    return null;
   }
+}
+
+function releaseReclaimGuardSync(guardPath, guardToken) {
+  if (!guardToken) return;
+  try {
+    const readRes = readLockInfoResult(guardPath);
+    if (readRes.status === "ok" && readRes.info?.token === guardToken) {
+      fs.unlinkSync(guardPath);
+    }
+  } catch {}
 }
 
 function restoreLiveLockSync(reclaimPath, lockPath) {
@@ -202,7 +234,8 @@ function restoreLiveLockSync(reclaimPath, lockPath) {
 
 export function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGraceMs, pidAliveFn = isPidAlive, nowFn = Date.now) {
   const guardPath = `${lockPath}.reclaim.lock`;
-  if (!tryAcquireReclaimGuardSync(guardPath, pidAliveFn, nowFn)) return false;
+  const guardToken = tryAcquireReclaimGuardSync(guardPath, pidAliveFn, nowFn);
+  if (!guardToken) return false;
   try {
     const check = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn, nowFn);
     if (!check.stale) return false;
@@ -213,9 +246,14 @@ export function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGra
     } catch {
       return false;
     }
-    // Verify reclaimed payload after rename so a live lock acquired in the tiny
-    // gap between stat and rename is restored instead of silently deleted.
-    const movedInfo = readLockInfo(reclaimPath);
+    // Verify reclaimed payload after rename: if unreadable or held by a live owner,
+    // restore instead of deleting.
+    const movedRes = readLockInfoResult(reclaimPath);
+    if (movedRes.status === "unreadable") {
+      restoreLiveLockSync(reclaimPath, lockPath);
+      return false;
+    }
+    const movedInfo = movedRes.info;
     const movedIsLiveOwner =
       movedInfo &&
       (expectedToken === null || movedInfo.token !== expectedToken) &&
@@ -229,9 +267,7 @@ export function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGra
     } catch {}
     return true;
   } finally {
-    try {
-      fs.unlinkSync(guardPath);
-    } catch {}
+    releaseReclaimGuardSync(guardPath, guardToken);
   }
 }
 
@@ -359,15 +395,26 @@ export function withFileLock(
   }
 }
 
-async function readLockInfoAsync(lockPath) {
+async function readLockInfoResultAsync(lockPath) {
+  let raw;
   try {
-    const raw = await fsp.readFile(lockPath, "utf8");
+    raw = await fsp.readFile(lockPath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  try {
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
+      return { status: "ok", info: parsed };
     }
   } catch {}
-  return null;
+  return { status: "corrupt", info: null };
+}
+
+async function readLockInfoAsync(lockPath) {
+  const res = await readLockInfoResultAsync(lockPath);
+  return res.status === "ok" ? res.info : null;
 }
 
 async function isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, nowFn) {
@@ -378,7 +425,11 @@ async function isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, n
     return { stale: false, token: null };
   }
   const ageMs = nowFn() - st.mtimeMs;
-  const info = await readLockInfoAsync(lockPath);
+  const readRes = await readLockInfoResultAsync(lockPath);
+  if (readRes.status === "missing" || readRes.status === "unreadable") {
+    return { stale: false, token: null };
+  }
+  const info = readRes.info;
   if (info && Number.isInteger(info.pid) && info.pid > 0) {
     const token = typeof info.token === "string" ? info.token : null;
     if (isLockInfoLiveOwner(info, pidAliveFn)) {
@@ -390,27 +441,41 @@ async function isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, n
 }
 
 async function tryAcquireReclaimGuardAsync(guardPath, pidAliveFn, nowFn) {
+  const guardToken = crypto.randomBytes(8).toString("hex");
   try {
-    await fsp.writeFile(guardPath, JSON.stringify({ pid: process.pid, ts: nowFn() }) + "\n", {
+    await fsp.writeFile(guardPath, JSON.stringify({ pid: process.pid, token: guardToken, ts: nowFn() }) + "\n", {
       flag: "wx",
       encoding: "utf8"
     });
-    return true;
+    return guardToken;
   } catch (err) {
     if (err?.code === "EEXIST") {
       try {
         const st = await fsp.lstat(guardPath);
         const ageMs = nowFn() - st.mtimeMs;
-        const info = await readLockInfoAsync(guardPath);
-        const hasValidPid = Boolean(info && Number.isInteger(info.pid) && info.pid > 0);
-        const dead = hasValidPid && info.pid !== process.pid && !pidAliveFn(info.pid);
-        if (dead || (!hasValidPid && ageMs > RECLAIM_GUARD_STALE_MS)) {
-          await fsp.unlink(guardPath).catch(() => {});
+        const readRes = await readLockInfoResultAsync(guardPath);
+        if (readRes.status === "ok" || readRes.status === "corrupt") {
+          const info = readRes.info;
+          const hasValidPid = Boolean(info && Number.isInteger(info.pid) && info.pid > 0);
+          const dead = hasValidPid && info.pid !== process.pid && !pidAliveFn(info.pid);
+          if (dead || (!hasValidPid && ageMs > RECLAIM_GUARD_STALE_MS)) {
+            await fsp.unlink(guardPath).catch(() => {});
+          }
         }
       } catch {}
     }
-    return false;
+    return null;
   }
+}
+
+async function releaseReclaimGuardAsync(guardPath, guardToken) {
+  if (!guardToken) return;
+  try {
+    const readRes = await readLockInfoResultAsync(guardPath);
+    if (readRes.status === "ok" && readRes.info?.token === guardToken) {
+      await fsp.unlink(guardPath).catch(() => {});
+    }
+  } catch {}
 }
 
 async function restoreLiveLockAsync(reclaimPath, lockPath) {
@@ -436,7 +501,8 @@ async function restoreLiveLockAsync(reclaimPath, lockPath) {
 
 async function tryReclaimStaleLockAsync(lockPath, expectedToken, staleMs, deadPidGraceMs, pidAliveFn, nowFn) {
   const guardPath = `${lockPath}.reclaim.lock`;
-  if (!(await tryAcquireReclaimGuardAsync(guardPath, pidAliveFn, nowFn))) return false;
+  const guardToken = await tryAcquireReclaimGuardAsync(guardPath, pidAliveFn, nowFn);
+  if (!guardToken) return false;
   try {
     const check = await isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, nowFn);
     if (!check.stale) return false;
@@ -447,7 +513,12 @@ async function tryReclaimStaleLockAsync(lockPath, expectedToken, staleMs, deadPi
     } catch {
       return false;
     }
-    const movedInfo = await readLockInfoAsync(reclaimPath);
+    const movedRes = await readLockInfoResultAsync(reclaimPath);
+    if (movedRes.status === "unreadable") {
+      await restoreLiveLockAsync(reclaimPath, lockPath);
+      return false;
+    }
+    const movedInfo = movedRes.info;
     const movedIsLiveOwner =
       movedInfo &&
       (expectedToken === null || movedInfo.token !== expectedToken) &&
@@ -459,7 +530,7 @@ async function tryReclaimStaleLockAsync(lockPath, expectedToken, staleMs, deadPi
     await fsp.unlink(reclaimPath).catch(() => {});
     return true;
   } finally {
-    await fsp.unlink(guardPath).catch(() => {});
+    await releaseReclaimGuardAsync(guardPath, guardToken);
   }
 }
 

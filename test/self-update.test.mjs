@@ -4752,24 +4752,49 @@ test("Audit P0-4: signed incoming bundle-manifest governs future file removals a
   assert.equal(preparedRetired.has("skills/agy-cmd/scripts/setup_auto_router.py"), false);
   assert.equal(preparedRetired.has("plugin.json"), true);
 
-  // 2. Adding a brand-new top-level dir (`extra/`) and root file (`NOTICE.txt`) via incoming manifest is preserved
-  const expandedManifest = {
+  // 2. Codex R1 / Invariant 2: incoming manifest MUST stay within client's independent JS layout allowlist
+  const widenedRootManifest = {
     ...retiredManifest,
-    bundleRootFiles: [...manifest.bundleRootFiles, "NOTICE.txt"],
-    bundleDirs: [...manifest.bundleDirs, "extra"],
-    requiredFiles: [...retiredManifest.requiredFiles, "NOTICE.txt", "extra/feature.mjs"]
+    bundleRootFiles: [...manifest.bundleRootFiles, "agy-cmd.exe"],
+    requiredFiles: [...retiredManifest.requiredFiles, "agy-cmd.exe"]
   };
-  const expandedFiles = new Map(retiredFiles);
-  expandedFiles.set(manifestRel, Buffer.from(JSON.stringify(expandedManifest, null, 2) + "\n", "utf8"));
-  expandedFiles.set("NOTICE.txt", Buffer.from("Third-party notices\n", "utf8"));
-  expandedFiles.set("extra/feature.mjs", Buffer.from("export const ok = true;\n", "utf8"));
-  const preparedExpanded = prepareReleaseFiles(expandedFiles, "3.1.0");
-  assert.equal(preparedExpanded.has("NOTICE.txt"), true);
-  assert.equal(preparedExpanded.has("extra/feature.mjs"), true);
+  const widenedRootFiles = new Map(retiredFiles);
+  widenedRootFiles.set(manifestRel, Buffer.from(JSON.stringify(widenedRootManifest, null, 2) + "\n", "utf8"));
+  widenedRootFiles.set("agy-cmd.exe", Buffer.from("MZ", "utf8"));
+  assert.throws(
+    () => prepareReleaseFiles(widenedRootFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "incoming manifest must not widen bundleRootFiles outside client allowlist"
+  );
+
+  const widenedDirManifest = {
+    ...retiredManifest,
+    bundleDirs: [...manifest.bundleDirs, "bin"],
+    requiredFiles: [...retiredManifest.requiredFiles, "bin/agy-cmd"]
+  };
+  const widenedDirFiles = new Map(retiredFiles);
+  widenedDirFiles.set(manifestRel, Buffer.from(JSON.stringify(widenedDirManifest, null, 2) + "\n", "utf8"));
+  widenedDirFiles.set("bin/agy-cmd", Buffer.from("binary", "utf8"));
+  assert.throws(
+    () => prepareReleaseFiles(widenedDirFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "incoming manifest must not widen bundleDirs outside client allowlist"
+  );
+
+  const bumpedSchemaFiles = new Map(retiredFiles);
+  bumpedSchemaFiles.set(
+    manifestRel,
+    Buffer.from(JSON.stringify({ ...retiredManifest, schemaVersion: 2 }, null, 2) + "\n", "utf8")
+  );
+  assert.throws(
+    () => prepareReleaseFiles(bumpedSchemaFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "incompatible future bundle-manifest schemaVersion must be rejected"
+  );
 
   // 3. Missing a file declared in incoming manifest still throws UpdateError("incomplete")
-  const missingDeclared = new Map(expandedFiles);
-  missingDeclared.delete("extra/feature.mjs");
+  const missingDeclared = new Map(retiredFiles);
+  missingDeclared.delete("hooks/lib/diagnostics.mjs");
   assert.throws(
     () => prepareReleaseFiles(missingDeclared, "3.1.0"),
     (err) => err instanceof UpdateError && err.reason === "incomplete"
@@ -4855,6 +4880,36 @@ test("Audit P0-4: signed incoming bundle-manifest governs future file removals a
     () => prepareReleaseFiles(missingHookTarget, "3.1.0"),
     (err) => err instanceof UpdateError && err.reason === "incomplete",
     "missing hooks/stop.mjs referenced by hooks.json must be rejected by runtime boot closure"
+  );
+
+  // 8. Codex R1: deleting dynamically imported server-runtime.mjs (even when removed from requiredFiles) MUST fail
+  const missingRuntime = new Map(retiredFiles);
+  missingRuntime.delete("sidecars/panel/server-runtime.mjs");
+  missingRuntime.set(
+    manifestRel,
+    Buffer.from(
+      JSON.stringify({
+        ...retiredManifest,
+        requiredFiles: retiredManifest.requiredFiles.filter((f) => f !== "sidecars/panel/server-runtime.mjs")
+      }) + "\n",
+      "utf8"
+    )
+  );
+  assert.throws(
+    () => prepareReleaseFiles(missingRuntime, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "missing dynamically imported sidecars/panel/server-runtime.mjs must be rejected"
+  );
+
+  // 9. Codex R1: empty {} Stop handler in hooks.json MUST fail per-event validation
+  const emptyStopHandler = new Map(retiredFiles);
+  const brokenHooks = JSON.parse(emptyStopHandler.get("hooks.json").toString("utf8"));
+  brokenHooks["agy-cmd-router"].Stop = [{}];
+  emptyStopHandler.set("hooks.json", Buffer.from(JSON.stringify(brokenHooks, null, 2) + "\n", "utf8"));
+  assert.throws(
+    () => prepareReleaseFiles(emptyStopHandler, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "empty {} Stop hook handler must be rejected"
   );
 });
 
@@ -4970,4 +5025,40 @@ test("Audit P0-5 / Codex A2: live-PID locks are NEVER stolen by age; dead-PID lo
   });
   assert.equal(bootRec.status, "cleaned_committed");
   assert.equal(fs.existsSync(bootLock), false);
+
+  // 4. Codex R3: unreadable lockfile (EISDIR) & non-ESRCH PID probe error NEVER authorize reclamation
+  const unreadableLock = path.join(tmp, ".unreadable.lock");
+  fs.mkdirSync(unreadableLock);
+  fs.utimesSync(unreadableLock, new Date(oldTs), new Date(oldTs));
+  assert.throws(
+    () => withFileLock(unreadableLock, () => "nope", { maxWaitMs: 30, staleMs: 100, isPidAliveFn: () => false }),
+    (err) => err?.code === "FILE_LOCK_TIMEOUT",
+    "Codex R3: sync lock must never reclaim an unreadable lockfile"
+  );
+  await assert.rejects(
+    () => withFileLockAsync(unreadableLock, async () => "nope", { maxWaitMs: 30, staleMs: 100, isPidAliveFn: () => false }),
+    (err) => err?.code === "FILE_LOCK_TIMEOUT",
+    "Codex R3: async lock must never reclaim an unreadable lockfile"
+  );
+  assert.equal(fs.existsSync(unreadableLock), true, "unreadable lock must remain untouched");
+  fs.rmdirSync(unreadableLock);
+
+  const origKill = process.kill;
+  try {
+    process.kill = () => {
+      const err = new Error("EACCES: unexpected probe error");
+      err.code = "EACCES";
+      throw err;
+    };
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999995, token: "unknown-pid-tok", ts: oldTs }) + "\n", "utf8");
+    fs.utimesSync(lockPath, new Date(oldTs), new Date(oldTs));
+    assert.throws(
+      () => withFileLock(lockPath, () => "nope", { maxWaitMs: 30, staleMs: 100 }),
+      (err) => err?.code === "FILE_LOCK_TIMEOUT",
+      "Codex R3: non-ESRCH PID probe failure must be treated conservatively as alive/unknown"
+    );
+  } finally {
+    process.kill = origKill;
+    try { fs.unlinkSync(lockPath); } catch {}
+  }
 });

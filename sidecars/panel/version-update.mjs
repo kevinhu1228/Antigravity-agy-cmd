@@ -882,14 +882,16 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
         !incomingManifest ||
         typeof incomingManifest !== "object" ||
         Array.isArray(incomingManifest) ||
+        (incomingManifest.schemaVersion !== undefined && incomingManifest.schemaVersion !== 1) ||
         !Array.isArray(incomingManifest.requiredFiles) ||
         incomingManifest.requiredFiles.length === 0
       ) {
         throw new UpdateError("incomplete");
       }
-      // Govern required files and allowlists by the incoming signed bundle-manifest.json
-      // while enforcing the minimal core bootstrap invariants so future releases can
-      // safely retire legacy files or introduce new top-level directories/root files.
+      // Govern required files by the incoming signed bundle-manifest.json so future
+      // compatible JS releases can safely retire optional legacy files, while strictly
+      // bounding bundleRootFiles/bundleDirs inside the installed client's independent
+      // layout allowlist and core JS bootstrap invariants.
       requiredSet = new Set(CORE_BOOTSTRAP_REQUIRED_FILES);
       for (const rel of incomingManifest.requiredFiles) {
         if (typeof rel !== "string" || !isSafeRelPosixPath(rel) || isPreservedLocalFile(rel)) {
@@ -903,8 +905,13 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
         }
         const nextRootFiles = new Set();
         for (const rel of incomingManifest.bundleRootFiles) {
-          if (!isSafeTopLevelManifestEntry(rel)) throw new UpdateError("incomplete");
+          if (!isSafeTopLevelManifestEntry(rel) || !BUNDLE_ROOT_FILES.has(rel)) {
+            throw new UpdateError("incomplete");
+          }
           nextRootFiles.add(rel);
+        }
+        for (const coreRoot of ["plugin.json", "package.json", "hooks.json"]) {
+          if (!nextRootFiles.has(coreRoot)) throw new UpdateError("incomplete");
         }
         effectiveRootFiles = nextRootFiles;
       }
@@ -914,8 +921,13 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
         }
         const nextBundleDirs = new Set();
         for (const dir of incomingManifest.bundleDirs) {
-          if (!isSafeTopLevelManifestEntry(dir)) throw new UpdateError("incomplete");
+          if (!isSafeTopLevelManifestEntry(dir) || !BUNDLE_DIRS.has(dir)) {
+            throw new UpdateError("incomplete");
+          }
           nextBundleDirs.add(dir);
+        }
+        for (const coreDir of ["hooks", "sidecars"]) {
+          if (!nextBundleDirs.has(coreDir)) throw new UpdateError("incomplete");
         }
         effectiveBundleDirs = nextBundleDirs;
       }
@@ -985,38 +997,55 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     }
   }
 
-  // Enforce runtime boot closure: sidecar entrypoint and every hooks.json target script
-  // (plus hooks/bootstrap.mjs when referenced) must exist in selectedFiles so a signed
-  // minimal JSON-only archive can never brick the installed plugin.
+  // Enforce irreducible runtime JS boot closure:
+  // 1) sidecar entrypoint + dynamically imported server-runtime.mjs (server.mjs:522,542)
+  // 2) every event in hooks.json must have non-empty valid handlers targeting real scripts
+  //    in selectedFiles (reject empty {} handlers or missing command strings).
   const sidecarEntryRel = posix.normalize(posix.join(SIDECAR_REL_DIR, sidecar.args[0]));
-  if (!isSafeRelPosixPath(sidecarEntryRel) || !selectedFiles.get(sidecarEntryRel)?.length) {
-    throw new UpdateError("incomplete");
-  }
-  const hookSpec = hooks["agy-cmd-router"];
-  const hookBootTargets = new Set();
-  for (const ev of ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "Stop"]) {
-    const entries = hookSpec?.[ev];
-    if (!Array.isArray(entries)) continue;
-    for (const entry of entries) {
-      const hooksList = Array.isArray(entry?.hooks) ? entry.hooks : [entry];
-      for (const h of hooksList) {
-        const cmd = typeof h?.command === "string" ? h.command : "";
-        if (!cmd) continue;
-        if (cmd.includes("bootstrap.mjs")) {
-          hookBootTargets.add("hooks/bootstrap.mjs");
-        }
-        const m = HOOK_TRAILING_TARGET_RE.exec(cmd);
-        if (m?.[2]) {
-          hookBootTargets.add(`hooks/${m[2]}`);
-        }
-      }
+  const irreducibleJsBootFiles = [
+    sidecarEntryRel,
+    `${SIDECAR_REL_DIR}/server-runtime.mjs`,
+    "hooks/bootstrap.mjs"
+  ];
+  for (const rel of irreducibleJsBootFiles) {
+    if (!isSafeRelPosixPath(rel) || !selectedFiles.get(rel)?.length) {
+      throw new UpdateError("incomplete");
     }
   }
-  if (hookBootTargets.size === 0) {
-    throw new UpdateError("incomplete");
-  }
-  for (const targetRel of hookBootTargets) {
-    if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
+  const hookSpec = hooks["agy-cmd-router"];
+  const requiredEvents = ["SessionStart", "PostToolUse", "PreInvocation", "Stop"];
+  const allHookEvents = hookSpec.PreToolUse !== undefined ? [...requiredEvents, "PreToolUse"] : requiredEvents;
+  for (const ev of allHookEvents) {
+    const entries = hookSpec?.[ev];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new UpdateError("incomplete");
+    }
+    let eventTargets = 0;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new UpdateError("incomplete");
+      }
+      const hooksList = Array.isArray(entry.hooks) ? entry.hooks : [entry];
+      if (hooksList.length === 0) {
+        throw new UpdateError("incomplete");
+      }
+      for (const h of hooksList) {
+        if (!h || typeof h !== "object" || typeof h.command !== "string" || !h.command.trim()) {
+          throw new UpdateError("incomplete");
+        }
+        const cmd = h.command;
+        const m = HOOK_TRAILING_TARGET_RE.exec(cmd);
+        if (!m || m[1] !== ev || !m[2]) {
+          throw new UpdateError("incomplete");
+        }
+        const targetRel = `hooks/${m[2]}`;
+        if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
+          throw new UpdateError("incomplete");
+        }
+        eventTargets += 1;
+      }
+    }
+    if (eventTargets === 0) {
       throw new UpdateError("incomplete");
     }
   }
