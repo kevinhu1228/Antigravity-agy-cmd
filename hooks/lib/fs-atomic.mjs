@@ -194,8 +194,8 @@ export function withFileLock(
   const pidAliveFn = typeof isPidAliveFn === "function" ? isPidAliveFn : isPidAlive;
   const token = crypto.randomBytes(8).toString("hex");
   let acquired = false;
+  let dirEnsured = false;
 
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadlineNs =
     process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(maxWaitMs) || 0))) * 1_000_000n;
   while (true) {
@@ -224,6 +224,11 @@ export function withFileLock(
       acquired = true;
       break;
     } catch (err) {
+      if (err?.code === "ENOENT" && !dirEnsured) {
+        dirEnsured = true;
+        fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+        continue;
+      }
       const isTransientWinOpen =
         process.platform === "win32" &&
         (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
@@ -275,10 +280,15 @@ export function writeFileAtomic(
   content,
   { maxAttempts = 8, retryBaseMs = 10, busyCode = "FILE_WRITE_BUSY", label = "file" } = {}
 ) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
   const tmpName = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
   try {
-    fs.writeFileSync(tmpName, content, "utf8");
+    try {
+      fs.writeFileSync(tmpName, content, "utf8");
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(tmpName, content, "utf8");
+    }
     let lastErr = null;
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
       try {
