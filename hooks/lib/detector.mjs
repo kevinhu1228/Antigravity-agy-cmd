@@ -3470,7 +3470,8 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
     );
     const looksLikePlanPath = isBrainArtifactPlanPath(targetRaw);
-    if (hasArtifactMeta || looksLikePlanPath) {
+    const targetIsMarkdownArtifact = !targetRaw.trim() || /\.md$/i.test(targetRaw.trim().replace(/^(['"])([\s\S]+)\1$/, "$2").trim());
+    if ((hasArtifactMeta && targetIsMarkdownArtifact) || looksLikePlanPath) {
       return { decision: "allow", reason: "", reasonCode: "edit_exempt" };
     }
 

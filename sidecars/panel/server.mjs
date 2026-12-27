@@ -211,14 +211,9 @@ async function withBootstrapUpdateLock(
   const effMaxAgeMs = Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0 ? Number(maxLockAgeMs) : LOCK_MAX_AGE_MS;
   let acquired = false;
 
-  const isLiveOwner = (info, ageMs) => {
-    if (!info || !Number.isInteger(info.pid)) return false;
-    const tok = typeof info.token === "string" ? info.token : null;
-    if (info.pid === process.pid) {
-      if (tok && activeBootstrapLockTokens.has(tok)) return true;
-      return !(effMaxAgeMs > 0 && ageMs > effMaxAgeMs);
-    }
-    if (effMaxAgeMs > 0 && ageMs > effMaxAgeMs) return false;
+  const isLiveOwner = (info) => {
+    if (!info || !Number.isInteger(info.pid) || info.pid <= 0) return false;
+    if (info.pid === process.pid) return true;
     return Boolean(pidAlive(info.pid));
   };
 
@@ -227,10 +222,9 @@ async function withBootstrapUpdateLock(
     if (!st) return { stale: false, token: null };
     const ageMs = now() - st.mtimeMs;
     const info = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
-    if (info && Number.isInteger(info.pid)) {
+    if (info && Number.isInteger(info.pid) && info.pid > 0) {
       const tok = typeof info.token === "string" ? info.token : null;
-      if (isLiveOwner(info, ageMs)) return { stale: false, token: tok };
-      if (effMaxAgeMs > 0 && ageMs > effMaxAgeMs) return { stale: true, token: tok };
+      if (isLiveOwner(info)) return { stale: false, token: tok };
       return { stale: ageMs >= LOCK_DEAD_PID_GRACE_MS, token: tok };
     }
     return { stale: ageMs > LOCK_STALE_MS, token: null };
@@ -248,8 +242,9 @@ async function withBootstrapUpdateLock(
         const gSt = await safeLstat(guardPath).catch(() => null);
         if (gSt) {
           const gInfo = parseJsonObject(await readFile(guardPath, "utf8").catch(() => ""));
-          const gDead = gInfo && Number.isInteger(gInfo.pid) && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
-          if (gDead || now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS) {
+          const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+          const gDead = hasValidPid && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
+          if (gDead || (!hasValidPid && now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS)) {
             await unlink(guardPath).catch(() => {});
           }
         }
@@ -268,22 +263,19 @@ async function withBootstrapUpdateLock(
         return false;
       }
       const movedInfo = parseJsonObject(await readFile(reclaimPath, "utf8").catch(() => ""));
-      const movedSt = await safeLstat(reclaimPath).catch(() => null);
-      const movedAgeMs = movedSt ? now() - movedSt.mtimeMs : 0;
       const movedIsDifferentLive =
         movedInfo &&
         (expectedToken === null || movedInfo.token !== expectedToken) &&
-        isLiveOwner(movedInfo, movedAgeMs);
+        isLiveOwner(movedInfo);
       if (movedIsDifferentLive) {
         try {
           await link(reclaimPath, lockPath);
+          await unlink(reclaimPath).catch(() => {});
         } catch (lErr) {
           if (lErr?.code !== "EEXIST" && !(await safeLstat(lockPath))) {
             await rename(reclaimPath, lockPath).catch(() => {});
-            return false;
           }
         }
-        await unlink(reclaimPath).catch(() => {});
         return false;
       }
       await unlink(reclaimPath).catch(() => {});

@@ -755,8 +755,16 @@ function normalizePlanScopes(rawScopes) {
       merged.checks = { ...(merged.checks || {}) };
       for (const [cmd, r] of Object.entries(rawScope.checks)) {
         const cur = merged.checks[cmd];
-        if (!cur || r.step >= cur.step) {
+        if (!cur || r.step > cur.step) {
           merged.checks[cmd] = { ...r, known: Boolean(r.known || cur?.known) };
+        } else if (r.step === cur.step) {
+          // Same-step fail-wins (matches Go internal/verification/plan.go): never let event order hide a failure.
+          merged.checks[cmd] = {
+            ...cur,
+            step: r.step,
+            passed: Boolean(cur.passed && r.passed),
+            known: Boolean(cur.known || r.known)
+          };
         }
       }
     }
@@ -775,8 +783,18 @@ export function advancePlan(plan, events) {
     const scope = { ...next.scopes[sKey], dir: next.scopes[sKey]?.dir || dir };
     // Project-wide npm test from multiple managers has one semantic key.
     const receipt = scope.checks?.[command];
-    if (!receipt || step >= receipt.step) {
+    if (!receipt || step > receipt.step) {
       scope.checks = { ...scope.checks, [command]: { step, passed: !failed, known: !failed || receipt?.known === true } };
+      next.scopes[sKey] = scope;
+    } else if (step === receipt.step) {
+      scope.checks = {
+        ...scope.checks,
+        [command]: {
+          step,
+          passed: Boolean(receipt.passed && !failed),
+          known: Boolean(receipt.known || !failed)
+        }
+      };
       next.scopes[sKey] = scope;
     }
   };

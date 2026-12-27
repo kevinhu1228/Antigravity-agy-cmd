@@ -976,9 +976,48 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     bundleRootFiles: effectiveRootFiles,
     bundleDirs: effectiveBundleDirs
   });
+
+  // Require every declared required file (and core bootstrap files) to be strictly covered
+  // by the allowlisted bundle layout rather than widening selectedFiles out-of-band.
   for (const rel of effectiveRequired) {
-    if (!selectedFiles.has(rel)) {
-      selectedFiles.set(rel, archiveFiles.get(rel));
+    if (!selectedFiles.get(rel)?.length) {
+      throw new UpdateError("incomplete");
+    }
+  }
+
+  // Enforce runtime boot closure: sidecar entrypoint and every hooks.json target script
+  // (plus hooks/bootstrap.mjs when referenced) must exist in selectedFiles so a signed
+  // minimal JSON-only archive can never brick the installed plugin.
+  const sidecarEntryRel = posix.normalize(posix.join(SIDECAR_REL_DIR, sidecar.args[0]));
+  if (!isSafeRelPosixPath(sidecarEntryRel) || !selectedFiles.get(sidecarEntryRel)?.length) {
+    throw new UpdateError("incomplete");
+  }
+  const hookSpec = hooks["agy-cmd-router"];
+  const hookBootTargets = new Set();
+  for (const ev of ["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "Stop"]) {
+    const entries = hookSpec?.[ev];
+    if (!Array.isArray(entries)) continue;
+    for (const entry of entries) {
+      const hooksList = Array.isArray(entry?.hooks) ? entry.hooks : [entry];
+      for (const h of hooksList) {
+        const cmd = typeof h?.command === "string" ? h.command : "";
+        if (!cmd) continue;
+        if (cmd.includes("bootstrap.mjs")) {
+          hookBootTargets.add("hooks/bootstrap.mjs");
+        }
+        const m = HOOK_TRAILING_TARGET_RE.exec(cmd);
+        if (m?.[2]) {
+          hookBootTargets.add(`hooks/${m[2]}`);
+        }
+      }
+    }
+  }
+  if (hookBootTargets.size === 0) {
+    throw new UpdateError("incomplete");
+  }
+  for (const targetRel of hookBootTargets) {
+    if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
+      throw new UpdateError("incomplete");
     }
   }
 

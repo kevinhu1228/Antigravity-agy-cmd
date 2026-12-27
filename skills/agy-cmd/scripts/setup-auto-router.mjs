@@ -161,31 +161,25 @@ const LOCK_MAX_AGE_MS = 10 * 60_000;
 const RECLAIM_GUARD_STALE_MS = 5000;
 const activeCliLockTokens = new Set();
 
-function isCliLockLiveOwner(info, age, aliveFn, maxAgeMs) {
-  if (!info || typeof info !== "object" || !Number.isInteger(info.pid)) return false;
-  const tok = typeof info.token === "string" ? info.token : null;
-  if (info.pid === process.pid) {
-    if (tok && activeCliLockTokens.has(tok)) return true;
-    return !(maxAgeMs > 0 && age > maxAgeMs);
-  }
-  if (maxAgeMs > 0 && age > maxAgeMs) return false;
+function isCliLockLiveOwner(info, aliveFn) {
+  if (!info || typeof info !== "object" || !Number.isInteger(info.pid) || info.pid <= 0) return false;
+  if (info.pid === process.pid) return true;
   return Boolean(aliveFn(info.pid));
 }
 
-function checkLockStale(lockPath, staleMs, graceMs, aliveFn, maxAgeMs = LOCK_MAX_AGE_MS) {
+function checkLockStale(lockPath, staleMs, graceMs, aliveFn) {
   let st; try { st = fs.statSync(lockPath); } catch { return { stale: false, token: null }; }
   const age = Date.now() - st.mtimeMs;
   const info = readJsonOrNull(lockPath);
-  if (info && typeof info === "object" && Number.isInteger(info.pid)) {
+  if (info && typeof info === "object" && Number.isInteger(info.pid) && info.pid > 0) {
     const token = typeof info.token === "string" ? info.token : null;
-    if (isCliLockLiveOwner(info, age, aliveFn, maxAgeMs)) return { stale: false, token };
-    if (maxAgeMs > 0 && age > maxAgeMs) return { stale: true, token };
+    if (isCliLockLiveOwner(info, aliveFn)) return { stale: false, token };
     return { stale: age >= graceMs, token };
   }
   return { stale: age > staleMs, token: null };
 }
 
-function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn, maxAgeMs) {
+function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn) {
   const guardPath = `${lockPath}.reclaim.lock`;
   try {
     const gfd = fs.openSync(guardPath, "wx");
@@ -196,24 +190,28 @@ function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn, m
       try {
         const gst = fs.statSync(guardPath);
         const gInfo = readJsonOrNull(guardPath);
-        const gDead = gInfo && Number.isInteger(gInfo.pid) && gInfo.pid !== process.pid && !aliveFn(gInfo.pid);
-        if (gDead || Date.now() - gst.mtimeMs > RECLAIM_GUARD_STALE_MS) fs.unlinkSync(guardPath);
+        const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+        const gDead = hasValidPid && gInfo.pid !== process.pid && !aliveFn(gInfo.pid);
+        if (gDead || (!hasValidPid && Date.now() - gst.mtimeMs > RECLAIM_GUARD_STALE_MS)) fs.unlinkSync(guardPath);
       } catch {}
     }
     return false;
   }
   try {
-    const c2 = checkLockStale(lockPath, staleMs, graceMs, aliveFn, maxAgeMs);
+    const c2 = checkLockStale(lockPath, staleMs, graceMs, aliveFn);
     if (!c2.stale || (expectedToken !== null && c2.token !== expectedToken)) return false;
     const tmp = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
     try { fs.renameSync(lockPath, tmp); } catch { return false; }
     const moved = readJsonOrNull(tmp);
-    let movedAge = 0;
-    try { movedAge = Date.now() - fs.statSync(tmp).mtimeMs; } catch {}
-    if (moved && (expectedToken === null || moved.token !== expectedToken) && isCliLockLiveOwner(moved, movedAge, aliveFn, maxAgeMs)) {
-      try { fs.linkSync(tmp, lockPath); }
-      catch (le) { if (le?.code !== "EEXIST" && !fs.existsSync(lockPath)) { try { fs.renameSync(tmp, lockPath); return false; } catch {} } }
-      try { fs.unlinkSync(tmp); } catch {}
+    if (moved && (expectedToken === null || moved.token !== expectedToken) && isCliLockLiveOwner(moved, aliveFn)) {
+      try {
+        fs.linkSync(tmp, lockPath);
+        try { fs.unlinkSync(tmp); } catch {}
+      } catch (le) {
+        if (le?.code !== "EEXIST" && !fs.existsSync(lockPath)) {
+          try { fs.renameSync(tmp, lockPath); } catch {}
+        }
+      }
       return false;
     }
     try { fs.unlinkSync(tmp); } catch {}
@@ -223,11 +221,10 @@ function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn, m
   }
 }
 
-function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleMs = LOCK_STALE_MS, graceMs = 100, maxLockAgeMs = LOCK_MAX_AGE_MS, stepMs = 8, aliveFn = isPidAlive, onTimeout } = {}) {
+function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleMs = LOCK_STALE_MS, graceMs = 100, stepMs = 8, aliveFn = isPidAlive, onTimeout } = {}) {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const token = crypto.randomBytes(8).toString("hex");
   const deadline = process.hrtime.bigint() + BigInt(Math.max(0, maxWaitMs | 0)) * 1_000_000n;
-  const effMaxAgeMs = Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0 ? Number(maxLockAgeMs) : LOCK_MAX_AGE_MS;
   let acquired = false;
   while (true) {
     try {
@@ -241,8 +238,8 @@ function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleM
     } catch (e) {
       if (e?.code !== "EEXIST" && !(WIN && ["EPERM", "EACCES", "EBUSY"].includes(e?.code))) throw e;
       if (e?.code === "EEXIST") {
-        const c1 = checkLockStale(lockPath, staleMs, graceMs, aliveFn, effMaxAgeMs);
-        if (c1.stale && tryReclaimCliLock(lockPath, c1.token, staleMs, graceMs, aliveFn, effMaxAgeMs)) {
+        const c1 = checkLockStale(lockPath, staleMs, graceMs, aliveFn);
+        if (c1.stale && tryReclaimCliLock(lockPath, c1.token, staleMs, graceMs, aliveFn)) {
           continue;
         }
       }

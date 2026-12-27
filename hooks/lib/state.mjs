@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { sanitizeConversationId } from "./common.mjs";
 import { pruneExpiredWorkerIdentities } from "./diagnostics.mjs";
-import { isActiveLockToken, isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
+import { isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, tryReclaimStaleLock, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
 
 const MAX_EVENT_LINES = 120;
 const COMPACT_TRIGGER_LINES = 180;
@@ -407,19 +407,6 @@ function extractSessionKeyFromFilename(name) {
   return "";
 }
 
-function isZombieLockFile(lockPath, mtimeMs, nowMs, staleTmpMs, maxAgeMs) {
-  const ageMs = nowMs - mtimeMs;
-  const info = readLockInfo(lockPath);
-  if (info && Number.isInteger(info.pid)) {
-    if (ageMs > maxAgeMs) {
-      return !(info.pid === process.pid && info.token && isActiveLockToken(info.token));
-    }
-    if (info.pid === process.pid || isPidAlive(info.pid)) return false;
-    return ageMs >= staleTmpMs;
-  }
-  return ageMs > maxAgeMs;
-}
-
 function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
   let removed = 0;
   let entries;
@@ -431,17 +418,24 @@ function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const isTmp = entry.name.endsWith(".tmp");
-    const isLock = entry.name.endsWith(".lock");
+    const isLock = entry.name.endsWith(".lock") && !entry.name.endsWith(".reclaim.lock");
     if (!isTmp && !isLock) continue;
     const fullPath = path.join(dirPath, entry.name);
     try {
       const st = fs.statSync(fullPath);
-      const shouldRemove = isTmp
-        ? nowMs - st.mtimeMs > staleTmpMs
-        : isZombieLockFile(fullPath, st.mtimeMs, nowMs, staleTmpMs, maxAgeMs);
-      if (shouldRemove) {
-        fs.unlinkSync(fullPath);
-        removed += 1;
+      if (isTmp) {
+        if (nowMs - st.mtimeMs > staleTmpMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } else {
+        // Reclaim dead-PID or corrupt lockfiles strictly through the serialized
+        // rename-and-verify reclaim protocol; live-PID locks are never stolen by age.
+        const info = readLockInfo(fullPath);
+        const expectedToken = typeof info?.token === "string" ? info.token : null;
+        if (tryReclaimStaleLock(fullPath, expectedToken, maxAgeMs, staleTmpMs, isPidAlive, () => nowMs)) {
+          removed += 1;
+        }
       }
     } catch {}
   }
@@ -482,7 +476,7 @@ export function maybeGcStaleSessions(
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const isTmp = entry.name.endsWith(".tmp");
-      const isLock = entry.name.endsWith(".lock");
+      const isLock = entry.name.endsWith(".lock") && !entry.name.endsWith(".reclaim.lock");
       const sessionKey = extractSessionKeyFromFilename(entry.name);
       if (!sessionKey && !isLock && !isTmp) {
         continue;
@@ -498,8 +492,9 @@ export function maybeGcStaleSessions(
           continue;
         }
         if (isLock) {
-          if (isZombieLockFile(fullPath, st.mtimeMs, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs)) {
-            fs.unlinkSync(fullPath);
+          const info = readLockInfo(fullPath);
+          const expectedToken = typeof info?.token === "string" ? info.token : null;
+          if (tryReclaimStaleLock(fullPath, expectedToken, effectiveMaxAgeMs, effectiveStaleTmpMs, isPidAlive, () => nowMs)) {
             removed += 1;
           }
           continue;

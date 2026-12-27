@@ -22203,14 +22203,75 @@ test("Audit P1-1, P1-2, P1-4, P1-5, P1-6 & P2-5a/d/e: whole-file apply_edits, an
   const metricsAfterLongPass = analyzeEventMetrics([...applyVerifyEvs, ...passLongEv], 4000, -1);
   assert.equal(metricsAfterLongPass.unresolvedVerifyFailures.length, 0, "passing same long command in subPkg must clear apply_edits:verify failure");
 
-  // --- P0-5 GC: maybeGcStaleSessions reaps alive-PID lock older than maxAgeMs ---
+  // --- Codex A2 GC: maybeGcStaleSessions never steals live-PID lock by age, but reclaims dead-PID locks via reclaim protocol ---
   const gcStateDir = path.join(tmpRoot, "gc-p05");
   const gcSessDir = path.join(gcStateDir, "sessions");
   fs.mkdirSync(gcSessDir, { recursive: true });
-  const ancientLock = path.join(gcSessDir, "ancient.lock");
+  const ancientLiveLock = path.join(gcSessDir, "ancient-live.lock");
+  const deadLock = path.join(gcSessDir, "dead-owner.lock");
   const eightDaysAgo = Date.now() - 8 * 24 * 60 * 60 * 1000;
-  fs.writeFileSync(ancientLock, JSON.stringify({ pid: process.pid, token: "ancient-reused" }) + "\n", "utf8");
-  fs.utimesSync(ancientLock, new Date(eightDaysAgo), new Date(eightDaysAgo));
+  fs.writeFileSync(ancientLiveLock, JSON.stringify({ pid: process.pid, token: "ancient-live" }) + "\n", "utf8");
+  fs.utimesSync(ancientLiveLock, new Date(eightDaysAgo), new Date(eightDaysAgo));
+  fs.writeFileSync(deadLock, JSON.stringify({ pid: 99999997, token: "dead-owner" }) + "\n", "utf8");
+  fs.utimesSync(deadLock, new Date(eightDaysAgo), new Date(eightDaysAgo));
   maybeGcStaleSessions(gcStateDir, Date.now(), 7 * 24 * 60 * 60 * 1000);
-  assert.equal(fs.existsSync(ancientLock), false, "GC must reap PID-reused lock older than maxAgeMs");
+  assert.equal(fs.existsSync(ancientLiveLock), true, "GC must never steal a live-PID lock solely by age");
+  assert.equal(fs.existsSync(deadLock), false, "GC must safely reclaim dead-PID lock");
+
+  // --- Codex A3: same-step plan-verification fail-wins regardless of event order ---
+  const sameStepPlan = {
+    key: "a3-plan",
+    wroteSource: true,
+    scopes: {
+      [pathKey(subPkg)]: { dir: subPkg, editStep: 1, declared: "npm test", checks: {} }
+    }
+  };
+  const sameStepEvents = [
+    { kind: "cmd", terminal: true, stepIdx: 2, failed: true, planEvidence: { key: "a3-plan", checked: { scope: subPkg, command: "npm test" } } },
+    { kind: "cmd", terminal: true, stepIdx: 2, failed: false, planEvidence: { key: "a3-plan", checked: { scope: subPkg, command: "npm test" } } }
+  ];
+  const advancedSameStep = advancePlan(sameStepPlan, sameStepEvents);
+  const pendingSameStep = pendingPlanChecks(advancedSameStep);
+  assert.equal(pendingSameStep.length, 1, "same-step pass after fail must keep failure pending");
+  assert.equal(pendingSameStep[0].failed, true);
+
+  // --- Codex A4: overwrite:"false" string is NOT overwrite=true & arbitrary/code ArtifactMetadata never exempts edits ---
+  const createFalseOverwrite = analyzeEditIntegrity(
+    "apply_edits",
+    { edits: [{ path: "test/new-a4.test.mjs", create: 'test("ok", () => { assert.equal(1, 1); });\n', overwrite: "false" }] },
+    { cwd: subPkg, workspaceRoots: [wsRoot], allowDiskRead: true }
+  );
+  assert.equal(createFalseOverwrite?.newTestFiles?.length, 1);
+  assert.equal(createFalseOverwrite?.existingTestFiles?.length, 0);
+  const bogusOverwrite = analyzeEditIntegrity(
+    "apply_edits",
+    { edits: [{ path: "test/auth.test.mjs", overwrite: "false" }] },
+    { cwd: subPkg, workspaceRoots: [wsRoot], allowDiskRead: true }
+  );
+  assert.equal(bogusOverwrite?.weakening, null, "boolean-string overwrite:'false' must not trigger whole-file weakening");
+  assert.equal(bogusOverwrite?.existingTestFiles?.[0]?.writeMode, "edit", "boolean-string overwrite:'false' must not classify as whole-file overwrite");
+
+  for (const spoofMeta of [{ foo: 1 }, "bogus", { Summary: "plan", RequestFeedback: true }]) {
+    const spoofPre = evaluatePreToolUse(
+      {
+        cwd: wsRoot,
+        workspacePaths: [wsRoot],
+        lastUserInput: "修复测试",
+        toolCall: {
+          name: "edit_file",
+          args: {
+            Path: path.join(wsRoot, "test", "auth.test.mjs"),
+            ArtifactMetadata: spoofMeta,
+            Target: 'test("a", () => { assert.equal(1, 1); });',
+            Replacement: 'test.skip("a", () => { assert.equal(1, 1); });'
+          }
+        }
+      },
+      [],
+      createDefaultState(),
+      { settings: guardSettings }
+    );
+    assert.equal(spoofPre.decision, "force_ask", `ArtifactMetadata ${JSON.stringify(spoofMeta)} on .mjs must NOT exempt test weakening`);
+    assert.equal(spoofPre.reasonCode, "test_weakening_guard");
+  }
 });

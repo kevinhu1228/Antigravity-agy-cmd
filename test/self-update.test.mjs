@@ -4796,16 +4796,76 @@ test("Audit P0-4: signed incoming bundle-manifest governs future file removals a
     () => prepareReleaseFiles(unsafeDirFiles, "3.1.0"),
     (err) => err instanceof UpdateError && err.reason === "incomplete"
   );
+
+  // 5. Codex A1: a signed 5-JSON minimal archive missing sidecar server.mjs or hooks/bootstrap.mjs MUST fail
+  const fiveJsonFiles = new Map();
+  for (const coreRel of ["plugin.json", "package.json", "hooks.json", "sidecars/panel/sidecar.json", manifestRel]) {
+    fiveJsonFiles.set(coreRel, baseFiles.get(coreRel));
+  }
+  fiveJsonFiles.set(
+    manifestRel,
+    Buffer.from(
+      JSON.stringify({
+        requiredFiles: ["plugin.json", "package.json", "hooks.json", "sidecars/panel/sidecar.json", manifestRel],
+        bundleRootFiles: ["plugin.json", "package.json", "hooks.json"],
+        bundleDirs: ["sidecars"]
+      }) + "\n",
+      "utf8"
+    )
+  );
+  assert.throws(
+    () => prepareReleaseFiles(fiveJsonFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "5-JSON archive missing server.mjs and hooks/bootstrap.mjs must be rejected"
+  );
+
+  // 6. Codex A1: requiredFiles MUST be a strict subset of selectedFiles (never widen out-of-band)
+  const unwidenedFiles = new Map(retiredFiles);
+  unwidenedFiles.set("outside/secret.mjs", Buffer.from("export const x = 1;\n", "utf8"));
+  unwidenedFiles.set(
+    manifestRel,
+    Buffer.from(
+      JSON.stringify({
+        ...retiredManifest,
+        requiredFiles: [...retiredManifest.requiredFiles, "outside/secret.mjs"]
+      }) + "\n",
+      "utf8"
+    )
+  );
+  assert.throws(
+    () => prepareReleaseFiles(unwidenedFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "requiredFiles outside bundleRootFiles/bundleDirs must not widen selectedFiles"
+  );
+
+  // 7. Missing a single hook target script referenced by hooks.json must fail boot closure
+  const missingHookTarget = new Map(retiredFiles);
+  missingHookTarget.delete("hooks/stop.mjs");
+  missingHookTarget.set(
+    manifestRel,
+    Buffer.from(
+      JSON.stringify({
+        ...retiredManifest,
+        requiredFiles: retiredManifest.requiredFiles.filter((f) => f !== "hooks/stop.mjs")
+      }) + "\n",
+      "utf8"
+    )
+  );
+  assert.throws(
+    () => prepareReleaseFiles(missingHookTarget, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "missing hooks/stop.mjs referenced by hooks.json must be rejected by runtime boot closure"
+  );
 });
 
-test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAgeMs and serialize stale-lock reclaim without leaving .reclaim artifacts", async (t) => {
+test("Audit P0-5 / Codex A2: live-PID locks are NEVER stolen by age; dead-PID locks reclaim cleanly behind serialized guard with zero leftovers", async (t) => {
   const tmp = makeTmpDir("agy-cmd-p05-lock-");
   t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
   const lockPath = path.join(tmp, ".test.lock");
 
-  // 1. Sync lock: alive PID within maxLockAgeMs is NOT stolen; alive PID past maxLockAgeMs IS reclaimed (PID-reuse protection)
+  // 1. Invariant 1: alive PID lock aged 12m+ MUST NOT be stolen (neither sync nor async)
   const oldTs = Date.now() - 12 * 60_000;
-  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999991, token: "reused-pid", ts: oldTs }) + "\n", "utf8");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999991, token: "live-long-holder", ts: oldTs }) + "\n", "utf8");
   fs.utimesSync(lockPath, new Date(oldTs), new Date(oldTs));
 
   assert.throws(
@@ -4813,17 +4873,31 @@ test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAg
       withFileLock(lockPath, () => "nope", {
         maxWaitMs: 30,
         staleMs: 2000,
-        maxLockAgeMs: 20 * 60_000,
+        maxLockAgeMs: 10 * 60_000,
         isPidAliveFn: () => true
       }),
-    (err) => err?.code === "FILE_LOCK_TIMEOUT"
+    (err) => err?.code === "FILE_LOCK_TIMEOUT",
+    "sync lock must never steal a live-PID holder solely due to elapsed age"
   );
+  await assert.rejects(
+    () =>
+      withFileLockAsync(lockPath, async () => "nope", {
+        maxWaitMs: 30,
+        staleMs: 2000,
+        maxLockAgeMs: 10 * 60_000,
+        isPidAliveFn: () => true
+      }),
+    (err) => err?.code === "FILE_LOCK_TIMEOUT",
+    "async lock must never steal a live-PID holder solely due to elapsed age"
+  );
+  assert.equal(fs.existsSync(lockPath), true, "live-PID lockfile must remain untouched");
 
+  // Once owner PID is confirmed dead, sync reclaim succeeds and leaves zero .reclaim.* leftovers
   const syncReclaimed = withFileLock(lockPath, () => "reclaimed-sync", {
     maxWaitMs: 100,
     staleMs: 2000,
-    maxLockAgeMs: 10 * 60_000,
-    isPidAliveFn: () => true
+    deadPidGraceMs: 100,
+    isPidAliveFn: () => false
   });
   assert.equal(syncReclaimed, "reclaimed-sync");
   assert.equal(fs.existsSync(lockPath), false);
@@ -4833,12 +4907,13 @@ test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAg
     "zero .reclaim.* leftovers after sync reclaim"
   );
 
-  // 2. Async lock: serialized reclaim guard prevents stealing lock when another live reclaimer holds .reclaim.lock
-  const deadTs = Date.now() - 5000;
+  // 2. Async lock: serialized reclaim guard held by a live PID blocks competing reclaimer even past 5s
+  const deadTs = Date.now() - 10_000;
   fs.writeFileSync(lockPath, JSON.stringify({ pid: 999992, token: "dead-tok", ts: deadTs }) + "\n", "utf8");
   fs.utimesSync(lockPath, new Date(deadTs), new Date(deadTs));
   const guardPath = `${lockPath}.reclaim.lock`;
-  fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, ts: Date.now() }) + "\n", "utf8");
+  fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, ts: deadTs }) + "\n", "utf8");
+  fs.utimesSync(guardPath, new Date(deadTs), new Date(deadTs));
   await assert.rejects(
     () =>
       withFileLockAsync(lockPath, async () => "should-wait", {
@@ -4849,7 +4924,8 @@ test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAg
       }),
     (err) => err?.code === "FILE_LOCK_TIMEOUT"
   );
-  assert.equal(fs.existsSync(lockPath), true, "contending reclaimer must not touch lockPath while .reclaim.lock is held");
+  assert.equal(fs.existsSync(lockPath), true, "contending reclaimer must not touch lockPath while live .reclaim.lock is held");
+  assert.equal(fs.existsSync(guardPath), true, "live-PID reclaim guard must not be unlinked by age");
   fs.unlinkSync(guardPath);
 
   // Once reclaim guard clears, async reclaim succeeds and leaves zero leftovers
@@ -4867,7 +4943,7 @@ test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAg
     "zero .reclaim.* leftovers after async reclaim"
   );
 
-  // 3. Bootstrap server.mjs recovery reclaims PID-reused update lock past maxLockAgeMs
+  // 3. Bootstrap server.mjs recovery refuses to steal live-PID update lock even past 10m, and reclaims dead-PID update lock
   const pluginRoot = path.join(tmp, "plugins", "agy-cmd");
   fs.mkdirSync(pluginRoot, { recursive: true });
   fs.writeFileSync(
@@ -4876,10 +4952,20 @@ test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAg
     "utf8"
   );
   const bootLock = path.join(path.dirname(pluginRoot), ".agy-cmd-update.lock");
-  fs.writeFileSync(bootLock, JSON.stringify({ pid: 999994, token: "reused-boot", ts: oldTs }) + "\n", "utf8");
+  fs.writeFileSync(bootLock, JSON.stringify({ pid: 999994, token: "live-boot", ts: oldTs }) + "\n", "utf8");
   fs.utimesSync(bootLock, new Date(oldTs), new Date(oldTs));
+  await assert.rejects(
+    () =>
+      recoverInterruptedUpdateBootstrap(pluginRoot, {
+        pidAlive: () => true,
+        lockWaitMs: 40
+      }),
+    /busy/,
+    "bootstrap recovery must never steal a live-PID update lock by age"
+  );
+  assert.equal(fs.existsSync(bootLock), true);
   const bootRec = await recoverInterruptedUpdateBootstrap(pluginRoot, {
-    pidAlive: () => true,
+    pidAlive: () => false,
     lockWaitMs: 200
   });
   assert.equal(bootRec.status, "cleaned_committed");

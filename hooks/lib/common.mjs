@@ -403,19 +403,38 @@ export function resolveStateDir(env = process.env) {
 const BRAIN_ARTIFACT_MD_RE =
   /(?:^|[\\/])\.gemini[\\/]antigravity(?:-(?:ide|cli))?[\\/]brain[\\/][^\\/]+[\\/][^\\/]+\.md$/i;
 
+function hasArtifactSchemaField(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const keys = [
+    "RequestFeedback",
+    "requestFeedback",
+    "UserFacing",
+    "userFacing",
+    "Summary",
+    "summary",
+    "ArtifactType",
+    "artifactType"
+  ];
+  for (const key of keys) {
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const v = obj[key];
+    if (typeof v === "boolean") return true;
+    if (typeof v === "string" && v.trim().length > 0) return true;
+  }
+  return false;
+}
+
 export function hasMeaningfulArtifactMeta(val) {
   if (!val) return false;
-  if (typeof val === "object") return !Array.isArray(val) && Object.keys(val).length > 0;
+  if (typeof val === "object") return hasArtifactSchemaField(val);
   if (typeof val === "string") {
     const trimmed = val.trim();
-    if (!trimmed || trimmed === "null" || trimmed === "{}" || trimmed === "[]" || trimmed === '""') return false;
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed);
-        return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0);
-      } catch {}
+    if (!trimmed.startsWith("{")) return false;
+    try {
+      return hasArtifactSchemaField(JSON.parse(trimmed));
+    } catch {
+      return false;
     }
-    return true;
   }
   return false;
 }

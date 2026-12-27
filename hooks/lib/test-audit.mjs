@@ -1203,15 +1203,17 @@ export function extractWholeFileEdit(edit) {
   const hunks = decoded(edit.hunks);
   if (Array.isArray(hunks) && hunks.length > 0) return null;
   const createText = sourceText(edit.create);
-  const rawOverwrite = sourceText(edit.overwrite);
-  const overwriteText = typeof rawOverwrite === "string" ? rawOverwrite : undefined;
-  const content = typeof createText === "string" ? createText : overwriteText;
-  if (typeof content !== "string") return null;
-  const isOverwriteFlag =
-    rawOverwrite === true ||
-    (typeof createText === "string" && rawOverwrite === "true") ||
-    typeof overwriteText === "string";
-  return { content, isOverwriteFlag };
+  const rawOverwrite = edit.overwrite;
+  if (typeof createText === "string") {
+    // Real apply_edits schema passes boolean `overwrite` alongside string `create`.
+    // Reject stringified `"false"` so it is never misclassified as overwrite=true.
+    return { content: createText, isOverwriteFlag: rawOverwrite === true };
+  }
+  const overwriteText = sourceText(rawOverwrite);
+  if (typeof overwriteText !== "string") return null;
+  const trimmedLower = overwriteText.trim().toLowerCase();
+  if (trimmedLower === "true" || trimmedLower === "false") return null;
+  return { content: overwriteText, isOverwriteFlag: true };
 }
 
 /**
