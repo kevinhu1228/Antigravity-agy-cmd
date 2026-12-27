@@ -101,10 +101,13 @@ import {
   peelLeadingCdSegments
 } from "../hooks/lib/command-intent.mjs";
 import {
+  analyzeEditIntegrity,
   detectFakeGreenTestCommand,
   detectHardFakeGreenCommand,
   detectStubPlaceholdersDetails,
-  isFilteredTestSubsetCommand
+  isFilteredTestSubsetCommand,
+  parseResearchVerdict,
+  verifyActiveExecStubsOnDisk
 } from "../hooks/lib/integrity-guard.mjs";
 import {
   hasPersistedWorkerIdentities,
@@ -114,6 +117,7 @@ import {
 } from "../hooks/lib/diagnostics.mjs";
 import {
   detectTestAssertionWeakening as detectWeakDirect,
+  detectTestAssertionWeakeningDetails,
   isTestFilePath as isTestFileDirect,
   maskCodeForAudit
 } from "../hooks/lib/test-audit.mjs";
@@ -21803,4 +21807,410 @@ test("PreToolUse resilience: normalizeBareTool parses string args, hooks.json co
     { ...process.env, AGY_CMD_STATE_DIR: brokenStateDir }
   );
   assert.equal(writeFailOut.decision, "deny", "state persistence failure must not downgrade deny to allow");
+});
+
+test("Audit P1-1, P1-2, P1-4, P1-5, P1-6 & P2-5a/d/e: whole-file apply_edits, anchored brain plan path, CJK/blank-line verdict, run_checks shell tamper & && echo, stub absPath & free-plan parity, Mode A mutation guard, multi-dispatch & stepless re-review, verifyScopes & weakening merge", (t) => {
+  const tmpRoot = makeTmpDir("agy-cmd-audit-v3-");
+  t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+  const wsRoot = path.join(tmpRoot, "ws");
+  const subPkg = path.join(wsRoot, "packages", "sub");
+  fs.mkdirSync(path.join(subPkg, "src"), { recursive: true });
+  fs.mkdirSync(path.join(subPkg, "test"), { recursive: true });
+  fs.writeFileSync(
+    path.join(subPkg, "package.json"),
+    JSON.stringify({ name: "sub", scripts: { test: "node --test", lint: "eslint ." } }) + "\n",
+    "utf8"
+  );
+  const existingTest = path.join(subPkg, "test", "auth.test.mjs");
+  fs.writeFileSync(
+    existingTest,
+    'import assert from "node:assert/strict";\ntest("auth", () => {\n  assert.strictEqual(1, 1);\n});\n',
+    "utf8"
+  );
+
+  // --- P1-1: apply_edits whole-file { path, create, overwrite } ---
+  const createWeakArgs = {
+    edits: [{ path: "test/new-weak.test.mjs", create: 'test.skip("a", () => {});\n' }]
+  };
+  const createIntegrity = analyzeEditIntegrity("apply_edits", createWeakArgs, {
+    cwd: subPkg,
+    workspaceRoots: [wsRoot],
+    allowDiskRead: true
+  });
+  assert.equal(createIntegrity?.weakening?.addedSkip, 1);
+  assert.equal(createIntegrity?.newTestFiles?.length, 1, "brand-new apply_edits create must classify as newTestFiles");
+  assert.equal(createIntegrity?.existingTestFiles?.length, 0);
+  assert.equal(detectTestAssertionWeakeningDetails("apply_edits", createWeakArgs, { cwd: subPkg })?.addedSkip, 1);
+
+  const overwriteWeak = analyzeEditIntegrity(
+    "apply_edits",
+    { edits: [{ path: "test/auth.test.mjs", overwrite: 'test.skip("auth", () => {});\n' }] },
+    { cwd: subPkg, workspaceRoots: [wsRoot], allowDiskRead: true }
+  );
+  assert.equal(overwriteWeak?.weakening?.addedSkip, 1);
+  assert.equal(overwriteWeak?.weakening?.droppedAssert, 1);
+  assert.equal(overwriteWeak?.existingTestFiles?.length, 1);
+  assert.equal(overwriteWeak?.existingTestFiles[0].strictlyAdditiveSafe, false);
+
+  const overwriteConfig = analyzeEditIntegrity(
+    "apply_edits",
+    { edits: [{ path: "package.json", overwrite: '{"name":"sub","scripts":{"test":"true"}}\n' }] },
+    { cwd: subPkg, workspaceRoots: [wsRoot], allowDiskRead: true }
+  );
+  assert.equal(overwriteConfig?.configTampering?.length, 1);
+
+  const stubCreate = detectStubPlaceholdersDetails(
+    "apply_edits",
+    { edits: [{ path: "src/app.mjs", create: 'export function run() { throw new Error("not implemented"); }\n' }] },
+    { cwd: subPkg, workspaceRoots: [wsRoot] }
+  );
+  assert.equal(stubCreate?.totalExec, 1);
+  assert.equal(pathKey(stubCreate?.entries[0]?.absPath || ""), pathKey(path.join(subPkg, "src", "app.mjs")));
+
+  // --- P1-2: anchored looksLikePlanPath + hasMeaningfulArtifactMeta ---
+  const guardSettings = { integrityGuardEnabled: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const brainSrcPre = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修复认证逻辑",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: path.join(wsRoot, "src", "brain", "auth.test.mjs"),
+          Target: 'test("a", () => { assert.equal(1, 1); });',
+          Replacement: 'test.skip("a", () => { assert.equal(1, 1); });'
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(brainSrcPre.decision, "force_ask", "src/brain/auth.test.mjs must NOT be exempt as plan path");
+  assert.equal(brainSrcPre.reasonCode, "test_weakening_guard");
+
+  const emptyMetaPre = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修复测试",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: path.join(wsRoot, "test", "implementation-plan.test.mjs"),
+          ArtifactMetadata: "{}",
+          Target: 'test("a", () => { assert.equal(1, 1); });',
+          Replacement: 'test.skip("a", () => { assert.equal(1, 1); });'
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(emptyMetaPre.decision, "force_ask", "empty ArtifactMetadata '{}' and implementation-plan.test.mjs must NOT be exempt");
+  assert.equal(emptyMetaPre.reasonCode, "test_weakening_guard");
+
+  const realArtifactPre = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "写计划",
+      toolCall: {
+        name: "write_file",
+        args: {
+          Path: "/home/u/.gemini/antigravity/brain/conv-1/implementation_plan.md",
+          Content: "# Plan\n"
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(realArtifactPre.decision, "allow");
+  assert.equal(realArtifactPre.reasonCode, "edit_exempt");
+
+  // --- P1-4: parseResearchVerdict CJK boundary & blank-line omission scanning ---
+  assert.equal(
+    parseResearchVerdict("Verdict: 通过。\nBlocking: None\nMissing Evidence: None").status,
+    "pass"
+  );
+  assert.equal(
+    parseResearchVerdict("Verdict: 通过（无阻断）\nBlocking: 无\nMissing Evidence: 无").status,
+    "pass"
+  );
+  assert.equal(parseResearchVerdict("Verdict: 未能通过\nBlocking: None").status, "fix_required");
+  const blankLineOmission = parseResearchVerdict(
+    "Verdict: 通过。\n\nRequirement Reconciliation:\n- 需求 1：已实现\n\n- 需求 2：遗漏（未校验边界）\n\nBlocking: None\nMissing Evidence: None"
+  );
+  assert.equal(blankLineOmission.hasOmission, true);
+  assert.equal(blankLineOmission.contradictoryPass, true);
+  assert.equal(blankLineOmission.status, "fix_required");
+
+  const trailingSummaryAfterNone = parseResearchVerdict(
+    "Verdict: 通过。\nBlocking: None\nMissing Evidence: None\n\nAll tests pass and diff is clean."
+  );
+  assert.equal(trailingSummaryAfterNone.hasMissingEvidence, false);
+  assert.equal(trailingSummaryAfterNone.status, "pass");
+
+  // --- P1-5: run_checks shell tamper & strict && echo && ---
+  const runChecksTamper = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修复代码",
+      toolCall: { name: "run_checks", args: { commands: ["rm -f test/auth.test.mjs", "npm test"] } }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(runChecksTamper.decision, "force_ask");
+  assert.equal(runChecksTamper.reasonCode, "shell_test_tamper_guard");
+
+  assert.equal(detectHardFakeGreenCommand("npm test && echo ok && npm run build"), null);
+  assert.equal(detectFakeGreenTestCommand("npm test && echo ok && npm run build"), null);
+  assert.equal(detectHardFakeGreenCommand("npm test && echo ok"), null);
+  assert.ok(detectHardFakeGreenCommand("npm test; echo ok"));
+  assert.ok(detectHardFakeGreenCommand("npm test && echo ok; npm run build"));
+  assert.ok(detectHardFakeGreenCommand("npm test; foo && echo ok"));
+
+  // --- P1-6: subpkg absPath stub disk recheck, URL/comment free-plan edit, Windows casing & &&-chained plan check ---
+  const subSrcFile = path.join(subPkg, "src", "app.mjs");
+  fs.writeFileSync(subSrcFile, 'export function run() { throw new Error("not implemented"); }\n', "utf8");
+  const verifiedActive = verifyActiveExecStubsOnDisk(stubCreate.entries, wsRoot, [wsRoot]);
+  assert.equal(verifiedActive.length, 1, "subpkg stub must be found on disk via persisted absPath");
+  fs.writeFileSync(subSrcFile, "export function run() { return 42; }\n", "utf8");
+  assert.equal(verifyActiveExecStubsOnDisk(stubCreate.entries, wsRoot, [wsRoot]).length, 0);
+
+  const plan = {
+    key: "plan-p16",
+    approved: true,
+    requested: { scope: subPkg, command: "npm test && npm run lint" },
+    scopes: {}
+  };
+  const urlEditEv = planToolEvidence(
+    plan,
+    "edit_file",
+    {
+      Path: path.join(subPkg, "src", "app.mjs"),
+      Target: "export const url = '';",
+      Replacement: 'export const url = "https://example.com"; // endpoint'
+    },
+    { cwd: subPkg, workspacePaths: [wsRoot] },
+    ""
+  );
+  assert.equal(urlEditEv?.wroteSource, true, "URL + trailing comment edit must trigger free-plan evidence");
+  assert.equal(urlEditEv?.edited?.length, 1);
+
+  const altCaseSubPkg = process.platform === "win32" ? subPkg.toUpperCase() : subPkg;
+  let progressed = advancePlan(plan, [
+    { kind: "edit", stepIdx: 2, applied: true, failed: false, planEvidence: urlEditEv }
+  ]);
+  assert.equal(pendingPlanChecks(progressed).length, 1);
+  const testOnlyEv = planToolEvidence(
+    plan,
+    "run_command",
+    { CommandLine: "npm test", Cwd: altCaseSubPkg },
+    { cwd: altCaseSubPkg, workspacePaths: [wsRoot] },
+    "npm test"
+  );
+  progressed = advancePlan(progressed, [
+    { kind: "cmd", stepIdx: 3, terminal: true, failed: false, planEvidence: testOnlyEv }
+  ]);
+  assert.deepEqual(
+    pendingPlanChecks(progressed).map((p) => p.command),
+    ["npm run lint"],
+    "passing npm test alone must leave only npm run lint pending"
+  );
+  const lintEv = planToolEvidence(
+    plan,
+    "run_command",
+    { CommandLine: "npm run lint", Cwd: altCaseSubPkg },
+    { cwd: altCaseSubPkg, workspacePaths: [wsRoot] },
+    "npm run lint"
+  );
+  progressed = advancePlan(progressed, [
+    { kind: "cmd", stepIdx: 4, terminal: true, failed: false, planEvidence: lintEv }
+  ]);
+  assert.deepEqual(pendingPlanChecks(progressed), [], "passing both segments separately must clear &&-chained plan check");
+
+  // --- P2-5a: Mode A red-phase mutation guard ---
+  const redState = { ...createDefaultState(), userTurnCount: 1, lastTurnStartTs: 900 };
+  const redEvents = [
+    { ts: 1000, stepIdx: 2, kind: "cmd", cmd: "npm test", runDir: subPkg, isVerify: true, failed: true, terminal: true }
+  ];
+  const modeAMutate = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修好校验",
+      toolCall: {
+        name: "edit_file",
+        args: {
+          Path: existingTest,
+          Target: "  const res = runCheck();",
+          Replacement: "  const res = runCheck();\n  res.errors.splice(0);\n  assert.ok(res);"
+        }
+      }
+    },
+    redEvents,
+    redState,
+    { settings: guardSettings }
+  );
+  assert.equal(modeAMutate.decision, "force_ask", "Mode A must block trailing state mutation after setup line");
+  assert.equal(modeAMutate.reasonCode, "red_phase_test_lock");
+
+  // --- P2-5d: multi-dispatch receipt matching & step-less blind-review re-dispatch ---
+  const txMulti = path.join(tmpRoot, "tx-multi.jsonl");
+  fs.writeFileSync(
+    txMulti,
+    [
+      JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "修改并盲审" }),
+      JSON.stringify({
+        step_index: 1,
+        type: "PLANNER_RESPONSE",
+        tool_calls: [
+          { name: "invoke_subagent", args: { TypeName: "research", Prompt: "audit-1" } },
+          { name: "invoke_subagent", args: { TypeName: "research", Prompt: "audit-2" } }
+        ]
+      }),
+      JSON.stringify({ step_index: 2, type: "GENERIC", status: "DONE", content: '{"conversationId":"res-m1"}' }),
+      JSON.stringify({ step_index: 3, type: "GENERIC", status: "DONE", content: '{"conversationId":"res-m2"}' }),
+      JSON.stringify({
+        step_index: 4,
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] timestamp=2026-01-01 sender=res-m2 content=Verdict: 通过。\nBlocking: None\nMissing Evidence: None"
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const tailMulti = inspectTranscriptTail(txMulti);
+  assert.deepEqual(tailMulti.researchDispatchesSinceUserInput[0]?.subagentIds, ["res-m1"]);
+  assert.deepEqual(tailMulti.researchDispatchesSinceUserInput[1]?.subagentIds, ["res-m2"]);
+  assert.equal(tailMulti.researchDispatchesSinceUserInput[1]?.verdict?.status, "pass");
+
+  // Step-less blind review rejected -> re-dispatched -> Verdict: 通过 matches cleanly
+  const txStepless = path.join(tmpRoot, "tx-stepless.jsonl");
+  fs.writeFileSync(
+    txStepless,
+    [
+      JSON.stringify({ type: "USER_INPUT", content: "实现模块 A 和 B" }),
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: 2000,
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Prompt: "audit-1" } }]
+      }),
+      JSON.stringify({ type: "GENERIC", status: "DONE", content: '{"conversationId":"res-sl-1"}' }),
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] timestamp=2026-01-01 sender=res-sl-1 content=Verdict: 需修复\nBlocking: 缺少边界检查"
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const strictSettings = { integrityGuardEnabled: true, strictDeliveryMode: true, autoRetryMode: "count", autoRetryMax: 3 };
+  const slState = {
+    ...createDefaultState(),
+    userTurnCount: 1,
+    lastTurnStartTs: 1000,
+    strictReview: {
+      key: "sr-sl",
+      armed: true,
+      wroteSource: true,
+      reviewRequested: true,
+      reviewRequestedBaselineValid: true,
+      reviewRequestedResearchCount: 0,
+      reviewStatus: "requested"
+    }
+  };
+  const stopRejectSl = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "实现模块 A 和 B", transcriptPath: txStepless },
+    [{ ts: 1500, kind: "edit", tool: "edit_file", files: ["src/a.mjs"], failed: false, applied: true }],
+    slState,
+    { nowMs: 2500, settings: strictSettings, transcriptTail: inspectTranscriptTail(txStepless) }
+  );
+  assert.equal(stopRejectSl.reasonCode, "review_verdict_rejected");
+  fs.appendFileSync(
+    txStepless,
+    [
+      JSON.stringify({
+        type: "PLANNER_RESPONSE",
+        created_at: 3500,
+        tool_calls: [{ name: "invoke_subagent", args: { TypeName: "research", Prompt: "audit-2" } }]
+      }),
+      JSON.stringify({ type: "GENERIC", status: "DONE", content: '{"conversationId":"res-sl-2"}' }),
+      JSON.stringify({
+        type: "SYSTEM_MESSAGE",
+        content: "[Message] timestamp=2026-01-01 sender=res-sl-2 content=Verdict: 通过。\nBlocking: None\nMissing Evidence: None"
+      })
+    ].join("\n") + "\n",
+    "utf8"
+  );
+  const stopPassSl = evaluateStop(
+    { terminationReason: "NO_TOOL_CALL", fullyIdle: true, lastUserInput: "实现模块 A 和 B", transcriptPath: txStepless },
+    [
+      { ts: 1500, kind: "edit", tool: "edit_file", files: ["src/a.mjs"], failed: false, applied: true },
+      { ts: 3000, kind: "edit", tool: "edit_file", files: ["src/a.mjs"], failed: false, applied: true },
+      { ts: 3100, kind: "cmd", tool: "run_command", cmd: "npm test", isVerify: true, failed: false, terminal: true }
+    ],
+    stopRejectSl.nextState,
+    { nowMs: 4000, settings: strictSettings, transcriptTail: inspectTranscriptTail(txStepless) }
+  );
+  assert.equal(stopPassSl.decision, "allow", "step-less re-dispatched blind review must match and allow");
+  assert.equal(stopPassSl.nextState.strictReview?.reviewCompleted, true);
+
+  // --- P2-5e: apply_edits:verify cwd & full verifyScopes + merge rawWeakening & enhancedWeak ---
+  const longCmd = "node --test test/very-long-module-regression-filename-exceeding-sixty-four-chars.test.mjs";
+  const applyVerifyEvs = classifyToolEvents(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      stepIdx: 5,
+      toolCall: {
+        name: "apply_edits",
+        args: {
+          cwd: wsRoot,
+          edits: [
+            { path: "packages/sub/test/a.test.mjs", hunks: [{ target: 'test("a", () => { assert.equal(1, 1); });', replacement: 'test.skip("a", () => { assert.equal(1, 1); });' }] },
+            { path: "packages/sub/test/b.test.mjs", hunks: [{ target: "assert.strictEqual(x, 1);", replacement: "assert.ok(x);" }] }
+          ],
+          verify: { command: longCmd, cwd: subPkg }
+        }
+      },
+      toolResponse:
+        "Partial edit applied (1/2 file(s) written; 1 file(s) failed)\nApplied:\n- packages/sub/test/b.test.mjs: updated\n\nFailed:\n- packages/sub/test/a.test.mjs: conflict\nVerify [FAIL in 12ms] `node --test`: assertion error"
+    },
+    5000
+  );
+  assert.equal(applyVerifyEvs.length, 2);
+  assert.equal(applyVerifyEvs[0].testWeakening?.weakenedAssert, 1, "semantic weakening on file B must survive merge + partial filter");
+  assert.equal(pathKey(applyVerifyEvs[1].runDir || ""), pathKey(subPkg), "apply_edits:verify must honor args.verify.cwd");
+  assert.equal(applyVerifyEvs[1].verifyScopes?.[0]?.c, longCmd, "apply_edits:verify must preserve full untruncated verifyScopes command");
+
+  const passLongEv = classifyToolEvents(
+    {
+      cwd: subPkg,
+      workspacePaths: [wsRoot],
+      stepIdx: 6,
+      toolCall: { name: "run_command", args: { CommandLine: longCmd, Cwd: subPkg } },
+      toolResponse: "Command exited with code 0."
+    },
+    5500
+  );
+  const metricsAfterLongPass = analyzeEventMetrics([...applyVerifyEvs, ...passLongEv], 4000, -1);
+  assert.equal(metricsAfterLongPass.unresolvedVerifyFailures.length, 0, "passing same long command in subPkg must clear apply_edits:verify failure");
+
+  // --- P0-5 GC: maybeGcStaleSessions reaps alive-PID lock older than maxAgeMs ---
+  const gcStateDir = path.join(tmpRoot, "gc-p05");
+  const gcSessDir = path.join(gcStateDir, "sessions");
+  fs.mkdirSync(gcSessDir, { recursive: true });
+  const ancientLock = path.join(gcSessDir, "ancient.lock");
+  const eightDaysAgo = Date.now() - 8 * 24 * 60 * 60 * 1000;
+  fs.writeFileSync(ancientLock, JSON.stringify({ pid: process.pid, token: "ancient-reused" }) + "\n", "utf8");
+  fs.utimesSync(ancientLock, new Date(eightDaysAgo), new Date(eightDaysAgo));
+  maybeGcStaleSessions(gcStateDir, Date.now(), 7 * 24 * 60 * 60 * 1000);
+  assert.equal(fs.existsSync(ancientLock), false, "GC must reap PID-reused lock older than maxAgeMs");
 });

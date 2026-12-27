@@ -3,6 +3,7 @@
  * and Swarm/Plan-Mode state indicators from raw hook payloads and transcripts.
  */
 import crypto from "node:crypto";
+import path from "node:path";
 import { stripVTControlCharacters } from "node:util";
 import {
   classifyModelTier,
@@ -11,6 +12,8 @@ import {
   CMD_TOOL_NAMES,
   EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
+  hasMeaningfulArtifactMeta,
+  isBrainArtifactPlanPath,
   isTrackableToolPayload,
   nonEmptyString,
   normalizeBareTool,
@@ -1191,17 +1194,23 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
 
     const files = extractEditFiles(bareTool, effectiveArgs);
     const editPaths = extractEditRawPaths(bareTool, effectiveArgs);
-    const hasArtifactMeta = Boolean(effectiveArgs.ArtifactMetadata || effectiveArgs.artifactMetadata);
+    const hasArtifactMeta = hasMeaningfulArtifactMeta(effectiveArgs.ArtifactMetadata ?? effectiveArgs.artifactMetadata);
     const targetRaw = String(
       effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
     );
-    const looksLikePlanPath = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i.test(targetRaw);
+    const looksLikePlanPath = isBrainArtifactPlanPath(targetRaw);
     const hasVerify = Boolean(bareTool === "apply_edits" && effectiveArgs.verify);
     const verifyCmd = hasVerify
       ? typeof effectiveArgs.verify === "string"
         ? effectiveArgs.verify
         : String(effectiveArgs.verify?.command || "")
       : "";
+    const wsRoots = Array.isArray(payload.workspacePaths ?? payload.workspace_paths)
+      ? payload.workspacePaths ?? payload.workspace_paths
+      : Array.isArray(options.workspacePaths)
+        ? options.workspacePaths
+        : [];
+    const payloadCwd = nonEmptyString(payload.cwd);
 
     const editOutcome = classifyEditOutcome(
       bareTool,
@@ -1219,7 +1228,25 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     const pendingEdit = Boolean(
       needsPreInvocationResolve && (bareTool === "apply_edits" || !explicitError)
     );
-    const editCwd = nonEmptyString(effectiveArgs.cwd ?? effectiveArgs.Cwd) || nonEmptyString(payload.cwd);
+    const editCwd = nonEmptyString(effectiveArgs.cwd ?? effectiveArgs.Cwd) || payloadCwd;
+    const rawVerifyCwd =
+      hasVerify && typeof effectiveArgs.verify === "object" && effectiveArgs.verify
+        ? nonEmptyString(effectiveArgs.verify.cwd ?? effectiveArgs.verify.Cwd)
+        : "";
+    const resolvedVerifyBaseDir =
+      rawVerifyCwd && editCwd && !path.isAbsolute(rawVerifyCwd)
+        ? path.resolve(editCwd, rawVerifyCwd)
+        : rawVerifyCwd || editCwd;
+    const verifyRunDir = hasVerify
+      ? resolveCommandPackageDir(verifyCmd, resolvedVerifyBaseDir, payloadCwd, wsRoots) || resolvedVerifyBaseDir
+      : "";
+    const verifyScopeMeta =
+      hasVerify && verifyCmd
+        ? extractVerifyScopes(verifyCmd, resolvedVerifyBaseDir, payloadCwd, wsRoots, options.deliveryTestCommand || "")
+        : null;
+    const verifyScopes =
+      verifyScopeMeta && verifyScopeMeta.scopes.length > 0 ? verifyScopeMeta.scopes : null;
+    const verifyIsChain = Boolean(verifyScopeMeta?.isVerifyChain);
 
     const rawWeakening =
       !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
@@ -1227,12 +1254,13 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         : null;
     const integrityEdit =
       !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
-        ? analyzeEditIntegrity(bareTool, effectiveArgs, { cwd: editCwd, allowDiskRead: false })
+        ? analyzeEditIntegrity(bareTool, effectiveArgs, { cwd: editCwd, workspaceRoots: wsRoots, allowDiskRead: false })
         : null;
     const enhancedWeak = integrityEdit?.weakening || null;
+    const mergedWeakeningFiles = [...new Set([...(rawWeakening?.files || []), ...(enhancedWeak?.files || [])])].slice(0, 5);
     const baseWeakening = rawWeakening || enhancedWeak
       ? {
-          files: rawWeakening?.files?.length ? rawWeakening.files : enhancedWeak?.files || [],
+          files: mergedWeakeningFiles,
           addedSkip: Math.max(rawWeakening?.addedSkip || 0, enhancedWeak?.addedSkip || 0),
           droppedAssert: Math.max(rawWeakening?.droppedAssert || 0, enhancedWeak?.droppedAssert || 0),
           ...(enhancedWeak?.droppedTestCases ? { droppedTestCases: enhancedWeak.droppedTestCases } : {}),
@@ -1240,7 +1268,33 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
           ...(enhancedWeak?.zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {})
         }
       : null;
-    const rawWeakeningEntries = rawWeakening?.entries?.length ? rawWeakening.entries : enhancedWeak?.entries || null;
+    const rawWeakeningEntries = (() => {
+      const rList = Array.isArray(rawWeakening?.entries) ? rawWeakening.entries : [];
+      const eList = Array.isArray(enhancedWeak?.entries) ? enhancedWeak.entries : [];
+      if (rList.length === 0) return eList.length > 0 ? eList : null;
+      if (eList.length === 0) return rList;
+      const byKey = new Map();
+      for (const e of rList) if (e?.key) byKey.set(e.key, { ...e });
+      for (const e of eList) {
+        if (!e?.key) continue;
+        const prev = byKey.get(e.key);
+        if (!prev) {
+          byKey.set(e.key, { ...e });
+        } else {
+          byKey.set(e.key, {
+            ...prev,
+            addedSkip: Math.max(Number(prev.addedSkip) || 0, Number(e.addedSkip) || 0),
+            droppedAssert: Math.max(Number(prev.droppedAssert) || 0, Number(e.droppedAssert) || 0),
+            ...(e.droppedTestCases ? { droppedTestCases: e.droppedTestCases } : {}),
+            ...(e.weakenedAssert ? { weakenedAssert: e.weakenedAssert } : {}),
+            ...(e.zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {}),
+            ...(e.writeMode ? { writeMode: e.writeMode } : {}),
+            ...(e.skipSamples?.length ? { skipSamples: e.skipSamples } : {})
+          });
+        }
+      }
+      return byKey.size > 0 ? [...byKey.values()] : null;
+    })();
     const testWeakening = baseWeakening
       ? pendingEdit
         ? baseWeakening
@@ -1265,6 +1319,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
       !hasArtifactMeta && !looksLikePlanPath && (!editOutcome.editFailed || pendingEdit)
         ? detectStubPlaceholdersDetails(bareTool, effectiveArgs, {
             cwd: editCwd,
+            workspaceRoots: wsRoots,
             turnStubBaselines: options.turnStubBaselines
           })
         : null;
@@ -1333,7 +1388,17 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         planModeWriteBlocked: editOutcome.planModeWriteBlocked,
         files: effectiveFiles,
         ...(effectiveEditPaths.length > 0 ? { editPaths: effectiveEditPaths } : {}),
-        ...(hasVerify ? { hasVerify: true, verifyCmd: sanitizeSnippet(verifyCmd, 64), ...(detectFakeGreenTestCommand(verifyCmd) ? { verifyFakeGreen: true } : {}), ...(isFilteredTestSubsetCommand(verifyCmd) ? { verifySubset: true } : {}) } : {}),
+        ...(hasVerify
+          ? {
+              hasVerify: true,
+              verifyCmd: sanitizeSnippet(verifyCmd, 64),
+              ...(verifyRunDir && verifyRunDir !== editCwd ? { verifyRunDir } : {}),
+              ...(verifyScopes ? { verifyScopes } : {}),
+              ...(verifyIsChain ? { verifyIsChain: true } : {}),
+              ...(detectFakeGreenTestCommand(verifyCmd) ? { verifyFakeGreen: true } : {}),
+              ...(isFilteredTestSubsetCommand(verifyCmd) ? { verifySubset: true } : {})
+            }
+          : {}),
         ...(emitInlineVerify ? { verifyEmitted: true } : {}),
         ...(hasArtifactMeta ? { hasArtifactMeta: true } : {}),
         ...(looksLikePlanPath ? { looksLikePlanPath: true } : {}),
@@ -1356,8 +1421,10 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         isVerify: true,
         ...(verifyIsFakeGreen ? { isFakeGreen: true } : {}),
         ...(verifyIsSubset ? { isFilteredSubset: true } : {}),
+        ...(verifyScopes ? { verifyScopes } : {}),
+        ...(verifyIsChain ? { isVerifyChain: true } : {}),
         ...(editOutcome.verifyResult.failurePhase ? { failurePhase: editOutcome.verifyResult.failurePhase } : {}),
-        ...(editCwd ? { runDir: editCwd } : {}),
+        ...(verifyRunDir ? { runDir: verifyRunDir } : {}),
         cmd: sanitizeSnippet(verifyCmd, 64),
         errSig: editOutcome.verifyResult.errSig
       });

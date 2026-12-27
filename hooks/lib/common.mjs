@@ -400,6 +400,32 @@ export function resolveStateDir(env = process.env) {
   return path.join(os.tmpdir(), "agy-cmd-state");
 }
 
+const BRAIN_ARTIFACT_MD_RE =
+  /(?:^|[\\/])\.gemini[\\/]antigravity(?:-(?:ide|cli))?[\\/]brain[\\/][^\\/]+[\\/][^\\/]+\.md$/i;
+
+export function hasMeaningfulArtifactMeta(val) {
+  if (!val) return false;
+  if (typeof val === "object") return !Array.isArray(val) && Object.keys(val).length > 0;
+  if (typeof val === "string") {
+    const trimmed = val.trim();
+    if (!trimmed || trimmed === "null" || trimmed === "{}" || trimmed === "[]" || trimmed === '""') return false;
+    if (trimmed.startsWith("{")) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        return Boolean(parsed && typeof parsed === "object" && !Array.isArray(parsed) && Object.keys(parsed).length > 0);
+      } catch {}
+    }
+    return true;
+  }
+  return false;
+}
+
+export function isBrainArtifactPlanPath(rawPath) {
+  const cleaned = String(rawPath || "").trim().replace(/^(['"])([\s\S]+)\1$/, "$2").trim();
+  if (!cleaned) return false;
+  return BRAIN_ARTIFACT_MD_RE.test(cleaned);
+}
+
 const VALID_HOST_SURFACES = new Set(["app", "ide", "cli"]);
 
 const RESUME_NORMAL_SESSION_ZH_RE =

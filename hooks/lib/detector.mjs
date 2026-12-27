@@ -11,7 +11,9 @@ import {
   EDIT_TOOL_NAMES,
   extractActiveSlashCommands,
   formatRouterCliCommand,
+  hasMeaningfulArtifactMeta,
   isBareResumeNormalSessionRequest,
+  isBrainArtifactPlanPath,
   isCompactSlashCommand,
   parseCompactSlashCommand,
   isResumeNormalSessionRequest,
@@ -201,6 +203,8 @@ function findPostRequestResearchDispatches(ledger, transcriptTail) {
     : 0;
   const differentUserTurn = Boolean(curUserKey && baseUserKey && curUserKey !== baseUserKey);
 
+  const hasSteplessBaseline =
+    Object.prototype.hasOwnProperty.call(ledger, "reviewRequestedResearchCount") || Boolean(baseKey);
   const matched = [];
   for (let i = 0; i < all.length; i++) {
     const d = all[i];
@@ -228,6 +232,12 @@ function findPostRequestResearchDispatches(ledger, transcriptTail) {
         matched.push(d);
       } else if (minStep === null && typeof ledger.carriedAcrossCompact === "boolean" && i >= baseCount) {
         matched.push(d);
+      } else if (minStep === null && dStep === null && hasSteplessBaseline) {
+        if (differentUserTurn) {
+          if (!baseKey || d.stepKey !== baseKey) matched.push(d);
+        } else if (i >= baseCount && (!baseKey || d.stepKey !== baseKey)) {
+          matched.push(d);
+        }
       }
       continue;
     }
@@ -313,6 +323,14 @@ function reconcileReviewLedger(
         (reviewedTs === 0 && reviewedEditTs === 0));
     if (steppedEditedAfter || unsteppedEditedAfter) {
       const nextMinStep = stepped !== null ? stepped.stepIdx + 1 : null;
+      const canSnapTail = Boolean(
+        hasReadableTranscriptTail(transcriptTail) &&
+          transcriptTail.adapter?.readStatus !== "empty" &&
+          !transcriptTail.tailRolledOverWithoutUserInput
+      );
+      const tailAll = canSnapTail && Array.isArray(transcriptTail.researchDispatchesSinceUserInput)
+        ? transcriptTail.researchDispatchesSinceUserInput
+        : null;
       next = {
         ...next,
         reviewCompleted: false,
@@ -320,6 +338,13 @@ function reconcileReviewLedger(
         reviewReminded: false,
         reviewRequestedBaselineValid: false,
         ...(nextMinStep !== null ? { reviewRequestedMinStep: nextMinStep } : {}),
+        ...(canSnapTail
+          ? {
+              reviewRequestedUserInputKey: nonEmptyString(transcriptTail.latestUserInputKey),
+              reviewRequestedResearchCount: tailAll ? tailAll.length : Math.max(0, Number(transcriptTail.researchInvokeCountSinceUserInput) || 0),
+              reviewRequestedLatestResearchKey: nonEmptyString(transcriptTail.latestResearchInvokeKey)
+            }
+          : {}),
         reviewRequestedLatestResearchStep:
           reviewedStep !== null ? reviewedStep : next.reviewRequestedLatestResearchStep ?? null
       };
@@ -575,14 +600,6 @@ function carryReviewAcrossCompact(ledger) {
     targetSubagentId: "",
     lastReplyStepKey: ""
   };
-}
-
-function hasPostRequestResearchInvoke(plan, transcriptTail) {
-  if (!plan?.reviewRequested) return null;
-  if (plan.reviewCompleted === true) return true;
-  const lookup = findPostRequestResearchDispatches(plan, transcriptTail);
-  if (lookup.status === "unknown_transcript") return null;
-  return lookup.dispatches.length > 0;
 }
 
 function advanceGoalClearWatermark(state, candidates = []) {
@@ -3428,14 +3445,16 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
         };
       }
     }
-    if (!userAllowedTestEdit && bareTool === "run_command" && cmdList[0]) {
-      const shellTamper = detectShellTestFileTampering(cmdList[0]);
-      if (shellTamper) {
-        return {
-          decision: "force_ask",
-          reason: `[agy-cmd 测试完整性保护] 检测到 ${shellTamper.reason}。请确认是否允许通过 Shell 修改测试文件。`,
-          reasonCode: "shell_test_tamper_guard"
-        };
+    if (!userAllowedTestEdit) {
+      for (const cmd of cmdList) {
+        const shellTamper = detectShellTestFileTampering(cmd);
+        if (shellTamper) {
+          return {
+            decision: "force_ask",
+            reason: `[agy-cmd 测试完整性保护] 检测到 ${shellTamper.reason}。请确认是否允许通过 Shell 修改测试文件。`,
+            reasonCode: "shell_test_tamper_guard"
+          };
+        }
       }
     }
     return { decision: "allow", reason: "", reasonCode: "cmd_integrity_ok" };
@@ -3446,11 +3465,11 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
     if (bareTool === "apply_edits" && effectiveArgs.dryRun === true) {
       return { decision: "allow", reason: "", reasonCode: "dry_run_skip" };
     }
-    const hasArtifactMeta = Boolean(effectiveArgs.ArtifactMetadata || effectiveArgs.artifactMetadata);
+    const hasArtifactMeta = hasMeaningfulArtifactMeta(effectiveArgs.ArtifactMetadata ?? effectiveArgs.artifactMetadata);
     const targetRaw = String(
       effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
     );
-    const looksLikePlanPath = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i.test(targetRaw);
+    const looksLikePlanPath = isBrainArtifactPlanPath(targetRaw);
     if (hasArtifactMeta || looksLikePlanPath) {
       return { decision: "allow", reason: "", reasonCode: "edit_exempt" };
     }
@@ -4269,9 +4288,14 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
   const checks = plan && !skipPlanChecks &&
     !transcriptTail?.latestPlanModeDenial ? pendingPlanChecks(plan) : [];
   const scopedFailure = gateFailedCheck || checks.find(check => check.failed);
-  const stalePlanFailure = plan && metrics.lastFailureIsVerify && effectiveEvents.some(ev =>
-    ev.failed && ev.kind === "cmd" && ev.ts === metrics.latestFailureTs && ev.planEvidence?.key === plan.key &&
-    Number.isSafeInteger(ev.stepIdx) && plan.scopes[ev.planEvidence.checked?.scope]?.editStep > ev.stepIdx);
+  const stalePlanFailure = plan && metrics.lastFailureIsVerify && effectiveEvents.some(ev => {
+    if (!(ev.failed && ev.kind === "cmd" && ev.ts === metrics.latestFailureTs && ev.planEvidence?.key === plan.key && Number.isSafeInteger(ev.stepIdx))) {
+      return false;
+    }
+    const checkedScope = ev.planEvidence.checked?.scope;
+    const scopeRec = plan.scopes?.[pathKey(checkedScope)] || plan.scopes?.[checkedScope];
+    return scopeRec?.editStep > ev.stepIdx;
+  });
   const latestFailures = effectiveEvents.filter(ev => ev.failed && ev.ts === metrics.latestFailureTs);
   const staleGateFailure = Boolean(
     deliveryGate &&
@@ -4872,6 +4896,14 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
           ? activeReviewEval.dispatch.stepIdx + 1
           : null;
     const delegationProhibited = Boolean(activeReviewLedger.delegationProhibited || stopDeclinesDelegation);
+    const canSnapTail = Boolean(
+      hasReadableTranscriptTail(transcriptTail) &&
+        transcriptTail.adapter?.readStatus !== "empty" &&
+        !transcriptTail.tailRolledOverWithoutUserInput
+    );
+    const tailAll = canSnapTail && Array.isArray(transcriptTail.researchDispatchesSinceUserInput)
+      ? transcriptTail.researchDispatchesSinceUserInput
+      : null;
     const updatedLedger = {
       ...activeReviewLedger,
       ...(delegationProhibited ? { delegationProhibited: true } : {}),
@@ -4880,6 +4912,17 @@ export function evaluateStop(payload, events = [], prevStateInput = null, option
       reviewRejectRetries: nextRejectRetries,
       reviewRequestedBaselineValid: false,
       ...(nextMinStep !== null ? { reviewRequestedMinStep: nextMinStep } : {}),
+      ...(canSnapTail
+        ? {
+            reviewRequestedUserInputKey: nonEmptyString(transcriptTail.latestUserInputKey),
+            reviewRequestedResearchCount: tailAll
+              ? tailAll.length
+              : Math.max(0, Number(transcriptTail.researchInvokeCountSinceUserInput) || 0),
+            reviewRequestedLatestResearchKey: nonEmptyString(
+              activeReviewEval?.dispatch?.stepKey || transcriptTail.latestResearchInvokeKey
+            )
+          }
+        : {}),
       reviewRequestedLatestResearchStep:
         Number.isSafeInteger(activeReviewEval?.dispatch?.stepIdx)
           ? activeReviewEval.dispatch.stepIdx

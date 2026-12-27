@@ -4,6 +4,8 @@ import path from "node:path";
 import {
   classifyModelTier,
   extractActiveSlashCommands,
+  hasMeaningfulArtifactMeta,
+  isBrainArtifactPlanPath,
   isCompactSlashCommand,
   isDowngradedLightModel,
   isResumeNormalSessionRequest,
@@ -327,7 +329,6 @@ const PRE_TOOL_HOOK_DENIED_RE =
   /(?:tool\s+call\s+denied\s+by\s+pre-tool\s+hook:|\[agy-cmd\s+(?:禁止子智能体拦截|强规划·轻执行拦截)\])/i;
 const HOST_STEP_ERROR_PREFIX_RE = /^Encountered error in step execution:\s*/i;
 const PLAN_WRITE_TOOL_RE = /\b(?:write_file|write_to_file)\b/i;
-const PLAN_ARTIFACT_PATH_RE = /(?:implementation[_ -]?plan|plan\.md|[\\/]brain[\\/])/i;
 const IMPLEMENTATION_PLAN_FILE_RE = /(?:^|[\\/])(?:implementation[_ -]plan(?:[_ -][^\\/]*)?|plan)\.md$/i;
 const USER_SETTINGS_MODEL_RE =
   /<USER_SETTINGS_CHANGE>[\s\S]*?setting\s+`?Model Selection`?\s+from\s+[^\r\n]+?\s+to\s+([^\r\n<]+?)(?:\.(?:\s|$)|<\/USER_SETTINGS_CHANGE>|\r?\n|$)/gi;
@@ -1098,16 +1099,6 @@ function recordExecutionReceipt(execution, body, failed, launchedLightExecutorId
   }
 }
 
-function hasMeaningfulArtifactMeta(val) {
-  if (!val) return false;
-  if (typeof val === "object") return Object.keys(val).length > 0;
-  if (typeof val === "string") {
-    const trimmed = val.trim();
-    return Boolean(trimmed && trimmed !== "null" && trimmed !== "{}" && trimmed !== '""');
-  }
-  return false;
-}
-
 function isPlanWriteToolCall(call) {
   if (!call || typeof call !== "object") return false;
   const name = nonEmptyString(call.name);
@@ -1117,7 +1108,7 @@ function isPlanWriteToolCall(call) {
   const rawPath = String(
     args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? ""
   ).replace(/^["']|["']$/g, "");
-  return PLAN_ARTIFACT_PATH_RE.test(rawPath);
+  return isBrainArtifactPlanPath(rawPath);
 }
 
 function requestsPlanFeedback(call) {
@@ -1523,10 +1514,10 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
       let calledAskQuestion = false;
       // Positional GENERIC pairing only applies to the immediately preceding PLANNER_RESPONSE
       pendingDispatchQueue = [];
-      const queueDispatch = (call, execution) => {
+      const queueDispatch = (call, execution, dispatchRec = null) => {
         if (execution) executions.push(execution);
         const toolCallId = nonEmptyString(call.id ?? call.tool_call_id ?? call.toolCallId);
-        const entry = { toolCallId, dispatchRec: null, execution, concurrent: pCalls.length > 1 };
+        const entry = { toolCallId, dispatchRec, execution, concurrent: pCalls.length > 1 };
         pendingDispatchQueue.push(entry);
         if (toolCallId) dispatchesByToolCallId.set(toolCallId, entry);
         return entry;
@@ -1576,8 +1567,8 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             lightTargetIndices,
             status: "pending", ids: [], replied: false, otherLaunched: false
           } : null;
-          const entry = queueDispatch(c, execution);
-          const callId = entry.toolCallId;
+          const callId = nonEmptyString(c.id ?? c.tool_call_id ?? c.toolCallId);
+          let dispatchRec = null;
           if (researchTarget.kind !== "none") {
             sawResearchSinceUserInput = true;
             researchInvokeCountSinceUserInput += 1;
@@ -1585,7 +1576,7 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             if (idx !== null) {
               latestResearchInvokeStep = idx;
             }
-            const dispatchRec = {
+            dispatchRec = {
               stepKey,
               stepIdx: idx,
               createdAtMs: parseStepCreatedAtMs(step),
@@ -1603,7 +1594,9 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
               verdict: null
             };
             researchDispatchesSinceUserInput.push(dispatchRec);
-            entry.dispatchRec = dispatchRec;
+          }
+          if (execution || dispatchRec) {
+            queueDispatch(c, execution, dispatchRec);
           }
           continue;
         }
@@ -1789,18 +1782,90 @@ export function inspectTranscriptTail(transcriptPath, { preloadedTailRaw = null,
             const qIdx = pendingDispatchQueue.findIndex((entry) => entry?.toolCallId === genericToolCallId);
             if (qIdx >= 0) pendingDispatchQueue.splice(qIdx, 1);
           }
-        } else if (pendingDispatchQueue.length === 1) {
-          // A single pending dispatch may still have sibling calls (e.g. update_focus).
-          // With no call ID, ambiguous errors and unrelated tool output must not consume it.
+        } else if (pendingDispatchQueue.length > 0) {
+          // Match receipts without a tool_call_id conservatively: unrelated sibling tool
+          // output must never consume a pending subagent/send_message dispatch, while
+          // multi-dispatch planner turns pair by recipient, role/batch shape, or FIFO order.
           const explicitTool = nonEmptyString(step.tool_name ?? step.toolName ?? step.metadata?.toolName);
-          const pending = pendingDispatchQueue[0];
-          const matches = explicitTool
-            ? explicitTool === (pending.execution?.wake ? "send_message" : "invoke_subagent")
-            : pending.execution?.wake
-              ? FLASH_DELIVERY_RE.test(body) || (!pending.concurrent && (step.status === "ERROR" || errText || HOST_STEP_ERROR_PREFIX_RE.test(body)))
-              : isSubagentReceipt(body, errText, step.status, pending.concurrent);
-          if (matches) {
-            entry = pendingDispatchQueue.shift();
+          const parsedBody = step.status !== "ERROR" && !errText ? extractEmbeddedJsonValue(body) : null;
+          const wakeMatch = FLASH_DELIVERY_RE.exec(body);
+          const wakeTargetId = wakeMatch ? wakeMatch[1].toLowerCase() : "";
+          const matchesPending = (pending) => {
+            if (!pending) return false;
+            if (explicitTool) {
+              return explicitTool === (pending.execution?.wake ? "send_message" : "invoke_subagent");
+            }
+            if (pending.execution?.wake) {
+              return (
+                Boolean(wakeMatch) ||
+                (!pending.concurrent && (step.status === "ERROR" || Boolean(errText) || HOST_STEP_ERROR_PREFIX_RE.test(body)))
+              );
+            }
+            return isSubagentReceipt(body, errText, step.status, pending.concurrent);
+          };
+          let matchIdx = -1;
+          const eligibleIndices = [];
+          for (let q = 0; q < pendingDispatchQueue.length; q++) {
+            if (matchesPending(pendingDispatchQueue[q])) eligibleIndices.push(q);
+          }
+          if (eligibleIndices.length === 1) {
+            matchIdx = eligibleIndices[0];
+          } else if (eligibleIndices.length > 1) {
+            if (wakeTargetId) {
+              const wakeMatches = eligibleIndices.filter(
+                (q) => pendingDispatchQueue[q]?.execution?.wake && pendingDispatchQueue[q].execution.flashId === wakeTargetId
+              );
+              if (wakeMatches.length === 1) matchIdx = wakeMatches[0];
+            }
+            if (matchIdx < 0 && parsedBody) {
+              const list = extractSubagentReceiptList(parsedBody);
+              const receiptRoles = new Set(
+                (list || [parsedBody])
+                  .map((item) => normalizeSubagentRole(item?.TypeName ?? item?.typeName ?? item?.type_name ?? item?.type))
+                  .filter(Boolean)
+              );
+              if (receiptRoles.size > 0) {
+                const wantsResearch = receiptRoles.has("research");
+                const wantsNonResearch = [...receiptRoles].some((r) => r !== "research");
+                const roleMatches = eligibleIndices.filter((q) => {
+                  const p = pendingDispatchQueue[q];
+                  if (!p || p.execution?.wake) return false;
+                  const hasResearch = Boolean(p.dispatchRec);
+                  const hasExec = Boolean(p.execution);
+                  return (
+                    (wantsResearch && hasResearch && !wantsNonResearch) ||
+                    (wantsNonResearch && hasExec && !wantsResearch) ||
+                    (wantsResearch && wantsNonResearch && hasResearch && hasExec)
+                  );
+                });
+                if (roleMatches.length >= 1) matchIdx = roleMatches[0];
+              }
+              if (matchIdx < 0 && Array.isArray(list)) {
+                const batchMatches = eligibleIndices.filter((q) => {
+                  const p = pendingDispatchQueue[q];
+                  return (
+                    p &&
+                    !p.execution?.wake &&
+                    ((p.dispatchRec?.kind === "batch" && p.dispatchRec.totalBatchItems === list.length) ||
+                      (p.execution?.kind === "batch" && p.execution.totalBatchItems === list.length))
+                  );
+                });
+                if (batchMatches.length === 1) matchIdx = batchMatches[0];
+              }
+            }
+            // Never guess positionally across mixed research + non-research dispatches
+            // (a `self` worker receipt must never be attributed to a `research` blind reviewer).
+            // For homogeneous multi-dispatch turns (all research-only or all non-research), pair FIFO.
+            if (matchIdx < 0) {
+              const hasResearch = eligibleIndices.some((q) => Boolean(pendingDispatchQueue[q]?.dispatchRec));
+              const hasNonResearch = eligibleIndices.some((q) => Boolean(pendingDispatchQueue[q]?.execution));
+              if (hasResearch !== hasNonResearch) {
+                matchIdx = eligibleIndices[0];
+              }
+            }
+          }
+          if (matchIdx >= 0) {
+            entry = pendingDispatchQueue.splice(matchIdx, 1)[0];
             if (entry?.toolCallId) {
               dispatchesByToolCallId.delete(entry.toolCallId);
             }

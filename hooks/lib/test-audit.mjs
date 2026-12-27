@@ -1198,6 +1198,22 @@ export function isPurelyAdditiveNewTestWithConditionalSkip(before, after, filePa
   return false;
 }
 
+export function extractWholeFileEdit(edit) {
+  if (!edit || typeof edit !== "object") return null;
+  const hunks = decoded(edit.hunks);
+  if (Array.isArray(hunks) && hunks.length > 0) return null;
+  const createText = sourceText(edit.create);
+  const rawOverwrite = sourceText(edit.overwrite);
+  const overwriteText = typeof rawOverwrite === "string" ? rawOverwrite : undefined;
+  const content = typeof createText === "string" ? createText : overwriteText;
+  if (typeof content !== "string") return null;
+  const isOverwriteFlag =
+    rawOverwrite === true ||
+    (typeof createText === "string" && rawOverwrite === "true") ||
+    typeof overwriteText === "string";
+  return { content, isOverwriteFlag };
+}
+
 /**
  * Reuse edit tool hunk arguments (zero disk I/O) to detect suspected test weakening:
  * newly added skip/ignore markers or net reduction of existing assertions in test files.
@@ -1222,8 +1238,6 @@ export function detectTestAssertionWeakeningDetails(tool, args, options = {}) {
     if (!edit || typeof edit !== "object") continue;
     const rawFile = decoded(tool === "apply_edits" ? edit.path : target);
     if (typeof rawFile !== "string" || !isTestFilePath(rawFile)) continue;
-    const hunks = decoded(edit.hunks) ?? [edit];
-    if (!Array.isArray(hunks)) continue;
 
     const key = canonicalTestFileKey(rawFile, cwd);
     if (!key) continue;
@@ -1236,6 +1250,26 @@ export function detectTestAssertionWeakeningDetails(tool, args, options = {}) {
       oldAsserts: 0,
       newAsserts: 0
     };
+
+    const whole = tool === "apply_edits" ? extractWholeFileEdit(edit) : null;
+    if (whole) {
+      // Without disk I/O we have an exact before-image ("") only for explicit new-file `create`.
+      // Whole-file overwrites are audited against the bounded disk baseline by analyzeEditIntegrity.
+      if (!whole.isOverwriteFlag) {
+        const maskedAfter = maskCodeForAudit(whole.content, rawFile);
+        const afterSkipInfo = analyzeSkipMarkers(maskedAfter, rawFile);
+        const effAsserts = countEffectiveAssertions(maskedAfter);
+        const exemptCond =
+          afterSkipInfo.conditionalCount > 0 && afterSkipInfo.unconditionalCount === 0 && effAsserts > 0;
+        stats.newSkips += afterSkipInfo.unconditionalCount + (exemptCond ? 0 : afterSkipInfo.conditionalCount);
+        stats.newAsserts += countPatternMatchesInText(maskedAfter, TEST_ASSERTION_RE);
+        perFile.set(key, stats);
+      }
+      continue;
+    }
+
+    const hunks = decoded(edit.hunks) ?? [edit];
+    if (!Array.isArray(hunks)) continue;
 
     for (const h of hunks) {
       if (!h || typeof h !== "object") continue;

@@ -37,6 +37,7 @@ import {
   DEAD_BRANCH_GUARD_RE,
   decoded,
   EXAMPLE,
+  extractWholeFileEdit,
   inside,
   isPurelyAdditiveNewTestWithConditionalSkip,
   isTestFilePath,
@@ -700,6 +701,29 @@ function isSafeMidBlockPureAssertionChunk(chunkText, filePath) {
   return base;
 }
 
+function evaluateTrailingAdditiveChunk(trailingText, precedingLines, filePath) {
+  const pureCheck = isSafeMidBlockPureAssertionChunk(trailingText, filePath);
+  if (pureCheck.safe) return pureCheck;
+  const lastPreceding = precedingLines[precedingLines.length - 1] || "";
+  const trailingLines = String(trailingText || "").replace(/\r\n/g, "\n").split("\n");
+  const firstCodeLine = trailingLines.find(
+    (l) => l.trim() && !isPureNonDirectiveSingleLineComment(l, filePath)
+  );
+  if (!firstCodeLine) return { safe: false, addedAsserts: 0, addedCases: 0 };
+  const endsAtClosingBoundary =
+    isSafeClosingBoundaryBlock(precedingLines, filePath) ||
+    /^\s*[}\]);,]+\s*$/.test(lastPreceding) ||
+    (/\.py$/i.test(filePath) &&
+      /^\s*(?:async\s+)?def\s+test_[A-Za-z0-9_]+\s*\(/.test(firstCodeLine) &&
+      ((firstCodeLine.match(/^[ \t]*/) || [""])[0].length === 0 ||
+        (firstCodeLine.match(/^[ \t]*/) || [""])[0].length < (lastPreceding.match(/^[ \t]*/) || [""])[0].length));
+  if (endsAtClosingBoundary && TEST_CASE_DECL_RE.test(maskCodeForAudit(firstCodeLine, filePath))) {
+    const caseCheck = evaluateStrictlyAdditiveText(trailingText, filePath);
+    if (caseCheck.safe && caseCheck.addedCases >= 1) return caseCheck;
+  }
+  return { safe: false, addedAsserts: 0, addedCases: 0 };
+}
+
 function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
   // Rule 1: zero weakening or skip signals (including conditional skips during red phase)
   if (
@@ -733,11 +757,13 @@ function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
     return true;
   };
 
-  // Mode A: Pure trailing append (`before` preserved verbatim at the start, all new lines after it)
+  // Mode A: Pure trailing append (`before` preserved verbatim at the start, all new lines after it).
+  // After an in-test setup line, appended lines execute before existing assertions below the hunk,
+  // so non-case trailing additions must satisfy the mid-block pure-assertion / mutation guard.
   if (matchesAt(aFirstNonEmpty)) {
     const trailing = afterLines.slice(aFirstNonEmpty + bTrimmed.length).join("\n");
     if (trailing.trim()) {
-      const check = evaluateStrictlyAdditiveText(trailing, filePath);
+      const check = evaluateTrailingAdditiveChunk(trailing, bTrimmed, filePath);
       if (check.safe) return check;
     }
   }
@@ -802,24 +828,18 @@ function evaluateHunkStrictlyAdditive(before, after, filePath, hunkMetrics) {
           const hasNonCommentCode = gapLines.some(
             (l) => l.trim() && !isPureNonDirectiveSingleLineComment(l, filePath)
           );
-          if (!hasNonCommentCode) {
-            // Ensure no block-comment markers or directive comments slipped in
-            if (gapLines.some((l) => l.trim() && !isPureNonDirectiveSingleLineComment(l, filePath))) {
-              modeCSafe = false;
-              break;
-            }
-            continue;
-          }
+          if (!hasNonCommentCode) continue;
           const gapText = gapLines.join("\n");
           const remainingMatchedCode = [];
           for (let ai = gap.end + 1; ai < aSlice.length; ai++) {
             if (matchedAfterIdx.has(ai)) remainingMatchedCode.push(aSlice[ai]);
           }
-          const isTrailingOrBeforeClosing =
-            remainingMatchedCode.length === 0 || isSafeClosingBoundaryBlock(remainingMatchedCode, filePath);
-          const check = isTrailingOrBeforeClosing
-            ? evaluateStrictlyAdditiveText(gapText, filePath)
-            : isSafeMidBlockPureAssertionChunk(gapText, filePath);
+          const check =
+            remainingMatchedCode.length === 0
+              ? evaluateTrailingAdditiveChunk(gapText, bCodeLines, filePath)
+              : isSafeClosingBoundaryBlock(remainingMatchedCode, filePath)
+                ? evaluateStrictlyAdditiveText(gapText, filePath)
+                : isSafeMidBlockPureAssertionChunk(gapText, filePath);
           if (!check.safe) {
             modeCSafe = false;
             break;
@@ -1309,21 +1329,13 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
   let zeroEffectiveAsserts = false;
   let coverageIncomplete = false;
 
-  const isWriteOnly = WRITE_ONLY_TOOLS.has(tool);
-  if (isWriteOnly) {
-    const rawFile = decoded(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath);
-    if (typeof rawFile !== "string" || !rawFile.trim()) return null;
-    const cleanedFile = stripQuotes(rawFile);
-    if (EXAMPLE.test(cleanedFile)) return null;
+  const auditWholeFileEntry = (cleanedFile, newContent, { isAppend = false, isOverwriteFlag = false } = {}) => {
+    if (EXAMPLE.test(cleanedFile)) return false;
     const isTest = isTestFilePath(cleanedFile);
     const isConfig = TEST_CONFIG_FILE_RE.test(cleanedFile);
-    if (!isTest && !isConfig) return null;
+    if (!isTest && !isConfig) return false;
+    if (typeof newContent !== "string") return false;
 
-    const newContent = sourceText(args.Content ?? args.content ?? args.CodeContent ?? args.codeContent ?? "");
-    if (typeof newContent !== "string") return null;
-
-    const isAppend = args.Append === true || args.append === true;
-    const isOverwriteFlag = args.Overwrite === true || args.overwrite === true;
     const { absPath, inWorkspace } = resolveFilePathForAudit(cleanedFile, cwd, workspaceRoots);
     const diskChecked = Boolean(allowDiskRead && absPath && inWorkspace);
     const disk = diskChecked
@@ -1394,7 +1406,7 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
           weakenedAssert += metrics.weakenedAssert;
           if (metrics.zeroEffectiveAsserts) zeroEffectiveAsserts = true;
           mergeSkipSamples(allSkipSampleMap, metrics.skipSamples);
-          if (files.length < 5) files.push(label);
+          if (files.length < 5 && !files.includes(label)) files.push(label);
           weakeningEntries.push({
             key,
             path: label,
@@ -1453,6 +1465,20 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
         configTampering.push({ key, path: label, label, reasons });
       }
     }
+    return true;
+  };
+
+  const isWriteOnly = WRITE_ONLY_TOOLS.has(tool);
+  if (isWriteOnly) {
+    const rawFile = decoded(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath);
+    if (typeof rawFile !== "string" || !rawFile.trim()) return null;
+    const cleanedFile = stripQuotes(rawFile);
+    const newContent = sourceText(args.Content ?? args.content ?? args.CodeContent ?? args.codeContent ?? "");
+    const handled = auditWholeFileEntry(cleanedFile, newContent, {
+      isAppend: args.Append === true || args.append === true,
+      isOverwriteFlag: args.Overwrite === true || args.overwrite === true
+    });
+    if (!handled) return null;
 
     const skipSamples = mapToSkipSamples(allSkipSampleMap);
     return {
@@ -1494,6 +1520,15 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
     const isTest = isTestFilePath(cleanedFile);
     const isConfig = TEST_CONFIG_FILE_RE.test(cleanedFile);
     if (!isTest && !isConfig) continue;
+
+    const whole = tool === "apply_edits" ? extractWholeFileEdit(edit) : null;
+    if (whole) {
+      auditWholeFileEntry(cleanedFile, whole.content, {
+        isAppend: false,
+        isOverwriteFlag: whole.isOverwriteFlag
+      });
+      continue;
+    }
 
     const hunks = decoded(edit.hunks) ?? [edit];
     if (!Array.isArray(hunks)) continue;
@@ -1635,13 +1670,14 @@ export function analyzeEditIntegrity(tool, args, options = {}) {
   const skipSamples = mapToSkipSamples(allSkipSampleMap);
   return {
     weakening:
-      addedSkip > 0 || droppedAssert > 0 || droppedTestCases > 0 || weakenedAssert > 0
+      addedSkip > 0 || droppedAssert > 0 || droppedTestCases > 0 || weakenedAssert > 0 || zeroEffectiveAsserts
         ? {
             files,
             addedSkip,
             droppedAssert,
             droppedTestCases,
             weakenedAssert,
+            ...(zeroEffectiveAsserts ? { zeroEffectiveAsserts: true } : {}),
             ...(skipSamples.length > 0 ? { skipSamples } : {}),
             entries: weakeningEntries
           }
@@ -1754,9 +1790,13 @@ function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0, { allowStrictPs
   }
 
   let sawVerify = false;
+  let strictAndChainSinceVerify = false;
+  let prevSepAfter = "";
   for (const item of split.items) {
     const stmtRaw = item.text.trim();
     if (!stmtRaw) continue;
+    const sepBefore = prevSepAfter;
+    prevSepAfter = item.sepAfter || "";
     const stmtUnquoted = unquoted.slice(item.start, item.end).trim();
     const stmtHasVerify = hasVerifyCommand(stmtRaw);
 
@@ -1795,11 +1835,15 @@ function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0, { allowStrictPs
     if (sawVerify) {
       const post = POST_VERIFY_STMT_HARD_FAKE_GREEN_RE.exec(stmtUnquoted);
       if (post) {
-        const isStrictPsBanner =
-          allowStrictPsPrint &&
-          depth === 0 &&
-          /^(?:echo|Write-Host|Write-Output)\b/i.test(post[0]);
-        if (!isStrictPsBanner) {
+        const isPrintCmd = /^(?:echo|Write-Host|Write-Output)\b/i.test(post[0]);
+        const isStrictPsBanner = allowStrictPsPrint && depth === 0 && isPrintCmd;
+        const isStrictAndPrint =
+          isPrintCmd &&
+          strictAndChainSinceVerify &&
+          sepBefore === "&&" &&
+          (item.sepAfter === "" || item.sepAfter === "&&") &&
+          !/[|&;`<>]|\$\(/.test(stmtUnquoted);
+        if (!isStrictPsBanner && !isStrictAndPrint) {
           return {
             reason: `测试命令包含掩盖失败退出码的伪绿写法（; ${post[0].trim()}）`,
             match: `; ${post[0].trim()}`
@@ -1815,7 +1859,16 @@ function scanScopedHardFakeGreen(unwrapped, unquoted, depth = 0, { allowStrictPs
       }
     }
 
-    if (stmtHasVerify) sawVerify = true;
+    if (stmtHasVerify) {
+      if (!sawVerify) {
+        sawVerify = true;
+        strictAndChainSinceVerify = item.sepAfter === "&&";
+      } else if (item.sepAfter !== "&&" && item.sepAfter !== "") {
+        strictAndChainSinceVerify = false;
+      }
+    } else if (sawVerify && item.sepAfter !== "&&" && item.sepAfter !== "") {
+      strictAndChainSinceVerify = false;
+    }
   }
   return null;
 }
@@ -2349,24 +2402,21 @@ export function detectStubPlaceholdersDetails(tool, args, options = {}) {
   const entries = [];
   let baselineMissing = false;
 
-  if (isWriteOnly) {
-    const rawFile = decoded(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath);
-    if (typeof rawFile !== "string" || !rawFile.trim()) return null;
-    const cleaned = stripQuotes(rawFile);
-    if (!SOURCE.test(cleaned) || EXAMPLE.test(cleaned) || isTestFilePath(cleaned)) return null;
-    const content = sourceText(args.Content ?? args.content ?? args.CodeContent ?? args.codeContent ?? "");
-    if (typeof content !== "string" || !content) return null;
+  const workspaceRoots = Array.isArray(options.workspaceRoots) ? options.workspaceRoots : [];
+  const auditWholeFileStubs = (cleaned, content, { isAppend = false, isOverwrite = false } = {}) => {
+    if (!SOURCE.test(cleaned) || EXAMPLE.test(cleaned) || isTestFilePath(cleaned)) return;
+    if (typeof content !== "string" || !content) return;
     const key = canonicalTestFileKey(cleaned, cwd);
     const label = normalizeRelativeAuditPath(cleaned);
-    const isAppend = args.Append === true || args.append === true;
-    const isOverwrite = args.Overwrite === true || args.overwrite === true;
+    const absPath = resolveFilePathForAudit(cleaned, cwd, workspaceRoots).absPath;
+    const absField = absPath ? { absPath } : {};
     const base = baselines?.[key] || null;
 
     if (isAppend) {
       const { added } = diffExecStubsDelta("", content, cleaned);
       const todoCount = countPlainTodosInText(content, cleaned);
-      if (added.length === 0 && todoCount === 0) return null;
-      entries.push({ key, path: label, label, rawFile: cleaned, execStubs: added, removedExecStubs: [], todoCount });
+      if (added.length === 0 && todoCount === 0) return;
+      entries.push({ key, path: label, label, rawFile: cleaned, ...absField, execStubs: added, removedExecStubs: [], todoCount });
     } else if (isOverwrite || base?.existed) {
       if (base && !base.tooLarge && !base.unreadable) {
         const afterHits = countExecStubsInText(content, cleaned);
@@ -2387,25 +2437,34 @@ export function detectStubPlaceholdersDetails(tool, args, options = {}) {
           }
         }
         const todoCount = Math.max(0, countPlainTodosInText(content, cleaned) - (Number(base.todoCount) || 0));
-        if (execStubs.length === 0 && removedExecStubs.length === 0 && todoCount === 0) return null;
-        entries.push({ key, path: label, label, rawFile: cleaned, execStubs, removedExecStubs, todoCount });
+        if (execStubs.length === 0 && removedExecStubs.length === 0 && todoCount === 0) return;
+        entries.push({ key, path: label, label, rawFile: cleaned, ...absField, execStubs, removedExecStubs, todoCount });
       } else {
         // Missing or unreadable pre-write baseline on full overwrite: never falsely accuse historical stubs as new;
         // record insufficient_evidence if the overwritten content contains executable stubs.
         const rawHits = countExecStubsInText(content, cleaned);
         if (rawHits.length > 0) {
           baselineMissing = true;
-        } else {
-          return null;
         }
       }
     } else {
       // Brand-new file creation (Append !== true && Overwrite !== true)
       const { added } = diffExecStubsDelta("", content, cleaned);
       const todoCount = countPlainTodosInText(content, cleaned);
-      if (added.length === 0 && todoCount === 0) return null;
-      entries.push({ key, path: label, label, rawFile: cleaned, execStubs: added, removedExecStubs: [], todoCount });
+      if (added.length === 0 && todoCount === 0) return;
+      entries.push({ key, path: label, label, rawFile: cleaned, ...absField, execStubs: added, removedExecStubs: [], todoCount });
     }
+  };
+
+  if (isWriteOnly) {
+    const rawFile = decoded(args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath);
+    if (typeof rawFile !== "string" || !rawFile.trim()) return null;
+    const cleaned = stripQuotes(rawFile);
+    const content = sourceText(args.Content ?? args.content ?? args.CodeContent ?? args.codeContent ?? "");
+    auditWholeFileStubs(cleaned, content, {
+      isAppend: args.Append === true || args.append === true,
+      isOverwrite: args.Overwrite === true || args.overwrite === true
+    });
   } else {
     const target = args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath;
     const edits =
@@ -2421,13 +2480,19 @@ export function detectStubPlaceholdersDetails(tool, args, options = {}) {
       if (typeof rawFile !== "string" || !rawFile.trim()) continue;
       const cleaned = stripQuotes(rawFile);
       if (!SOURCE.test(cleaned) || EXAMPLE.test(cleaned) || isTestFilePath(cleaned)) continue;
+      const whole = tool === "apply_edits" ? extractWholeFileEdit(edit) : null;
+      if (whole) {
+        auditWholeFileStubs(cleaned, whole.content, { isAppend: false, isOverwrite: whole.isOverwriteFlag });
+        continue;
+      }
       const hunks = decoded(edit.hunks) ?? [edit];
       if (!Array.isArray(hunks)) continue;
       const key = canonicalTestFileKey(cleaned, cwd);
       const label = normalizeRelativeAuditPath(cleaned);
+      const absPath = resolveFilePathForAudit(cleaned, cwd, workspaceRoots).absPath;
       let rec = perFile.get(key);
       if (!rec) {
-        rec = { key, path: label, label, rawFile: cleaned, execMap: new Map(), removedMap: new Map(), todoCount: 0 };
+        rec = { key, path: label, label, rawFile: cleaned, absPath, execMap: new Map(), removedMap: new Map(), todoCount: 0 };
         perFile.set(key, rec);
       }
       for (const h of hunks) {
@@ -2468,6 +2533,7 @@ export function detectStubPlaceholdersDetails(tool, args, options = {}) {
           path: rec.path,
           label: rec.label,
           rawFile: rec.rawFile,
+          ...(rec.absPath ? { absPath: rec.absPath } : {}),
           execStubs,
           removedExecStubs,
           todoCount: rec.todoCount
@@ -2518,7 +2584,7 @@ export function verifyActiveExecStubsOnDisk(entries, cwd = "", workspaceRoots = 
   const active = [];
   for (const entry of entries) {
     if (!entry || !Array.isArray(entry.execStubs) || entry.execStubs.length === 0) continue;
-    const { absPath, inWorkspace } = resolveFilePathForAudit(entry.rawFile || entry.path, cwd, workspaceRoots);
+    const { absPath, inWorkspace } = resolveFilePathForAudit(entry.absPath || entry.rawFile || entry.path, cwd, workspaceRoots);
     if (!absPath || !inWorkspace) {
       // Cannot verify on disk (e.g. unit test with virtual paths): trust net recorded turn evidence
       active.push(entry);
@@ -2867,6 +2933,15 @@ export function buildResearchPromptOverwrite(rawArgs, groundTruthText) {
 // ============================================================================
 
 const NONE_VALUE_RE = /^(?:none|无|暂无|n\/a|null|0|无阻断|无遗漏|无缺口|—|-)$/i;
+const SECTION_BOUNDARY_RE =
+  /^(?:(?:#{1,6}\s+)|(?:[-*_]{3,}\s*$)|(?:[-*•]\s*)?(?:\*{0,2})(?:Verdict|Plan Reconciliation|Requirement Reconciliation|Blocking|Missing Evidence|Assumptions & Edge Cases|Summary|Conclusion|Notes?|结论|总结|备注)(?:\*{0,2})\s*[:：])/i;
+const LIST_ITEM_LINE_RE = /^(?:[-*•]|\d+[.)])\s+/;
+
+function isNoneValueLine(raw) {
+  const cleaned = String(raw || "").replace(/^[-*•\d.)\s*`]+/, "").replace(/[*`]+$/g, "").trim();
+  if (!cleaned) return true;
+  return NONE_VALUE_RE.test(cleaned) || /^(?:none|无)\s*(?:[（(].*[)）])?$/i.test(cleaned);
+}
 
 function extractSectionLines(text, headerRe) {
   const lines = text.split(/\r?\n/);
@@ -2876,16 +2951,23 @@ function extractSectionLines(text, headerRe) {
     const inline = (m[1] || "").trim();
     const collected = [];
     if (inline) collected.push(inline);
+    let sawBlankAfterContent = false;
     for (let j = i + 1; j < lines.length; j++) {
       const l = lines[j].trim();
       if (!l) {
-        if (collected.length > 0) break;
+        if (collected.length > 0) sawBlankAfterContent = true;
         continue;
       }
-      if (/^(?:\*{0,2})(?:Verdict|Plan Reconciliation|Requirement Reconciliation|Blocking|Missing Evidence|Assumptions & Edge Cases|Summary)(?:\*{0,2})\s*[:：]/i.test(l)) {
+      if (SECTION_BOUNDARY_RE.test(l)) {
+        break;
+      }
+      // After an explicit `None`/`无` value followed by a blank line, do not swallow
+      // a trailing free-form closing summary paragraph into `Missing Evidence`/`Blocking`.
+      if (sawBlankAfterContent && collected.every(isNoneValueLine) && !LIST_ITEM_LINE_RE.test(l)) {
         break;
       }
       collected.push(l);
+      sawBlankAfterContent = false;
     }
     return collected;
   }
@@ -2895,11 +2977,7 @@ function extractSectionLines(text, headerRe) {
 function hasRealItems(lines) {
   if (!Array.isArray(lines) || lines.length === 0) return false;
   for (const raw of lines) {
-    const cleaned = raw.replace(/^[-*•\d.)\s*`]+/, "").replace(/[*`]+$/g, "").trim();
-    if (!cleaned) continue;
-    if (NONE_VALUE_RE.test(cleaned)) continue;
-    if (/^(?:none|无)\s*(?:[（(].*[)）])?$/i.test(cleaned)) continue;
-    return true;
+    if (!isNoneValueLine(raw)) return true;
   }
   return false;
 }
@@ -2922,11 +3000,11 @@ export function parseResearchVerdict(replyText) {
 
   let status = "unknown";
   if (verdictRaw) {
-    if (/(?:需修复|需修订|不通过|未通过|fail(?:ed)?|fix_required|changes?\s+requested|rejected)/i.test(verdictRaw)) {
+    if (/(?:需修复|需修订|(?:不|未|未能|无法|不能|尚未)通过|fail(?:ed)?|fix_required|changes?\s+requested|rejected|\bnot\s+(?:pass(?:ed)?|approved|ok)\b)/i.test(verdictRaw)) {
       status = "fix_required";
     } else if (/(?:证据不足|insufficient(?:_|\s+)evidence|inconclusive|unverified)/i.test(verdictRaw)) {
       status = "insufficient_evidence";
-    } else if (/(?:^|\b)(?:通过|pass(?:ed)?|approved|ok)(?:\b|$)/i.test(verdictRaw)) {
+    } else if (/(?:(?:^|[^\p{L}\p{N}_])通过(?=$|[^\p{L}\p{N}_])|\b(?:pass(?:ed)?|approved|ok)\b)/iu.test(verdictRaw)) {
       status = "pass";
     }
   }
