@@ -575,6 +575,18 @@ function isSwarmWorkerSystemStep(step) {
   );
 }
 
+function stripLeadingUtf8BomAndWs(buf, start, end) {
+  let s = start;
+  let e = end;
+  while (s < e && buf[s] <= 32) s += 1;
+  if (s + 2 < e && buf[s] === 0xef && buf[s + 1] === 0xbb && buf[s + 2] === 0xbf) {
+    s += 3;
+    while (s < e && buf[s] <= 32) s += 1;
+  }
+  while (e > s && buf[e - 1] <= 32) e -= 1;
+  return { s, e };
+}
+
 function bufferHasSwarmWorkerSystemStep(buf, start, end) {
   let searchPos = start;
   while (searchPos < end) {
@@ -584,10 +596,7 @@ function bufferHasSwarmWorkerSystemStep(buf, start, end) {
     const lineStart = nlBefore >= start ? nlBefore + 1 : start;
     const nlAfter = buf.indexOf(0x0a, hit + SYSTEM_MESSAGE_NEEDLE.length);
     const lineEnd = nlAfter >= 0 && nlAfter < end ? nlAfter : end;
-    let s = lineStart;
-    let e = lineEnd;
-    while (s < e && buf[s] <= 32) s += 1;
-    while (e > s && buf[e - 1] <= 32) e -= 1;
+    const { s, e } = stripLeadingUtf8BomAndWs(buf, lineStart, lineEnd);
     if (e > s) {
       try {
         const obj = JSON.parse(buf.toString("utf8", s, e));
@@ -609,11 +618,9 @@ function parseLinesPerLineFromBuffer(buf, startPos, endPos, baseOffset, { maxSte
     const nextNl = buf.indexOf(0x0a, pos);
     const lineEnd = nextNl >= 0 && nextNl < endPos ? nextNl : endPos;
     const byteOffset = baseOffset + pos;
-    let s = pos;
-    let e = lineEnd;
+    const rawStart = pos;
     pos = nextNl >= 0 && nextNl < endPos ? nextNl + 1 : endPos;
-    while (s < e && buf[s] <= 32) s += 1;
-    while (e > s && buf[e - 1] <= 32) e -= 1;
+    const { s, e } = stripLeadingUtf8BomAndWs(buf, rawStart, lineEnd);
     if (s >= e) continue;
     try {
       const obj = JSON.parse(buf.toString("utf8", s, e));

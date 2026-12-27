@@ -303,16 +303,20 @@ function getDirEntrySet(dir, fsCache = null) {
   try {
     const names = fs.readdirSync(dir);
     set = new Set(process.platform === "win32" ? names.map((n) => n.toLowerCase()) : names);
+    if (fsCache) fsCache.dirs.set(key, set);
   } catch {
+    // Do not cache transient/permission readdirSync errors as empty directories;
+    // callers fall back to direct existsSync probing when dirSet is null.
     set = null;
   }
-  if (fsCache) fsCache.dirs.set(key, set);
   return set;
 }
 
-function hasDirEntry(dirSet, name) {
-  if (!dirSet) return false;
-  return dirSet.has(process.platform === "win32" ? name.toLowerCase() : name);
+function hasDirEntry(dirSet, name, dir = "") {
+  if (dirSet) {
+    return dirSet.has(process.platform === "win32" ? name.toLowerCase() : name);
+  }
+  return dir ? fs.existsSync(path.join(dir, name)) : false;
 }
 
 function readPackageJsonCached(dir, fsCache = null) {
@@ -333,11 +337,12 @@ function readPackageJsonCached(dir, fsCache = null) {
 // Walk ancestors of this edit only, stopping at its workspace or nearest package
 // boundary. The Hook never executes project code and does no repository scan.
 function projectFor(dir, root, cache, fsCache = null) {
-  if (cache.has(dir)) return cache.get(dir);
+  const cacheKey = `${pathKey(dir)}\0${pathKey(root)}`;
+  if (cache.has(cacheKey)) return cache.get(cacheKey);
   let found = null;
   for (let current = dir; inside(root, current); current = path.dirname(current)) {
     const dirSet = getDirEntrySet(current, fsCache);
-    if (hasDirEntry(dirSet, "package.json")) {
+    if (hasDirEntry(dirSet, "package.json", current)) {
       found = { scope: current, command: "" };
       const json = readPackageJsonCached(current, fsCache);
       const script = json?.scripts?.test;
@@ -348,17 +353,17 @@ function projectFor(dir, root, cache, fsCache = null) {
       break;
     }
     if (
-      hasDirEntry(dirSet, "go.mod") ||
-      hasDirEntry(dirSet, "Cargo.toml") ||
-      hasDirEntry(dirSet, "pyproject.toml") ||
-      hasDirEntry(dirSet, "setup.cfg")
+      hasDirEntry(dirSet, "go.mod", current) ||
+      hasDirEntry(dirSet, "Cargo.toml", current) ||
+      hasDirEntry(dirSet, "pyproject.toml", current) ||
+      hasDirEntry(dirSet, "setup.cfg", current)
     ) {
       found = { scope: current, command: "" };
       break;
     }
     if (current === root || path.dirname(current) === current) break;
   }
-  cache.set(dir, found);
+  cache.set(cacheKey, found);
   return found;
 }
 
@@ -1313,9 +1318,9 @@ function normalizeScopeObligations(rawObs) {
 function inspectManifestsInDir(current, fileDir, root, fsCache = null) {
   const candidates = [];
   const dirSet = getDirEntrySet(current, fsCache);
-  if (!dirSet || dirSet.size === 0) return candidates;
+  if (dirSet && dirSet.size === 0) return candidates;
 
-  if (hasDirEntry(dirSet, "package.json")) {
+  if (hasDirEntry(dirSet, "package.json", current)) {
     let command = "";
     let directNodeTest = false;
     const json = readPackageJsonCached(current, fsCache);
@@ -1329,28 +1334,28 @@ function inspectManifestsInDir(current, fileDir, root, fsCache = null) {
     candidates.push({ scope: current, root, command, family: "node", ...(directNodeTest ? { directNodeTest: true } : {}) });
   }
 
-  if (hasDirEntry(dirSet, "pytest.ini")) {
+  if (hasDirEntry(dirSet, "pytest.ini", current)) {
     candidates.push({ scope: current, root, command: "pytest", family: "python" });
-  } else if (hasDirEntry(dirSet, "pyproject.toml")) {
+  } else if (hasDirEntry(dirSet, "pyproject.toml", current)) {
     const text = readSmallText(path.join(current, "pyproject.toml"));
     const hasPytest = /\[tool\.pytest(?:\.|\])/i.test(text) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasPytest ? "pytest" : "", family: "python" });
-  } else if (hasDirEntry(dirSet, "setup.cfg")) {
+  } else if (hasDirEntry(dirSet, "setup.cfg", current)) {
     const text = readSmallText(path.join(current, "setup.cfg"));
     const hasPytest = /\[tool:pytest\]/i.test(text) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasPytest ? "pytest" : "", family: "python" });
   }
 
-  if (hasDirEntry(dirSet, "go.mod")) {
+  if (hasDirEntry(dirSet, "go.mod", current)) {
     const hasGoTests = hasGoTestFiles(fileDir) || hasGoTestFiles(current) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasGoTests ? "go test ./..." : "", family: "go" });
   }
 
-  if (hasDirEntry(dirSet, "Cargo.toml")) {
+  if (hasDirEntry(dirSet, "Cargo.toml", current)) {
     const text = readSmallText(path.join(current, "Cargo.toml"));
     const hasCargoSuite =
       /\[(?:package|workspace)\]/i.test(text) &&
-      (hasTestsDir(current, dirSet) || /\[dev-dependencies\]/i.test(text) || hasDirEntry(dirSet, "src"));
+      (hasTestsDir(current, dirSet) || /\[dev-dependencies\]/i.test(text) || hasDirEntry(dirSet, "src", current));
     candidates.push({ scope: current, root, command: hasCargoSuite ? "cargo test" : "", family: "rust" });
   }
 
