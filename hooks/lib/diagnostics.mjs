@@ -228,8 +228,19 @@ export function hasPersistedWorkerIdentities(stateDir) {
  * Compute a generation fingerprint for a transcript file so positive Worker identity
  * evidence stays bound to the exact conversation trajectory and invalidates on rewind/truncation.
  */
-export function computeTranscriptGeneration(transcriptPath) {
+export function computeTranscriptGeneration(transcriptPath, preloaded = null) {
   if (!transcriptPath) return null;
+  if (preloaded && Buffer.isBuffer(preloaded.headBuf) && preloaded.fileSize > 0) {
+    const slice = preloaded.headBuf.length > HEAD_FINGERPRINT_BYTES
+      ? preloaded.headBuf.subarray(0, HEAD_FINGERPRINT_BYTES)
+      : preloaded.headBuf;
+    const normPath = process.platform === "win32" ? path.resolve(transcriptPath).toLowerCase() : path.resolve(transcriptPath);
+    return {
+      pathHash: crypto.createHash("sha256").update(normPath).digest("hex").slice(0, 20),
+      headDigest: crypto.createHash("sha256").update(slice).digest("hex").slice(0, 20),
+      fileSize: preloaded.fileSize
+    };
+  }
   let fd = null;
   try {
     const st = fs.statSync(transcriptPath);
