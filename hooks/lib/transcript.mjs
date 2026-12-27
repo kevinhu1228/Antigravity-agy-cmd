@@ -590,11 +590,15 @@ function stripLeadingUtf8BomAndWs(buf, start, end) {
   return { s, e };
 }
 
+const JSON_UNICODE_ESCAPE_NEEDLE = Buffer.from("\\u");
+
 function bufferHasSwarmWorkerSystemStep(buf, start, end) {
   let searchPos = start;
+  let sawNeedle = false;
   while (searchPos < end) {
     const hit = buf.indexOf(SYSTEM_MESSAGE_NEEDLE, searchPos);
-    if (hit < 0 || hit >= end) return false;
+    if (hit < 0 || hit >= end) break;
+    sawNeedle = true;
     const nlBefore = hit > start ? buf.lastIndexOf(0x0a, hit - 1) : -1;
     const lineStart = nlBefore >= start ? nlBefore + 1 : start;
     const nlAfter = buf.indexOf(0x0a, hit + SYSTEM_MESSAGE_NEEDLE.length);
@@ -607,6 +611,30 @@ function bufferHasSwarmWorkerSystemStep(buf, start, end) {
       } catch {}
     }
     searchPos = lineEnd + 1;
+  }
+  // Fallback for valid JSONL where `"SYSTEM_MESSAGE"` uses JSON `\uXXXX` escapes:
+  // only scan lines when a `\u` escape actually appears in the window.
+  const escHit = buf.indexOf(JSON_UNICODE_ESCAPE_NEEDLE, start);
+  if (escHit >= 0 && escHit < end) {
+    let pos = start;
+    while (pos < end) {
+      const nextNl = buf.indexOf(0x0a, pos);
+      const lineEnd = nextNl >= 0 && nextNl < end ? nextNl : end;
+      const rawStart = pos;
+      pos = nextNl >= 0 && nextNl < end ? nextNl + 1 : end;
+      const lineEsc = buf.indexOf(JSON_UNICODE_ESCAPE_NEEDLE, rawStart);
+      if (lineEsc < 0 || lineEsc >= lineEnd) continue;
+      if (sawNeedle) {
+        const lineNeedle = buf.indexOf(SYSTEM_MESSAGE_NEEDLE, rawStart);
+        if (lineNeedle >= 0 && lineNeedle < lineEnd) continue;
+      }
+      const { s, e } = stripLeadingUtf8BomAndWs(buf, rawStart, lineEnd);
+      if (s >= e) continue;
+      try {
+        const obj = JSON.parse(buf.toString("utf8", s, e));
+        if (isSwarmWorkerSystemStep(obj)) return true;
+      } catch {}
+    }
   }
   return false;
 }

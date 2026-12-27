@@ -21841,6 +21841,19 @@ test("Codex A6 & A7: UTF-8 BOM transcript head/tail/worker parsing and plan-veri
   );
   assert.equal(inspectSubagentTranscript(bomWorkerTx).isSubagent, true, "BOM-prefixed swarm worker transcript must be detected");
 
+  // Codex R3: JSON Unicode-escaped SYSTEM_MESSAGE (`\\u0053YSTEM_MESSAGE`) must still detect swarm worker
+  const escWorkerTx = path.join(tmpDir, "esc-worker.jsonl");
+  fs.writeFileSync(
+    escWorkerTx,
+    '{"type":"USER_INPUT","content":"hello"}\n{"type":"\\u0053YSTEM_MESSAGE","content":"<swarm_worker>assigned</swarm_worker>"}\n',
+    "utf8"
+  );
+  assert.equal(
+    inspectSubagentTranscript(escWorkerTx).isSubagent,
+    true,
+    "JSON Unicode-escaped SYSTEM_MESSAGE swarm worker must not be missed by Buffer prefilter"
+  );
+
   // A7: readdirSync error must fall back to existsSync probing instead of caching null as empty dir
   const pkgDir = path.join(tmpDir, "pkg");
   fs.mkdirSync(pkgDir, { recursive: true });
