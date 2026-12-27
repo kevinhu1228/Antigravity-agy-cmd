@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 import { deflateRawSync, gzipSync } from "node:zlib";
 
+import { withFileLock, withFileLockAsync } from "../hooks/lib/fs-atomic.mjs";
 import { readSettings, updateSettings } from "../hooks/lib/settings.mjs";
 import {
   AUTO_UPDATE_ACK_ROUTE,
@@ -4732,4 +4733,155 @@ test("Bugfix B9: double-fault during rollback preserves original OS error code a
     "recovery diagnostics must preserve the failing rollback file path instead of .update-in-progress"
   );
   assert.notEqual(res.diagnostics?.path, UPDATE_MARKER_NAME);
+});
+
+test("Audit P0-4: signed incoming bundle-manifest governs future file removals and new top-level dirs/root files while enforcing core bootstrap invariants", () => {
+  const baseFiles = collectRepoBundleFiles("3.1.0");
+  const manifestRel = "sidecars/panel/bundle-manifest.json";
+  const manifest = JSON.parse(baseFiles.get(manifestRel).toString("utf8"));
+
+  // 1. Retiring setup_auto_router.py in incoming manifest is accepted (no longer union-locked to old REQUIRED_FILES)
+  const retiredManifest = {
+    ...manifest,
+    requiredFiles: manifest.requiredFiles.filter((f) => f !== "skills/agy-cmd/scripts/setup_auto_router.py")
+  };
+  const retiredFiles = new Map(baseFiles);
+  retiredFiles.delete("skills/agy-cmd/scripts/setup_auto_router.py");
+  retiredFiles.set(manifestRel, Buffer.from(JSON.stringify(retiredManifest, null, 2) + "\n", "utf8"));
+  const preparedRetired = prepareReleaseFiles(retiredFiles, "3.1.0");
+  assert.equal(preparedRetired.has("skills/agy-cmd/scripts/setup_auto_router.py"), false);
+  assert.equal(preparedRetired.has("plugin.json"), true);
+
+  // 2. Adding a brand-new top-level dir (`extra/`) and root file (`NOTICE.txt`) via incoming manifest is preserved
+  const expandedManifest = {
+    ...retiredManifest,
+    bundleRootFiles: [...manifest.bundleRootFiles, "NOTICE.txt"],
+    bundleDirs: [...manifest.bundleDirs, "extra"],
+    requiredFiles: [...retiredManifest.requiredFiles, "NOTICE.txt", "extra/feature.mjs"]
+  };
+  const expandedFiles = new Map(retiredFiles);
+  expandedFiles.set(manifestRel, Buffer.from(JSON.stringify(expandedManifest, null, 2) + "\n", "utf8"));
+  expandedFiles.set("NOTICE.txt", Buffer.from("Third-party notices\n", "utf8"));
+  expandedFiles.set("extra/feature.mjs", Buffer.from("export const ok = true;\n", "utf8"));
+  const preparedExpanded = prepareReleaseFiles(expandedFiles, "3.1.0");
+  assert.equal(preparedExpanded.has("NOTICE.txt"), true);
+  assert.equal(preparedExpanded.has("extra/feature.mjs"), true);
+
+  // 3. Missing a file declared in incoming manifest still throws UpdateError("incomplete")
+  const missingDeclared = new Map(expandedFiles);
+  missingDeclared.delete("extra/feature.mjs");
+  assert.throws(
+    () => prepareReleaseFiles(missingDeclared, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete"
+  );
+
+  // 4. Core bootstrap invariants (e.g. plugin.json / hooks.json) and safe path bounds cannot be bypassed by incoming manifest
+  const missingCore = new Map(retiredFiles);
+  missingCore.set(
+    manifestRel,
+    Buffer.from(JSON.stringify({ ...retiredManifest, requiredFiles: ["package.json"] }) + "\n", "utf8")
+  );
+  missingCore.delete("hooks.json");
+  assert.throws(
+    () => prepareReleaseFiles(missingCore, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete"
+  );
+
+  const unsafeDirFiles = new Map(retiredFiles);
+  unsafeDirFiles.set(
+    manifestRel,
+    Buffer.from(JSON.stringify({ ...retiredManifest, bundleDirs: [...manifest.bundleDirs, ".git"] }) + "\n", "utf8")
+  );
+  assert.throws(
+    () => prepareReleaseFiles(unsafeDirFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete"
+  );
+});
+
+test("Audit P0-5: cross-process file locks cap PID-reuse deadlocks via maxLockAgeMs and serialize stale-lock reclaim without leaving .reclaim artifacts", async (t) => {
+  const tmp = makeTmpDir("agy-cmd-p05-lock-");
+  t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+  const lockPath = path.join(tmp, ".test.lock");
+
+  // 1. Sync lock: alive PID within maxLockAgeMs is NOT stolen; alive PID past maxLockAgeMs IS reclaimed (PID-reuse protection)
+  const oldTs = Date.now() - 12 * 60_000;
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999991, token: "reused-pid", ts: oldTs }) + "\n", "utf8");
+  fs.utimesSync(lockPath, new Date(oldTs), new Date(oldTs));
+
+  assert.throws(
+    () =>
+      withFileLock(lockPath, () => "nope", {
+        maxWaitMs: 30,
+        staleMs: 2000,
+        maxLockAgeMs: 20 * 60_000,
+        isPidAliveFn: () => true
+      }),
+    (err) => err?.code === "FILE_LOCK_TIMEOUT"
+  );
+
+  const syncReclaimed = withFileLock(lockPath, () => "reclaimed-sync", {
+    maxWaitMs: 100,
+    staleMs: 2000,
+    maxLockAgeMs: 10 * 60_000,
+    isPidAliveFn: () => true
+  });
+  assert.equal(syncReclaimed, "reclaimed-sync");
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.deepEqual(
+    fs.readdirSync(tmp).filter((n) => n.includes(".reclaim.")),
+    [],
+    "zero .reclaim.* leftovers after sync reclaim"
+  );
+
+  // 2. Async lock: serialized reclaim guard prevents stealing lock when another live reclaimer holds .reclaim.lock
+  const deadTs = Date.now() - 5000;
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: 999992, token: "dead-tok", ts: deadTs }) + "\n", "utf8");
+  fs.utimesSync(lockPath, new Date(deadTs), new Date(deadTs));
+  const guardPath = `${lockPath}.reclaim.lock`;
+  fs.writeFileSync(guardPath, JSON.stringify({ pid: process.pid, ts: Date.now() }) + "\n", "utf8");
+  await assert.rejects(
+    () =>
+      withFileLockAsync(lockPath, async () => "should-wait", {
+        maxWaitMs: 40,
+        staleMs: 2000,
+        deadPidGraceMs: 100,
+        isPidAliveFn: (pid) => pid === process.pid
+      }),
+    (err) => err?.code === "FILE_LOCK_TIMEOUT"
+  );
+  assert.equal(fs.existsSync(lockPath), true, "contending reclaimer must not touch lockPath while .reclaim.lock is held");
+  fs.unlinkSync(guardPath);
+
+  // Once reclaim guard clears, async reclaim succeeds and leaves zero leftovers
+  const asyncReclaimed = await withFileLockAsync(lockPath, async () => "reclaimed-async", {
+    maxWaitMs: 200,
+    staleMs: 2000,
+    deadPidGraceMs: 100,
+    isPidAliveFn: () => false
+  });
+  assert.equal(asyncReclaimed, "reclaimed-async");
+  assert.equal(fs.existsSync(lockPath), false);
+  assert.deepEqual(
+    fs.readdirSync(tmp).filter((n) => n.includes(".reclaim.")),
+    [],
+    "zero .reclaim.* leftovers after async reclaim"
+  );
+
+  // 3. Bootstrap server.mjs recovery reclaims PID-reused update lock past maxLockAgeMs
+  const pluginRoot = path.join(tmp, "plugins", "agy-cmd");
+  fs.mkdirSync(pluginRoot, { recursive: true });
+  fs.writeFileSync(
+    path.join(pluginRoot, UPDATE_MARKER_NAME),
+    JSON.stringify({ schemaVersion: 2, pid: 999993, startedAt: oldTs, phase: "committed" }) + "\n",
+    "utf8"
+  );
+  const bootLock = path.join(path.dirname(pluginRoot), ".agy-cmd-update.lock");
+  fs.writeFileSync(bootLock, JSON.stringify({ pid: 999994, token: "reused-boot", ts: oldTs }) + "\n", "utf8");
+  fs.utimesSync(bootLock, new Date(oldTs), new Date(oldTs));
+  const bootRec = await recoverInterruptedUpdateBootstrap(pluginRoot, {
+    pidAlive: () => true,
+    lockWaitMs: 200
+  });
+  assert.equal(bootRec.status, "cleaned_committed");
+  assert.equal(fs.existsSync(bootLock), false);
 });

@@ -1,11 +1,19 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 const activeReentrantLocks = new Set();
+const activeOwnedTokens = new Set();
 
 export const UPDATE_MARKER_NAME = ".update-in-progress";
+export const DEFAULT_MAX_LOCK_AGE_MS = 10 * 60_000;
+const RECLAIM_GUARD_STALE_MS = 5000;
+
+export function isActiveLockToken(token) {
+  return typeof token === "string" && token.length > 0 && activeOwnedTokens.has(token);
+}
 
 function probeUpdateOwner(pid) {
   try {
@@ -112,28 +120,35 @@ export function resolveLockWaitMs({ optionWaitMs, envVarName = "", defaultWaitMs
   return defaultWaitMs;
 }
 
-function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn) {
+function isLockInfoLiveOwner(info, ageMs, pidAliveFn, maxLockAgeMs) {
+  if (!info || !Number.isInteger(info.pid)) return false;
+  const token = typeof info.token === "string" ? info.token : null;
+  if (info.pid === process.pid) {
+    if (token && activeOwnedTokens.has(token)) return true;
+    return !(maxLockAgeMs > 0 && ageMs > maxLockAgeMs);
+  }
+  if (maxLockAgeMs > 0 && ageMs > maxLockAgeMs) return false;
+  return Boolean(pidAliveFn(info.pid));
+}
+
+function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn) {
   let st;
   try {
     st = fs.statSync(lockPath);
   } catch {
     return { stale: false, token: null };
   }
-  const ageMs = Date.now() - st.mtimeMs;
+  const ageMs = nowFn() - st.mtimeMs;
   const info = readLockInfo(lockPath);
   if (info && Number.isInteger(info.pid)) {
     const token = typeof info.token === "string" ? info.token : null;
-    if (info.pid === process.pid) {
+    if (isLockInfoLiveOwner(info, ageMs, pidAliveFn, maxLockAgeMs)) {
       return { stale: false, token };
     }
-    if (!pidAliveFn(info.pid)) {
-      if (ageMs >= deadPidGraceMs) {
-        return { stale: true, token };
-      }
-      return { stale: false, token };
+    if (maxLockAgeMs > 0 && ageMs > maxLockAgeMs) {
+      return { stale: true, token };
     }
-    // Holder PID is alive: never steal the lock purely due to elapsed staleMs.
-    return { stale: false, token };
+    return { stale: ageMs >= deadPidGraceMs, token };
   }
   if (ageMs > staleMs) {
     return { stale: true, token: null };
@@ -141,25 +156,96 @@ function isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn) {
   return { stale: false, token: null };
 }
 
-function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGraceMs, pidAliveFn) {
-  const check = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn);
-  if (!check.stale) return false;
-  if (expectedToken !== null && check.token !== expectedToken) return false;
-  const reclaimPath = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+function tryAcquireReclaimGuardSync(guardPath, pidAliveFn, nowFn) {
   try {
-    fs.renameSync(lockPath, reclaimPath);
-  } catch {
+    const fd = fs.openSync(guardPath, "wx");
+    try {
+      fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: nowFn() }) + "\n", "utf8");
+    } finally {
+      try {
+        fs.closeSync(fd);
+      } catch {}
+    }
+    return true;
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      try {
+        const st = fs.statSync(guardPath);
+        const ageMs = nowFn() - st.mtimeMs;
+        const info = readLockInfo(guardPath);
+        const dead = info && Number.isInteger(info.pid) && info.pid !== process.pid && !pidAliveFn(info.pid);
+        if (dead || ageMs > RECLAIM_GUARD_STALE_MS) {
+          fs.unlinkSync(guardPath);
+        }
+      } catch {}
+    }
     return false;
+  }
+}
+
+function restoreLiveLockSync(reclaimPath, lockPath) {
+  try {
+    fs.linkSync(reclaimPath, lockPath);
+    try {
+      fs.unlinkSync(reclaimPath);
+    } catch {}
+    return;
+  } catch (err) {
+    if (err?.code !== "EEXIST" && !fs.existsSync(lockPath)) {
+      try {
+        fs.renameSync(reclaimPath, lockPath);
+        return;
+      } catch {}
+    }
   }
   try {
     fs.unlinkSync(reclaimPath);
   } catch {}
-  return true;
+}
+
+function tryReclaimStaleLock(lockPath, expectedToken, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn) {
+  const guardPath = `${lockPath}.reclaim.lock`;
+  if (!tryAcquireReclaimGuardSync(guardPath, pidAliveFn, nowFn)) return false;
+  try {
+    const check = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn);
+    if (!check.stale) return false;
+    if (expectedToken !== null && check.token !== expectedToken) return false;
+    const reclaimPath = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      fs.renameSync(lockPath, reclaimPath);
+    } catch {
+      return false;
+    }
+    // Verify reclaimed payload after rename so a live lock acquired in the tiny
+    // gap between stat and rename is restored instead of silently deleted.
+    const movedInfo = readLockInfo(reclaimPath);
+    let movedAgeMs = 0;
+    try {
+      movedAgeMs = nowFn() - fs.statSync(reclaimPath).mtimeMs;
+    } catch {}
+    const movedIsDifferentLiveOwner =
+      movedInfo &&
+      (expectedToken === null || movedInfo.token !== expectedToken) &&
+      isLockInfoLiveOwner(movedInfo, movedAgeMs, pidAliveFn, maxLockAgeMs);
+    if (movedIsDifferentLiveOwner) {
+      restoreLiveLockSync(reclaimPath, lockPath);
+      return false;
+    }
+    try {
+      fs.unlinkSync(reclaimPath);
+    } catch {}
+    return true;
+  } finally {
+    try {
+      fs.unlinkSync(guardPath);
+    } catch {}
+  }
 }
 
 /**
- * Exclusive cross-process file lock using O_EXCL (`wx`) with dead-PID / stale-timestamp
- * reclamation, owner-token verification on release, and optional same-process re-entrancy.
+ * Exclusive cross-process file lock using O_EXCL (`wx`) with serialized dead-PID /
+ * max-age reclamation, post-rename owner verification, owner-token release, and
+ * optional same-process re-entrancy.
  */
 export function withFileLock(
   lockPath,
@@ -168,8 +254,10 @@ export function withFileLock(
     maxWaitMs = 1000,
     staleMs = 2000,
     deadPidGraceMs = 100,
+    maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
     stepMs = 8,
     isPidAliveFn = isPidAlive,
+    now = Date.now,
     reentrant = false,
     createTimeoutError = () => {
       const err = new Error("File is busy (lock timeout); please retry.");
@@ -192,6 +280,11 @@ export function withFileLock(
   }
 
   const pidAliveFn = typeof isPidAliveFn === "function" ? isPidAliveFn : isPidAlive;
+  const nowFn = typeof now === "function" ? now : Date.now;
+  const effMaxLockAgeMs =
+    Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0
+      ? Number(maxLockAgeMs)
+      : DEFAULT_MAX_LOCK_AGE_MS;
   const token = crypto.randomBytes(8).toString("hex");
   let acquired = false;
 
@@ -203,7 +296,7 @@ export function withFileLock(
     try {
       lockFd = fs.openSync(lockPath, "wx");
       try {
-        const record = JSON.stringify({ pid: process.pid, token, ts: Date.now() }) + "\n";
+        const record = JSON.stringify({ pid: process.pid, token, ts: nowFn() }) + "\n";
         fs.writeFileSync(lockFd, record, "utf8");
       } catch (writeErr) {
         try {
@@ -222,6 +315,7 @@ export function withFileLock(
         }
       }
       acquired = true;
+      activeOwnedTokens.add(token);
       break;
     } catch (err) {
       const isTransientWinOpen =
@@ -231,8 +325,18 @@ export function withFileLock(
         throw err;
       }
       if (err?.code === "EEXIST") {
-        const { stale, token: staleToken } = isLockStale(lockPath, staleMs, deadPidGraceMs, pidAliveFn);
-        if (stale && tryReclaimStaleLock(lockPath, staleToken, staleMs, deadPidGraceMs, pidAliveFn)) {
+        const { stale, token: staleToken } = isLockStale(
+          lockPath,
+          staleMs,
+          deadPidGraceMs,
+          pidAliveFn,
+          effMaxLockAgeMs,
+          nowFn
+        );
+        if (
+          stale &&
+          tryReclaimStaleLock(lockPath, staleToken, staleMs, deadPidGraceMs, pidAliveFn, effMaxLockAgeMs, nowFn)
+        ) {
           continue;
         }
       }
@@ -246,6 +350,7 @@ export function withFileLock(
   if (reentrant) activeReentrantLocks.add(lockKey);
   function releaseLock() {
     if (reentrant) activeReentrantLocks.delete(lockKey);
+    activeOwnedTokens.delete(token);
     if (acquired) {
       try {
         const current = readLockInfo(lockPath);
@@ -263,6 +368,206 @@ export function withFileLock(
   } catch (err) {
     releaseLock();
     throw err;
+  }
+}
+
+async function readLockInfoAsync(lockPath) {
+  try {
+    const raw = await fsp.readFile(lockPath, "utf8");
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+async function isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn) {
+  let st;
+  try {
+    st = await fsp.lstat(lockPath);
+  } catch {
+    return { stale: false, token: null };
+  }
+  const ageMs = nowFn() - st.mtimeMs;
+  const info = await readLockInfoAsync(lockPath);
+  if (info && Number.isInteger(info.pid)) {
+    const token = typeof info.token === "string" ? info.token : null;
+    if (isLockInfoLiveOwner(info, ageMs, pidAliveFn, maxLockAgeMs)) {
+      return { stale: false, token };
+    }
+    if (maxLockAgeMs > 0 && ageMs > maxLockAgeMs) {
+      return { stale: true, token };
+    }
+    return { stale: ageMs >= deadPidGraceMs, token };
+  }
+  return { stale: ageMs > staleMs, token: null };
+}
+
+async function tryAcquireReclaimGuardAsync(guardPath, pidAliveFn, nowFn) {
+  try {
+    await fsp.writeFile(guardPath, JSON.stringify({ pid: process.pid, ts: nowFn() }) + "\n", {
+      flag: "wx",
+      encoding: "utf8"
+    });
+    return true;
+  } catch (err) {
+    if (err?.code === "EEXIST") {
+      try {
+        const st = await fsp.lstat(guardPath);
+        const ageMs = nowFn() - st.mtimeMs;
+        const info = await readLockInfoAsync(guardPath);
+        const dead = info && Number.isInteger(info.pid) && info.pid !== process.pid && !pidAliveFn(info.pid);
+        if (dead || ageMs > RECLAIM_GUARD_STALE_MS) {
+          await fsp.unlink(guardPath).catch(() => {});
+        }
+      } catch {}
+    }
+    return false;
+  }
+}
+
+async function restoreLiveLockAsync(reclaimPath, lockPath) {
+  try {
+    await fsp.link(reclaimPath, lockPath);
+    await fsp.unlink(reclaimPath).catch(() => {});
+    return;
+  } catch (err) {
+    if (err?.code !== "EEXIST") {
+      const exists = await fsp.lstat(lockPath).then(() => true, () => false);
+      if (!exists) {
+        try {
+          await fsp.rename(reclaimPath, lockPath);
+          return;
+        } catch {}
+      }
+    }
+  }
+  await fsp.unlink(reclaimPath).catch(() => {});
+}
+
+async function tryReclaimStaleLockAsync(lockPath, expectedToken, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn) {
+  const guardPath = `${lockPath}.reclaim.lock`;
+  if (!(await tryAcquireReclaimGuardAsync(guardPath, pidAliveFn, nowFn))) return false;
+  try {
+    const check = await isLockStaleAsync(lockPath, staleMs, deadPidGraceMs, pidAliveFn, maxLockAgeMs, nowFn);
+    if (!check.stale) return false;
+    if (expectedToken !== null && check.token !== expectedToken) return false;
+    const reclaimPath = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try {
+      await fsp.rename(lockPath, reclaimPath);
+    } catch {
+      return false;
+    }
+    const movedInfo = await readLockInfoAsync(reclaimPath);
+    let movedAgeMs = 0;
+    try {
+      movedAgeMs = nowFn() - (await fsp.lstat(reclaimPath)).mtimeMs;
+    } catch {}
+    const movedIsDifferentLiveOwner =
+      movedInfo &&
+      (expectedToken === null || movedInfo.token !== expectedToken) &&
+      isLockInfoLiveOwner(movedInfo, movedAgeMs, pidAliveFn, maxLockAgeMs);
+    if (movedIsDifferentLiveOwner) {
+      await restoreLiveLockAsync(reclaimPath, lockPath);
+      return false;
+    }
+    await fsp.unlink(reclaimPath).catch(() => {});
+    return true;
+  } finally {
+    await fsp.unlink(guardPath).catch(() => {});
+  }
+}
+
+export async function withFileLockAsync(
+  lockPath,
+  fn,
+  {
+    op = "lock",
+    maxWaitMs = 10_000,
+    staleMs = 2000,
+    deadPidGraceMs = 200,
+    maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
+    stepMs = 15,
+    isPidAliveFn = isPidAlive,
+    now = Date.now,
+    createTimeoutError = () => {
+      const err = new Error("File is busy (lock timeout); please retry.");
+      err.code = "FILE_LOCK_TIMEOUT";
+      err.statusCode = 503;
+      err.retryable = true;
+      return err;
+    }
+  } = {}
+) {
+  if (!lockPath) return await fn();
+  const pidAliveFn = typeof isPidAliveFn === "function" ? isPidAliveFn : isPidAlive;
+  const nowFn = typeof now === "function" ? now : Date.now;
+  const effMaxLockAgeMs =
+    Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0
+      ? Number(maxLockAgeMs)
+      : DEFAULT_MAX_LOCK_AGE_MS;
+  await fsp.mkdir(path.dirname(lockPath), { recursive: true });
+  const token = crypto.randomBytes(8).toString("hex");
+  const deadlineNs =
+    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(maxWaitMs) || 0))) * 1_000_000n;
+  let acquired = false;
+
+  while (true) {
+    try {
+      const payload = JSON.stringify({ pid: process.pid, token, ts: nowFn(), op }) + "\n";
+      await fsp.writeFile(lockPath, payload, { flag: "wx", encoding: "utf8" });
+      acquired = true;
+      activeOwnedTokens.add(token);
+      break;
+    } catch (err) {
+      const isTransientWinOpen =
+        process.platform === "win32" &&
+        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
+      if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
+      if (err?.code === "EEXIST") {
+        const { stale, token: staleToken } = await isLockStaleAsync(
+          lockPath,
+          staleMs,
+          deadPidGraceMs,
+          pidAliveFn,
+          effMaxLockAgeMs,
+          nowFn
+        );
+        if (
+          stale &&
+          (await tryReclaimStaleLockAsync(
+            lockPath,
+            staleToken,
+            staleMs,
+            deadPidGraceMs,
+            pidAliveFn,
+            effMaxLockAgeMs,
+            nowFn
+          ))
+        ) {
+          continue;
+        }
+      }
+      if (process.hrtime.bigint() >= deadlineNs) {
+        throw createTimeoutError();
+      }
+      if (stepMs > 0) {
+        await new Promise((resolveTimer) => setTimeout(resolveTimer, stepMs));
+      }
+    }
+  }
+
+  try {
+    return await fn();
+  } finally {
+    activeOwnedTokens.delete(token);
+    if (acquired) {
+      const current = await readLockInfoAsync(lockPath);
+      if (current && current.token === token) {
+        await fsp.unlink(lockPath).catch(() => {});
+      }
+    }
   }
 }
 

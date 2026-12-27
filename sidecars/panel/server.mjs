@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,8 +22,11 @@ const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
 const STALE_MARKER_MS = 10 * 60_000;
 const LOCK_STALE_MS = 2000;
 const LOCK_DEAD_PID_GRACE_MS = 200;
+const LOCK_MAX_AGE_MS = 10 * 60_000;
+const RECLAIM_GUARD_STALE_MS = 5000;
 const LOCK_DEFAULT_WAIT_MS = 10_000;
 const LOCK_STEP_MS = 15;
+const activeBootstrapLockTokens = new Set();
 const TAIL_FILES = new Set([
   "hooks/bootstrap.mjs",
   "skills/agy-cmd/scripts/setup-auto-router.mjs",
@@ -195,13 +198,29 @@ async function removeEmptyDirsRecursive(dirPath, rootDir) {
   }
 }
 
-async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAIT_MS, pidAlive = isPidAlive, now = Date.now } = {}) {
+async function withBootstrapUpdateLock(
+  root,
+  fn,
+  { lockWaitMs = LOCK_DEFAULT_WAIT_MS, maxLockAgeMs = LOCK_MAX_AGE_MS, pidAlive = isPidAlive, now = Date.now } = {}
+) {
   const lockPath = path.join(path.dirname(root), `.${path.basename(root)}-update.lock`);
   await mkdir(path.dirname(lockPath), { recursive: true });
   const token = randomBytes(8).toString("hex");
   const deadlineNs =
     process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
+  const effMaxAgeMs = Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0 ? Number(maxLockAgeMs) : LOCK_MAX_AGE_MS;
   let acquired = false;
+
+  const isLiveOwner = (info, ageMs) => {
+    if (!info || !Number.isInteger(info.pid)) return false;
+    const tok = typeof info.token === "string" ? info.token : null;
+    if (info.pid === process.pid) {
+      if (tok && activeBootstrapLockTokens.has(tok)) return true;
+      return !(effMaxAgeMs > 0 && ageMs > effMaxAgeMs);
+    }
+    if (effMaxAgeMs > 0 && ageMs > effMaxAgeMs) return false;
+    return Boolean(pidAlive(info.pid));
+  };
 
   const checkStale = async () => {
     const st = await safeLstat(lockPath);
@@ -210,10 +229,68 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
     const info = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
     if (info && Number.isInteger(info.pid)) {
       const tok = typeof info.token === "string" ? info.token : null;
-      if (info.pid === process.pid || pidAlive(info.pid)) return { stale: false, token: tok };
+      if (isLiveOwner(info, ageMs)) return { stale: false, token: tok };
+      if (effMaxAgeMs > 0 && ageMs > effMaxAgeMs) return { stale: true, token: tok };
       return { stale: ageMs >= LOCK_DEAD_PID_GRACE_MS, token: tok };
     }
     return { stale: ageMs > LOCK_STALE_MS, token: null };
+  };
+
+  const tryReclaim = async (expectedToken) => {
+    const guardPath = `${lockPath}.reclaim.lock`;
+    try {
+      await writeFile(guardPath, JSON.stringify({ pid: process.pid, ts: now() }) + "\n", {
+        flag: "wx",
+        encoding: "utf8"
+      });
+    } catch (gErr) {
+      if (gErr?.code === "EEXIST") {
+        const gSt = await safeLstat(guardPath).catch(() => null);
+        if (gSt) {
+          const gInfo = parseJsonObject(await readFile(guardPath, "utf8").catch(() => ""));
+          const gDead = gInfo && Number.isInteger(gInfo.pid) && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
+          if (gDead || now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS) {
+            await unlink(guardPath).catch(() => {});
+          }
+        }
+      }
+      return false;
+    }
+    try {
+      const recheck = await checkStale();
+      if (!recheck.stale || (expectedToken !== null && recheck.token !== expectedToken)) {
+        return false;
+      }
+      const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        await rename(lockPath, reclaimPath);
+      } catch {
+        return false;
+      }
+      const movedInfo = parseJsonObject(await readFile(reclaimPath, "utf8").catch(() => ""));
+      const movedSt = await safeLstat(reclaimPath).catch(() => null);
+      const movedAgeMs = movedSt ? now() - movedSt.mtimeMs : 0;
+      const movedIsDifferentLive =
+        movedInfo &&
+        (expectedToken === null || movedInfo.token !== expectedToken) &&
+        isLiveOwner(movedInfo, movedAgeMs);
+      if (movedIsDifferentLive) {
+        try {
+          await link(reclaimPath, lockPath);
+        } catch (lErr) {
+          if (lErr?.code !== "EEXIST" && !(await safeLstat(lockPath))) {
+            await rename(reclaimPath, lockPath).catch(() => {});
+            return false;
+          }
+        }
+        await unlink(reclaimPath).catch(() => {});
+        return false;
+      }
+      await unlink(reclaimPath).catch(() => {});
+      return true;
+    } finally {
+      await unlink(guardPath).catch(() => {});
+    }
   };
 
   while (true) {
@@ -223,6 +300,7 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
         encoding: "utf8"
       });
       acquired = true;
+      activeBootstrapLockTokens.add(token);
       break;
     } catch (err) {
       const isTransientWinOpen =
@@ -231,16 +309,8 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
       if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
       if (err?.code === "EEXIST") {
         const check = await checkStale();
-        if (check.stale) {
-          const recheck = await checkStale();
-          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-            try {
-              await rename(lockPath, reclaimPath);
-              await unlink(reclaimPath).catch(() => {});
-              continue;
-            } catch {}
-          }
+        if (check.stale && (await tryReclaim(check.token))) {
+          continue;
         }
       }
       if (process.hrtime.bigint() >= deadlineNs) {
@@ -253,6 +323,7 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
   try {
     return await fn();
   } finally {
+    activeBootstrapLockTokens.delete(token);
     if (acquired) {
       const current = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
       if (current && current.token === token) {

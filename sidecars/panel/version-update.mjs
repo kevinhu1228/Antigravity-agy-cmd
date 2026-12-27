@@ -17,9 +17,11 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import {
+  DEFAULT_MAX_LOCK_AGE_MS,
   getUpdateMarkerStatus as getUpdateMarkerStatusShared,
   isPidAlive as defaultIsPidAlive,
-  UPDATE_MARKER_NAME
+  UPDATE_MARKER_NAME,
+  withFileLockAsync
 } from "../../hooks/lib/fs-atomic.mjs";
 import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
@@ -34,6 +36,13 @@ const PLUGIN_NAME = "agy-cmd";
 const SIDECAR_REL_DIR = "sidecars/panel";
 const SIDECAR_MANIFEST = `${SIDECAR_REL_DIR}/sidecar.json`;
 const BUNDLE_MANIFEST_REL = `${SIDECAR_REL_DIR}/bundle-manifest.json`;
+const CORE_BOOTSTRAP_REQUIRED_FILES = Object.freeze([
+  "plugin.json",
+  "package.json",
+  "hooks.json",
+  SIDECAR_MANIFEST,
+  BUNDLE_MANIFEST_REL
+]);
 const STALE_MARKER_MS = 10 * 60_000;
 const UPDATE_LOCK_STALE_MS = 2000;
 const UPDATE_LOCK_DEAD_PID_GRACE_MS = 200;
@@ -170,32 +179,6 @@ export function getUpdateLockPath(root) {
   return join(dirname(root), `.${basename(root)}-update.lock`);
 }
 
-async function readUpdateLockInfo(lockPath) {
-  try {
-    const raw = await readFile(lockPath, "utf8");
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {}
-  return null;
-}
-
-async function isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now }) {
-  const st = await safeLstat(lockPath);
-  if (!st) return { stale: false, token: null };
-  const ageMs = now() - st.mtimeMs;
-  const info = await readUpdateLockInfo(lockPath);
-  if (info && Number.isInteger(info.pid)) {
-    const token = typeof info.token === "string" ? info.token : null;
-    if (info.pid === process.pid || isPidAlive(info.pid)) {
-      return { stale: false, token };
-    }
-    return { stale: ageMs >= deadPidGraceMs, token };
-  }
-  return { stale: ageMs > staleMs, token: null };
-}
-
 async function withUpdateLock(
   root,
   fn,
@@ -204,60 +187,23 @@ async function withUpdateLock(
     lockWaitMs = UPDATE_LOCK_DEFAULT_WAIT_MS,
     staleMs = UPDATE_LOCK_STALE_MS,
     deadPidGraceMs = UPDATE_LOCK_DEAD_PID_GRACE_MS,
+    maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
     stepMs = UPDATE_LOCK_STEP_MS,
     isPidAlive = defaultIsPidAlive,
     now = Date.now
   } = {}
 ) {
-  const lockPath = getUpdateLockPath(root);
-  await mkdir(dirname(lockPath), { recursive: true });
-  const token = randomBytes(8).toString("hex");
-  const deadlineNs =
-    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
-  let acquired = false;
-
-  while (true) {
-    try {
-      const payload = JSON.stringify({ pid: process.pid, token, ts: now(), op }) + "\n";
-      await writeFile(lockPath, payload, { flag: "wx", encoding: "utf8" });
-      acquired = true;
-      break;
-    } catch (err) {
-      const isTransientWinOpen =
-        process.platform === "win32" &&
-        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
-      if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
-      if (err?.code === "EEXIST") {
-        const check = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-        if (check.stale) {
-          const recheck = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-            try {
-              await rename(lockPath, reclaimPath);
-              await unlink(reclaimPath).catch(() => {});
-              continue;
-            } catch {}
-          }
-        }
-      }
-      if (process.hrtime.bigint() >= deadlineNs) {
-        throw new UpdateError("busy");
-      }
-      await sleepAsync(stepMs);
-    }
-  }
-
-  try {
-    return await fn();
-  } finally {
-    if (acquired) {
-      const current = await readUpdateLockInfo(lockPath);
-      if (current && current.token === token) {
-        await unlink(lockPath).catch(() => {});
-      }
-    }
-  }
+  return withFileLockAsync(getUpdateLockPath(root), fn, {
+    op,
+    maxWaitMs: lockWaitMs,
+    staleMs,
+    deadPidGraceMs,
+    maxLockAgeMs,
+    stepMs,
+    isPidAliveFn: isPidAlive,
+    now,
+    createTimeoutError: () => new UpdateError("busy")
+  });
 }
 
 async function writeMarkerAtomic(markerPath, record, { exclusive = false } = {}) {
@@ -900,13 +846,24 @@ export function extractStaticRelativeImports(source) {
   return Array.from(targets);
 }
 
-function selectBundleFiles(archiveFiles) {
+function isSafeTopLevelManifestEntry(name) {
+  return (
+    typeof name === "string" &&
+    isSafeRelPosixPath(name) &&
+    !name.includes("/") &&
+    !name.startsWith(".") &&
+    !isPreservedLocalFile(name)
+  );
+}
+
+function selectBundleFiles(archiveFiles, { bundleRootFiles = BUNDLE_ROOT_FILES, bundleDirs = BUNDLE_DIRS } = {}) {
   const selected = new Map();
   for (const [relPath, bytes] of archiveFiles) {
     if (!bytes?.length) continue;
+    if (isPreservedLocalFile(relPath)) continue;
     const parts = relPath.split("/");
     if (parts.includes("__pycache__") || /\.(?:pyc|pyo)$/i.test(relPath)) continue;
-    if (BUNDLE_ROOT_FILES.has(relPath) || (parts.length >= 2 && BUNDLE_DIRS.has(parts[0]))) {
+    if (bundleRootFiles.has(relPath) || (parts.length >= 2 && bundleDirs.has(parts[0]))) {
       selected.set(relPath, bytes);
     }
   }
@@ -914,19 +871,53 @@ function selectBundleFiles(archiveFiles) {
 }
 
 export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {}) {
-  const requiredSet = new Set(REQUIRED_FILES);
+  let requiredSet = new Set(REQUIRED_FILES);
+  let effectiveRootFiles = BUNDLE_ROOT_FILES;
+  let effectiveBundleDirs = BUNDLE_DIRS;
   const incomingManifestBytes = archiveFiles.get(BUNDLE_MANIFEST_REL);
   if (incomingManifestBytes?.length) {
     try {
       const incomingManifest = JSON.parse(incomingManifestBytes.toString("utf8").replace(/^\uFEFF/, ""));
-      if (!Array.isArray(incomingManifest?.requiredFiles)) {
+      if (
+        !incomingManifest ||
+        typeof incomingManifest !== "object" ||
+        Array.isArray(incomingManifest) ||
+        !Array.isArray(incomingManifest.requiredFiles) ||
+        incomingManifest.requiredFiles.length === 0
+      ) {
         throw new UpdateError("incomplete");
       }
+      // Govern required files and allowlists by the incoming signed bundle-manifest.json
+      // while enforcing the minimal core bootstrap invariants so future releases can
+      // safely retire legacy files or introduce new top-level directories/root files.
+      requiredSet = new Set(CORE_BOOTSTRAP_REQUIRED_FILES);
       for (const rel of incomingManifest.requiredFiles) {
-        if (typeof rel !== "string" || !isSafeRelPosixPath(rel)) {
+        if (typeof rel !== "string" || !isSafeRelPosixPath(rel) || isPreservedLocalFile(rel)) {
           throw new UpdateError("incomplete");
         }
         requiredSet.add(rel);
+      }
+      if (incomingManifest.bundleRootFiles !== undefined) {
+        if (!Array.isArray(incomingManifest.bundleRootFiles) || incomingManifest.bundleRootFiles.length === 0) {
+          throw new UpdateError("incomplete");
+        }
+        const nextRootFiles = new Set();
+        for (const rel of incomingManifest.bundleRootFiles) {
+          if (!isSafeTopLevelManifestEntry(rel)) throw new UpdateError("incomplete");
+          nextRootFiles.add(rel);
+        }
+        effectiveRootFiles = nextRootFiles;
+      }
+      if (incomingManifest.bundleDirs !== undefined) {
+        if (!Array.isArray(incomingManifest.bundleDirs)) {
+          throw new UpdateError("incomplete");
+        }
+        const nextBundleDirs = new Set();
+        for (const dir of incomingManifest.bundleDirs) {
+          if (!isSafeTopLevelManifestEntry(dir)) throw new UpdateError("incomplete");
+          nextBundleDirs.add(dir);
+        }
+        effectiveBundleDirs = nextBundleDirs;
       }
     } catch (err) {
       if (err instanceof UpdateError) throw err;
@@ -981,7 +972,10 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     }
   }
 
-  const selectedFiles = selectBundleFiles(archiveFiles);
+  const selectedFiles = selectBundleFiles(archiveFiles, {
+    bundleRootFiles: effectiveRootFiles,
+    bundleDirs: effectiveBundleDirs
+  });
   for (const rel of effectiveRequired) {
     if (!selectedFiles.has(rel)) {
       selectedFiles.set(rel, archiveFiles.get(rel));

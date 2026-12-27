@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { sanitizeConversationId } from "./common.mjs";
 import { pruneExpiredWorkerIdentities } from "./diagnostics.mjs";
-import { isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
+import { isActiveLockToken, isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
 
 const MAX_EVENT_LINES = 120;
 const COMPACT_TRIGGER_LINES = 180;
@@ -408,12 +408,16 @@ function extractSessionKeyFromFilename(name) {
 }
 
 function isZombieLockFile(lockPath, mtimeMs, nowMs, staleTmpMs, maxAgeMs) {
+  const ageMs = nowMs - mtimeMs;
   const info = readLockInfo(lockPath);
   if (info && Number.isInteger(info.pid)) {
+    if (ageMs > maxAgeMs) {
+      return !(info.pid === process.pid && info.token && isActiveLockToken(info.token));
+    }
     if (info.pid === process.pid || isPidAlive(info.pid)) return false;
-    return nowMs - mtimeMs >= staleTmpMs;
+    return ageMs >= staleTmpMs;
   }
-  return nowMs - mtimeMs > maxAgeMs;
+  return ageMs > maxAgeMs;
 }
 
 function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
