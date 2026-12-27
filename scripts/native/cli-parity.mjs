@@ -51,7 +51,7 @@ function intercept(log, binary) {
       }
     }
     const result = binary ? original(binary, argv, {
-      ...options, env: { ...options.env, AGY_CMD_DEV_ROOT: root }
+      ...options, env: { ...(options.env ?? process.env), AGY_CMD_DEV_ROOT: root }
     }) : original(...arguments);
     // Only the trace omits each test's random temporary directory name.
     const input = argv.map(a => a.startsWith(tmp) ? path.relative(tmp, a).split(path.sep).slice(1).join("/") : a);

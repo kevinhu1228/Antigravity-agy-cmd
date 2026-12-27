@@ -8,7 +8,8 @@
 // AGY_CMD_REPLAY_RUN=TestReplay    AGY_CMD_REPLAY_LOG=/absolute/temp/replay.jsonl
 // MODE=compare (default), observe (Node only), replace (Go only).
 // Only use isolated fixtures: the local diagnostic log includes failing inputs.
-import childProcess, { execFile, spawnSync } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
+import { Worker, MessageChannel, receiveMessageOnPort } from "node:worker_threads";
 import { appendFileSync, closeSync, openSync } from "node:fs";
 import { registerHooks, syncBuiltinESMExports } from "node:module";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
@@ -87,13 +88,27 @@ function record(entry) {
 const options = { encoding: "utf8", windowsHide: true, timeout: 30_000, maxBuffer: 32 << 20 };
 const flags = [`-test.run=^${run}$`];
 
+let channel;
+const signal = new Int32Array(new SharedArrayBuffer(4));
 function native(input) {
-  const child = spawnSync(binary, flags, { ...options, input });
-  if (child.error) throw child.error;
-  if (child.status !== 0) {
-    throw new Error(`Go test exited ${child.status}: ${child.stderr || child.stdout}`);
+  if (!channel) {
+    const { port1, port2 } = new MessageChannel();
+    const worker = new Worker(new URL("./replay-worker.mjs", import.meta.url), {
+      execArgv: [], workerData: { port: port2, signal, binary, flags }, transferList: [port2]
+    });
+    worker.unref();
+    channel = port1;
+    process.once("beforeExit", () => {
+      channel.close();
+      worker.ref();
+    });
   }
-  return parseReply(child.stdout);
+  Atomics.store(signal, 0, 0);
+  channel.postMessage(input);
+  if (Atomics.wait(signal, 0, 0, options.timeout) === "timed-out") throw new Error("Go driver timeout");
+  const { error, line } = receiveMessageOnPort(channel).message;
+  if (error) throw new Error(error);
+  return parseReply(line);
 }
 
 function parseReply(stdout) {

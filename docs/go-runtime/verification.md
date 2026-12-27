@@ -10,29 +10,29 @@
 - Windows x64、Linux x64（WSL）运行 Go 测试、vet、race、实际 CLI 与安装回退。Windows App SDK 对照 92 项，另测独立面板与 MCP。真实桌面 UI 操作、macOS 和 ARM64 运行仍需实机反馈。交叉构建和包审计覆盖 6 个目标。
 - 13 个 Go 模糊测试目标各运行过 60 秒。故障注入覆盖写入失败、部分提交、回退失败与重新恢复。日志模型探索 21,523 个不同状态，交付模型 6,687 个，十种故意注入的缺陷全部被检测。TLC 检查有界状态迁移，不能证明生产实现或任意历史完全正确。
 
-## 复验
+## 审计修补后的复验
 
-在临时工作副本运行，保留基线标签和升级测试用到的历史标签。使用独立的 HOME、USERPROFILE、APPDATA、临时目录、配置、状态与插件槽位。不要指向实际用户目录。网络接口测试仅使用回环随机端口。建议 Node 24、Go 1.24 或以上、Git、Python 3.11 或以上与本机安装器。race 另需支持的平台和 C 编译器。开发测试工具不会随插件安装。
+Windows x64 上先用 `ff1fb0d` 的 Go 实现对照冻结语料，随后按编辑审计、计划和证据两批复跑。审计回放 38,436 次，其中 9 次新增 Stub 文件绝对路径。核心回放 125,040 次，其中 124,785 次相同，255 次差异包含原有 113 次、9 次绝对路径和 133 次 Windows 计划路径归一化。绝对路径由原始编辑和工作目录推导，归一化保留显示目录与完整回执。审计和核心的严格探针分别为 18 和 14 次，替换模式分别为 32,065 和 13,590 次。上述次数按调用统计。
+
+验收脚本通过 Git 取出 `ddbe384` 的原始测试与 JS 参考实现，先校验冻结摘要，再依次执行预算、客户端、Hook、审计、核心、核心替换和审计替换。候选 Go 代码与嵌入资源在独立目录构建。纯函数共用测试进程，带状态的 Hook 仍单独启动。常规 `go test` 中跳过的 `internal/replay.TestReplay` 由这一流程驱动。分类仅用于对照差异，原断言、严格探针和替换模式独立判定。
+
+共享文件锁继续兼容 JS。Go 端不会按年龄回收活 PID 的事务。JS `hooks/lib/fs-atomic.mjs` 非严格模式的超时行为仍需跨端协调。PID 复用和进程间互斥的剩余风险留待内核锁迁移时处理。
+
+## 复验命令
+
+在临时工作副本运行，保留基线标签和升级测试用到的历史标签。使用独立的 HOME、USERPROFILE、APPDATA、临时目录、配置、状态与插件槽位。不要指向实际用户目录。网络接口测试仅使用回环随机端口。准备 Node 24、Go 1.24 或以上、Git、tar、Python 3.11 或以上与本机安装器。将 Go 加入 PATH 或设置 GOROOT。race 另需支持的平台和 C 编译器。开发测试工具不会随插件安装。
 
 ```sh
 npm test
 npm run prefix:budget
 npm run version:check
 agy plugin validate --strict --json .
-go vet ./...
-go test -count=1 ./...
+node scripts/native/verify-all.mjs
+# 独立的 Linux CI 作业
 CGO_ENABLED=1 go test -race -count=1 ./...
-node --test scripts/native/acceptance.test.mjs scripts/native/bundle.test.mjs scripts/native/launchers.test.mjs scripts/native/corpus.test.mjs scripts/native/reviewed-changes.test.mjs scripts/native/rollback-check.test.mjs scripts/native/roundtrip.test.mjs
-node scripts/native/cli-parity.mjs
-for suite in budget clients hooks audit core
-do
-  node scripts/native/parity.mjs "$suite" || exit 1
-done
-node scripts/native/parity.mjs core --replace
-node scripts/native/parity.mjs audit --replace
-node scripts/native/parity.mjs hooks --replace
 ```
 
+- 统一脚本设置独立临时主目录与 Go 缓存，并关闭 CGO。它依次运行 `go vet ./...`、无缓存的 Go 测试、六组原生测试、当前 CLI 双轨对照及冻结回放。失败时按日志给出的临时路径检查证据。单独复跑冻结对照用 `node scripts/native/frozen-replay.mjs`，各组输出目录含 `tests.log`、`summary.json` 和 `calls.jsonl`。
 - 用 `go test -list '^Fuzz' ./...` 列出目标。每次指定一个包和一个完整函数名，执行 `go test -run '^$' -fuzz '^FuzzName$' -fuzztime 60s ./internal/PACKAGE`。
 - 使用受信任的 Sidecar SDK，设置 `AGY_CMD_TEST_SIDECAR_SDK` 为其绝对入口，再运行 `node --test scripts/native/sidecar.test.mjs`。模拟响应与真实账户操作须区分。
 - 准备 [TLC 1.8.0](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0) 和 Java 后运行 `node scripts/native/model-check.mjs /abs/tla2tools.jar /abs/java`。脚本核对工具摘要和模型覆盖。模型见 [Journal](models/Journal.tla) 和 [Delivery](models/Delivery.tla)。

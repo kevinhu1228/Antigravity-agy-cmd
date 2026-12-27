@@ -1,12 +1,21 @@
 // Reconstruct additional evidence from the reference inputs and receipts.
 // This is used by the final report, never by the runtime or test driver.
 // No field is stripped before equality. --exact reports these as failures too.
+import path from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { collapseUnquotedWhitespace } from "../../hooks/lib/command-intent.mjs";
 // Fixed by the v2.18.4 corpus. A disappearing delta can also mean that a
 // regression stopped exercising the original branch.
+const stubPaths = { "stub absolute path": 9 };
 const expected = {
+  ...stubPaths,
+  ...(process.platform === "win32" ? {
+    "Windows advancePlan scopes": 83,
+    "Windows evaluatePreInvocation scopes": 13,
+    "Windows steady state migration": 5,
+    "Windows evaluateStop scopes": 32
+  } : {}),
   "paired unindexed receipt": 2,
   "negated light model request": 18,
   "inherited model restriction": 9,
@@ -21,7 +30,7 @@ const expected = {
 };
 
 export function expectedChanges(suite, counts) {
-  return isDeepStrictEqual(counts, suite === "core" ? expected : {});
+  return isDeepStrictEqual(counts, suite === "core" ? expected : suite === "audit" ? stubPaths : {});
 }
 
 // A compact operation rebases receipts to the new clock. A scoped failure
@@ -102,11 +111,67 @@ function modelRestriction(name, [payload, , state, options], baseline, got) {
   }
 }
 
+// Derive each added field from the original call. Leave every unrelated
+// property, including the complete findings and receipt history, intact.
+function stubPath(name, [payload, args, options], baseline) {
+  let tool = payload, cwd = options?.cwd, stub = baseline;
+  if (name === "classifyToolEvents") {
+    const call = payload?.toolCall;
+    if (baseline?.length !== 1 || baseline[0].kind !== "edit" || !call?.args) return false;
+    tool = call.name === "call_mcp_tool" ? call.args.ToolName : call.name;
+    args = call.name === "call_mcp_tool" ? call.args.Arguments : call.args;
+    if (tool !== baseline[0].tool || !args) return false;
+    cwd = args.cwd || payload.cwd;
+    stub = baseline[0].stubAuditDetails || baseline[0].stubAudit;
+  }
+  if (!["edit_file", "write_file", "apply_edits"].includes(tool) || !path.isAbsolute(cwd || "") ||
+      stub?.entries?.length !== 1) return false;
+  const [row] = stub.entries;
+  const edited = tool === "apply_edits" ? Array.isArray(args?.edits) && args.edits.some(e => e?.path === row.rawFile)
+    : args?.Path === row.rawFile;
+  if (!edited || !row?.rawFile || "absPath" in row) return false;
+  row.absPath = path.resolve(cwd, row.rawFile);
+  return true;
+}
+
+function windowsScopes(name, [payload, events, state], baseline) {
+  const direct = name === "advancePlan";
+  const prior = direct ? payload : state?.freePlan;
+  const plan = direct ? baseline : baseline?.nextState?.freePlan;
+  if (!plan?.key || prior?.key !== plan.key || !Array.isArray(events)) return false;
+  const dirs = new Set(Object.keys(prior.scopes || {}));
+  for (const { planEvidence: e } of events) {
+    if (e?.key !== plan.key) continue;
+    for (const item of [e.checked, ...e.edited || [], ...e.checkedSegments || []]) dirs.add(item?.scope);
+  }
+  if (name === "evaluatePreInvocation" && baseline.reasonCode === "steady_state" &&
+      baseline.stateChanged === false && isDeepStrictEqual(state, baseline.nextState)) baseline.stateChanged = true;
+  let changed = false;
+  for (const [dir, scope] of Object.entries(plan.scopes || {})) {
+    const key = dir.toLowerCase();
+    if (dir === key) continue;
+    if (!path.win32.isAbsolute(dir) || !dirs.has(dir) || "dir" in scope || Object.hasOwn(plan.scopes, key)) return false;
+    plan.scopes[key] = { ...scope, dir };
+    delete plan.scopes[dir];
+    changed = true;
+  }
+  return changed;
+}
+
 export function reviewedChange({ name, input, expected, actual }) {
   if (!expected?.ok || !actual?.ok) return;
   const baseline = structuredClone(expected.result);
   const got = actual.result;
   const [payload, events, state] = input.args;
+  if (name === "detectStubPlaceholdersDetails" || name === "classifyToolEvents" && baseline?.[0]?.kind === "edit") {
+    if (stubPath(name, input.args, baseline) && isDeepStrictEqual(baseline, got)) return "stub absolute path";
+  }
+  if (process.platform === "win32" && ["advancePlan", "evaluatePreInvocation", "evaluateStop"].includes(name)) {
+    const migrated = structuredClone(baseline);
+    if (windowsScopes(name, input.args, migrated) && isDeepStrictEqual(migrated, got)) {
+      return migrated.stateChanged !== baseline.stateChanged ? "Windows steady state migration" : "Windows " + name + " scopes";
+    }
+  }
   if (name === "classifyToolEvents" && baseline?.length === 2 && pairedBatch(payload, baseline, got)) {
     return "paired unindexed receipt";
   }

@@ -1,3 +1,4 @@
+import path from "node:path";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
@@ -81,4 +82,44 @@ test("review verifies the digest and all adjacent denial fields independently", 
     x => x.actual.result.stateChanged = false,
     x => x.input.args[0].lastUserInput = "允许调用子智能体"
   ]);
+});
+
+test("stub paths must follow the original edit and preserve the exact finding", () => {
+  const cwd = path.resolve("fixture");
+  const row = { rawFile: "src/a.js", todoCount: 1 };
+  review("detectStubPlaceholdersDetails", ["apply_edits", { edits: [{ path: row.rawFile }] }, { cwd }],
+    { entries: [row] }, { entries: [{ ...row, absPath: path.join(cwd, row.rawFile) }] }, "stub absolute path", [
+      x => x.input.args[1].edits[0].path = "src/b.js",
+      x => x.input.args[2].cwd += "other",
+      x => x.actual.result.entries[0].todoCount++,
+      x => x.actual.result.entries[0].absPath += ".old"
+    ]);
+});
+
+test("Windows scope migration requires the source and preserves receipts", () => {
+  const dir = "C:\\Work", key = dir.toLowerCase();
+  const scope = { editStep: 4, checks: { test: { passed: false } } };
+  const before = { key: "p", scopes: { [dir]: scope } };
+  const after = { key: "p", scopes: { [key]: { ...structuredClone(scope), dir } } };
+  review("advancePlan", [structuredClone(before), []], before, after,
+    process.platform === "win32" ? "Windows advancePlan scopes" : undefined, [
+      x => x.input.args[0].scopes = {},
+      x => x.actual.result.scopes[key].dir = key,
+      x => x.actual.result.scopes[key].checks.test.passed = true,
+      x => x.actual.result.scopes[key].editStep++
+    ]);
+});
+
+test("a steady state migration requires the exact prior state and a persisted update", () => {
+  const dir = "D:\\Repo", key = dir.toLowerCase();
+  const state = { freePlan: { key: "p", scopes: { [dir]: { editStep: 1 } } } };
+  const before = { nextState: structuredClone(state), stateChanged: false, reasonCode: "steady_state" };
+  const nextState = { freePlan: { key: "p", scopes: { [key]: { editStep: 1, dir } } } };
+  review("evaluatePreInvocation", [{}, [], state], before, { ...before, nextState, stateChanged: true },
+    process.platform === "win32" ? "Windows steady state migration" : undefined, [
+      x => x.input.args[2].freePlan.scopes[dir].editStep++,
+      x => x.actual.result.stateChanged = false,
+      x => x.actual.result.nextState.unrelated = true,
+      x => x.actual.result.reasonCode = "other"
+    ]);
 });

@@ -1922,7 +1922,12 @@ test("Audit P2-5c, P2-5f & P2-5h: CLI lock-after-version-check, standalone fallb
     JSON.stringify({ planTier: "paid", boostAfterPlanApproval: true }, null, 2) + "\n",
     "utf8"
   );
-  const rVer0 = spawnSync(process.execPath, [isoScript, "--status", "--state-dir", isoSt, "--json"], {
+  // --status reports settings only for a plugin. Keep its skeleton free of
+  // hooks/lib so the isolated script must use its own settings fallback.
+  const isoCfg = path.join(tmp, "iso-config");
+  createValidPluginSkeleton(path.join(isoCfg, "plugins", "agy-cmd"));
+  const isoArgs = ["--config-dir", isoCfg, "--state-dir", isoSt, "--json"];
+  const rVer0 = spawnSync(process.execPath, [isoScript, "--status", ...isoArgs], {
     encoding: "utf8",
     windowsHide: true
   });
@@ -1935,7 +1940,7 @@ test("Audit P2-5c, P2-5f & P2-5h: CLI lock-after-version-check, standalone fallb
 
   const rPushLoc = spawnSync(
     process.execPath,
-    [isoScript, "--delivery-test-cmd", "Push-Location -LiteralPath pkg; npm test", "--state-dir", isoSt, "--json"],
+    [isoScript, "--delivery-test-cmd", "Push-Location -LiteralPath pkg; npm test", ...isoArgs],
     { encoding: "utf8", windowsHide: true }
   );
   assert.equal(rPushLoc.status, 0, rPushLoc.stderr);

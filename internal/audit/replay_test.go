@@ -14,12 +14,19 @@ func TestReplay(t *testing.T) {
 	if os.Getenv("AGY_CMD_REPLAY_BIN") == "" {
 		return
 	}
+	in := json.NewDecoder(os.Stdin)
+	for in.More() {
+		replayOne(t, in)
+	}
+}
+
+func replayOne(t *testing.T, in *json.Decoder) {
 	var request struct {
 		Name  string
 		Args  []any
 		NowMs int64
 	}
-	if err := json.NewDecoder(os.Stdin).Decode(&request); err != nil {
+	if err := in.Decode(&request); err != nil {
 		t.Fatal(err)
 	}
 	a := append(request.Args, nil, nil, nil, nil, nil)

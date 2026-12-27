@@ -33,10 +33,17 @@ func (r request) arg(i int) any {
 }
 func (r request) str(i int) string { s, _ := r.arg(i).(string); return s }
 func (r request) object(i int) obj { return protocol.Obj(r.arg(i)) }
-func (r request) env(i int) {
+func (r request) env(i int) func() {
+	var keys []string
 	if d := r.object(i); d != nil {
 		for _, k := range []string{"AGY_CMD_SESSION_LOCK_WAIT_MS", "AGY_CMD_SETTINGS_LOCK_WAIT_MS", "AGY_CMD_DIAGNOSTICS_LOCK_WAIT_MS", "AGY_CMD_UI_ONLY", "AGY_CMD_STATE_DIR", "PLUGIN_DATA", "ANTIGRAVITY_GEMINI_DIR", "ANTIGRAVITY_CONFIG_DIR", "GEMINI_CONFIG_DIR", "GEMINI_HOME", "ANTIGRAVITY_PARENT_CONVERSATION_ID", "ANTIGRAVITY_CONVERSATION_ID", "ANTIGRAVITY_SWARM_WORKER", "ANTIGRAVITY_SUBAGENT", "ANTIGRAVITY_VERSION", "ANTIGRAVITY_HOST_VERSION"} {
 			_ = os.Setenv(k, protocol.Str(d[k]))
+			keys = append(keys, k)
+		}
+	}
+	return func() {
+		for _, k := range keys {
+			_ = os.Unsetenv(k)
 		}
 	}
 }
@@ -117,7 +124,7 @@ func (r request) run(t *testing.T) any {
 	case "normalizeBareTool":
 		return protocol.NormalizeTool(s, r.arg(1))
 	case "resolveConversationId":
-		r.env(1)
+		defer r.env(1)()
 		return protocol.Conversation(p)
 	case "sanitizeConversationId":
 		return protocol.Key(s)
@@ -137,7 +144,7 @@ func (r request) run(t *testing.T) any {
 	case "isCompactSlashCommand":
 		return protocol.Compact(s).Requested
 	case "isSubagentPayload":
-		r.env(1)
+		defer r.env(1)()
 		return protocol.Worker(p)
 	case "detectHostSurface":
 		return protocol.Surface(p)
@@ -157,12 +164,15 @@ func TestReplay(t *testing.T) {
 	if os.Getenv("AGY_CMD_REPLAY_BIN") == "" {
 		t.Skip("run by scripts/native/replay.mjs")
 	}
-	var r request
-	if e := json.NewDecoder(os.Stdin).Decode(&r); e != nil {
-		t.Fatal(e)
-	}
-	fromJS(r.Args)
-	if e := json.NewEncoder(os.Stdout).Encode(obj{"ok": true, "result": r.run(t)}); e != nil {
-		t.Fatal(e)
+	in := json.NewDecoder(os.Stdin)
+	for in.More() {
+		var r request
+		if e := in.Decode(&r); e != nil {
+			t.Fatal(e)
+		}
+		fromJS(r.Args)
+		if e := json.NewEncoder(os.Stdout).Encode(obj{"ok": true, "result": r.run(t)}); e != nil {
+			t.Fatal(e)
+		}
 	}
 }

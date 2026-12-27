@@ -96,6 +96,7 @@ if (values.exact && mode !== "compare") throw new Error("--exact requires an aud
 const targets = Object.entries(suites[suite]).flatMap(([mod, names]) =>
   names.trim().split(/\s+/).map(name => mod + ":" + name));
 const cwd = fileURLToPath(new URL("../../", import.meta.url));
+const source = process.env.AGY_CMD_REPLAY_SOURCE;
 verifyCorpus(cwd);
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "ag-"));
 const home = path.join(root, "h");
@@ -115,7 +116,7 @@ Object.assign(env, {
   HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, XDG_CONFIG_HOME: home,
   TMP: temp, TEMP: temp, TMPDIR: temp, GOENV: "off", GOWORK: "off", GOPROXY: "off",
   GOTOOLCHAIN: "local", CGO_ENABLED: "0", GOTELEMETRY: "off",
-  GOPATH: path.join(root, "gopath"), GOCACHE: path.join(root, "build"),
+  GOPATH: path.join(root, "gopath"), GOCACHE: path.join(source || root, ".build"),
   AGY_CMD_REPLAY_ROOT: root, AGY_CMD_REPLAY_BIN: binary, AGY_CMD_REPLAY_RUN: "TestReplay",
   AGY_CMD_REPLAY_TARGETS: targets.join(","), AGY_CMD_REPLAY_LOG: log,
   AGY_CMD_REPLAY_MODE: mode, AGY_CMD_REPLAY_FREEZE: "1",
@@ -128,12 +129,12 @@ if (process.platform === "win32") {
 }
 const opts = { cwd, env, windowsHide: true };
 const build = spawnSync("go", ["test", "-c", "-o", binary, suite === "audit" ? "./internal/audit" : "./internal/replay"],
-  { ...opts, stdio: "inherit" });
+  { ...opts, cwd: source || cwd, stdio: "inherit" });
 if (build.status !== 0) throw build.error || new Error("Go test driver build failed");
 const files = suite === "clients" ? ["test/glama-mcp.test.mjs", "test/sidecar.test.mjs"] : ["test/hooks.test.mjs"];
 if (suite === "clients" || suite === "hooks") {
   const client = path.join(root, process.platform === "win32" ? "agy-cmd.exe" : "agy-cmd");
-  const result = spawnSync("go", ["build", "-buildvcs=false", "-o", client, "./cmd/agy-cmd"], { ...opts, stdio: "inherit" });
+  const result = spawnSync("go", ["build", "-buildvcs=false", "-o", client, "./cmd/agy-cmd"], { ...opts, cwd: source || cwd, stdio: "inherit" });
   if (result.status !== 0) throw result.error || new Error("Go client build failed");
   env.AGY_CMD_REPLAY_CLIENT = client;
   const children = suite === "clients" ? ["mcp", "panel", "cli"] :
@@ -153,7 +154,7 @@ try {
   }
 } finally {
   fs.closeSync(fd);
-  fs.rmSync(env.GOCACHE, { recursive: true, force: true, maxRetries: 3 });
+  if (!source) fs.rmSync(env.GOCACHE, { recursive: true, force: true, maxRetries: 3 });
   fs.unlinkSync(binary);
   if (env.AGY_CMD_REPLAY_CLIENT) fs.unlinkSync(env.AGY_CMD_REPLAY_CLIENT);
 }
