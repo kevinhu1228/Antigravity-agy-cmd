@@ -30,7 +30,7 @@ import { readSettings } from "./lib/settings.mjs";
 import { createDefaultState, readEvents, readState, withSessionLock, writeState } from "./lib/state.mjs";
 import {
   inspectTranscriptTail,
-  resolveTranscriptPath,
+  rawTranscriptPath,
   resolveWorkerTranscriptIdentity
 } from "./lib/transcript.mjs";
 
@@ -58,7 +58,7 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
 
   const stateDir = resolveStateDir(env);
   const convId = resolveConversationId(payload, env);
-  const transcriptPath = resolveTranscriptPath(payload);
+  let transcriptPath = rawTranscriptPath(payload);
   let preloadedTailRaw = null;
   if (transcriptPath) {
     const workerId = resolveWorkerTranscriptIdentity(transcriptPath, {
@@ -69,7 +69,11 @@ export async function runPreToolUse(rawInput, env = process.env, nowMs = Date.no
     if (workerId.isSubagent) {
       return { decision: "allow" };
     }
-    preloadedTailRaw = workerId._tailRaw || null;
+    if (workerId.source === "missing") {
+      transcriptPath = "";
+    } else {
+      preloadedTailRaw = workerId._tailRaw || null;
+    }
   }
 
   try {

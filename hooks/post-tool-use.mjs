@@ -46,7 +46,7 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
   const { facts, settings: settingsMod, state: stateMod, transcript } = await loadPostToolUseDeps();
   const stateDir = resolveStateDir(env);
   const convId = resolveConversationId(payload, env);
-  const transcriptPath = transcript.resolveTranscriptPath(payload);
+  let transcriptPath = transcript.rawTranscriptPath(payload);
   const stepIdx = facts.parseNonNegInt(payload.stepIdx ?? payload.step_idx);
   const hasInlineResponse = Boolean(
     payload.toolResponse || payload.tool_response || payload.response || payload.result || payload.output
@@ -64,10 +64,14 @@ export async function runPostToolUse(rawInput, env = process.env, nowMs = Date.n
     if (workerId.isSubagent) {
       return {};
     }
-    preloadedTailRaw = workerId._tailRaw || null;
+    if (workerId.source === "missing") {
+      transcriptPath = "";
+    } else {
+      preloadedTailRaw = workerId._tailRaw || null;
+    }
   }
 
-  const transcriptStep = needsTailStep
+  const transcriptStep = transcriptPath && needsTailStep
     ? transcript.findTranscriptStep(transcriptPath, stepIdx, { preloadedTailRaw })
     : null;
 

@@ -40,7 +40,7 @@ import {
 } from "./lib/state.mjs";
 import {
   inspectTranscriptTail,
-  resolveTranscriptPath,
+  rawTranscriptPath,
   resolveWorkerTranscriptIdentity
 } from "./lib/transcript.mjs";
 
@@ -55,7 +55,7 @@ export async function runPreInvocation(rawInput, env = process.env, nowMs = Date
 
   const stateDir = resolveStateDir(env);
   const convId = resolveConversationId(payload, env);
-  const transcriptPath = resolveTranscriptPath(payload);
+  let transcriptPath = rawTranscriptPath(payload);
   let preloadedTailRaw = null;
   if (transcriptPath) {
     const workerId = resolveWorkerTranscriptIdentity(transcriptPath, {
@@ -67,13 +67,17 @@ export async function runPreInvocation(rawInput, env = process.env, nowMs = Date
     if (workerId.isSubagent) {
       return {};
     }
-    preloadedTailRaw = workerId._tailRaw || null;
-    if (workerId.status === "unknown" && workerId.source !== "fork_window_gap") {
-      recordHostDiagnostic(stateDir, {
-        surface: detectHostSurface(payload),
-        hostVersion: detectHostVersion(payload, env),
-        reason: "worker_identity_unknown"
-      });
+    if (workerId.source === "missing") {
+      transcriptPath = "";
+    } else {
+      preloadedTailRaw = workerId._tailRaw || null;
+      if (workerId.status === "unknown" && workerId.source !== "fork_window_gap") {
+        recordHostDiagnostic(stateDir, {
+          surface: detectHostSurface(payload),
+          hostVersion: detectHostVersion(payload, env),
+          reason: "worker_identity_unknown"
+        });
+      }
     }
   }
   const uiOnly = isUiOnlyMode(env);
