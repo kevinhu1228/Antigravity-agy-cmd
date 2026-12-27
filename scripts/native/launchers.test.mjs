@@ -12,7 +12,10 @@ import { current, native, json, temporary, isolate, repo, win } from "./fixture.
 const cli = "skills/agy-cmd/scripts/setup-auto-router.mjs";
 const ps = win ? path.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe") : "";
 function invoke(file, args, options, code = 0) {
-  const r = spawnSync(file, args, { windowsHide: true, timeout: 30000, encoding: "utf8", ...options });
+  // Windows runners can spend over 30 seconds launching a cold PowerShell
+  // installer while the other test process builds the platform archives.
+  const timeout = file === ps ? 90_000 : 30_000;
+  const r = spawnSync(file, args, { windowsHide: true, timeout, encoding: "utf8", ...options });
   if (r.error) throw r.error;
   assert.equal(r.status, code, [file, args, r.stderr, r.stdout].join("\n").slice(0, 1500));
   if (!code) assert.equal(r.stderr, "");
