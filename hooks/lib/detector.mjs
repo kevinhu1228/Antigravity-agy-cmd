@@ -3470,9 +3470,9 @@ export function evaluatePreToolUse(payload, events = [], prevStateInput = null, 
       effectiveArgs.Path ?? effectiveArgs.path ?? effectiveArgs.TargetFile ?? effectiveArgs.targetFile ?? ""
     );
     const cleanTargetPath = targetRaw.trim().replace(/^(['"])([\s\S]+)\1$/, "$2").trim();
-    const looksLikePlanPath = isBrainArtifactPlanPath(targetRaw);
     // Batch edit tools (`apply_edits`) can touch arbitrary code/test paths inside `edits[]` and
-    // never represent Antigravity single-file Artifact writes; empty top-level paths also never exempt.
+    // never represent Antigravity single-file Artifact or Brain plan writes; empty top-level paths also never exempt.
+    const looksLikePlanPath = bareTool !== "apply_edits" && isBrainArtifactPlanPath(targetRaw);
     const targetIsExplicitMarkdown = bareTool !== "apply_edits" && Boolean(cleanTargetPath) && /\.md$/i.test(cleanTargetPath);
     if ((hasArtifactMeta && targetIsExplicitMarkdown) || looksLikePlanPath) {
       return { decision: "allow", reason: "", reasonCode: "edit_exempt" };

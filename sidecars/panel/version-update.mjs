@@ -882,7 +882,7 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
         !incomingManifest ||
         typeof incomingManifest !== "object" ||
         Array.isArray(incomingManifest) ||
-        (incomingManifest.schemaVersion !== undefined && incomingManifest.schemaVersion !== 1) ||
+        incomingManifest.schemaVersion !== 1 ||
         !Array.isArray(incomingManifest.requiredFiles) ||
         incomingManifest.requiredFiles.length === 0
       ) {
@@ -1038,7 +1038,17 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
         if (!m || m[1] !== ev || !m[2]) {
           throw new UpdateError("incomplete");
         }
-        const targetRel = `hooks/${m[2]}`;
+        const targetScript = m[2];
+        // Mirror hooks/bootstrap.mjs:148-155 runtime rejection rules so an update
+        // bundle cannot pass preflight with a hook entrypoint bootstrap.mjs rejects.
+        if (
+          !/^[A-Za-z0-9_.-]+\.mjs$/.test(targetScript) ||
+          targetScript.toLowerCase() === "bootstrap.mjs" ||
+          targetScript.includes("..")
+        ) {
+          throw new UpdateError("incomplete");
+        }
+        const targetRel = `hooks/${targetScript}`;
         if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
           throw new UpdateError("incomplete");
         }

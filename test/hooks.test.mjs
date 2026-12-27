@@ -22306,4 +22306,36 @@ test("Audit P1-1, P1-2, P1-4, P1-5, P1-6 & P2-5a/d/e: whole-file apply_edits, an
   );
   assert.equal(batchSpoofPre.decision, "force_ask", "batch apply_edits with top-level ArtifactMetadata must NOT bypass test_weakening_guard");
   assert.equal(batchSpoofPre.reasonCode, "test_weakening_guard");
+
+  // Codex R4-R2: batch apply_edits with top-level Brain plan Path must ALSO NOT bypass test_weakening_guard
+  const batchPlanPathPre = evaluatePreToolUse(
+    {
+      cwd: wsRoot,
+      workspacePaths: [wsRoot],
+      lastUserInput: "修复测试",
+      toolCall: {
+        name: "apply_edits",
+        args: {
+          cwd: subPkg,
+          Path: path.join(os.homedir(), ".gemini", "antigravity", "brain", "conv-123", "implementation_plan.md"),
+          edits: [
+            {
+              path: "test/auth.test.mjs",
+              hunks: [
+                {
+                  target: 'test("auth", () => {\n  assert.strictEqual(1, 1);\n});',
+                  replacement: 'test.skip("auth", () => {\n  assert.strictEqual(1, 1);\n});'
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    [],
+    createDefaultState(),
+    { settings: guardSettings }
+  );
+  assert.equal(batchPlanPathPre.decision, "force_ask", "batch apply_edits with top-level Brain plan Path must NOT bypass test_weakening_guard");
+  assert.equal(batchPlanPathPre.reasonCode, "test_weakening_guard");
 });

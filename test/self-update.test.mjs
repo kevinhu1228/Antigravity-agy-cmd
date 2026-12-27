@@ -4792,6 +4792,16 @@ test("Audit P0-4: signed incoming bundle-manifest governs future file removals a
     "incompatible future bundle-manifest schemaVersion must be rejected"
   );
 
+  const missingSchemaManifest = { ...retiredManifest };
+  delete missingSchemaManifest.schemaVersion;
+  const missingSchemaFiles = new Map(retiredFiles);
+  missingSchemaFiles.set(manifestRel, Buffer.from(JSON.stringify(missingSchemaManifest, null, 2) + "\n", "utf8"));
+  assert.throws(
+    () => prepareReleaseFiles(missingSchemaFiles, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "missing bundle-manifest schemaVersion must be rejected"
+  );
+
   // 3. Missing a file declared in incoming manifest still throws UpdateError("incomplete")
   const missingDeclared = new Map(retiredFiles);
   missingDeclared.delete("hooks/lib/diagnostics.mjs");
@@ -4910,6 +4920,20 @@ test("Audit P0-4: signed incoming bundle-manifest governs future file removals a
     () => prepareReleaseFiles(emptyStopHandler, "3.1.0"),
     (err) => err instanceof UpdateError && err.reason === "incomplete",
     "empty {} Stop hook handler must be rejected"
+  );
+
+  // 10. Codex R4-R1: pointing Stop hook target to bootstrap.mjs (rejected at runtime by bootstrap.mjs) MUST fail
+  const selfBootstrapStop = new Map(retiredFiles);
+  const selfBootHooks = JSON.parse(selfBootstrapStop.get("hooks.json").toString("utf8"));
+  selfBootHooks["agy-cmd-router"].Stop[0].command = selfBootHooks["agy-cmd-router"].Stop[0].command.replace(
+    /Stop\s+stop\.mjs/,
+    "Stop bootstrap.mjs"
+  );
+  selfBootstrapStop.set("hooks.json", Buffer.from(JSON.stringify(selfBootHooks, null, 2) + "\n", "utf8"));
+  assert.throws(
+    () => prepareReleaseFiles(selfBootstrapStop, "3.1.0"),
+    (err) => err instanceof UpdateError && err.reason === "incomplete",
+    "Stop hook targeting bootstrap.mjs (rejected by runtime) must be rejected in preflight"
   );
 });
 
