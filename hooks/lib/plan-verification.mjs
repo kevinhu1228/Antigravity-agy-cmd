@@ -803,10 +803,12 @@ function normalizePlanScopes(rawScopes) {
       merged.checks = { ...(merged.checks || {}) };
       for (const [cmd, r] of Object.entries(rawScope.checks)) {
         const cur = merged.checks[cmd];
-        if (!cur || r.step > cur.step) {
+        const curIsCarried = Boolean(cur && cur.passed === false && cur.carriedAcrossCompact === true);
+        const rIsCarried = Boolean(r && r.passed === false && r.carriedAcrossCompact === true);
+        if (!cur || r.step > cur.step || (r.step === cur.step && curIsCarried && !rIsCarried)) {
           merged.checks[cmd] = { ...r, known: Boolean(r.known || cur?.known) };
-        } else if (r.step === cur.step) {
-          // Same-step fail-wins (matches Go internal/verification/plan.go): never let event order hide a failure.
+        } else if (r.step === cur.step && !(rIsCarried && !curIsCarried)) {
+          // Same-step fail-wins (matches Go internal/verification/plan.go:30): never let event order hide a failure.
           merged.checks[cmd] = {
             ...cur,
             step: r.step,
@@ -831,7 +833,10 @@ export function advancePlan(plan, events) {
     const scope = { ...next.scopes[sKey], dir: next.scopes[sKey]?.dir || dir };
     // Project-wide npm test from multiple managers has one semantic key.
     const receipt = scope.checks?.[command];
-    if (!receipt || step > receipt.step) {
+    // Matches Go internal/verification/plan.go:30: a failure carried across /compact at watermark 0
+    // is superseded by a fresh post-compaction result at step 0, while same-step failures still win.
+    const carriedFailure = Boolean(receipt && receipt.passed === false && receipt.carriedAcrossCompact === true);
+    if (!receipt || step > receipt.step || (step === receipt.step && carriedFailure)) {
       scope.checks = { ...scope.checks, [command]: { step, passed: !failed, known: !failed || receipt?.known === true } };
       next.scopes[sKey] = scope;
     } else if (step === receipt.step) {
