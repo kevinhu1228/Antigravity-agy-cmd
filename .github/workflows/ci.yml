@@ -52,6 +52,11 @@ jobs:
 
       - name: Verify native packages, CLI and frozen reference
         if: matrix.node-version == '24'
+        # Keep pinned CLI fixture paths under the 2 KiB hooks.json budget.
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          TMPDIR: ${{ runner.temp }}
         run: node scripts/native/verify-all.mjs
 
   race:
