@@ -104,7 +104,8 @@ const isFileNoLink = (p) => { const s = lstatOrNull(p); return Boolean(s && s.is
 const isDir = (p) => { try { return fs.statSync(p).isDirectory(); } catch { return false; } };
 const isDirNoLink = (p) => { const s = lstatOrNull(p); return Boolean(s && s.isDirectory() && !s.isSymbolicLink()); };
 const existsAny = (p) => Boolean(lstatOrNull(p));
-const realResolve = (p) => { const r = path.resolve(p); try { return fs.realpathSync(r); } catch { return r; } };
+// Match the updater's canonical Windows paths, including 8.3 aliases.
+const realResolve = (p) => { const r = path.resolve(p); try { return WIN ? fs.realpathSync.native(r) : fs.realpathSync(r); } catch { return r; } };
 const realNorm = (p) => { const r = realResolve(p); return WIN ? r.toLowerCase() : r; };
 const isSamePath = (a, b) => Boolean(a && b && realNorm(a) === realNorm(b));
 const isAbsStrict = (v) => typeof v === "string" && v.trim() !== "" && (WIN ? path.win32.isAbsolute(v.trim()) && path.win32.parse(v.trim()).root.length > 1 : path.posix.isAbsolute(v.trim()));
@@ -989,6 +990,10 @@ export function validateBundleSync(pluginDir, libs = null) {
         const dstObj = readJsonOrNull(d);
         const roots = [path.resolve(pluginDir)];
         try { const rp = fs.realpathSync(pluginDir); if (!roots.includes(rp)) roots.push(rp); } catch {}
+        if (WIN) {
+          const nativeRoot = realResolve(pluginDir);
+          if (!roots.includes(nativeRoot)) roots.push(nativeRoot);
+        }
         const matched = dstObj && roots.some((r) => {
           try {
             const ren = JSON.parse(libs.updateMod.renderPinnedHooksManifest(Buffer.from(st, "utf8"), r).toString("utf8"));

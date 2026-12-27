@@ -4672,7 +4672,8 @@ test("Review v2.14.12 & v2.14.11 UI regressions: check-error precedence, in-flig
 });
 
 test("Bugfix B9: double-fault during rollback preserves original OS error code and failing file path in recovery diagnostics", async (t) => {
-  const tmpBase = makeTmpDir("agy-cmd-b9-rollback-");
+  // The updater resolves Windows short names such as RUNNER~1 before moving files.
+  const tmpBase = await fs.promises.realpath(makeTmpDir("agy-cmd-b9-rollback-"));
   t.after(() => fs.rmSync(tmpBase, { recursive: true, force: true }));
   const pluginsDir = path.join(tmpBase, "cfg", "plugins");
   const installedRoot = path.join(pluginsDir, "agy-cmd");

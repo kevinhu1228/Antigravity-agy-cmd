@@ -1717,6 +1717,14 @@ test("Audit Regression Suite 14: symlink/junction hook checks, standalone fallba
 
   // 2. Out-of-root hooks/ junction/symlink escape is rejected by validateHooksJson even when all scripts exist outside
   const realPlugin = path.join(realCfg, "plugins", "agy-cmd");
+  // An update pins the long path even when Windows TEMP uses an 8.3 alias.
+  const canonicalCfg = await fs.promises.realpath(realCfg);
+  if (canonicalCfg !== realCfg) {
+    assert.equal(runCli(["--install", "--config-dir", canonicalCfg, "--state-dir", st, "--json"]).status, 0);
+    const viaAlias = runCli(["--sync-check", "--config-dir", realCfg, "--state-dir", st, "--json"]);
+    assert.equal(viaAlias.status, 0, viaAlias.stdout + viaAlias.stderr);
+    assert.equal(JSON.parse(viaAlias.stdout).ok, true);
+  }
   const realHooks = path.join(realPlugin, "hooks");
   const outsideHooks = path.join(tmp, "outside-hooks");
   fs.cpSync(realHooks, outsideHooks, { recursive: true });
