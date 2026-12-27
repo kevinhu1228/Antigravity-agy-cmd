@@ -38,6 +38,7 @@ import {
   applyEditReceipt,
   classifyPlanReply,
   confirmsPlanReply,
+  createFsProbeCache,
   deliveryGateToolEvidence,
   detectTestAssertionWeakeningDetails,
   extractVerifyScopes,
@@ -862,18 +863,18 @@ function extractCommandString(bareTool, args = {}) {
   return "";
 }
 
-function extractRunChecksItems(args = {}, deliveryTestCommand = "", fallbackCwd = "", workspaceRoots = []) {
+function extractRunChecksItems(args = {}, deliveryTestCommand = "", fallbackCwd = "", workspaceRoots = [], fsCache = null) {
   const parsedCmds = Array.isArray(args.commands) ? args.commands : parseMaybeJson(args.commands);
   const cmds = Array.isArray(parsedCmds) ? parsedCmds : [];
   const rawBaseCwd = nonEmptyString(args.cwd ?? args.Cwd);
-  const baseCwd = resolveCommandPackageDir("", rawBaseCwd, fallbackCwd, workspaceRoots) || rawBaseCwd || fallbackCwd;
+  const baseCwd = resolveCommandPackageDir("", rawBaseCwd, fallbackCwd, workspaceRoots, fsCache) || rawBaseCwd || fallbackCwd;
   const out = [];
   for (const c of cmds.slice(0, 12)) {
     const rawCmd = unwrapCliFilterCommand(typeof c === "string" ? c : String(c?.command || "").trim());
     const rawName = typeof c === "object" && c ? nonEmptyString(c.name) : "";
     const rawItemCwd = (typeof c === "object" && c ? nonEmptyString(c.cwd ?? c.Cwd) : "") || rawBaseCwd;
     const itemCwd =
-      resolveCommandPackageDir(rawCmd, rawItemCwd, baseCwd || fallbackCwd, workspaceRoots) ||
+      resolveCommandPackageDir(rawCmd, rawItemCwd, baseCwd || fallbackCwd, workspaceRoots, fsCache) ||
       rawItemCwd ||
       baseCwd;
     const label = sanitizeSnippet(rawName || rawCmd, 64);
@@ -1164,8 +1165,9 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     hasTranscriptPath && stepIdx !== null && !payloadResponseText && !useTranscriptStep
   );
   const extractedCmd = extractCommandString(bareTool, effectiveArgs);
+  const fsCache = createFsProbeCache();
   const planEvidence = options.plan && planToolEvidence(
-    options.plan, bareTool, effectiveArgs, payload, extractedCmd
+    options.plan, bareTool, effectiveArgs, payload, extractedCmd, fsCache
   );
   const deliveryEvidence = options.deliveryGate
     ? deliveryGateToolEvidence(
@@ -1174,7 +1176,8 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
         effectiveArgs,
         payload,
         extractedCmd,
-        options.deliveryTestCommand || ""
+        options.deliveryTestCommand || "",
+        fsCache
       )
     : null;
   const planFields = {
@@ -1378,10 +1381,10 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     const rawArgCwd = nonEmptyString(effectiveArgs.Cwd ?? effectiveArgs.cwd);
     const isRunChecks = bareTool === "run_checks";
     const cmdRunDir = isRunChecks
-      ? resolveCommandPackageDir("", rawArgCwd, payloadCwd, wsRoots) || rawArgCwd || payloadCwd
-      : resolveCommandPackageDir(cmdStr, rawArgCwd, payloadCwd, wsRoots) || rawArgCwd || payloadCwd;
+      ? resolveCommandPackageDir("", rawArgCwd, payloadCwd, wsRoots, fsCache) || rawArgCwd || payloadCwd
+      : resolveCommandPackageDir(cmdStr, rawArgCwd, payloadCwd, wsRoots, fsCache) || rawArgCwd || payloadCwd;
     const checkItems = isRunChecks
-      ? extractRunChecksItems(effectiveArgs, options.deliveryTestCommand || "", payloadCwd, wsRoots)
+      ? extractRunChecksItems(effectiveArgs, options.deliveryTestCommand || "", payloadCwd, wsRoots, fsCache)
       : [];
     const matchesCustom = Boolean(
       !isRunChecks && options.deliveryTestCommand && matchesCustomCheckCommand(cmdStr, options.deliveryTestCommand)
@@ -1404,7 +1407,7 @@ export function classifyToolEvents(payload, nowMs = Date.now(), options = {}) {
     );
     const verifyScopeMeta =
       !isRunChecks && baseIsVerify && !isReadOnlyCmd
-        ? extractVerifyScopes(cmdStr, rawArgCwd, payloadCwd, wsRoots, options.deliveryTestCommand || "")
+        ? extractVerifyScopes(cmdStr, rawArgCwd, payloadCwd, wsRoots, options.deliveryTestCommand || "", fsCache)
         : null;
     const verifyScopes =
       verifyScopeMeta && verifyScopeMeta.scopes.length > 0 ? verifyScopeMeta.scopes : null;
