@@ -29,12 +29,12 @@
 
 ```powershell
 # Windows（PowerShell 一行直装）
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.1/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux（一行直装）
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.1/install.sh | sh
 ```
 
 **装好即刻生效：** 默认开启**「免费版保护」**、**「自动重试 3 次」**与**「防偷懒/防伪绿守卫（0 额外额度）」**——改完代码测试仍红、试图写 `|| true` 造假通过或留下未实现假桩时自动拦回修到全绿；右侧边栏的 **agy-cmd 自动路由**面板（`sidecar://agy-cmd/panel/`）可随时调参。
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.
 <summary>其他安装方式（离线 SHA-256 稳定包、Git 克隆、纯文字规则、可选 MCP stdio）</summary>
 
 - **离线稳定包（校验 SHA-256）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载正式 ZIP 与 `SHA256SUMS.txt`：
-  - 下例使用通用包。要安装 Go 版，把文件名换成与系统匹配的平台包，如 `agy-cmd-v3.1.0-windows-amd64.zip` 或 `agy-cmd-v3.1.0-darwin-arm64.zip`。Windows 运行 `.\install.ps1 --archive .\agy-cmd-v3.1.0.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v3.1.0.zip --checksums ./SHA256SUMS.txt`。
+  - 下例使用通用包。要安装 Go 版，把文件名换成与系统匹配的平台包，如 `agy-cmd-v3.1.1-windows-amd64.zip` 或 `agy-cmd-v3.1.1-darwin-arm64.zip`。Windows 运行 `.\install.ps1 --archive .\agy-cmd-v3.1.1.zip --checksums .\SHA256SUMS.txt`，macOS / Linux 运行 `sh ./install.sh --archive ./agy-cmd-v3.1.1.zip --checksums ./SHA256SUMS.txt`。
   - 或解压后在目录内运行 `.\install.ps1`（Windows）/ `sh ./install.sh`（macOS / Linux）。
 - **手动克隆仓库**（含 `.git` 目录时，面板在线自更新会自动关闭以防覆盖源码；后续用 `git pull` 更新，或改用上方一行直装）：
 
@@ -150,7 +150,7 @@ node ~/.agents/skills/agy-cmd/scripts/setup-auto-router.mjs --install --standalo
 - **可选写前计划冷审与交付盲审**：全套餐均可在侧栏或 CLI 按需开启（默认均关闭）：① **写码前计划冷审**在 ≥3 文件/高风险方案等待审批前或轻执行派发前，最多调度 1 轮官方内置只读 `research`（1× 原价）做零聊天历史盲审，排查隐含假设、遗漏需求与边界矛盾（单轮说「跳过计划审查」可豁免）；② **改码后独立盲审**在获批计划或轻执行 `self` 完工后，按批准计划条款 vs 实际 Diff 逐条核销（`已实现 / 遗漏 / 偏离原方案`），同时保留测试断言弱化审计、原始终端证据核验与 `Stop` 阶段真实调起核验（漏调 `research` 最多提醒补验 1 次）；③ 兼容 Plannotator 等外部工具导出的结构化批注/划选打回意见，准确判为「打回修订」防误触发轻执行或自动 Boost。宿主没提供 `research` 时，主 Agent 如实声明跳过、不阻断流程。
 - **卡壳止损**：免费版或关 Boost 时，命令连挂 3 次或连改 2 轮仍红，立刻停下盲改，转交只读角色排查根因。会员开 Boost 后，遇到明确疑难任务、连挂 3 次或连改 3 轮仍红（给 Orchestrator 原生“失败 2 次回交 Neon”留出自愈空间），自动派 `DeepInvestigator` / `DeepCoder` 接力，主会话验收结果。
 
-历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/proposals/free-tier-v2.3.md)
+历史设计与调研归档：[多智能体路由调研](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/research/multi-agent-routing-best-practices.md) · [免费档 v2.3 设计提案](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/proposals/free-tier-v2.3.md)
 
 ### 5. 右侧面板与一键自更新
 
@@ -222,7 +222,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check
 node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 ```
 
-运行 Node.js 兼容测试和官方插件严格校验。开发者还可在源码仓库运行 `go test ./...`，完整步骤见[原生运行时验收](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/go-runtime/verification.md)。
+运行 Node.js 兼容测试和官方插件严格校验。开发者还可在源码仓库运行 `go test ./...`，完整步骤见[原生运行时验收](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/go-runtime/verification.md)。
 
 ```bash
 npm test
@@ -242,6 +242,33 @@ npm run pack:release
 ## 近期更新
 
 完整历史版本与安装包见 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases)。
+
+### v3.1.1
+
+#### 本次更新了什么
+
+- 更新耗时较长时，原生版会保留仍在运行的更新任务。多个操作同时触发检查时，也能各自完成策略判断。
+- 安装前会检查更新包的目录、启动文件和事件脚本。包不完整时，保留当前安装。修复了 Windows 短路径导致的更新检查异常。
+- 计划中用 `&&` 串联的检查可以分开执行。通过的部分会被记住，提醒只列出尚未通过的部分。
+- 只改网址或行尾注释前的代码也能触发验证提醒。批量编辑会逐文件检查，子目录中的占位代码修复后会按原路径复核。
+- 批量运行命令时会逐条检查是否改动测试文件。`npm test && echo ok && npm run build` 这样的正常进度输出可以通过检查。
+
+#### 怎么更新
+
+v3 用户在右侧面板依次点击「检查更新」和「立即更新」，现有设置会保留。通过插件管理器安装的用户请在管理器中更新。离线安装请下载对应平台的 ZIP 和同一版本的 `SHA256SUMS.txt`。
+
+#### English Summary
+
+- Keep active updates protected and reject incomplete packages before installation.
+- Count successful checks separately in a verification chain, and catch code changes inside URL strings.
+- Check each command in a batch for test changes while allowing progress messages in a successful command chain.
+
+<details>
+<summary>技术细节与验证 / Technical Details & Verification</summary>
+
+Windows x64 验证覆盖 21 个 Go 包、315 项 Node 测试、147 次 CLI 直接调用对照和 7 组冻结回放。发布页提供通用包、Windows、macOS 和 Linux 的 x64 与 ARM64 平台包，以及校验和文件。
+
+</details>
 
 ### v3.1.0
 
@@ -292,7 +319,7 @@ v3 用户在右侧面板依次点击「检查更新」和「立即更新」。�
 
 原生 ZIP 与通用 ZIP 在 `latest.json` 中分别签名，发布页提供 `SHA256SUMS.txt`。Windows x64 和 Linux x64（WSL）已运行跨进程、竞态和回滚测试。macOS 和 ARM64 进行了交叉构建及包检查，尚未实机运行。实际使用中遇到问题，请在 [Issues](https://github.com/zou172866/Antigravity-agy-cmd/issues) 附系统、版本、安装方式和脱敏复现步骤，勿上传私人会话。
 
-[安装与回退](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/go-runtime/rollout.md) · [功能对照](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/go-runtime/matrix.md)
+[安装与回退](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/go-runtime/rollout.md) · [功能对照](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/go-runtime/matrix.md)
 
 </details>
 

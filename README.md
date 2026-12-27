@@ -29,12 +29,12 @@ Use the pinned installer for **Windows, macOS or Linux on x64 or ARM64**. It sel
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.1/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.1/install.sh | sh
 ```
 
 **Active immediately after reload:** **Free-Tier Protection**, **Auto-Retry (3×)**, and the zero-quota **Anti-Shortcut Integrity Guard** turn on by default—failing tests, fake-green masking (`|| true`), or unimplemented stubs bounce the agent back to fix instead of stopping early, and the right-hand **agy-cmd Auto-Router** panel (`sidecar://agy-cmd/panel/`) opens live controls.
@@ -43,7 +43,7 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.1.
 <summary>Other install options (offline SHA-256 ZIP, Git clone, standalone rules, optional MCP stdio)</summary>
 
 - **Offline stable ZIP (with SHA-256 verification)**: download the official ZIP and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - The example uses the portable package. To install Go, substitute a matching filename such as `agy-cmd-v3.1.0-windows-amd64.zip` or `agy-cmd-v3.1.0-darwin-arm64.zip`. Run `.\install.ps1 --archive .\agy-cmd-v3.1.0.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v3.1.0.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
+  - The example uses the portable package. To install Go, substitute a matching filename such as `agy-cmd-v3.1.1-windows-amd64.zip` or `agy-cmd-v3.1.1-darwin-arm64.zip`. Run `.\install.ps1 --archive .\agy-cmd-v3.1.1.zip --checksums .\SHA256SUMS.txt` (Windows) or `sh ./install.sh --archive ./agy-cmd-v3.1.1.zip --checksums ./SHA256SUMS.txt` (macOS / Linux).
   - Or extract and run `.\install.ps1` (Windows) / `sh ./install.sh` (macOS / Linux) inside the unpacked folder.
 - **Manual Git clone** (a `.git` checkout inside `plugins/agy-cmd` disables Sidecar self-update to protect your working tree; update with `git pull` or use the one-line installer above):
 
@@ -150,7 +150,7 @@ To override the retry budget for a single turn, include `这次最多重试 5 �
 - **Optional pre-plan cold review & post-edit reconciliation**: available on all tiers and off by default: (1) **Pre-code plan cold review** dispatches at most 1 round of the built-in read-only `research` subagent (1× standard quota, zero chat history) before ≥3-file/high-risk plan approval or light-executor dispatch to surface hidden assumptions, missing requirements, and boundary contradictions (say `skip plan review` or `跳过计划审查` to bypass for one turn); (2) **Post-code blind review** reconciles every approved plan clause against the actual diff (`已实现 / 遗漏 / 偏离原方案`) while preserving test-assertion weakening audits, raw terminal evidence checks, and `Stop`-phase invocation enforcement (prompting at most once if `research` was skipped); (3) **External annotation revision guard** accurately classifies structured rejection/redline feedback (such as Plannotator exports) as revision-requested instead of approved, preventing accidental light-executor or Boost dispatch. If `research` is unavailable, the main agent notes the skip without blocking.
 - **Stuck-loop circuit breaker**: on free plans (or with Boost off), 3 consecutive command failures or 2 edit-fail cycles pause blind edits and switch to read-only root-cause diagnosis. With paid Boost enabled, explicit hard debugging tasks, 3 consecutive command failures, or 3 edit-fail cycles (leaving Orchestrator's native 2-failure planner hand-back room to self-heal) dispatch `DeepInvestigator` / `DeepCoder` while the main session verifies the fix.
 
-Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/proposals/free-tier-v2.3.md)
+Historical design & architecture archive: [Routing research](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/research/multi-agent-routing-best-practices.md) · [Free-tier v2.3 proposal](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/proposals/free-tier-v2.3.md)
 
 ### 5. Sidecar panel & verified self-updates
 
@@ -222,7 +222,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --sync-check
 node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 ```
 
-Run the Node compatibility tests and the official plugin validator. To test the native runtime from a source checkout, run `go test ./...` and follow the [verification guide](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/go-runtime/verification.md).
+Run the Node compatibility tests and the official plugin validator. To test the native runtime from a source checkout, run `go test ./...` and follow the [verification guide](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/go-runtime/verification.md).
 
 ```bash
 npm test
@@ -242,6 +242,33 @@ npm run pack:release
 ## Recent Updates
 
 See [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases) for full release history and verified packages.
+
+### v3.1.1
+
+#### What's changed
+
+- Long updates keep their lock while the owner is alive. Concurrent hooks can make independent policy decisions during cleanup.
+- The updater checks package layout, startup files and event handlers before replacing an installation. Windows update checks now handle short paths consistently.
+- Run checks joined by `&&` separately. Reminders list only the outstanding checks.
+- URL edits and code changes before trailing comments now count as source changes. Batch edits are checked per file, and fixes to placeholders are verified in the original subdirectory.
+- Each command in a batch is checked for test file changes. Progress messages in commands such as `npm test && echo ok && npm run build` no longer trigger a false alarm.
+
+#### How to update
+
+In the v3 side panel, select **检查更新** and then **立即更新**. Your settings are preserved. If you installed through a plugin manager, update there. For offline installation, download the matching ZIP and `SHA256SUMS.txt` from the same release.
+
+#### English Summary
+
+- Keep active updates protected and reject incomplete packages before installation.
+- Count successful checks separately in a verification chain, and catch code changes inside URL strings.
+- Check each command in a batch for test changes while allowing progress messages in a successful command chain.
+
+<details>
+<summary>Technical Details & Verification</summary>
+
+Windows x64 verification covered 21 Go packages, 315 Node tests, 147 direct CLI calls and seven frozen replay suites. The release includes a portable ZIP, x64 and ARM64 packages for Windows, macOS and Linux, and a checksum file.
+
+</details>
 
 ### v3.1.0
 
@@ -285,7 +312,7 @@ Back up active sessions and settings. Use the [pinned installer](#quick-install)
 <details>
 <summary>Technical Details & Verification</summary>
 
-Process, race and rollback tests ran on Windows x64 and Linux x64 under WSL. macOS and ARM64 builds were cross-compiled and inspected. Native runs on those platforms remain unverified. See [rollout and rollback](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.0/docs/go-runtime/rollout.md). Include the OS, install method and a redacted reproducer in [bug reports](https://github.com/zou172866/Antigravity-agy-cmd/issues).
+Process, race and rollback tests ran on Windows x64 and Linux x64 under WSL. macOS and ARM64 builds were cross-compiled and inspected. Native runs on those platforms remain unverified. See [rollout and rollback](https://github.com/zou172866/Antigravity-agy-cmd/blob/v3.1.1/docs/go-runtime/rollout.md). Include the OS, install method and a redacted reproducer in [bug reports](https://github.com/zou172866/Antigravity-agy-cmd/issues).
 
 </details>
 
