@@ -100,6 +100,60 @@ function Download-HttpsFile([string]$Url, [string]$OutFile, [int]$TimeoutSec = 6
   Fail-Install "Too many redirects downloading $Url"
 }
 
+function Format-Win32Arg([string]$Arg) {
+  if ($null -eq $Arg -or $Arg.Length -eq 0) { return '""' }
+  if ($Arg -notmatch '[\s"]') { return $Arg }
+  $sb = New-Object System.Text.StringBuilder
+  [void]$sb.Append('"')
+  $bsCount = 0
+  for ($k = 0; $k -lt $Arg.Length; $k++) {
+    $ch = $Arg[$k]
+    if ($ch -eq '\') {
+      $bsCount++
+    } elseif ($ch -eq '"') {
+      [void]$sb.Append('\', ($bsCount * 2) + 1)
+      [void]$sb.Append('"')
+      $bsCount = 0
+    } else {
+      if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount); $bsCount = 0 }
+      [void]$sb.Append($ch)
+    }
+  }
+  if ($bsCount -gt 0) { [void]$sb.Append('\', $bsCount * 2) }
+  [void]$sb.Append('"')
+  return $sb.ToString()
+}
+
+function Invoke-ExternalProcess([string]$FilePath, [object[]]$ArgumentList) {
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $psi.FileName = $FilePath
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+  $psi.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+  $formatted = @()
+  foreach ($a in $ArgumentList) { $formatted += (Format-Win32Arg ([string]$a)) }
+  $psi.Arguments = ($formatted -join " ")
+  $proc = [System.Diagnostics.Process]::Start($psi)
+  try {
+    $errTask = $proc.StandardError.ReadToEndAsync()
+    $out = $proc.StandardOutput.ReadToEnd()
+    $proc.WaitForExit()
+    $err = $errTask.GetAwaiter().GetResult()
+    if ($out.Length -gt 0) {
+      [Console]::Out.Write($out)
+    }
+    if ($err.Length -gt 0) {
+      [Console]::Error.Write($err)
+    }
+    return [int]$proc.ExitCode
+  } finally {
+    $proc.Dispose()
+  }
+}
+
 # Local platform bundles always use their own executable. The portable
 # installer below is reserved for checkouts and the existing universal ZIP.
 if ($ScriptPath) {
@@ -113,12 +167,12 @@ if ($ScriptPath) {
         ((Get-Item -LiteralPath (Split-Path -Parent $Native)).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
       Fail-Install "Unexpected native executable. Use a complete platform package."
     }
-    & $Native installer @args
-    exit $LASTEXITCODE
+    $NativeExit = Invoke-ExternalProcess -FilePath $Native -ArgumentList (@("installer") + $args)
+    exit $NativeExit
   }
 }
 
-$TargetVersion = if ($env:AGY_CMD_VERSION) { $env:AGY_CMD_VERSION } else { "" }
+$ExplicitVersion = ""
 $ArchivePath = ""
 $ChecksumsPath = ""
 $ExplicitSha256 = ""
@@ -127,7 +181,7 @@ $ForwardArgs = @()
 for ($i = 0; $i -lt $args.Count; $i++) {
   $tok = [string]$args[$i]
   if (($tok -eq "--version" -or $tok -eq "-Version") -and ($i + 1 -lt $args.Count)) {
-    $TargetVersion = [string]$args[++$i]
+    $ExplicitVersion = [string]$args[++$i]
   } elseif (($tok -eq "--archive" -or $tok -eq "-Archive") -and ($i + 1 -lt $args.Count)) {
     $ArchivePath = [string]$args[++$i]
   } elseif (($tok -eq "--checksums" -or $tok -eq "-Checksums") -and ($i + 1 -lt $args.Count)) {
@@ -138,6 +192,7 @@ for ($i = 0; $i -lt $args.Count; $i++) {
     $ForwardArgs += $tok
   }
 }
+$TargetVersion = if ($ExplicitVersion) { $ExplicitVersion } elseif (-not $ArchivePath -and $env:AGY_CMD_VERSION) { $env:AGY_CMD_VERSION } else { "" }
 
 function Get-NativePlatform {
   try { $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() }
@@ -151,7 +206,7 @@ function Get-NativeDigest([string]$Sums, [string]$Name) {
   if (-not $Sums -or (Get-Item -LiteralPath $Sums).Length -gt 65536) { Fail-Install "Missing or oversized checksums file" }
   $hash = ""
   foreach ($line in [IO.File]::ReadLines((Resolve-Path -LiteralPath $Sums).Path)) {
-    if ($line.Trim() -match '^(\S+)\s+\*?(.+)$' -and [IO.Path]::GetFileName($Matches[2]) -ceq $Name) {
+    if ($line.TrimStart([char]0xFEFF).Trim() -match '^(\S+)\s+\*?(.+)$' -and [IO.Path]::GetFileName($Matches[2]) -ceq $Name) {
       $item = $Matches[1]
       if ($item -notmatch '^[a-f0-9]{64}$' -or ($hash -and $hash -ne $item)) { Fail-Install "Invalid or conflicting SHA-256 digests" }
       $hash = $item
@@ -267,8 +322,8 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($Entry, $CLI)
       } finally { $Archive.Dispose() }
       if ($TargetVersion) { $ForwardArgs += @("--version", $TargetVersion) }
-      & $CLI installer --archive $Snapshot --sha256 $Expected @ForwardArgs
-      if ($LASTEXITCODE -ne 0) { Fail-Install "Native installation failed" $LASTEXITCODE }
+      $CliExit = Invoke-ExternalProcess -FilePath $CLI -ArgumentList (@("installer", "--archive", $Snapshot, "--sha256", $Expected) + $ForwardArgs)
+      if ($CliExit -ne 0) { Fail-Install "Native installation failed" $CliExit }
       return
     }
 
@@ -306,7 +361,7 @@ if (explicitSha) {
     fail("Error: Checksums file not found: " + sumsPath);
   }
   const found = new Set();
-  for (const rawLine of fs.readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+  for (const rawLine of fs.readFileSync(sumsPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
@@ -478,27 +533,15 @@ process.stdout.write(found + "\n");
 
   $RunExit = 1
   if ($SetupKind -eq "mjs") {
-    $prevEap = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      & node $SetupScript --install @ForwardArgs
-      $RunExit = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $prevEap
-    }
+    $NodeBin = (Get-Command node -ErrorAction Stop).Source
+    $RunExit = Invoke-ExternalProcess -FilePath $NodeBin -ArgumentList (@($SetupScript, "--install") + $ForwardArgs)
   } else {
     $PythonBin = Find-LegacyPython
     if (-not $PythonBin) {
       Fail-Install "Installing legacy agy-cmd archive requires Python 3.8+ (current releases only require Node.js 20+)."
     }
-    $prevEap = $ErrorActionPreference
-    try {
-      $ErrorActionPreference = "Continue"
-      & $PythonBin -B $SetupScript --install @ForwardArgs
-      $RunExit = $LASTEXITCODE
-    } finally {
-      $ErrorActionPreference = $prevEap
-    }
+    $PythonExe = (Get-Command $PythonBin -ErrorAction Stop).Source
+    $RunExit = Invoke-ExternalProcess -FilePath $PythonExe -ArgumentList (@("-B", $SetupScript, "--install") + $ForwardArgs)
   }
   if ($RunExit -ne 0) {
     Fail-Install "agy-cmd installer failed with exit code $RunExit" $RunExit

@@ -42,7 +42,8 @@ find_legacy_python() {
   return 1
 }
 
-TARGET_VERSION="${AGY_CMD_VERSION:-}"
+EXPLICIT_VERSION=""
+TARGET_VERSION=""
 ARCHIVE_PATH=""
 CHECKSUMS_PATH=""
 EXPLICIT_SHA256=""
@@ -60,7 +61,7 @@ while [ "$IDX" -lt "$ORIG_COUNT" ]; do
         echo "Error: --version requires a SemVer release tag (e.g. $DEFAULT_VERSION)." >&2
         exit 1
       fi
-      TARGET_VERSION="$1"
+      EXPLICIT_VERSION="$1"
       shift
       IDX=$((IDX + 1))
       ;;
@@ -96,6 +97,12 @@ while [ "$IDX" -lt "$ORIG_COUNT" ]; do
       ;;
   esac
 done
+
+if [ -n "$EXPLICIT_VERSION" ]; then
+  TARGET_VERSION="$EXPLICIT_VERSION"
+elif [ -z "$ARCHIVE_PATH" ]; then
+  TARGET_VERSION="${AGY_CMD_VERSION:-}"
+fi
 
 require_node() {
   if ! command -v node >/dev/null 2>&1; then
@@ -277,7 +284,7 @@ if (explicitSha) {
     fail("Error: Checksums file not found: " + sumsPath);
   }
   const found = new Set();
-  for (const rawLine of fs.readFileSync(sumsPath, "utf8").split(/\r?\n/)) {
+  for (const rawLine of fs.readFileSync(sumsPath, "utf8").replace(/^\uFEFF/, "").split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const m = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);

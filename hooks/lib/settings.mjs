@@ -221,6 +221,7 @@ export function withSettingsLock(stateDir, fn, options = {}) {
     maxWaitMs,
     staleMs,
     deadPidGraceMs: SETTINGS_LOCK_DEAD_PID_GRACE_MS,
+    ...(options.maxLockAgeMs !== undefined ? { maxLockAgeMs: options.maxLockAgeMs } : {}),
     stepMs: SETTINGS_LOCK_STEP_MS,
     isPidAliveFn: options.isPidAlive,
     reentrant: false,

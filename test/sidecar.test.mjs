@@ -44,6 +44,7 @@ import {
 } from "../sidecars/panel/host-liveness.mjs";
 import {
   createCleanShutdown,
+  createStandaloneRuntime,
   createStandaloneServer,
   maybeStartHostLivenessGuard,
   renderPanelHtml
@@ -4272,5 +4273,39 @@ test("Anti-Shortcut settings & UI: legacy defaults, strictDeliveryMode toggles w
     assert.ok(endIdx > startIdx, `index.html missing </details> for #${rowId}`);
     const block = html.slice(startIdx, endIdx);
     assert.match(block, /适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启/, `missing tier/cost guidance in #${rowId}`);
+  }
+});
+
+test("Audit P2-5g: standalone shutdownCleanly does not stall on dead recovery or interrupted update markers", async (t) => {
+  const dir = makeTmpDir("agy-cmd-p25g-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const pluginRoot = path.join(dir, "plugin");
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(pluginRoot, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+  const markerPath = path.join(pluginRoot, UPDATE_MARKER_NAME);
+
+  for (const phase of ["recovery", "interrupted"]) {
+    const marker =
+      phase === "recovery"
+        ? { schemaVersion: 2, pid: 99999991, startedAt: Date.now() - 5000, phase: "recovery" }
+        : { schemaVersion: 2, pid: 99999991, startedAt: Date.now() - 5000, phase: "replacing" };
+    fs.writeFileSync(markerPath, JSON.stringify(marker) + "\n", "utf8");
+
+    let exitedWith = null;
+    const rt = createStandaloneRuntime({
+      stateDir,
+      pluginRoot,
+      env: { ...process.env, AGY_CMD_DISABLE_AUTO_UPDATE_CHECK: "1" },
+      exit: (code) => {
+        exitedWith = code;
+      },
+      log: () => {}
+    });
+    const t0 = Date.now();
+    await rt.shutdownCleanly(0);
+    const elapsed = Date.now() - t0;
+    assert.equal(exitedWith, 0, `shutdown must complete cleanly for phase=${phase}`);
+    assert.ok(elapsed < 2000, `shutdown must not stall on dead ${phase} marker (took ${elapsed}ms)`);
   }
 });

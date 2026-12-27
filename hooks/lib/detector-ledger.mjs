@@ -327,7 +327,9 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
             isVerify: true,
             ...(ev.verifyFakeGreen ? { isFakeGreen: true } : {}),
             ...(ev.verifySubset ? { isFilteredSubset: true } : {}),
-            ...(ev.editCwd ? { runDir: ev.editCwd } : {}),
+            ...(ev.verifyScopes ? { verifyScopes: ev.verifyScopes } : {}),
+            ...(ev.verifyIsChain ? { isVerifyChain: true } : {}),
+            ...(ev.verifyRunDir || ev.editCwd ? { runDir: ev.verifyRunDir || ev.editCwd } : {}),
             cmd: ev.verifyCmd || "verify",
             errSig: editOut.verifyResult.errSig
           });
@@ -411,7 +413,9 @@ export function reconcileEventsWithTranscript(events, transcriptTail = null, pre
             isVerify: true,
             ...(ev.verifyFakeGreen ? { isFakeGreen: true } : {}),
             ...(ev.verifySubset ? { isFilteredSubset: true } : {}),
-            ...(ev.editCwd ? { runDir: ev.editCwd } : {}),
+            ...(ev.verifyScopes ? { verifyScopes: ev.verifyScopes } : {}),
+            ...(ev.verifyIsChain ? { isVerifyChain: true } : {}),
+            ...(ev.verifyRunDir || ev.editCwd ? { runDir: ev.verifyRunDir || ev.editCwd } : {}),
             cmd: ev.verifyCmd || "verify",
             errSig: cached.verifyResult.errSig || ""
           });
@@ -1178,7 +1182,11 @@ function collectTurnIntegrityFacts(events, turnFloorTs = 0, turnFloorStep = -1, 
             }
             const nextList = [...merged.values()];
             if (nextList.length > 0) {
-              execStubMap.set(entry.key, { ...(prev || entry), execStubs: nextList });
+              execStubMap.set(entry.key, {
+                ...(prev || entry),
+                ...(entry.absPath && !prev?.absPath ? { absPath: entry.absPath } : {}),
+                execStubs: nextList
+              });
             } else {
               execStubMap.delete(entry.key);
             }

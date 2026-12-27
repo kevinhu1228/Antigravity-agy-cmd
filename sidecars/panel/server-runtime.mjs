@@ -46,6 +46,10 @@ function hasActiveSidecarUpdateMarker(markerPath) {
   return state === "active" || state === "recovery" || state === "interrupted";
 }
 
+function isSidecarUpdateMarkerActive(markerPath) {
+  return getUpdateMarkerStatus(markerPath) === "active";
+}
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, "../..");
 const HTML_PATH = path.join(__dirname, "index.html");
@@ -65,8 +69,6 @@ const WATCHED_BACKEND_FILES = [
   path.join(__dirname, "version-update.mjs"),
   path.resolve(__dirname, "../../hooks/lib/diagnostics.mjs"),
   path.resolve(__dirname, "../../hooks/lib/command-intent.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/plan-verification.mjs"),
-  path.resolve(__dirname, "../../hooks/lib/test-audit.mjs"),
   path.resolve(__dirname, "../../hooks/lib/fs-atomic.mjs"),
   path.resolve(__dirname, "../../hooks/lib/settings.mjs"),
   path.resolve(__dirname, "../../hooks/lib/state.mjs"),
@@ -1052,7 +1054,7 @@ export function createStandaloneRuntime({
   let server = null;
 
   const shutdownCleanly = createCleanShutdown({
-    isBusy: () => isPluginUpdateInFlight() || hasActiveSidecarUpdateMarker(updateMarkerPath),
+    isBusy: () => isPluginUpdateInFlight() || isSidecarUpdateMarkerActive(updateMarkerPath),
     exit,
     onClose: async () => {
       scheduler?.stop?.();
@@ -1191,7 +1193,7 @@ export async function start({ bootRecovery = null } = {}) {
     let reloadWatcher = null;
     let autoUpdateScheduler = null;
     const shutdownCleanly = createCleanShutdown({
-      isBusy: () => isPluginUpdateInFlight() || hasActiveSidecarUpdateMarker(updateMarkerPath),
+      isBusy: () => isPluginUpdateInFlight() || isSidecarUpdateMarkerActive(updateMarkerPath),
       onClose: async () => {
         reloadWatcher?.stop?.();
         reloadWatcher = null;

@@ -96,7 +96,7 @@ export const normalizeLf = (t) => String(t || "").replace(/\r\n/g, "\n").replace
 const sleepMs = (ms) => { if (ms > 0) try { Atomics.wait(WAIT_BUF, 0, 0, ms | 0); } catch {} };
 const isPidAlive = (pid) => {
   if (!Number.isInteger(pid) || pid <= 0) return false;
-  try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; }
+  try { process.kill(pid, 0); return true; } catch (e) { return e?.code !== "ESRCH"; }
 };
 const lstatOrNull = (p) => { try { return fs.lstatSync(p); } catch (e) { if (e?.code === "ENOENT") return null; throw e; } };
 const isFile = (p) => { try { return fs.statSync(p).isFile(); } catch { return false; } };
@@ -158,16 +158,92 @@ function movePath(src, dst) {
 
 export const getUpdateLockPath = (dir) => path.join(path.dirname(dir), `.${path.basename(dir)}-update.lock`);
 
+const LOCK_MAX_AGE_MS = 10 * 60_000;
+const RECLAIM_GUARD_STALE_MS = 5000;
+const activeCliLockTokens = new Set();
+
+function isCliLockLiveOwner(info, aliveFn) {
+  if (!info || typeof info !== "object" || !Number.isInteger(info.pid) || info.pid <= 0) return false;
+  if (info.pid === process.pid) return true;
+  return Boolean(aliveFn(info.pid));
+}
+
+function readLockInfoResultSync(p) {
+  let raw;
+  try { raw = fs.readFileSync(p, "utf8"); } catch (e) {
+    if (e?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  try {
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) return { status: "ok", info: parsed };
+  } catch {}
+  return { status: "corrupt", info: null };
+}
+
 function checkLockStale(lockPath, staleMs, graceMs, aliveFn) {
   let st; try { st = fs.statSync(lockPath); } catch { return { stale: false, token: null }; }
   const age = Date.now() - st.mtimeMs;
-  const info = readJsonOrNull(lockPath);
-  if (info && typeof info === "object" && Number.isInteger(info.pid)) {
+  const res = readLockInfoResultSync(lockPath);
+  if (res.status === "missing" || res.status === "unreadable") return { stale: false, token: null };
+  const info = res.info;
+  if (info && typeof info === "object" && Number.isInteger(info.pid) && info.pid > 0) {
     const token = typeof info.token === "string" ? info.token : null;
-    if (info.pid === process.pid || aliveFn(info.pid)) return { stale: false, token };
+    if (isCliLockLiveOwner(info, aliveFn)) return { stale: false, token };
     return { stale: age >= graceMs, token };
   }
   return { stale: age > staleMs, token: null };
+}
+
+function tryReclaimCliLock(lockPath, expectedToken, staleMs, graceMs, aliveFn) {
+  const guardPath = `${lockPath}.reclaim.lock`;
+  const guardToken = crypto.randomBytes(8).toString("hex");
+  try {
+    const gfd = fs.openSync(guardPath, "wx");
+    try { fs.writeFileSync(gfd, JSON.stringify({ pid: process.pid, token: guardToken, ts: Date.now() }) + "\n", "utf8"); }
+    finally { try { fs.closeSync(gfd); } catch {} }
+  } catch (e) {
+    if (e?.code === "EEXIST") {
+      try {
+        const gst = fs.statSync(guardPath);
+        const gRes = readLockInfoResultSync(guardPath);
+        if (gRes.status === "ok" || gRes.status === "corrupt") {
+          const gInfo = gRes.info;
+          const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+          const gDead = hasValidPid && gInfo.pid !== process.pid && !aliveFn(gInfo.pid);
+          if (gDead || (!hasValidPid && Date.now() - gst.mtimeMs > RECLAIM_GUARD_STALE_MS)) fs.unlinkSync(guardPath);
+        }
+      } catch {}
+    }
+    return false;
+  }
+  try {
+    const c2 = checkLockStale(lockPath, staleMs, graceMs, aliveFn);
+    if (!c2.stale || (expectedToken !== null && c2.token !== expectedToken)) return false;
+    const tmp = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    try { fs.renameSync(lockPath, tmp); } catch { return false; }
+    const movedRes = readLockInfoResultSync(tmp);
+    const moved = movedRes.info;
+    const shouldRestore =
+      movedRes.status === "unreadable" ||
+      Boolean(moved && (expectedToken === null || moved.token !== expectedToken) && isCliLockLiveOwner(moved, aliveFn));
+    if (shouldRestore) {
+      try {
+        fs.linkSync(tmp, lockPath);
+        try { fs.unlinkSync(tmp); } catch {}
+      } catch (le) {
+        if (le?.code !== "EEXIST" && !fs.existsSync(lockPath)) {
+          try { fs.renameSync(tmp, lockPath); } catch {}
+        }
+      }
+      return false;
+    }
+    try { fs.unlinkSync(tmp); } catch {}
+    return true;
+  } finally {
+    const gCur = readLockInfoResultSync(guardPath);
+    if (gCur.status === "ok" && gCur.info?.token === guardToken) try { fs.unlinkSync(guardPath); } catch {}
+  }
 }
 
 function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleMs = LOCK_STALE_MS, graceMs = 100, stepMs = 8, aliveFn = isPidAlive, onTimeout } = {}) {
@@ -182,17 +258,14 @@ function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleM
       catch (e) { try { fs.closeSync(fd); } catch {} try { fs.unlinkSync(lockPath); } catch {} throw e; }
       try { fs.closeSync(fd); } catch {}
       acquired = true;
+      activeCliLockTokens.add(token);
       break;
     } catch (e) {
       if (e?.code !== "EEXIST" && !(WIN && ["EPERM", "EACCES", "EBUSY"].includes(e?.code))) throw e;
       if (e?.code === "EEXIST") {
         const c1 = checkLockStale(lockPath, staleMs, graceMs, aliveFn);
-        if (c1.stale) {
-          const c2 = checkLockStale(lockPath, staleMs, graceMs, aliveFn);
-          if (c2.stale && (c1.token === null || c2.token === c1.token)) {
-            const tmp = `${lockPath}.reclaim.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-            try { fs.renameSync(lockPath, tmp); try { fs.unlinkSync(tmp); } catch {} continue; } catch {}
-          }
+        if (c1.stale && tryReclaimCliLock(lockPath, c1.token, staleMs, graceMs, aliveFn)) {
+          continue;
         }
       }
       if (process.hrtime.bigint() >= deadline) throw onTimeout ? onTimeout() : new UpdateTransactionError("busy", "检测到另一进程正在恢复或更新 agy-cmd 插件，请稍后再试。");
@@ -200,6 +273,7 @@ function withExclusiveLock(lockPath, fn, { op = "lock", maxWaitMs = 1000, staleM
     }
   }
   const release = () => {
+    activeCliLockTokens.delete(token);
     if (!acquired) return;
     const cur = readJsonOrNull(lockPath);
     if (cur && cur.token === token) try { fs.unlinkSync(lockPath); } catch {}
@@ -456,7 +530,7 @@ const VALID_LIGHT_MODES = new Set(["off", "plan_approved", "auto"]);
 const VALID_LIGHT_MODELS = new Set(["flash", "flash_lite", "same_low"]);
 const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 const VALID_STAR_STATES = new Set(["pending", "clicked", "dismissed", "copied_cli"]);
-const CD_SEG_RE = /^(?:cd(?:\s+\/d)?|pushd|Set-Location(?:\s+-Path)?)\s+(.+)$/i;
+const CD_SEG_RE = /^(?:cd(?:\s+\/d)?|pushd|(?:Set-Location|Push-Location)(?:\s+-(?:Literal)?Path)?)\s+(.+)$/i;
 
 function collapseUnquotedWs(raw) {
   if (typeof raw !== "string" || !raw) return "";
@@ -501,7 +575,7 @@ function fallbackInspectCustomCmd(raw) {
     if (ch === ";") {
       const seg = cur.trim();
       if (!seg) return { ok: false, normalized, error: "自定义验证命令包含空的分号命令段" };
-      if (!CD_SEG_RE.test(seg)) return { ok: false, normalized, error: "自定义验证命令仅允许在 cd/pushd/Set-Location 后使用分号（;），其余多段请使用 && 连接" };
+      if (!CD_SEG_RE.test(seg)) return { ok: false, normalized, error: "自定义验证命令仅允许在 cd/pushd/Set-Location/Push-Location 后使用分号（;），其余多段请使用 && 连接" };
       parts.push(seg); cur = ""; lastSep = ";";
       if (parts.length > 32) return { ok: false, normalized, error: "自定义验证命令分段过多（最多支持 8 个执行段）" };
       continue;
@@ -548,9 +622,10 @@ function fallbackReadSettings(stateDir, { strict = false } = {}) {
     return fallbackDefaults();
   }
   const def = fallbackDefaults();
-  const tier = raw.planTier === "paid" ? "paid" : "free";
-  const hasVer = Object.hasOwn(raw, "version");
-  const isCurVer = hasVer && typeof raw.version !== "boolean" && raw.version !== null && raw.version !== "" && Number.isFinite(Number(raw.version)) && Number(raw.version) >= SETTINGS_VERSION;
+  const rawWithVer = Object.hasOwn(raw, "version") ? raw : { ...raw, version: 0 };
+  const tier = rawWithVer.planTier === "paid" ? "paid" : "free";
+  const hasVer = Object.hasOwn(rawWithVer, "version");
+  const isCurVer = hasVer && typeof rawWithVer.version !== "boolean" && rawWithVer.version !== null && rawWithVer.version !== "" && Number.isFinite(Number(rawWithVer.version)) && Number(rawWithVer.version) >= SETTINGS_VERSION;
   const isLegacyPlanBoost = hasVer && !isCurVer;
   const rawStats = raw.stats && typeof raw.stats === "object" && !Array.isArray(raw.stats) ? raw.stats : {};
   const totalRetries = Number.isFinite(Number(rawStats.totalAutoRetries)) && Number(rawStats.totalAutoRetries) >= 0 ? Math.floor(Number(rawStats.totalAutoRetries)) : 0;
@@ -1110,10 +1185,10 @@ export function syncPluginBundleIfNeeded(targetDir, { libs = null, failAfterMove
   }
 
   const scFp = path.join(targetDir, "sidecars", "panel", "sidecar.json");
-  const installedSc = isFileNoLink(scFp) ? readJsonOrNull(scFp) : null;
-  const previousVersion = readPluginVersionSync(targetDir);
+  const initialSc = isFileNoLink(scFp) ? readJsonOrNull(scFp) : null;
   const targetVersion = readPluginVersionSync(SELF_SOURCE_ROOT);
-  const freshInstall = !isFile(path.join(targetDir, "plugin.json"));
+  let previousVersion = "";
+  let freshInstall = false;
 
   const workDir = fs.mkdtempSync(path.join(path.dirname(targetDir), UPDATE_WORK_PREFIX));
   const stageDir = path.join(workDir, "next"), backupDir = path.join(workDir, "backup");
@@ -1146,7 +1221,7 @@ export function syncPluginBundleIfNeeded(targetDir, { libs = null, failAfterMove
         const rel = `${dir}/${sub}`, s = path.join(SELF_SOURCE_ROOT, rel), d = path.join(stageDir, rel);
         fs.mkdirSync(path.dirname(d), { recursive: true });
         if (rel === "sidecars/panel/sidecar.json" && libs?.updateMod?.preservePinnedNodeCommand) {
-          fs.writeFileSync(d, libs.updateMod.preservePinnedNodeCommand(fs.readFileSync(s), installedSc));
+          fs.writeFileSync(d, libs.updateMod.preservePinnedNodeCommand(fs.readFileSync(s), initialSc));
         } else if (rel === "rules/AGENTS.md") {
           fs.writeFileSync(d, normalizeLf(RULE_BODY), "utf8");
         } else {
@@ -1159,12 +1234,23 @@ export function syncPluginBundleIfNeeded(targetDir, { libs = null, failAfterMove
 
     fs.mkdirSync(targetDir, { recursive: true });
     const token = crypto.randomBytes(8).toString("hex");
-    const baseMarker = {
-      schemaVersion: 2, pid: process.pid, token, source: "node-cli", startedAt: Date.now(),
-      previousVersion, targetVersion, workDirName: path.basename(workDir), journalFile: UPDATE_JOURNAL_NAME
-    };
+    let baseMarker = null;
     withUpdateLock(targetDir, () => {
       if (existsAny(mp)) recoverInterruptedUpdate(targetDir, { reclaimStale: true, lockHeld: true });
+      // Re-read installed version, freshInstall, and pinned sidecar command AFTER
+      // acquiring the lock & recovering so concurrent Sidecar updates never drift rollback checks.
+      previousVersion = readPluginVersionSync(targetDir);
+      freshInstall = !isFile(path.join(targetDir, "plugin.json"));
+      const lockedSc = isFileNoLink(scFp) ? readJsonOrNull(scFp) : null;
+      const stageScPath = path.join(stageDir, "sidecars", "panel", "sidecar.json");
+      const srcScPath = path.join(SELF_SOURCE_ROOT, "sidecars", "panel", "sidecar.json");
+      if (lockedSc && libs?.updateMod?.preservePinnedNodeCommand && isFile(srcScPath) && isFile(stageScPath)) {
+        fs.writeFileSync(stageScPath, libs.updateMod.preservePinnedNodeCommand(fs.readFileSync(srcScPath), lockedSc));
+      }
+      baseMarker = {
+        schemaVersion: 2, pid: process.pid, token, source: "node-cli", startedAt: Date.now(),
+        previousVersion, targetVersion, workDirName: path.basename(workDir), journalFile: UPDATE_JOURNAL_NAME
+      };
       try { writeMarker(mp, { ...baseMarker, phase: "staging" }, true); }
       catch (e) { if (e?.code === "EEXIST") throw new UpdateTransactionError("busy", "检测到另一进程正在更新 agy-cmd 插件，请稍后再试。"); throw e; }
     }, { op: "update" });

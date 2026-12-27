@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { writeState } from "../hooks/lib/state.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -599,4 +600,53 @@ test("Glama 4: Content-Length LSP framing round-trip compatibility", async (t) =
   assert.deepEqual(pingFrame.result, {});
 
   child.stdin.end();
+});
+
+test("Audit P2-5b: MCP server handles output EPIPE gracefully and waits for buffered writes to drain before exit", async (t) => {
+  if (!fs.existsSync(MCP_SERVER_PATH)) {
+    t.skip("Release ZIP bundles intentionally exclude standalone MCP server files");
+    return;
+  }
+  const { createAgyCmdMcpServer } = await import(pathToFileURL(MCP_SERVER_PATH).href);
+  // 1. EPIPE on output triggers graceful exit without uncaught error
+  {
+    const input = new EventEmitter();
+    const output = new EventEmitter();
+    output.write = () => true;
+    let exitCount = 0;
+    const server = createAgyCmdMcpServer();
+    server.listen(input, output, () => {
+      exitCount += 1;
+    });
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE" });
+    output.emit("error", epipe);
+    assert.equal(exitCount, 1, "EPIPE must trigger graceful exit once");
+    output.emit("error", epipe);
+    assert.equal(exitCount, 1, "repeated output errors must not double-trigger exit");
+  }
+
+  // 2. Buffered large output must finish flushing (write callback) before onExit fires
+  {
+    const input = new EventEmitter();
+    const output = new EventEmitter();
+    const written = [];
+    const pendingCbs = [];
+    output.write = (chunk, _enc, cb) => {
+      written.push(chunk);
+      if (typeof cb === "function") pendingCbs.push(cb);
+      return false;
+    };
+    let exited = false;
+    const server = createAgyCmdMcpServer();
+    server.listen(input, output, () => {
+      exited = true;
+    });
+    input.emit("data", Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping", params: {} }) + "\n"));
+    input.emit("end");
+    await new Promise((r) => setImmediate(r));
+    assert.equal(written.length, 1);
+    assert.equal(exited, false, "must not exit before output.write flush callback completes");
+    pendingCbs.shift()();
+    assert.equal(exited, true, "must exit immediately once all pending writes drain");
+  }
 });

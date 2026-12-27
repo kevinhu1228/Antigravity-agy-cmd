@@ -1906,3 +1906,168 @@ test("Anti-Shortcut CLI flags: --integrity-guard & --strict-delivery validation,
   assert.equal(sOff.deliveryTestGateEnabled, false);
   assert.equal(sOff.integrityGuardEnabled, true);
 });
+
+test("Audit P2-5c, P2-5f & P2-5h: CLI lock-after-version-check, standalone fallback parity (version:0 + Push-Location), BOM SHA256SUMS, and PS 5.1 arg forwarding / archive version isolation", async (t) => {
+  const tmp = makeTmpDir(t, "agy-cmd-p25cfh-");
+
+  // 1. P2-5h: Isolated standalone copy (no hooks/lib) preserves version:0 legacy boostAfterPlanApproval migration and accepts Push-Location
+  const isoDir = path.join(tmp, "standalone-cli");
+  fs.mkdirSync(isoDir, { recursive: true });
+  const isoScript = path.join(isoDir, "setup-auto-router.mjs");
+  fs.copyFileSync(MJS_SCRIPT, isoScript);
+  const isoSt = path.join(tmp, "iso-state");
+  fs.mkdirSync(isoSt, { recursive: true });
+  fs.writeFileSync(
+    path.join(isoSt, "settings.json"),
+    JSON.stringify({ planTier: "paid", boostAfterPlanApproval: true }, null, 2) + "\n",
+    "utf8"
+  );
+  const rVer0 = spawnSync(process.execPath, [isoScript, "--status", "--state-dir", isoSt, "--json"], {
+    encoding: "utf8",
+    windowsHide: true
+  });
+  assert.equal(rVer0.status, 0, rVer0.stderr);
+  assert.equal(
+    JSON.parse(rVer0.stdout).settings.boostAfterPlanApproval,
+    false,
+    "standalone fallback must treat missing version as legacy version:0 (matching settings.mjs)"
+  );
+
+  const rPushLoc = spawnSync(
+    process.execPath,
+    [isoScript, "--delivery-test-cmd", "Push-Location -LiteralPath pkg; npm test", "--state-dir", isoSt, "--json"],
+    { encoding: "utf8", windowsHide: true }
+  );
+  assert.equal(rPushLoc.status, 0, rPushLoc.stderr);
+  assert.equal(
+    JSON.parse(rPushLoc.stdout).settings.deliveryTestCommand,
+    "Push-Location -LiteralPath pkg; npm test"
+  );
+
+  // 2. P2-5c: syncPluginBundleIfNeeded reads previousVersion inside update lock so a concurrent Sidecar update during staging never wedges rollback in recovery
+  const cli = await import(pathToFileURL(MJS_SCRIPT).href);
+  const targetDir = path.join(tmp, "plugins", "agy-cmd");
+  fs.mkdirSync(path.join(targetDir, "sidecars", "panel"), { recursive: true });
+  fs.writeFileSync(path.join(targetDir, "plugin.json"), JSON.stringify({ name: "agy-cmd", version: "2.18.0" }) + "\n");
+  fs.writeFileSync(
+    path.join(targetDir, "sidecars", "panel", "sidecar.json"),
+    JSON.stringify({ command: "node", args: ["server.mjs"], restart_policy: "always" }) + "\n"
+  );
+  let simulatedConcurrentBump = false;
+  assert.throws(
+    () =>
+      cli.syncPluginBundleIfNeeded(targetDir, {
+        failAfterMoves: 1,
+        libs: {
+          updateMod: {
+            preservePinnedNodeCommand(buf) {
+              if (!simulatedConcurrentBump) {
+                simulatedConcurrentBump = true;
+                // Simulate concurrent Sidecar update finishing while CLI is staging (before withUpdateLock)
+                fs.writeFileSync(
+                  path.join(targetDir, "plugin.json"),
+                  JSON.stringify({ name: "agy-cmd", version: "2.19.0" }) + "\n"
+                );
+              }
+              return buf;
+            }
+          }
+        }
+      }),
+    (err) => err?.message === "Injected move failure" && !(err instanceof cli.UpdateTransactionError && err.reason === "recovery")
+  );
+  assert.equal(simulatedConcurrentBump, true);
+  assert.equal(cli.readPluginVersionSync(targetDir), "2.19.0", "rollback must verify against locked post-staging version");
+  assert.equal(fs.existsSync(path.join(targetDir, UPDATE_MARKER_NAME)), false, "clean rollback must clear marker");
+
+  // 3. P2-5f: UTF-8 BOM SHA256SUMS.txt + install.ps1 ignores AGY_CMD_VERSION on explicit --archive & preserves empty/quoted args in PS 5.1
+  const helperScript = path.join(PLUGIN_ROOT, "scripts", "installer-zip-helper.mjs");
+  const packScript = path.join(PLUGIN_ROOT, "scripts", "pack-release.mjs");
+  if (!fs.existsSync(helperScript) || !fs.existsSync(packScript)) {
+    return;
+  }
+  const helper = await import(pathToFileURL(helperScript).href);
+  const { packRelease } = await import(pathToFileURL(packScript).href);
+  const packOut = path.join(tmp, "dist");
+  const packed = await packRelease({ repoRoot: PLUGIN_ROOT, outDir: packOut });
+  const bomSumsPath = path.join(tmp, "SHA256SUMS-BOM.txt");
+  fs.writeFileSync(bomSumsPath, "\uFEFF" + fs.readFileSync(packed.sumsPath, "utf8"), "utf8");
+
+  const extractScript = path.join(tmp, "extract.cjs");
+  const unpackDir = path.join(tmp, "unpacked-bom");
+  fs.writeFileSync(extractScript, helper.INSTALLER_ZIP_NODE_SCRIPT, "utf8");
+  fs.mkdirSync(unpackDir, { recursive: true });
+  const extRes = spawnSync(
+    process.execPath,
+    [extractScript, `--zip=${packed.zipPath}`, `--sums=${bomSumsPath}`, "--sha=", `--out=${unpackDir}`],
+    { encoding: "utf8", windowsHide: true }
+  );
+  assert.equal(extRes.status, 0, `BOM SHA256SUMS.txt must be accepted: ${extRes.stderr}`);
+
+  if (process.platform === "win32") {
+    const psCfg = path.join(tmp, "ps51-cfg");
+    const psSt = path.join(tmp, "ps51-st");
+    // Pre-seed deliveryTestCommand so we can verify `--delivery-test-cmd ""` clears it through PS 5.1 forwarding!
+    fs.mkdirSync(psSt, { recursive: true });
+    fs.writeFileSync(
+      path.join(psSt, "settings.json"),
+      JSON.stringify({ version: 3, deliveryTestCommand: "npm test" }, null, 2) + "\n",
+      "utf8"
+    );
+    const psClear = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        path.join(PLUGIN_ROOT, "install.ps1"),
+        "--archive",
+        packed.zipPath,
+        "--checksums",
+        bomSumsPath,
+        "--config-dir",
+        psCfg,
+        "--state-dir",
+        psSt,
+        "--delivery-test-cmd",
+        ""
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, AGY_CMD_VERSION: "main" },
+        windowsHide: true
+      }
+    );
+    assert.equal(
+      psClear.status,
+      0,
+      `install.ps1 with explicit --archive must ignore AGY_CMD_VERSION=main and forward empty arg:\n${psClear.stdout}\n${psClear.stderr}`
+    );
+    const savedAfterClear = JSON.parse(fs.readFileSync(path.join(psSt, "settings.json"), "utf8"));
+    assert.equal(savedAfterClear.deliveryTestCommand, "", 'PS 5.1 must preserve empty "" argument');
+
+    // Also verify embedded double quotes survive PS 5.1 forwarding cleanly
+    const quotedCmd = 'npm run "test:unit"';
+    const psQuoted = spawnSync(
+      "powershell.exe",
+      [
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        path.join(PLUGIN_ROOT, "install.ps1"),
+        "--config-dir",
+        psCfg,
+        "--state-dir",
+        psSt,
+        "--delivery-test-cmd",
+        quotedCmd
+      ],
+      { encoding: "utf8", windowsHide: true }
+    );
+    assert.equal(psQuoted.status, 0, `PS 5.1 quoted arg failed:\n${psQuoted.stdout}\n${psQuoted.stderr}`);
+    const savedQuoted = JSON.parse(fs.readFileSync(path.join(psSt, "settings.json"), "utf8"));
+    assert.equal(savedQuoted.deliveryTestCommand, quotedCmd, "PS 5.1 must preserve embedded double quotes");
+  }
+});

@@ -1015,7 +1015,28 @@ function parseStrictChainWithPsFailFast(
           error: "打印语句包含子表达式、重定向或管道，可能掩盖前序或内嵌命令退出码"
         };
       }
-      if (pendingUncapturedExec || sepAfter === "&&") {
+      const prevSepAfter = i > 0 ? items[i - 1].sepAfter : "";
+      if (pendingUncapturedExec) {
+        return {
+          ok: false,
+          parts: null,
+          errorCode: "unsupported_syntax",
+          error: "命令后存在无守卫的打印语句，可能掩盖失败退出码"
+        };
+      }
+      if (sepAfter === "&&") {
+        if (capturedRcVars.size > 0 || (hasExecCommand && !lastWasFailFastGuard)) {
+          return {
+            ok: false,
+            parts: null,
+            errorCode: "unsupported_syntax",
+            error: "命令后存在无守卫的打印语句，可能掩盖失败退出码"
+          };
+        }
+        if (hasExecCommand) lastWasFailFastGuard = true;
+        continue;
+      }
+      if (prevSepAfter === "&&" && sepAfter === ";") {
         return {
           ok: false,
           parts: null,
@@ -1031,7 +1052,7 @@ function parseStrictChainWithPsFailFast(
           error: "命令后存在无守卫的打印语句，可能掩盖失败退出码"
         };
       }
-      // Pure banner/status output before first exec, after fail-fast guard, or between rc-captured checks
+      // Pure banner/status output before first exec, after fail-fast guard, inside strict && chain, or between rc-captured checks
       continue;
     }
 

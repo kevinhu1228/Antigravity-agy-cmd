@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { sanitizeConversationId } from "./common.mjs";
 import { pruneExpiredWorkerIdentities } from "./diagnostics.mjs";
-import { isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
+import { isPidAlive, readLockInfo, resolveLockWaitMs, sleepSyncMs, tryReclaimStaleLock, withFileLock, writeFileAtomic as writeFileAtomicShared } from "./fs-atomic.mjs";
 
 const MAX_EVENT_LINES = 120;
 const COMPACT_TRIGGER_LINES = 180;
@@ -220,16 +220,25 @@ export function getIdleWakeupReceipt(stateDir, convId, nowMs) {
 function readEventLogSnapshot(logPath) {
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      const stat = fs.statSync(logPath);
-      if (!stat.isFile() || stat.size === 0) return { parsed: [], fileBytes: 0 };
-      const raw = fs.readFileSync(logPath, "utf8").replace(/^\uFEFF/, "");
-      const lines = raw.split(/\r?\n/);
+      const rawBuf = fs.readFileSync(logPath);
+      if (rawBuf.length === 0) return { parsed: [], fileBytes: 0 };
+      const raw = rawBuf.toString("utf8");
+      const text = raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
       const parsed = [];
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
+      let pos = 0;
+      const len = text.length;
+      while (pos < len) {
+        const nextNl = text.indexOf("\n", pos);
+        const end = nextNl >= 0 ? nextNl : len;
+        let s = pos;
+        let e = end;
+        pos = nextNl >= 0 ? nextNl + 1 : len;
+        if (e > s && text.charCodeAt(e - 1) === 13) e -= 1;
+        while (s < e && text.charCodeAt(s) <= 32) s += 1;
+        while (e > s && text.charCodeAt(e - 1) <= 32) e -= 1;
+        if (s >= e) continue;
         try {
-          const obj = JSON.parse(trimmed);
+          const obj = JSON.parse(text.slice(s, e));
           if (obj && typeof obj === "object" && !Array.isArray(obj)) {
             parsed.push(obj);
           }
@@ -237,7 +246,7 @@ function readEventLogSnapshot(logPath) {
           // Ignore malformed/partial lines safely
         }
       }
-      return { parsed, fileBytes: stat.size };
+      return { parsed, fileBytes: rawBuf.length };
     } catch (err) {
       if (err?.code === "ENOENT") return { parsed: [], fileBytes: 0 };
       const retryable =
@@ -257,9 +266,14 @@ export function appendEvents(stateDir, convId, events) {
   const logPath = getEventLogPath(stateDir, convId);
   if (!logPath) return;
   withSessionLock(stateDir, convId, () => {
-    ensureDir(path.dirname(logPath));
     const payload = events.map((ev) => JSON.stringify(ev)).join("\n") + "\n";
-    fs.appendFileSync(logPath, payload, "utf8");
+    try {
+      fs.appendFileSync(logPath, payload, "utf8");
+    } catch (err) {
+      if (err?.code !== "ENOENT") throw err;
+      ensureDir(path.dirname(logPath));
+      fs.appendFileSync(logPath, payload, "utf8");
+    }
   });
 }
 
@@ -297,9 +311,7 @@ export function clearEvents(stateDir, convId) {
   if (!logPath) return;
   withSessionLock(stateDir, convId, () => {
     try {
-      if (fs.existsSync(logPath)) {
-        fs.unlinkSync(logPath);
-      }
+      fs.unlinkSync(logPath);
     } catch {}
   });
 }
@@ -317,8 +329,8 @@ export function readState(stateDir, convId) {
   if (!statePath) return def;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      if (!fs.existsSync(statePath)) return def;
-      const raw = fs.readFileSync(statePath, "utf8").replace(/^\uFEFF/, "");
+      const rawText = fs.readFileSync(statePath, "utf8");
+      const raw = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
       if (!raw.trim() && attempt < 3) {
         sleepSyncMs(8 * (attempt + 1));
         continue;
@@ -341,6 +353,7 @@ export function readState(stateDir, convId) {
       merged.rev = Number.isFinite(rawRev) && rawRev >= 0 ? Math.floor(rawRev) : 0;
       return merged;
     } catch (err) {
+      if (err?.code === "ENOENT") return def;
       const retryable =
         attempt < 3 && (err?.code === "EBUSY" || err?.code === "EPERM" || err?.code === "EACCES");
       if (retryable) {
@@ -407,15 +420,6 @@ function extractSessionKeyFromFilename(name) {
   return "";
 }
 
-function isZombieLockFile(lockPath, mtimeMs, nowMs, staleTmpMs, maxAgeMs) {
-  const info = readLockInfo(lockPath);
-  if (info && Number.isInteger(info.pid)) {
-    if (info.pid === process.pid || isPidAlive(info.pid)) return false;
-    return nowMs - mtimeMs >= staleTmpMs;
-  }
-  return nowMs - mtimeMs > maxAgeMs;
-}
-
 function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
   let removed = 0;
   let entries;
@@ -427,17 +431,24 @@ function cleanStaleTempAndLocksInDir(dirPath, nowMs, staleTmpMs, maxAgeMs) {
   for (const entry of entries) {
     if (!entry.isFile()) continue;
     const isTmp = entry.name.endsWith(".tmp");
-    const isLock = entry.name.endsWith(".lock");
+    const isLock = entry.name.endsWith(".lock") && !entry.name.endsWith(".reclaim.lock");
     if (!isTmp && !isLock) continue;
     const fullPath = path.join(dirPath, entry.name);
     try {
       const st = fs.statSync(fullPath);
-      const shouldRemove = isTmp
-        ? nowMs - st.mtimeMs > staleTmpMs
-        : isZombieLockFile(fullPath, st.mtimeMs, nowMs, staleTmpMs, maxAgeMs);
-      if (shouldRemove) {
-        fs.unlinkSync(fullPath);
-        removed += 1;
+      if (isTmp) {
+        if (nowMs - st.mtimeMs > staleTmpMs) {
+          fs.unlinkSync(fullPath);
+          removed += 1;
+        }
+      } else {
+        // Reclaim dead-PID or corrupt lockfiles strictly through the serialized
+        // rename-and-verify reclaim protocol; live-PID locks are never stolen by age.
+        const info = readLockInfo(fullPath);
+        const expectedToken = typeof info?.token === "string" ? info.token : null;
+        if (tryReclaimStaleLock(fullPath, expectedToken, maxAgeMs, staleTmpMs, isPidAlive, () => nowMs)) {
+          removed += 1;
+        }
       }
     } catch {}
   }
@@ -461,16 +472,16 @@ export function maybeGcStaleSessions(
   const sessionsDir = getSessionsDir(stateDir);
   const stampPath = path.join(sessionsDir, ".last-gc");
   try {
+    try {
+      const st = fs.statSync(stampPath);
+      if (nowMs - st.mtimeMs < GC_INTERVAL_MS) return 0;
+    } catch {}
     if (!fs.existsSync(sessionsDir)) {
       const rootRemoved = cleanStaleTempAndLocksInDir(stateDir, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs);
       trimBootstrapLogIfNeeded(stateDir);
       pruneExpiredWorkerIdentities(stateDir, nowMs);
       return rootRemoved;
     }
-    try {
-      const st = fs.statSync(stampPath);
-      if (nowMs - st.mtimeMs < GC_INTERVAL_MS) return 0;
-    } catch {}
 
     let removed = 0;
     const survivingSessions = new Map();
@@ -478,7 +489,7 @@ export function maybeGcStaleSessions(
     for (const entry of entries) {
       if (!entry.isFile()) continue;
       const isTmp = entry.name.endsWith(".tmp");
-      const isLock = entry.name.endsWith(".lock");
+      const isLock = entry.name.endsWith(".lock") && !entry.name.endsWith(".reclaim.lock");
       const sessionKey = extractSessionKeyFromFilename(entry.name);
       if (!sessionKey && !isLock && !isTmp) {
         continue;
@@ -494,8 +505,9 @@ export function maybeGcStaleSessions(
           continue;
         }
         if (isLock) {
-          if (isZombieLockFile(fullPath, st.mtimeMs, nowMs, effectiveStaleTmpMs, effectiveMaxAgeMs)) {
-            fs.unlinkSync(fullPath);
+          const info = readLockInfo(fullPath);
+          const expectedToken = typeof info?.token === "string" ? info.token : null;
+          if (tryReclaimStaleLock(fullPath, expectedToken, effectiveMaxAgeMs, effectiveStaleTmpMs, isPidAlive, () => nowMs)) {
             removed += 1;
           }
           continue;

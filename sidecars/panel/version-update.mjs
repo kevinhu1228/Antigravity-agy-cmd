@@ -17,9 +17,11 @@ import {
 import { homedir } from "node:os";
 import { basename, dirname, join, posix, resolve, win32 } from "node:path";
 import {
+  DEFAULT_MAX_LOCK_AGE_MS,
   getUpdateMarkerStatus as getUpdateMarkerStatusShared,
   isPidAlive as defaultIsPidAlive,
-  UPDATE_MARKER_NAME
+  UPDATE_MARKER_NAME,
+  withFileLockAsync
 } from "../../hooks/lib/fs-atomic.mjs";
 import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
 import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
@@ -34,6 +36,13 @@ const PLUGIN_NAME = "agy-cmd";
 const SIDECAR_REL_DIR = "sidecars/panel";
 const SIDECAR_MANIFEST = `${SIDECAR_REL_DIR}/sidecar.json`;
 const BUNDLE_MANIFEST_REL = `${SIDECAR_REL_DIR}/bundle-manifest.json`;
+const CORE_BOOTSTRAP_REQUIRED_FILES = Object.freeze([
+  "plugin.json",
+  "package.json",
+  "hooks.json",
+  SIDECAR_MANIFEST,
+  BUNDLE_MANIFEST_REL
+]);
 const STALE_MARKER_MS = 10 * 60_000;
 const UPDATE_LOCK_STALE_MS = 2000;
 const UPDATE_LOCK_DEAD_PID_GRACE_MS = 200;
@@ -170,32 +179,6 @@ export function getUpdateLockPath(root) {
   return join(dirname(root), `.${basename(root)}-update.lock`);
 }
 
-async function readUpdateLockInfo(lockPath) {
-  try {
-    const raw = await readFile(lockPath, "utf8");
-    const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed;
-    }
-  } catch {}
-  return null;
-}
-
-async function isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now }) {
-  const st = await safeLstat(lockPath);
-  if (!st) return { stale: false, token: null };
-  const ageMs = now() - st.mtimeMs;
-  const info = await readUpdateLockInfo(lockPath);
-  if (info && Number.isInteger(info.pid)) {
-    const token = typeof info.token === "string" ? info.token : null;
-    if (info.pid === process.pid || isPidAlive(info.pid)) {
-      return { stale: false, token };
-    }
-    return { stale: ageMs >= deadPidGraceMs, token };
-  }
-  return { stale: ageMs > staleMs, token: null };
-}
-
 async function withUpdateLock(
   root,
   fn,
@@ -204,60 +187,23 @@ async function withUpdateLock(
     lockWaitMs = UPDATE_LOCK_DEFAULT_WAIT_MS,
     staleMs = UPDATE_LOCK_STALE_MS,
     deadPidGraceMs = UPDATE_LOCK_DEAD_PID_GRACE_MS,
+    maxLockAgeMs = DEFAULT_MAX_LOCK_AGE_MS,
     stepMs = UPDATE_LOCK_STEP_MS,
     isPidAlive = defaultIsPidAlive,
     now = Date.now
   } = {}
 ) {
-  const lockPath = getUpdateLockPath(root);
-  await mkdir(dirname(lockPath), { recursive: true });
-  const token = randomBytes(8).toString("hex");
-  const deadlineNs =
-    process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
-  let acquired = false;
-
-  while (true) {
-    try {
-      const payload = JSON.stringify({ pid: process.pid, token, ts: now(), op }) + "\n";
-      await writeFile(lockPath, payload, { flag: "wx", encoding: "utf8" });
-      acquired = true;
-      break;
-    } catch (err) {
-      const isTransientWinOpen =
-        process.platform === "win32" &&
-        (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EBUSY");
-      if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
-      if (err?.code === "EEXIST") {
-        const check = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-        if (check.stale) {
-          const recheck = await isUpdateLockStale(lockPath, { staleMs, deadPidGraceMs, isPidAlive, now });
-          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-            try {
-              await rename(lockPath, reclaimPath);
-              await unlink(reclaimPath).catch(() => {});
-              continue;
-            } catch {}
-          }
-        }
-      }
-      if (process.hrtime.bigint() >= deadlineNs) {
-        throw new UpdateError("busy");
-      }
-      await sleepAsync(stepMs);
-    }
-  }
-
-  try {
-    return await fn();
-  } finally {
-    if (acquired) {
-      const current = await readUpdateLockInfo(lockPath);
-      if (current && current.token === token) {
-        await unlink(lockPath).catch(() => {});
-      }
-    }
-  }
+  return withFileLockAsync(getUpdateLockPath(root), fn, {
+    op,
+    maxWaitMs: lockWaitMs,
+    staleMs,
+    deadPidGraceMs,
+    maxLockAgeMs,
+    stepMs,
+    isPidAliveFn: isPidAlive,
+    now,
+    createTimeoutError: () => new UpdateError("busy")
+  });
 }
 
 async function writeMarkerAtomic(markerPath, record, { exclusive = false } = {}) {
@@ -900,13 +846,24 @@ export function extractStaticRelativeImports(source) {
   return Array.from(targets);
 }
 
-function selectBundleFiles(archiveFiles) {
+function isSafeTopLevelManifestEntry(name) {
+  return (
+    typeof name === "string" &&
+    isSafeRelPosixPath(name) &&
+    !name.includes("/") &&
+    !name.startsWith(".") &&
+    !isPreservedLocalFile(name)
+  );
+}
+
+function selectBundleFiles(archiveFiles, { bundleRootFiles = BUNDLE_ROOT_FILES, bundleDirs = BUNDLE_DIRS } = {}) {
   const selected = new Map();
   for (const [relPath, bytes] of archiveFiles) {
     if (!bytes?.length) continue;
+    if (isPreservedLocalFile(relPath)) continue;
     const parts = relPath.split("/");
     if (parts.includes("__pycache__") || /\.(?:pyc|pyo)$/i.test(relPath)) continue;
-    if (BUNDLE_ROOT_FILES.has(relPath) || (parts.length >= 2 && BUNDLE_DIRS.has(parts[0]))) {
+    if (bundleRootFiles.has(relPath) || (parts.length >= 2 && bundleDirs.has(parts[0]))) {
       selected.set(relPath, bytes);
     }
   }
@@ -914,19 +871,65 @@ function selectBundleFiles(archiveFiles) {
 }
 
 export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {}) {
-  const requiredSet = new Set(REQUIRED_FILES);
+  let requiredSet = new Set(REQUIRED_FILES);
+  let effectiveRootFiles = BUNDLE_ROOT_FILES;
+  let effectiveBundleDirs = BUNDLE_DIRS;
   const incomingManifestBytes = archiveFiles.get(BUNDLE_MANIFEST_REL);
   if (incomingManifestBytes?.length) {
     try {
       const incomingManifest = JSON.parse(incomingManifestBytes.toString("utf8").replace(/^\uFEFF/, ""));
-      if (!Array.isArray(incomingManifest?.requiredFiles)) {
+      if (
+        !incomingManifest ||
+        typeof incomingManifest !== "object" ||
+        Array.isArray(incomingManifest) ||
+        incomingManifest.schemaVersion !== 1 ||
+        !Array.isArray(incomingManifest.requiredFiles) ||
+        incomingManifest.requiredFiles.length === 0
+      ) {
         throw new UpdateError("incomplete");
       }
+      // Govern required files by the incoming signed bundle-manifest.json so future
+      // compatible JS releases can safely retire optional legacy files, while strictly
+      // bounding bundleRootFiles/bundleDirs inside the installed client's independent
+      // layout allowlist and core JS bootstrap invariants.
+      requiredSet = new Set(CORE_BOOTSTRAP_REQUIRED_FILES);
       for (const rel of incomingManifest.requiredFiles) {
-        if (typeof rel !== "string" || !isSafeRelPosixPath(rel)) {
+        if (typeof rel !== "string" || !isSafeRelPosixPath(rel) || isPreservedLocalFile(rel)) {
           throw new UpdateError("incomplete");
         }
         requiredSet.add(rel);
+      }
+      if (incomingManifest.bundleRootFiles !== undefined) {
+        if (!Array.isArray(incomingManifest.bundleRootFiles) || incomingManifest.bundleRootFiles.length === 0) {
+          throw new UpdateError("incomplete");
+        }
+        const nextRootFiles = new Set();
+        for (const rel of incomingManifest.bundleRootFiles) {
+          if (!isSafeTopLevelManifestEntry(rel) || !BUNDLE_ROOT_FILES.has(rel)) {
+            throw new UpdateError("incomplete");
+          }
+          nextRootFiles.add(rel);
+        }
+        for (const coreRoot of ["plugin.json", "package.json", "hooks.json"]) {
+          if (!nextRootFiles.has(coreRoot)) throw new UpdateError("incomplete");
+        }
+        effectiveRootFiles = nextRootFiles;
+      }
+      if (incomingManifest.bundleDirs !== undefined) {
+        if (!Array.isArray(incomingManifest.bundleDirs)) {
+          throw new UpdateError("incomplete");
+        }
+        const nextBundleDirs = new Set();
+        for (const dir of incomingManifest.bundleDirs) {
+          if (!isSafeTopLevelManifestEntry(dir) || !BUNDLE_DIRS.has(dir)) {
+            throw new UpdateError("incomplete");
+          }
+          nextBundleDirs.add(dir);
+        }
+        for (const coreDir of ["hooks", "sidecars"]) {
+          if (!nextBundleDirs.has(coreDir)) throw new UpdateError("incomplete");
+        }
+        effectiveBundleDirs = nextBundleDirs;
       }
     } catch (err) {
       if (err instanceof UpdateError) throw err;
@@ -981,10 +984,79 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     }
   }
 
-  const selectedFiles = selectBundleFiles(archiveFiles);
+  const selectedFiles = selectBundleFiles(archiveFiles, {
+    bundleRootFiles: effectiveRootFiles,
+    bundleDirs: effectiveBundleDirs
+  });
+
+  // Require every declared required file (and core bootstrap files) to be strictly covered
+  // by the allowlisted bundle layout rather than widening selectedFiles out-of-band.
   for (const rel of effectiveRequired) {
-    if (!selectedFiles.has(rel)) {
-      selectedFiles.set(rel, archiveFiles.get(rel));
+    if (!selectedFiles.get(rel)?.length) {
+      throw new UpdateError("incomplete");
+    }
+  }
+
+  // Enforce irreducible runtime JS boot closure:
+  // 1) sidecar entrypoint + dynamically imported server-runtime.mjs (server.mjs:522,542)
+  // 2) every event in hooks.json must have non-empty valid handlers targeting real scripts
+  //    in selectedFiles (reject empty {} handlers or missing command strings).
+  const sidecarEntryRel = posix.normalize(posix.join(SIDECAR_REL_DIR, sidecar.args[0]));
+  const irreducibleJsBootFiles = [
+    sidecarEntryRel,
+    `${SIDECAR_REL_DIR}/server-runtime.mjs`,
+    "hooks/bootstrap.mjs"
+  ];
+  for (const rel of irreducibleJsBootFiles) {
+    if (!isSafeRelPosixPath(rel) || !selectedFiles.get(rel)?.length) {
+      throw new UpdateError("incomplete");
+    }
+  }
+  const hookSpec = hooks["agy-cmd-router"];
+  const requiredEvents = ["SessionStart", "PostToolUse", "PreInvocation", "Stop"];
+  const allHookEvents = hookSpec.PreToolUse !== undefined ? [...requiredEvents, "PreToolUse"] : requiredEvents;
+  for (const ev of allHookEvents) {
+    const entries = hookSpec?.[ev];
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw new UpdateError("incomplete");
+    }
+    let eventTargets = 0;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+        throw new UpdateError("incomplete");
+      }
+      const hooksList = Array.isArray(entry.hooks) ? entry.hooks : [entry];
+      if (hooksList.length === 0) {
+        throw new UpdateError("incomplete");
+      }
+      for (const h of hooksList) {
+        if (!h || typeof h !== "object" || typeof h.command !== "string" || !h.command.trim()) {
+          throw new UpdateError("incomplete");
+        }
+        const cmd = h.command;
+        const m = HOOK_TRAILING_TARGET_RE.exec(cmd);
+        if (!m || m[1] !== ev || !m[2]) {
+          throw new UpdateError("incomplete");
+        }
+        const targetScript = m[2];
+        // Mirror hooks/bootstrap.mjs:148-155 runtime rejection rules so an update
+        // bundle cannot pass preflight with a hook entrypoint bootstrap.mjs rejects.
+        if (
+          !/^[A-Za-z0-9_.-]+\.mjs$/.test(targetScript) ||
+          targetScript.toLowerCase() === "bootstrap.mjs" ||
+          targetScript.includes("..")
+        ) {
+          throw new UpdateError("incomplete");
+        }
+        const targetRel = `hooks/${targetScript}`;
+        if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
+          throw new UpdateError("incomplete");
+        }
+        eventTargets += 1;
+      }
+    }
+    if (eventTargets === 0) {
+      throw new UpdateError("incomplete");
     }
   }
 

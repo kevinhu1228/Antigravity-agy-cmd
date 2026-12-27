@@ -34,6 +34,7 @@ import {
   detectTestAssertionWeakening,
   detectTestAssertionWeakeningDetails,
   EXAMPLE,
+  extractWholeFileEdit,
   filterTestWeakeningByAppliedFiles,
   inside,
   isTestFilePath,
@@ -225,24 +226,8 @@ function location(raw, cwd) {
 }
 
 // Compare only the changed lines. This avoids treating unchanged context around
-// a comment replacement as executable code. With no usable before/after or
-// explicit create payload there is insufficient evidence to enforce a check.
-function changesCode(before, after) {
-  if (typeof before !== "string" || typeof after !== "string") return false;
-  const oldLines = before.split(/\r?\n/);
-  const newLines = after.split(/\r?\n/);
-  let first = 0, lastOld = oldLines.length, lastNew = newLines.length;
-  while (first < lastOld && first < lastNew && oldLines[first] === newLines[first]) first++;
-  while (lastOld > first && lastNew > first && oldLines[lastOld - 1] === newLines[lastNew - 1]) {
-    lastOld--; lastNew--;
-  }
-  const changed = [...oldLines.slice(first, lastOld), ...newLines.slice(first, lastNew)];
-  // Omit comment-bearing edits conservatively, including trailing comments and
-  // block/docstring boundaries. Unknown mixed prose should not interrupt Stop.
-  return changed.some(line => CODE_STATEMENT_RE.test(line)) &&
-    changed.every(line => !/(?:\/\/|\/\*|\*\/|#|<!--|-->|'''|"""|^\s*\*)/.test(line));
-}
-
+// a comment replacement as executable code, while still recognizing substantive
+// code lines that contain URLs, private fields, attributes, or trailing comments.
 function changesCodeForDelivery(before, after) {
   if (typeof before !== "string" || typeof after !== "string") return false;
   const oldLines = before.split(/\r?\n/);
@@ -257,65 +242,117 @@ function changesCodeForDelivery(before, after) {
   return codeLines.some(line => CODE_STATEMENT_RE.test(line));
 }
 
-function codePaths(tool, args, allowConfig, { delivery = false } = {}) {
+function codePaths(tool, args, allowConfig) {
   const target = args.Path ?? args.path ?? args.TargetFile ?? args.targetFile ?? args.filePath ?? args.AbsolutePath;
   const edits = tool === "apply_edits" ? decoded(args.edits) :
     decoded(args.Edits ?? args.edits ?? args.ReplacementChunks ?? args.replacementChunks ?? [args]);
   if (!Array.isArray(edits)) return [];
-  const checkHunk = delivery ? changesCodeForDelivery : changesCode;
   const result = [];
   for (const edit of edits) {
     if (!edit || typeof edit !== "object") continue;
     const file = decoded(tool === "apply_edits" ? edit.path : target);
     if (typeof file !== "string" || !(SOURCE.test(file) || (allowConfig && RUNTIME_CONFIG.test(file))) || EXAMPLE.test(file)) continue;
     const hunks = decoded(edit.hunks) ?? [edit];
-    const changed = Array.isArray(hunks) && hunks.some(h => h && checkHunk(
+    const changed = Array.isArray(hunks) && hunks.some(h => h && changesCodeForDelivery(
       sourceText(h.target ?? h.Target ?? h.TargetContent ?? h.old_text ?? h.oldText ?? h.find),
       sourceText(h.replacement ?? h.Replacement ?? h.ReplacementContent ?? h.new_text ?? h.newText ?? h.replace)
     ));
     const nativeWrite = tool === "write_file" || tool === "write_to_file";
-    const create = nativeWrite ? sourceText(args.CodeContent ?? args.Content ?? args.content) : edit.create;
-    const overwrite = decoded(nativeWrite ? args.Overwrite ?? args.overwrite : edit.overwrite);
-    const wroteCode = typeof create === "string" && create.split(/\r?\n/).some(line => checkHunk("", line));
+    const whole = tool === "apply_edits" ? extractWholeFileEdit(edit) : null;
+    const rawOverwrite = nativeWrite ? decoded(args.Overwrite ?? args.overwrite) : null;
+    const wholeContent = nativeWrite
+      ? sourceText(args.CodeContent ?? args.Content ?? args.content)
+      : whole?.content;
+    const wroteCode = typeof wholeContent === "string" && wholeContent.split(/\r?\n/).some(line => changesCodeForDelivery("", line));
     if (changed || wroteCode) {
       // The desktop can say "Created file." even for a whole-file overwrite.
       // This proves a source write for opt-in review, but without a before-image
       // only an explicit create or a substantive hunk can force verification.
-      result.push({ file, canRequireCheck: changed || (nativeWrite ? overwrite === false : overwrite !== true) });
+      const canRequireCheck =
+        changed || (nativeWrite ? rawOverwrite === false : Boolean(whole && !whole.isOverwriteFlag));
+      result.push({ file, canRequireCheck });
     }
   }
   return result;
 }
 
+export function createFsProbeCache() {
+  return {
+    dirs: new Map(),
+    pkgJson: new Map(),
+    deliveryProj: new Map(),
+    planProj: new Map()
+  };
+}
+
+function getDirEntrySet(dir, fsCache = null) {
+  const key = pathKey(dir);
+  if (fsCache && fsCache.dirs.has(key)) return fsCache.dirs.get(key);
+  let set = null;
+  try {
+    const names = fs.readdirSync(dir);
+    set = new Set(process.platform === "win32" ? names.map((n) => n.toLowerCase()) : names);
+    if (fsCache) fsCache.dirs.set(key, set);
+  } catch {
+    // Do not cache transient/permission readdirSync errors as empty directories;
+    // callers fall back to direct existsSync probing when dirSet is null.
+    set = null;
+  }
+  return set;
+}
+
+function hasDirEntry(dirSet, name, dir = "") {
+  if (dirSet) {
+    return dirSet.has(process.platform === "win32" ? name.toLowerCase() : name);
+  }
+  return dir ? fs.existsSync(path.join(dir, name)) : false;
+}
+
+function readPackageJsonCached(dir, fsCache = null) {
+  const key = pathKey(dir);
+  if (fsCache && fsCache.pkgJson.has(key)) return fsCache.pkgJson.get(key);
+  let parsed = null;
+  const text = readSmallText(path.join(dir, "package.json"), 256 * 1024);
+  if (text) {
+    try {
+      const obj = JSON.parse(text);
+      if (obj && typeof obj === "object" && !Array.isArray(obj)) parsed = obj;
+    } catch {}
+  }
+  if (fsCache) fsCache.pkgJson.set(key, parsed);
+  return parsed;
+}
+
 // Walk ancestors of this edit only, stopping at its workspace or nearest package
 // boundary. The Hook never executes project code and does no repository scan.
-function projectFor(dir, root, cache) {
-  if (cache.has(dir)) return cache.get(dir);
+function projectFor(dir, root, cache, fsCache = null) {
+  const cacheKey = `${pathKey(dir)}\0${pathKey(root)}`;
+  if (cache.has(cacheKey)) return cache.get(cacheKey);
   let found = null;
   for (let current = dir; inside(root, current); current = path.dirname(current)) {
-    const manifest = path.join(current, "package.json");
-    if (fs.existsSync(manifest)) {
+    const dirSet = getDirEntrySet(current, fsCache);
+    if (hasDirEntry(dirSet, "package.json", current)) {
       found = { scope: current, command: "" };
-      try {
-        const st = fs.lstatSync(manifest);
-        if (st.isFile() && st.size <= 256 * 1024) {
-          const json = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, ""));
-          const script = json.scripts?.test;
-          if (typeof script === "string" && script.trim() && !/^(?:echo\b|exit\b|true\b)/i.test(script.trim())) {
-            const pm = /^(pnpm|yarn|bun)@/.exec(json.packageManager)?.[1] ?? "npm";
-            found.command = pm + " test";
-          }
-        }
-      } catch {}
+      const json = readPackageJsonCached(current, fsCache);
+      const script = json?.scripts?.test;
+      if (typeof script === "string" && script.trim() && !/^(?:echo\b|exit\b|true\b)/i.test(script.trim())) {
+        const pm = /^(pnpm|yarn|bun)@/.exec(json.packageManager)?.[1] ?? "npm";
+        found.command = pm + " test";
+      }
       break;
     }
-    if (["go.mod", "Cargo.toml", "pyproject.toml", "setup.cfg"].some(f => fs.existsSync(path.join(current, f)))) {
+    if (
+      hasDirEntry(dirSet, "go.mod", current) ||
+      hasDirEntry(dirSet, "Cargo.toml", current) ||
+      hasDirEntry(dirSet, "pyproject.toml", current) ||
+      hasDirEntry(dirSet, "setup.cfg", current)
+    ) {
       found = { scope: current, command: "" };
       break;
     }
-    if (current === root || path.dirname(current) === current) break;
+    if (pathKey(current) === pathKey(root) || path.dirname(current) === current) break;
   }
-  cache.set(dir, found);
+  cache.set(cacheKey, found);
   return found;
 }
 
@@ -525,7 +562,7 @@ function tokenizeShellArgsSimple(cmd) {
  * as the verification scope so a subsequent full-suite pass (`npm --prefix <pkg> test`)
  * cleanly clears the earlier failure (and red-phase locks stay scoped to that subrepo).
  */
-function inferTargetPackageDirFromCommandArgs(rawCmd, baseDir, roots = []) {
+function inferTargetPackageDirFromCommandArgs(rawCmd, baseDir, roots = [], fsCache = null) {
   const cleaned = stripTrailingStderrRedirect(stripLeadingCdAndRedirect(String(rawCmd || ""))).trim();
   if (!cleaned || !baseDir || !DIRECT_TEST_RUNNER_RE.test(cleaned)) return "";
   const tokens = tokenizeShellArgsSimple(cleaned);
@@ -593,7 +630,7 @@ function inferTargetPackageDirFromCommandArgs(rawCmd, baseDir, roots = []) {
         probeDir = absTarget;
       }
     } catch {}
-    const pkg = detectDeliveryProject(probeDir, root);
+    const pkg = detectDeliveryProject(probeDir, root, fsCache?.deliveryProj, "", fsCache);
     if (!pkg?.scope) return "";
     pathArgCount += 1;
     scopeByKey.set(pathKey(pkg.scope), pkg.scope);
@@ -603,7 +640,7 @@ function inferTargetPackageDirFromCommandArgs(rawCmd, baseDir, roots = []) {
   return pathArgCount > 0 && scopeByKey.size === 1 ? [...scopeByKey.values()][0] : "";
 }
 
-export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", workspaceRoots = []) {
+export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", workspaceRoots = [], fsCache = null) {
   const roots = Array.isArray(workspaceRoots)
     ? workspaceRoots.map((r) => location(r)).filter(Boolean)
     : [];
@@ -621,7 +658,7 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
           const base = s.runDir || absDir;
           if (!base) return "";
           if (s.raw && !extractCommandDirFlag(s.raw)) {
-            const inferred = inferTargetPackageDirFromCommandArgs(s.raw, base, roots);
+            const inferred = inferTargetPackageDirFromCommandArgs(s.raw, base, roots, fsCache);
             if (inferred) return inferred;
           }
           return base;
@@ -651,7 +688,7 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
     }
   }
   if (effectiveSegRaw && absDir && !hasExplicitDirFlag) {
-    const inferredFromArgs = inferTargetPackageDirFromCommandArgs(effectiveSegRaw, absDir, roots);
+    const inferredFromArgs = inferTargetPackageDirFromCommandArgs(effectiveSegRaw, absDir, roots, fsCache);
     if (inferredFromArgs) {
       return inferredFromArgs;
     }
@@ -660,7 +697,7 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
     const findRoot = (f) => roots.filter((r) => inside(r, f)).sort((a, b) => b.length - a.length)[0];
     const root = findRoot(absDir) || (baseCwd && inside(baseCwd, absDir) ? baseCwd : "");
     if (root) {
-      const pkg = detectDeliveryProject(absDir, root);
+      const pkg = detectDeliveryProject(absDir, root, fsCache?.deliveryProj, "", fsCache);
       if (pkg?.scope) return pkg.scope;
     }
   }
@@ -669,13 +706,14 @@ export function resolveCommandPackageDir(rawCmd, rawDir = "", fallbackCwd = "", 
 
 // Bind scope at dispatch time (background checks may finish after later edits).
 // Keep no source snippets or arbitrarily user-supplied shell strings on disk.
-export function planToolEvidence(plan, tool, args, payload, command) {
+export function planToolEvidence(plan, tool, args, payload, command, fsCache = null) {
   if (!plan?.key) return null;
   const ctx = resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd: false });
   if (!ctx) return null;
   const { cwd, findRoot, cwdAmbiguous } = ctx;
   const effectiveCwd = cwdAmbiguous ? "" : cwd;
-  const packages = new Map();
+  const localCache = fsCache || createFsProbeCache();
+  const packages = localCache.planProj;
   let wroteSource = false;
   const edited = new Map();
   const files = [];
@@ -683,12 +721,12 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     const file = location(edit.file, effectiveCwd);
     const root = file && findRoot(file);
     if (!root || EXAMPLE.test(path.relative(root, file))) continue;
-    const detected = projectFor(path.dirname(file), root, packages);
-    const requested = plan.requested && plan.requested.scope === (detected?.scope ?? root) ? plan.requested : null;
+    const detected = projectFor(path.dirname(file), root, packages, localCache);
+    const requested = plan.requested && pathKey(plan.requested.scope) === pathKey(detected?.scope ?? root) ? plan.requested : null;
     if (RUNTIME_CONFIG.test(file) && !requested) continue;
     wroteSource = true;
     const pkg = requested ?? detected;
-    if (pkg && edit.canRequireCheck) edited.set(pkg.scope, pkg);
+    if (pkg && edit.canRequireCheck) edited.set(pathKey(pkg.scope), pkg);
     if (tool === "apply_edits") recordEditedFile(files, file, edit.file, pkg?.scope || root, edit.canRequireCheck ? pkg : null);
   }
 
@@ -701,9 +739,9 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     const singleEntry = rawEntries[0];
     const check = !detectFakeGreenTestCommand(singleEntry.raw) ? checkCommand(singleEntry.raw) : "";
     const checkRoot = check && singleEntry.runDir && findRoot(singleEntry.runDir);
-    const pkg = checkRoot && (projectFor(singleEntry.runDir, checkRoot, packages) ??
-      (singleEntry.runDir === plan.requested?.scope ? plan.requested : null));
-    if (pkg && pkg.scope === singleEntry.runDir) {
+    const pkg = checkRoot && (projectFor(singleEntry.runDir, checkRoot, packages, localCache) ??
+      (pathKey(singleEntry.runDir) === pathKey(plan.requested?.scope) ? plan.requested : null));
+    if (pkg && pathKey(pkg.scope) === pathKey(singleEntry.runDir)) {
       checked = { scope: pkg.scope, command: check };
     }
   }
@@ -719,9 +757,9 @@ export function planToolEvidence(plan, tool, args, payload, command) {
       if (!norm || !seg.runDir) continue;
       const checkRoot = findRoot(seg.runDir);
       if (!checkRoot) continue;
-      const pkg = projectFor(seg.runDir, checkRoot, packages) ??
-        (seg.runDir === plan.requested?.scope ? plan.requested : null);
-      if (!pkg || pkg.scope !== seg.runDir) continue;
+      const pkg = projectFor(seg.runDir, checkRoot, packages, localCache) ??
+        (pathKey(seg.runDir) === pathKey(plan.requested?.scope) ? plan.requested : null);
+      if (!pkg || pathKey(pkg.scope) !== pathKey(seg.runDir)) continue;
       const dedupKey = `${pathKey(pkg.scope)}\0${norm}\0${isChain ? 1 : 0}`;
       if (seenPlanSegs.has(dedupKey)) continue;
       seenPlanSegs.add(dedupKey);
@@ -745,18 +783,67 @@ export function planToolEvidence(plan, tool, args, payload, command) {
     : null;
 }
 
+function normalizePlanScopes(rawScopes) {
+  const out = {};
+  for (const [rawDir, rawScope] of Object.entries(rawScopes ?? {})) {
+    if (!rawScope || typeof rawScope !== "object") continue;
+    const sKey = pathKey(rawDir);
+    const prev = out[sKey];
+    if (!prev) {
+      out[sKey] = { ...rawScope, dir: rawScope.dir || rawDir, ...(rawScope.checks ? { checks: { ...rawScope.checks } } : {}) };
+      continue;
+    }
+    const merged = { ...prev, dir: prev.dir || rawScope.dir || rawDir };
+    if (rawScope.editStep !== undefined && (merged.editStep === undefined || rawScope.editStep >= merged.editStep)) {
+      merged.editStep = rawScope.editStep;
+      if (rawScope.declared) merged.declared = rawScope.declared;
+    }
+    if (!merged.declared && rawScope.declared) merged.declared = rawScope.declared;
+    if (rawScope.checks) {
+      merged.checks = { ...(merged.checks || {}) };
+      for (const [cmd, r] of Object.entries(rawScope.checks)) {
+        const cur = merged.checks[cmd];
+        if (!cur || r.step > cur.step) {
+          merged.checks[cmd] = { ...r, known: Boolean(r.known || cur?.known) };
+        } else if (r.step === cur.step) {
+          // Same-step fail-wins (matches Go internal/verification/plan.go): never let event order hide a failure.
+          merged.checks[cmd] = {
+            ...cur,
+            step: r.step,
+            passed: Boolean(cur.passed && r.passed),
+            known: Boolean(cur.known || r.known)
+          };
+        }
+      }
+    }
+    out[sKey] = merged;
+  }
+  return out;
+}
+
 // Store one edit watermark and the most recent terminal result per package.
 // Replay is idempotent, including after the JSONL tail has been compacted.
 export function advancePlan(plan, events) {
   if (!plan) return plan;
-  const next = { ...plan, scopes: { ...plan.scopes } };
+  const next = { ...plan, scopes: normalizePlanScopes(plan.scopes) };
   const recordPlanCheck = (dir, command, step, failed) => {
-    const scope = { ...next.scopes[dir] };
+    const sKey = pathKey(dir);
+    const scope = { ...next.scopes[sKey], dir: next.scopes[sKey]?.dir || dir };
     // Project-wide npm test from multiple managers has one semantic key.
     const receipt = scope.checks?.[command];
-    if (!receipt || step >= receipt.step) {
+    if (!receipt || step > receipt.step) {
       scope.checks = { ...scope.checks, [command]: { step, passed: !failed, known: !failed || receipt?.known === true } };
-      next.scopes[dir] = scope;
+      next.scopes[sKey] = scope;
+    } else if (step === receipt.step) {
+      scope.checks = {
+        ...scope.checks,
+        [command]: {
+          step,
+          passed: Boolean(receipt.passed && !failed),
+          known: Boolean(receipt.known || !failed)
+        }
+      };
+      next.scopes[sKey] = scope;
     }
   };
   for (const ev of events) {
@@ -768,11 +855,12 @@ export function advancePlan(plan, events) {
     if (ev.kind === "edit" && ev.applied && !ev.failed && !ev.hasArtifactMeta && !ev.looksLikePlanPath && data.wroteSource) {
       next.wroteSource = true;
       for (const ed of data.edited) {
-        const scope = { ...next.scopes[ed.scope] };
+        const sKey = pathKey(ed.scope);
+        const scope = { ...next.scopes[sKey], dir: next.scopes[sKey]?.dir || ed.scope };
         if (scope.editStep === undefined || step >= scope.editStep) {
           scope.editStep = step;
           scope.declared = ed.command;
-          next.scopes[ed.scope] = scope;
+          next.scopes[sKey] = scope;
         }
       }
     }
@@ -796,14 +884,47 @@ export function advancePlan(plan, events) {
 
 export function pendingPlanChecks(plan) {
   const pending = [];
-  for (const [dir, scope] of Object.entries(plan?.scopes ?? {})) {
+  const normalizedScopes = normalizePlanScopes(plan?.scopes);
+  for (const [sKey, scope] of Object.entries(normalizedScopes)) {
     if (scope.editStep === undefined) continue;
+    const dir = scope.dir || sKey;
     const receipts = scope.checks ?? {};
     const command = scope.declared || Object.keys(receipts).find(cmd => receipts[cmd].known);
     if (!command) continue;
-    const receipt = receipts[checkCommand(command)];
-    if (receipt && receipt.step >= scope.editStep) {
-      if (!receipt.passed) pending.push({ dir, command, failed: true });
+    const fullKey = checkCommand(command);
+    const fullReceipt = receipts[fullKey];
+    if (fullReceipt && fullReceipt.step >= scope.editStep && fullReceipt.passed) {
+      continue;
+    }
+    const chainParts = fullKey && fullKey.includes(" && ") ? fullKey.split(" && ") : null;
+    if (chainParts && chainParts.length > 1) {
+      const minStep =
+        fullReceipt && !fullReceipt.passed && fullReceipt.step >= scope.editStep
+          ? fullReceipt.step
+          : scope.editStep;
+      const missing = [];
+      let anyFailed = false;
+      for (const part of chainParts) {
+        const r = receipts[part];
+        if (r && r.step >= minStep) {
+          if (!r.passed) {
+            anyFailed = true;
+            missing.push(part);
+          }
+        } else {
+          missing.push(part);
+        }
+      }
+      if (missing.length === 0) continue;
+      pending.push({
+        dir,
+        command: missing.length === chainParts.length ? command : missing.join(" && "),
+        failed: anyFailed || Boolean(fullReceipt && fullReceipt.step >= scope.editStep && !fullReceipt.passed)
+      });
+      continue;
+    }
+    if (fullReceipt && fullReceipt.step >= scope.editStep) {
+      if (!fullReceipt.passed) pending.push({ dir, command, failed: true });
       continue;
     }
     pending.push({ dir, command, failed: false });
@@ -825,14 +946,14 @@ function readSmallText(filePath, maxBytes = 256 * 1024) {
   }
 }
 
-function hasTestsDir(dir) {
-  return ["tests", "test"].some(name => {
+function hasTestsDir(dir, dirSet = null) {
+  for (const name of ["tests", "test"]) {
+    if (dirSet && !hasDirEntry(dirSet, name)) continue;
     try {
-      return fs.statSync(path.join(dir, name)).isDirectory();
-    } catch {
-      return false;
-    }
-  });
+      if (fs.statSync(path.join(dir, name)).isDirectory()) return true;
+    } catch {}
+  }
+  return false;
 }
 
 function hasGoTestFiles(dir) {
@@ -975,25 +1096,15 @@ function extractExactPackageScriptName(rawCmd) {
  * Read-only (<=256 KB), cycle-safe, depth <=3, strict `&&` non-fake-green non-subset only.
  * Callers MUST apply expanded keys on PASS side only (never to fabricate failures).
  */
-export function expandCompositePackageScriptKeys(dir, rawCmd) {
+export function expandCompositePackageScriptKeys(dir, rawCmd, fsCache = null) {
   const empty = { autoKeys: [], families: [], segments: [] };
   if (!dir || typeof rawCmd !== "string" || !rawCmd.trim()) return empty;
   if (detectFakeGreenTestCommand(rawCmd) || isFilteredTestSubsetCommand(rawCmd)) return empty;
   const rootScript = extractExactPackageScriptName(rawCmd);
   if (!rootScript) return empty;
 
-  const pkgPath = path.join(dir, "package.json");
-  const text = readSmallText(pkgPath, 256 * 1024);
-  if (!text) return empty;
-  let scripts = null;
-  try {
-    const parsed = JSON.parse(text);
-    if (parsed && typeof parsed.scripts === "object" && parsed.scripts) {
-      scripts = parsed.scripts;
-    }
-  } catch {
-    return empty;
-  }
+  const parsed = readPackageJsonCached(dir, fsCache);
+  const scripts = parsed && typeof parsed.scripts === "object" && parsed.scripts ? parsed.scripts : null;
   if (!scripts) return empty;
 
   const autoKeys = [];
@@ -1050,11 +1161,13 @@ export function extractVerifyScopes(
   rawDir = "",
   fallbackCwd = "",
   workspaceRoots = [],
-  deliveryTestCommand = ""
+  deliveryTestCommand = "",
+  fsCache = null
 ) {
   if (typeof rawCmd !== "string" || !rawCmd.trim()) {
     return { scopes: [], isVerifyChain: false };
   }
+  const localCache = fsCache || createFsProbeCache();
   const roots = Array.isArray(workspaceRoots)
     ? workspaceRoots.map((r) => location(r)).filter(Boolean)
     : [];
@@ -1070,13 +1183,13 @@ export function extractVerifyScopes(
       );
       if (!hasVerifyCommand(seg.raw) && !matchesCustom) continue;
       const pkgDir = seg.runDir
-        ? resolveCommandPackageDir(seg.raw, seg.runDir, baseCwd, roots) || seg.runDir
+        ? resolveCommandPackageDir(seg.raw, seg.runDir, baseCwd, roots, localCache) || seg.runDir
         : "";
       const fg = Boolean(detectFakeGreenTestCommand(seg.raw));
       const sub = Boolean(isFilteredTestSubsetCommand(seg.raw));
       const cov =
         !fg && !sub && pkgDir
-          ? expandCompositePackageScriptKeys(pkgDir, seg.raw).families.slice(0, 12)
+          ? expandCompositePackageScriptKeys(pkgDir, seg.raw, localCache).families.slice(0, 12)
           : [];
       scopes.push({
         ...(pkgDir ? { d: pkgDir } : {}),
@@ -1148,13 +1261,13 @@ export function extractVerifyScopes(
     if (candidates.length === 1) {
       const single = candidates[0];
       const singlePkgDir = single.dir
-        ? resolveCommandPackageDir(single.cmd, single.dir, baseCwd, roots) || single.dir
+        ? resolveCommandPackageDir(single.cmd, single.dir, baseCwd, roots, localCache) || single.dir
         : "";
       const singleSub = Boolean(isFilteredTestSubsetCommand(single.cmd));
       const singleFg = Boolean(dirUnsafe || detectFakeGreenTestCommand(rawCmd));
       const singleCov =
         !singleFg && !singleSub && singlePkgDir
-          ? expandCompositePackageScriptKeys(singlePkgDir, single.cmd).families.slice(0, 12)
+          ? expandCompositePackageScriptKeys(singlePkgDir, single.cmd, localCache).families.slice(0, 12)
           : [];
       return {
         scopes: [
@@ -1170,12 +1283,12 @@ export function extractVerifyScopes(
       };
     }
   }
-  const pkgDir = resolveCommandPackageDir(rawCmd, rawDir, fallbackCwd, roots) || initialDir;
+  const pkgDir = resolveCommandPackageDir(rawCmd, rawDir, fallbackCwd, roots, localCache) || initialDir;
   const fg = Boolean(detectFakeGreenTestCommand(rawCmd));
   const sub = Boolean(isFilteredTestSubsetCommand(rawCmd));
   const cov =
     !fg && !sub && pkgDir
-      ? expandCompositePackageScriptKeys(pkgDir, rest).families.slice(0, 12)
+      ? expandCompositePackageScriptKeys(pkgDir, rest, localCache).families.slice(0, 12)
       : [];
   return {
     scopes: [
@@ -1205,9 +1318,15 @@ export function autoCheckCanonicalKey(cmd) {
   return "";
 }
 
-function detectNodePackageManager(dir, json) {
+function detectNodePackageManager(dir, json, dirSet = null) {
   const fromField = /^(pnpm|yarn|bun)@/.exec(json?.packageManager)?.[1];
   if (fromField) return fromField;
+  if (dirSet) {
+    if (hasDirEntry(dirSet, "pnpm-lock.yaml")) return "pnpm";
+    if (hasDirEntry(dirSet, "yarn.lock")) return "yarn";
+    if (hasDirEntry(dirSet, "bun.lockb") || hasDirEntry(dirSet, "bun.lock")) return "bun";
+    return "npm";
+  }
   if (fs.existsSync(path.join(dir, "pnpm-lock.yaml"))) return "pnpm";
   if (fs.existsSync(path.join(dir, "yarn.lock"))) return "yarn";
   if (fs.existsSync(path.join(dir, "bun.lockb")) || fs.existsSync(path.join(dir, "bun.lock"))) return "bun";
@@ -1268,69 +1387,62 @@ function normalizeScopeObligations(rawObs) {
   return normalized;
 }
 
-function inspectManifestsInDir(current, fileDir, root) {
+function inspectManifestsInDir(current, fileDir, root, fsCache = null) {
   const candidates = [];
+  const dirSet = getDirEntrySet(current, fsCache);
+  if (dirSet && dirSet.size === 0) return candidates;
 
-  const pkgPath = path.join(current, "package.json");
-  if (fs.existsSync(pkgPath)) {
+  if (hasDirEntry(dirSet, "package.json", current)) {
     let command = "";
     let directNodeTest = false;
-    try {
-      const text = readSmallText(pkgPath);
-      if (text) {
-        const json = JSON.parse(text);
-        const script = json.scripts?.test;
-        if (typeof script === "string" && script.trim() && !/^(?:echo\b|exit\b|true\b)/i.test(script.trim())) {
-          command = `${detectNodePackageManager(current, json)} test`;
-          if (/^node(?:\.exe)?\s+--test$/i.test(script.trim())) {
-            directNodeTest = true;
-          }
-        }
+    const json = readPackageJsonCached(current, fsCache);
+    const script = json?.scripts?.test;
+    if (typeof script === "string" && script.trim() && !/^(?:echo\b|exit\b|true\b)/i.test(script.trim())) {
+      command = `${detectNodePackageManager(current, json, dirSet)} test`;
+      if (/^node(?:\.exe)?\s+--test$/i.test(script.trim())) {
+        directNodeTest = true;
       }
-    } catch {}
+    }
     candidates.push({ scope: current, root, command, family: "node", ...(directNodeTest ? { directNodeTest: true } : {}) });
   }
 
-  const pytestIni = path.join(current, "pytest.ini");
-  const pyproject = path.join(current, "pyproject.toml");
-  const setupCfg = path.join(current, "setup.cfg");
-  if (fs.existsSync(pytestIni)) {
+  if (hasDirEntry(dirSet, "pytest.ini", current)) {
     candidates.push({ scope: current, root, command: "pytest", family: "python" });
-  } else if (fs.existsSync(pyproject)) {
-    const text = readSmallText(pyproject);
-    const hasPytest = /\[tool\.pytest(?:\.|\])/i.test(text) || hasTestsDir(current);
+  } else if (hasDirEntry(dirSet, "pyproject.toml", current)) {
+    const text = readSmallText(path.join(current, "pyproject.toml"));
+    const hasPytest = /\[tool\.pytest(?:\.|\])/i.test(text) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasPytest ? "pytest" : "", family: "python" });
-  } else if (fs.existsSync(setupCfg)) {
-    const text = readSmallText(setupCfg);
-    const hasPytest = /\[tool:pytest\]/i.test(text) || hasTestsDir(current);
+  } else if (hasDirEntry(dirSet, "setup.cfg", current)) {
+    const text = readSmallText(path.join(current, "setup.cfg"));
+    const hasPytest = /\[tool:pytest\]/i.test(text) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasPytest ? "pytest" : "", family: "python" });
   }
 
-  if (fs.existsSync(path.join(current, "go.mod"))) {
-    const hasGoTests = hasGoTestFiles(fileDir) || hasGoTestFiles(current) || hasTestsDir(current);
+  if (hasDirEntry(dirSet, "go.mod", current)) {
+    const hasGoTests = hasGoTestFiles(fileDir) || hasGoTestFiles(current) || hasTestsDir(current, dirSet);
     candidates.push({ scope: current, root, command: hasGoTests ? "go test ./..." : "", family: "go" });
   }
 
-  const cargoToml = path.join(current, "Cargo.toml");
-  if (fs.existsSync(cargoToml)) {
-    const text = readSmallText(cargoToml);
+  if (hasDirEntry(dirSet, "Cargo.toml", current)) {
+    const text = readSmallText(path.join(current, "Cargo.toml"));
     const hasCargoSuite =
       /\[(?:package|workspace)\]/i.test(text) &&
-      (hasTestsDir(current) || /\[dev-dependencies\]/i.test(text) || fs.existsSync(path.join(current, "src")));
+      (hasTestsDir(current, dirSet) || /\[dev-dependencies\]/i.test(text) || hasDirEntry(dirSet, "src", current));
     candidates.push({ scope: current, root, command: hasCargoSuite ? "cargo test" : "", family: "rust" });
   }
 
   return candidates;
 }
 
-export function detectDeliveryProject(fileDir, root, cache = new Map(), editedFile = "") {
+export function detectDeliveryProject(fileDir, root, cache = null, editedFile = "", fsCache = null) {
   const pref = familyForEditedFile(editedFile);
+  const effectiveCache = cache || fsCache?.deliveryProj || new Map();
   const cacheKey = `${pathKey(fileDir)}\0${pathKey(root)}\0${pref}`;
-  if (cache.has(cacheKey)) return cache.get(cacheKey);
+  if (effectiveCache.has(cacheKey)) return effectiveCache.get(cacheKey);
 
   let found = null;
   for (let current = fileDir; inside(root, current); current = path.dirname(current)) {
-    const candidates = inspectManifestsInDir(current, fileDir, root);
+    const candidates = inspectManifestsInDir(current, fileDir, root, fsCache);
     if (candidates.length > 0) {
       found =
         (pref && candidates.find(c => c.family === pref && c.command)) ||
@@ -1343,7 +1455,7 @@ export function detectDeliveryProject(fileDir, root, cache = new Map(), editedFi
   }
 
   const result = found || { scope: root, root, command: "", family: "" };
-  cache.set(cacheKey, result);
+  effectiveCache.set(cacheKey, result);
   return result;
 }
 
@@ -1359,13 +1471,14 @@ export function matchesCustomCheckCommand(rawCmd, customCommand) {
   return segs.some(k => specKeys.has(k));
 }
 
-export function deliveryGateToolEvidence(gate, tool, args, payload, command, customCommand = "") {
+export function deliveryGateToolEvidence(gate, tool, args, payload, command, customCommand = "", fsCache = null) {
   if (!gate?.key) return null;
   const ctx = resolveToolWorkspaceContext(args, payload, { fallbackToHostCwd: true });
   if (!ctx) return null;
   const { cwd, findRoot, cwdAmbiguous } = ctx;
   const effectiveCwd = cwdAmbiguous ? "" : cwd;
-  const packages = new Map();
+  const localCache = fsCache || createFsProbeCache();
+  const packages = localCache.deliveryProj;
   const customCheck = inspectCustomCheckCommand(customCommand);
   const hasValidCustom = customCheck.ok && !customCheck.empty;
   const hasInvalidCustom = !customCheck.ok && !customCheck.empty;
@@ -1375,11 +1488,11 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
   let wroteSource = false;
   const edited = new Map();
   const files = [];
-  for (const edit of codePaths(tool, args, true, { delivery: true })) {
+  for (const edit of codePaths(tool, args, true)) {
     const file = location(edit.file, effectiveCwd);
     const root = file && findRoot(file);
     if (!root || EXAMPLE.test(path.relative(root, file))) continue;
-    const pkg = detectDeliveryProject(path.dirname(file), root, packages, file);
+    const pkg = detectDeliveryProject(path.dirname(file), root, packages, file, localCache);
     const hasConfiguredCheck = hasValidCustom || hasInvalidCustom || Boolean(pkg.command) ||
       Boolean(gate.requested && pathKey(gate.requested.scope) === pathKey(pkg.scope));
     if (RUNTIME_CONFIG.test(file) && !hasConfiguredCheck) continue;
@@ -1408,7 +1521,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
       byDir.get(dKey).rawSegs.push(seg.raw);
     }
     for (const group of byDir.values()) {
-      const pkg = detectDeliveryProject(group.runDir, group.root, packages);
+      const pkg = detectDeliveryProject(group.runDir, group.root, packages, "", localCache);
       const rawSegsFiltered = group.rawSegs.filter((segRaw) => !detectFakeGreenTestCommand(segRaw));
       if (!rawSegsFiltered.length) continue;
       let autoKeys = [];
@@ -1425,7 +1538,7 @@ export function deliveryGateToolEvidence(gate, tool, args, payload, command, cus
         const covSegSet = new Set();
         for (const segRaw of rawSegsFiltered) {
           if (isFilteredTestSubsetCommand(segRaw)) continue;
-          const expanded = expandCompositePackageScriptKeys(group.runDir, segRaw);
+          const expanded = expandCompositePackageScriptKeys(group.runDir, segRaw, localCache);
           for (const ak of expanded.autoKeys) {
             if (!autoKeys.includes(ak)) covAutoSet.add(ak);
             if (pkg.directNodeTest && ak === "node:--test" && !autoKeys.includes("node:test")) {

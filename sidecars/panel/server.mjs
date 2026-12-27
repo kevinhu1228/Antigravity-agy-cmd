@@ -12,7 +12,7 @@
  */
 import { randomBytes } from "node:crypto";
 import fs from "node:fs";
-import { copyFile, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { copyFile, link, lstat, mkdir, readFile, readdir, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -22,8 +22,11 @@ const UPDATE_WORK_PREFIX = ".agy-cmd-update-";
 const STALE_MARKER_MS = 10 * 60_000;
 const LOCK_STALE_MS = 2000;
 const LOCK_DEAD_PID_GRACE_MS = 200;
+const LOCK_MAX_AGE_MS = 10 * 60_000;
+const RECLAIM_GUARD_STALE_MS = 5000;
 const LOCK_DEFAULT_WAIT_MS = 10_000;
 const LOCK_STEP_MS = 15;
+const activeBootstrapLockTokens = new Set();
 const TAIL_FILES = new Set([
   "hooks/bootstrap.mjs",
   "skills/agy-cmd/scripts/setup-auto-router.mjs",
@@ -55,8 +58,22 @@ function isPidAlive(pid) {
     process.kill(pid, 0);
     return true;
   } catch (err) {
-    return err?.code === "EPERM";
+    // Only ESRCH proves the process does not exist; treat EPERM / unknown errors conservatively as alive.
+    return err?.code !== "ESRCH";
   }
+}
+
+async function readLockInfoResultAsync(filePath) {
+  let raw;
+  try {
+    raw = await readFile(filePath, "utf8");
+  } catch (err) {
+    if (err?.code === "ENOENT") return { status: "missing", info: null };
+    return { status: "unreadable", info: null };
+  }
+  const info = parseJsonObject(raw);
+  if (info) return { status: "ok", info };
+  return { status: "corrupt", info: null };
 }
 
 async function safeLstat(targetPath) {
@@ -195,25 +212,107 @@ async function removeEmptyDirsRecursive(dirPath, rootDir) {
   }
 }
 
-async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAIT_MS, pidAlive = isPidAlive, now = Date.now } = {}) {
+async function withBootstrapUpdateLock(
+  root,
+  fn,
+  { lockWaitMs = LOCK_DEFAULT_WAIT_MS, maxLockAgeMs = LOCK_MAX_AGE_MS, pidAlive = isPidAlive, now = Date.now } = {}
+) {
   const lockPath = path.join(path.dirname(root), `.${path.basename(root)}-update.lock`);
   await mkdir(path.dirname(lockPath), { recursive: true });
   const token = randomBytes(8).toString("hex");
   const deadlineNs =
     process.hrtime.bigint() + BigInt(Math.max(0, Math.floor(Number(lockWaitMs) || 0))) * 1_000_000n;
+  const effMaxAgeMs = Number.isFinite(Number(maxLockAgeMs)) && Number(maxLockAgeMs) > 0 ? Number(maxLockAgeMs) : LOCK_MAX_AGE_MS;
   let acquired = false;
+
+  const isLiveOwner = (info) => {
+    if (!info || !Number.isInteger(info.pid) || info.pid <= 0) return false;
+    if (info.pid === process.pid) return true;
+    return Boolean(pidAlive(info.pid));
+  };
 
   const checkStale = async () => {
     const st = await safeLstat(lockPath);
     if (!st) return { stale: false, token: null };
     const ageMs = now() - st.mtimeMs;
-    const info = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
-    if (info && Number.isInteger(info.pid)) {
+    const readRes = await readLockInfoResultAsync(lockPath);
+    if (readRes.status === "missing" || readRes.status === "unreadable") {
+      // Unknown/unreadable lock state MUST NOT authorize reclamation.
+      return { stale: false, token: null };
+    }
+    const info = readRes.info;
+    if (info && Number.isInteger(info.pid) && info.pid > 0) {
       const tok = typeof info.token === "string" ? info.token : null;
-      if (info.pid === process.pid || pidAlive(info.pid)) return { stale: false, token: tok };
+      if (isLiveOwner(info)) return { stale: false, token: tok };
       return { stale: ageMs >= LOCK_DEAD_PID_GRACE_MS, token: tok };
     }
     return { stale: ageMs > LOCK_STALE_MS, token: null };
+  };
+
+  const tryReclaim = async (expectedToken) => {
+    const guardPath = `${lockPath}.reclaim.lock`;
+    const guardToken = randomBytes(8).toString("hex");
+    try {
+      await writeFile(guardPath, JSON.stringify({ pid: process.pid, token: guardToken, ts: now() }) + "\n", {
+        flag: "wx",
+        encoding: "utf8"
+      });
+    } catch (gErr) {
+      if (gErr?.code === "EEXIST") {
+        const gSt = await safeLstat(guardPath).catch(() => null);
+        if (gSt) {
+          const gRes = await readLockInfoResultAsync(guardPath);
+          if (gRes.status === "ok" || gRes.status === "corrupt") {
+            const gInfo = gRes.info;
+            const hasValidPid = Boolean(gInfo && Number.isInteger(gInfo.pid) && gInfo.pid > 0);
+            const gDead = hasValidPid && gInfo.pid !== process.pid && !pidAlive(gInfo.pid);
+            if (gDead || (!hasValidPid && now() - gSt.mtimeMs > RECLAIM_GUARD_STALE_MS)) {
+              await unlink(guardPath).catch(() => {});
+            }
+          }
+        }
+      }
+      return false;
+    }
+    try {
+      const recheck = await checkStale();
+      if (!recheck.stale || (expectedToken !== null && recheck.token !== expectedToken)) {
+        return false;
+      }
+      const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+      try {
+        await rename(lockPath, reclaimPath);
+      } catch {
+        return false;
+      }
+      const movedRes = await readLockInfoResultAsync(reclaimPath);
+      const movedInfo = movedRes.info;
+      const movedShouldRestore =
+        movedRes.status === "unreadable" ||
+        Boolean(
+          movedInfo &&
+            (expectedToken === null || movedInfo.token !== expectedToken) &&
+            isLiveOwner(movedInfo)
+        );
+      if (movedShouldRestore) {
+        try {
+          await link(reclaimPath, lockPath);
+          await unlink(reclaimPath).catch(() => {});
+        } catch (lErr) {
+          if (lErr?.code !== "EEXIST" && !(await safeLstat(lockPath))) {
+            await rename(reclaimPath, lockPath).catch(() => {});
+          }
+        }
+        return false;
+      }
+      await unlink(reclaimPath).catch(() => {});
+      return true;
+    } finally {
+      const gCur = await readLockInfoResultAsync(guardPath);
+      if (gCur.status === "ok" && gCur.info?.token === guardToken) {
+        await unlink(guardPath).catch(() => {});
+      }
+    }
   };
 
   while (true) {
@@ -223,6 +322,7 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
         encoding: "utf8"
       });
       acquired = true;
+      activeBootstrapLockTokens.add(token);
       break;
     } catch (err) {
       const isTransientWinOpen =
@@ -231,16 +331,8 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
       if (err?.code !== "EEXIST" && !isTransientWinOpen) throw err;
       if (err?.code === "EEXIST") {
         const check = await checkStale();
-        if (check.stale) {
-          const recheck = await checkStale();
-          if (recheck.stale && (check.token === null || recheck.token === check.token)) {
-            const reclaimPath = `${lockPath}.reclaim.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-            try {
-              await rename(lockPath, reclaimPath);
-              await unlink(reclaimPath).catch(() => {});
-              continue;
-            } catch {}
-          }
+        if (check.stale && (await tryReclaim(check.token))) {
+          continue;
         }
       }
       if (process.hrtime.bigint() >= deadlineNs) {
@@ -253,6 +345,7 @@ async function withBootstrapUpdateLock(root, fn, { lockWaitMs = LOCK_DEFAULT_WAI
   try {
     return await fn();
   } finally {
+    activeBootstrapLockTokens.delete(token);
     if (acquired) {
       const current = parseJsonObject(await readFile(lockPath, "utf8").catch(() => ""));
       if (current && current.token === token) {

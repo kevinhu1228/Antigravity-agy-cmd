@@ -45,7 +45,7 @@ if (explicitSha) {
     fail("Error: Checksums file not found: " + sumsPath);
   }
   const found = new Set();
-  for (const rawLine of fs.readFileSync(sumsPath, "utf8").split(/\\r?\\n/)) {
+  for (const rawLine of fs.readFileSync(sumsPath, "utf8").replace(/^\\uFEFF/, "").split(/\\r?\\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("#")) continue;
     const m = /^([0-9a-fA-F]{64})\\s+\\*?(.+)$/.exec(line);
