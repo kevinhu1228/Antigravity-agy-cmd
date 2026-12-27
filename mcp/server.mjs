@@ -1012,17 +1012,60 @@ export function createAgyCmdMcpServer({ env = process.env } = {}) {
   function listen(input = process.stdin, output = process.stdout, onExit = () => process.exit(0)) {
     onDrainExit = onExit;
     let buffer = Buffer.alloc(0);
+    const isWritableStream = typeof output?.on === "function" && typeof output?.write === "function";
+    let outputBroken = false;
+    let exitTriggered = false;
+    let pendingWrites = 0;
+
+    const triggerExitOnce = () => {
+      if (exitTriggered) return;
+      exitTriggered = true;
+      onDrainExit?.();
+    };
+
+    const maybeDrainAndExit = () => {
+      if (exitTriggered) return;
+      if (outputBroken) {
+        triggerExitOnce();
+        return;
+      }
+      if (!stdinEnded || inFlight > 0 || pendingWrites > 0) return;
+      triggerExitOnce();
+    };
+
+    if (isWritableStream) {
+      output.on("error", () => {
+        outputBroken = true;
+        triggerExitOnce();
+      });
+    }
 
     const writeResponse = (payload, useContentLength) => {
+      if (outputBroken) return;
       const serialized = JSON.stringify(payload);
-      try {
-        if (useContentLength) {
-          const len = Buffer.byteLength(serialized, "utf8");
-          output.write(`Content-Length: ${len}\r\n\r\n${serialized}`);
-        } else {
-          output.write(`${serialized}\n`);
+      const frame = useContentLength
+        ? `Content-Length: ${Buffer.byteLength(serialized, "utf8")}\r\n\r\n${serialized}`
+        : `${serialized}\n`;
+      if (isWritableStream) {
+        pendingWrites += 1;
+        try {
+          output.write(frame, "utf8", () => {
+            pendingWrites = Math.max(0, pendingWrites - 1);
+            maybeDrainAndExit();
+          });
+        } catch {
+          pendingWrites = Math.max(0, pendingWrites - 1);
+          outputBroken = true;
+          maybeDrainAndExit();
         }
-      } catch {}
+        return;
+      }
+      try {
+        output.write(frame);
+      } catch {
+        outputBroken = true;
+        maybeDrainAndExit();
+      }
     };
 
     const dispatchRawJson = (jsonText, useContentLength) => {
@@ -1040,9 +1083,7 @@ export function createAgyCmdMcpServer({ env = process.env } = {}) {
       inFlight += 1;
       const finish = () => {
         inFlight -= 1;
-        if (stdinEnded && inFlight === 0) {
-          onDrainExit?.();
-        }
+        maybeDrainAndExit();
       };
 
       if (Array.isArray(parsed)) {
@@ -1167,16 +1208,12 @@ export function createAgyCmdMcpServer({ env = process.env } = {}) {
         }
       }
       stdinEnded = true;
-      if (inFlight === 0) {
-        onDrainExit?.();
-      }
+      maybeDrainAndExit();
     });
 
     input.on("error", () => {
       stdinEnded = true;
-      if (inFlight === 0) {
-        onDrainExit?.();
-      }
+      maybeDrainAndExit();
     });
   }
 
