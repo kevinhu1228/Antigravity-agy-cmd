@@ -17,7 +17,7 @@ func allowedFields(name string) string {
 	case "cmd_status":
 		return "conversationId"
 	case "cmd_configure":
-		return "planTier boostEnabled boostAfterPlanApproval prePlanReviewEnabled freePlanReviewEnabled lightExecutorMode lightExecutorModel autoRetryMode autoRetryMax autoRetryScope deliveryTestGateEnabled deliveryTestCommand integrityGuardEnabled strictDeliveryMode freeFallbackEnabled planFallbackEnabled autoUpdateCheck autoUpdateInstall updateSource resetStats"
+		return "planTier boostEnabled boostAfterPlanApproval prePlanReviewEnabled freePlanReviewEnabled lightExecutorMode lightExecutorModel autoRetryMode autoRetryMax autoRetryScope deliveryTestGateEnabled deliveryTestCommand integrityGuardEnabled strictDeliveryMode reproBeforeFixEnabled antiBloatGuardEnabled freeFallbackEnabled planFallbackEnabled autoUpdateCheck autoUpdateInstall updateSource resetStats"
 	case "cmd_route_guide":
 		return "topic query maxChars"
 	case "cmd_validate_check_command":

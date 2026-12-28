@@ -16,6 +16,7 @@ const usage = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--free-plan-review {on,off}] [--light-executor {off,plan_approved,auto}]
   [--light-executor-model {flash,flash_lite,same_low}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
   [--integrity-guard {on,off}] [--strict-delivery {on,off}]
+  [--repro-before-fix {on,off}] [--anti-bloat-guard {on,off}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
   [--standalone] [--config-dir DIR] [--state-dir DIR] [--json]`
@@ -41,7 +42,8 @@ func optionTable() map[string]option {
 		"--free-plan-review": {"freePlanReviewEnabled", toggle}, "--light-executor": {"lightExecutorMode", "off plan_approved auto"},
 		"--light-executor-model": {"lightExecutorModel", "flash flash_lite same_low"}, "--delivery-test-gate": {"deliveryTestGateEnabled", toggle},
 		"--delivery-test-cmd": {"deliveryTestCommand", ""}, "--integrity-guard": {"integrityGuardEnabled", toggle},
-		"--strict-delivery": {"strictDeliveryMode", toggle}, "--free-fallback": {"freeFallbackEnabled", toggle},
+		"--strict-delivery": {"strictDeliveryMode", toggle}, "--repro-before-fix": {"reproBeforeFixEnabled", toggle},
+		"--anti-bloat-guard": {"antiBloatGuardEnabled", toggle}, "--free-fallback": {"freeFallbackEnabled", toggle},
 		"--plan-fallback": {"planFallbackEnabled", toggle}, "--auto-update-check": {"autoUpdateCheck", toggle},
 		"--auto-update-install": {"autoUpdateInstall", toggle}, "--update-source": {"updateSource", "auto official cn"},
 		"--config-dir": {"config", ""}, "--state-dir": {"state", ""},

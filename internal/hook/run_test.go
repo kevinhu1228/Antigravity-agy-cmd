@@ -3,7 +3,9 @@ package hook
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/zou172866/Antigravity-agy-cmd/internal/fsx"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
+	"github.com/zou172866/Antigravity-agy-cmd/internal/settings"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/store"
 )
 
@@ -274,5 +277,136 @@ func TestNativeCLIHintsNeedNoNode(t *testing.T) {
 		}
 		check(onboarding(root, surface), "--status")
 		check(Run("PreInvocation", root, payload, time.Now()), "--auto-retry 5")
+	}
+}
+
+func sessionMessage(t *testing.T, v Object) string {
+	t.Helper()
+	steps, ok := v["injectSteps"].([]Object)
+	if !ok || len(steps) != 1 {
+		t.Fatalf("expected 1 injectSteps entry, got %#v", v)
+	}
+	sys, ok := steps[0]["systemMessage"].(Object)
+	if !ok || len(sys) != 1 {
+		t.Fatalf("expected single systemMessage wrapper, got %#v", steps[0])
+	}
+	text, _ := sys["systemMessage"].(string)
+	return text
+}
+
+func TestSessionStartDisciplineSwitches(t *testing.T) {
+	root := isolate(t)
+	stateDir := fsx.StateDir()
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	seed := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(stateDir, "settings.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.UnixMilli(1700000000000)
+
+	// 1. Both off + configured -> fast exit {}
+	seed(`{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":false,"antiBloatGuardEnabled":false}`)
+	if got := Run("SessionStart", root, Object{"conversationId": "c0", "workspacePaths": []any{root}}, now); len(got) != 0 {
+		t.Fatalf("expected empty fast-exit, got %#v", got)
+	}
+
+	// 2. Solo repro / solo anti-bloat / both on when configured (onboardingShown stays false)
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{`{"version":3,"configuredByUser":true,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":false}`, reproBeforeFixRule},
+		{`{"version":3,"configuredByUser":true,"onboardingShown":false,"reproBeforeFixEnabled":false,"antiBloatGuardEnabled":true}`, antiBloatGuardRule},
+		{`{"version":3,"configuredByUser":true,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`, reproBeforeFixRule + "\n\n" + antiBloatGuardRule},
+	} {
+		seed(tc.raw)
+		got := Run("SessionStart", root, Object{"conversationId": "c1", "workspacePaths": []any{root}}, now)
+		if msg := sessionMessage(t, got); msg != tc.want {
+			t.Fatalf("got %q, want %q", msg, tc.want)
+		}
+		if s := settings.Read(stateDir); s.OnboardingShown {
+			t.Fatalf("configured state must not write onboardingShown: %+v", s)
+		}
+	}
+
+	// 3. Unonboarded v3 + both switches on -> single merged message, onboarding claimed once
+	seed(`{"version":3,"configuredByUser":false,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`)
+	first := Run("SessionStart", root, Object{"conversationId": "c2", "workspacePaths": []any{root}}, now)
+	wantFirst := onboardingText(root, "app") + "\n\n" + reproBeforeFixRule + "\n\n" + antiBloatGuardRule
+	if msg := sessionMessage(t, first); msg != wantFirst {
+		t.Fatalf("merged onboarding mismatch:\ngot:  %q\nwant: %q", msg, wantFirst)
+	}
+	if s := settings.Read(stateDir); !s.OnboardingShown || s.ConfiguredByUser {
+		t.Fatalf("expected onboardingShown=true, configuredByUser=false: %+v", s)
+	}
+	second := Run("SessionStart", root, Object{"conversationId": "c3", "workspacePaths": []any{root}}, now)
+	if msg := sessionMessage(t, second); msg != reproBeforeFixRule+"\n\n"+antiBloatGuardRule {
+		t.Fatalf("second session repeated onboarding: %q", msg)
+	}
+
+	// 4. Lock timeout on onboarding must NOT swallow enabled rules
+	seed(`{"version":3,"configuredByUser":false,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`)
+	t.Setenv("AGY_CMD_SETTINGS_LOCK_WAIT_MS", "20")
+	lockPath := filepath.Join(stateDir, ".settings.lock")
+	if err := os.WriteFile(lockPath, []byte(fmt.Sprintf(`{"token":"holder","pid":%d}`, os.Getpid())), 0600); err != nil {
+		t.Fatal(err)
+	}
+	lockedOut := Run("SessionStart", root, Object{"conversationId": "c4", "workspacePaths": []any{root}}, now)
+	_ = os.Remove(lockPath)
+	if msg := sessionMessage(t, lockedOut); msg != reproBeforeFixRule+"\n\n"+antiBloatGuardRule {
+		t.Fatalf("lock timeout swallowed rules: %q", msg)
+	}
+
+	// 5. Implicit fork worker & empty workspacePaths skip injection even with both switches on
+	seed(`{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`)
+	if got := Run("SessionStart", root, Object{"conversationId": "c5", "workspacePaths": []any{}}, now); len(got) != 0 {
+		t.Fatalf("empty workspace injected: %#v", got)
+	}
+	workerTx := filepath.Join(root, "worker.jsonl")
+	if err := os.WriteFile(workerTx, []byte("{\"type\":\"USER_INPUT\",\"content\":\"hi\"}\n{\"type\":\"SYSTEM_MESSAGE\",\"content\":\"<swarm_worker>lane</swarm_worker>\"}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := Run("SessionStart", root, Object{"conversationId": "c6", "workspacePaths": []any{root}, "transcriptPath": workerTx}, now); len(got) != 0 {
+		t.Fatalf("implicit worker injected: %#v", got)
+	}
+
+	// 6. Byte-for-byte parity with Node session-start.mjs across solo, both, and unonboarded App merge
+	if _, err := exec.LookPath("node"); err == nil {
+		t.Setenv("AGY_CMD_SETTINGS_LOCK_WAIT_MS", "1000")
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{"repro", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":false}`},
+			{"anti", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":false,"antiBloatGuardEnabled":true}`},
+			{"both", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`},
+			{"merged-app", `{"version":3,"configuredByUser":false,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`},
+		} {
+			seed(tc.raw)
+			goMsg := sessionMessage(t, Run("SessionStart", root, Object{"conversationId": "p-" + tc.name, "workspacePaths": []any{root}}, now))
+			nodeDir := filepath.Join(t.TempDir(), "state")
+			if err := os.MkdirAll(nodeDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(nodeDir, "settings.json"), []byte(tc.raw), 0600); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command("node", "--input-type=module", "-e", `
+import { runSessionStart } from "../../hooks/session-start.mjs";
+const out = await runSessionStart({ conversationId: "node-p", workspacePaths: [process.cwd()] }, { AGY_CMD_STATE_DIR: process.argv[1] });
+process.stdout.write(out.injectSteps?.[0]?.systemMessage?.systemMessage || "");
+`, nodeDir)
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s node parity failed: %v: %s", tc.name, err, out)
+			}
+			if string(out) != goMsg {
+				t.Fatalf("%s Go/Node mismatch:\nGo:   %q\nNode: %q", tc.name, goMsg, string(out))
+			}
+		}
 	}
 }

@@ -83,6 +83,8 @@ func (s *Settings) apply(patch map[string]any, markConfigured bool) error {
 		{"deliveryTestGateEnabled", &s.DeliveryTestGateEnabled},
 		{"integrityGuardEnabled", &s.IntegrityGuardEnabled},
 		{"strictDeliveryMode", &s.StrictDeliveryMode},
+		{"reproBeforeFixEnabled", &s.ReproBeforeFixEnabled},
+		{"antiBloatGuardEnabled", &s.AntiBloatGuardEnabled},
 		{"boostAfterPlanApproval", &s.BoostAfterPlanApproval},
 		{"requireExplicitSubagents", &s.RequireExplicitSubagents},
 		{"prePlanReviewEnabled", &s.PrePlanReviewEnabled},

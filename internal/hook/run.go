@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/zou172866/Antigravity-agy-cmd/internal/fsx"
@@ -84,12 +85,16 @@ func dispatch(event, root string, p Object, now time.Time) Object {
 		return neutral(event)
 	}
 	dir := fsx.StateDir()
+	var sessionSettings settings.Settings
+	var needOnboarding, needRules bool
 	if event == "SessionStart" {
 		if ws, ok := protocol.Pick(p, "workspacePaths", "workspace_paths").([]any); ok && len(ws) == 0 {
 			return Object{}
 		}
-		s := settings.Read(dir)
-		if s.OnboardingShown || s.ConfiguredByUser {
+		sessionSettings = settings.Read(dir)
+		needOnboarding = !sessionSettings.OnboardingShown && !sessionSettings.ConfiguredByUser
+		needRules = sessionSettings.ReproBeforeFixEnabled || sessionSettings.AntiBloatGuardEnabled
+		if !needOnboarding && !needRules {
 			return Object{}
 		}
 	}
@@ -104,10 +109,22 @@ func dispatch(event, root string, p Object, now time.Time) Object {
 		return workerResult(event, tool)
 	}
 	if event == "SessionStart" {
-		if ok, err := settings.ClaimOnboarding(dir, protocol.ISO(now)); err == nil && ok {
-			return onboarding(root, protocol.Surface(p))
+		var parts []string
+		if needOnboarding {
+			if ok, err := settings.ClaimOnboarding(dir, protocol.ISO(now)); err == nil && ok {
+				parts = append(parts, onboardingText(root, protocol.Surface(p)))
+			}
 		}
-		return Object{}
+		if sessionSettings.ReproBeforeFixEnabled {
+			parts = append(parts, reproBeforeFixRule)
+		}
+		if sessionSettings.AntiBloatGuardEnabled {
+			parts = append(parts, antiBloatGuardRule)
+		}
+		if len(parts) == 0 {
+			return Object{}
+		}
+		return Object{"injectSteps": []Object{{"systemMessage": Object{"systemMessage": strings.Join(parts, "\n\n")}}}}
 	}
 	switch event {
 	case "PreToolUse":
@@ -138,11 +155,20 @@ func record(reason, event string) {
 func CLIStatus(root string) string {
 	return fsx.RouterCommand(root) + " --status"
 }
-func onboarding(root, surface string) Object {
+const (
+	reproBeforeFixRule = "[agy-cmd 工程纪律：缺陷先复现] 缺陷修前须在授权内复现；仅安全绕过/数据损毁或丢失/不可逆破坏/崩溃死锁等高危项在实跑、单测、隔离复现均受阻时，可凭源码逐行证据（入口→触发→违规→后果）立项修复（不豁免授权与验收）；其余未证实项待核不改。"
+	antiBloatGuardRule = "[agy-cmd 工程纪律：反过度设计] 高危确证即做最小防护，低频低危不设特例；新增分支/特例/用例须按频次与成本举证（高频/低成本边界或确证高危），否则删并；提案与审后列删减及理由（无则写无）；交付前逐块审本次源码与测试全量差异（含暂存与新文件）。"
+)
+
+func onboardingText(root, surface string) string {
 	const lead = "[agy-cmd 首次启用引导] agy-cmd 已就绪（当前默认：免费版安全模式、Boost 自动接入关闭、智能无感自动重试 3 次）。"
 	msg := "请在正常回答完用户本轮问题后，于回复末尾顺带附 1 句简短提醒：附上 [agy-cmd 自动路由](sidecar://agy-cmd/panel/)（Antigravity App v2.35.1+ 将自动在右侧打开面板），方便手动调节「自动重试次数（不用重试 / N 次 / 一直重试）」及「是否开启 Boost（Pro/Ultra 会员）自动接入」。"
 	if protocol.OneOf(surface, "ide", "cli") {
 		msg = "请在正常回答完用户本轮问题后，于回复末尾顺带附 1 句简短提醒：当前环境无右侧边栏面板，可运行 \x60" + CLIStatus(root) + "\x60 调节「自动重试次数（off / N / infinite）」及「是否开启 Boost（Pro/Ultra 会员）自动接入」。"
 	}
-	return Object{"injectSteps": []Object{{"systemMessage": Object{"systemMessage": lead + msg}}}}
+	return lead + msg
+}
+
+func onboarding(root, surface string) Object {
+	return Object{"injectSteps": []Object{{"systemMessage": Object{"systemMessage": onboardingText(root, surface)}}}}
 }

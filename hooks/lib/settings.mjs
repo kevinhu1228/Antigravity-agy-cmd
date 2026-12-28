@@ -70,6 +70,8 @@ export function createDefaultSettings() {
     deliveryTestCommand: "",
     integrityGuardEnabled: true,
     strictDeliveryMode: false,
+    reproBeforeFixEnabled: false,
+    antiBloatGuardEnabled: false,
     freeFallbackEnabled: true,
     planFallbackEnabled: true,
     autoUpdateCheck: true,
@@ -349,6 +351,8 @@ export function normalizeSettings(raw = {}) {
     deliveryTestCommand: sanitizeDeliveryTestCommand(src.deliveryTestCommand, { strict: false }),
     integrityGuardEnabled,
     strictDeliveryMode,
+    reproBeforeFixEnabled: src.reproBeforeFixEnabled === true,
+    antiBloatGuardEnabled: src.antiBloatGuardEnabled === true,
     freeFallbackEnabled,
     planFallbackEnabled,
     autoUpdateCheck,
@@ -559,6 +563,24 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
       next.strictDeliveryMode = patch.strictDeliveryMode;
     }
 
+    if (Object.hasOwn(patch, "reproBeforeFixEnabled")) {
+      if (typeof patch.reproBeforeFixEnabled !== "boolean") {
+        const err = new Error("reproBeforeFixEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.reproBeforeFixEnabled = patch.reproBeforeFixEnabled;
+    }
+
+    if (Object.hasOwn(patch, "antiBloatGuardEnabled")) {
+      if (typeof patch.antiBloatGuardEnabled !== "boolean") {
+        const err = new Error("antiBloatGuardEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.antiBloatGuardEnabled = patch.antiBloatGuardEnabled;
+    }
+
     if (Object.hasOwn(patch, "boostAfterPlanApproval")) {
       if (typeof patch.boostAfterPlanApproval !== "boolean") {
         const err = new Error("boostAfterPlanApproval must be a boolean");
@@ -686,6 +708,21 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
 
     next.updatedAt = options.nowIso || new Date().toISOString();
     return writeSettings(stateDir, next);
+  });
+}
+
+export function claimOnboarding(stateDir, options = {}) {
+  return withSettingsLock(stateDir, () => {
+    const current = readSettings(stateDir, { strict: true });
+    if (current.onboardingShown || current.configuredByUser) {
+      return false;
+    }
+    writeSettings(stateDir, {
+      ...current,
+      onboardingShown: true,
+      updatedAt: options.nowIso || new Date().toISOString()
+    });
+    return true;
   });
 }
 

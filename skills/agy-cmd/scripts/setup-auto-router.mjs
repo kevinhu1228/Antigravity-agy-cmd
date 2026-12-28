@@ -512,9 +512,11 @@ export function resolveStateDir(customState = null, env = process.env, libs = nu
 function fallbackDefaults() {
   return {
     version: SETTINGS_VERSION, planTier: "free", boostEnabled: false, boostAfterPlanApproval: false,
+    requireExplicitSubagents: false,
     prePlanReviewEnabled: false, freePlanReviewEnabled: false, lightExecutorMode: "off", lightExecutorModel: "flash",
     autoRetryMode: "count", autoRetryMax: DEFAULT_RETRY_MAX, autoRetryScope: "smart",
     deliveryTestGateEnabled: false, deliveryTestCommand: "", integrityGuardEnabled: true, strictDeliveryMode: false,
+    reproBeforeFixEnabled: false, antiBloatGuardEnabled: false,
     freeFallbackEnabled: true, planFallbackEnabled: true,
     autoUpdateCheck: true, autoUpdateInstall: false, updateSource: "auto",
     autoUpdateState: { lastAutoUpdatedVersion: "", lastAutoUpdatedFrom: "", lastAutoUpdatedAt: "", lastAutoUpdatedUrl: "", lastAutoUpdatedAssetName: "", lastAutoUpdatedSha256: "", failedVersion: "", failedReason: "", failedAt: "" },
@@ -644,6 +646,7 @@ function fallbackReadSettings(stateDir, { strict = false } = {}) {
     planTier: tier,
     boostEnabled: tier === "paid" && raw.boostEnabled === true,
     boostAfterPlanApproval: !isLegacyPlanBoost && typeof raw.boostAfterPlanApproval === "boolean" ? raw.boostAfterPlanApproval : false,
+    requireExplicitSubagents: raw.requireExplicitSubagents === true,
     prePlanReviewEnabled: raw.prePlanReviewEnabled === true,
     freePlanReviewEnabled: raw.freePlanReviewEnabled === true,
     lightExecutorMode: VALID_LIGHT_MODES.has(raw.lightExecutorMode) ? raw.lightExecutorMode : def.lightExecutorMode,
@@ -655,6 +658,8 @@ function fallbackReadSettings(stateDir, { strict = false } = {}) {
     deliveryTestCommand: typeof raw.deliveryTestCommand === "string" ? collapseUnquotedWs(raw.deliveryTestCommand.replace(/[\x00-\x08\x0a-\x1f\x7f]+/g, " ")).slice(0, MAX_DELIVERY_CMD_LEN) : "",
     integrityGuardEnabled: typeof raw.integrityGuardEnabled === "boolean" ? raw.integrityGuardEnabled : def.integrityGuardEnabled,
     strictDeliveryMode: raw.strictDeliveryMode === true,
+    reproBeforeFixEnabled: raw.reproBeforeFixEnabled === true,
+    antiBloatGuardEnabled: raw.antiBloatGuardEnabled === true,
     freeFallbackEnabled: typeof raw.freeFallbackEnabled === "boolean" ? raw.freeFallbackEnabled : def.freeFallbackEnabled,
     planFallbackEnabled: typeof raw.planFallbackEnabled === "boolean" ? raw.planFallbackEnabled : def.planFallbackEnabled,
     autoUpdateCheck: typeof raw.autoUpdateCheck === "boolean" ? raw.autoUpdateCheck : def.autoUpdateCheck,
@@ -704,7 +709,7 @@ export function formatSettingsSummary(s, libs = null) {
   const lm = s.lightExecutorModel || "flash";
   const light = s.lightExecutorMode === "auto" ? `全自动一条龙·内置 self(${lm}, 1x)` : s.lightExecutorMode === "plan_approved" ? `获批后派工·内置 self(${lm}, 1x)` : "关闭";
   const src = s.updateSource === "official" ? "官方 GitHub" : s.updateSource === "cn" ? "国内镜像优先" : "自动（按语言）";
-  return `自动重试=${retry} | 交付门禁=${gate} | 防偷懒硬护栏=${integrity} | 严格交付模式=${strict} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
+  return `自动重试=${retry} | 交付门禁=${gate} | 防偷懒硬护栏=${integrity} | 严格交付模式=${strict} | 缺陷先复现=${s.reproBeforeFixEnabled ? "开启（新主会话）" : "关闭"} | 反过度设计=${s.antiBloatGuardEnabled ? "开启（新主会话）" : "关闭"} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
 }
 
 export function parseAutoRetryArg(raw) {
@@ -722,7 +727,8 @@ const ON_OFF_TO_SETTING = [
   ["boost", "boostEnabled"], ["boostAfterPlanApproval", "boostAfterPlanApproval"],
   ["prePlanReview", "prePlanReviewEnabled"], ["freePlanReview", "freePlanReviewEnabled"],
   ["deliveryTestGate", "deliveryTestGateEnabled"], ["integrityGuard", "integrityGuardEnabled"],
-  ["strictDelivery", "strictDeliveryMode"], ["freeFallback", "freeFallbackEnabled"],
+  ["strictDelivery", "strictDeliveryMode"], ["reproBeforeFix", "reproBeforeFixEnabled"],
+  ["antiBloatGuard", "antiBloatGuardEnabled"], ["freeFallback", "freeFallbackEnabled"],
   ["planFallback", "planFallbackEnabled"], ["autoUpdateCheck", "autoUpdateCheck"],
   ["autoUpdateInstall", "autoUpdateInstall"]
 ];
@@ -1431,7 +1437,7 @@ function validateStandaloneSkill(configDir) {
 }
 
 // ---------------------------------------------------------------------------
-// Strict 28-flag CLI parser & main entrypoint
+// Strict CLI parser & main entrypoint
 // ---------------------------------------------------------------------------
 
 const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --status | --tier | --sync-check]
@@ -1440,6 +1446,7 @@ const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--free-plan-review {on,off}] [--light-executor {off,plan_approved,auto}]
   [--light-executor-model {flash,flash_lite,same_low}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
   [--integrity-guard {on,off}] [--strict-delivery {on,off}]
+  [--repro-before-fix {on,off}] [--anti-bloat-guard {on,off}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
   [--standalone] [--config-dir DIR] [--state-dir DIR] [--json]`;
@@ -1456,7 +1463,8 @@ const VAL_MAP = {
   "--free-plan-review": ["freePlanReview", ON_OFF], "--light-executor": ["lightExecutor", ["off", "plan_approved", "auto"]],
   "--light-executor-model": ["lightExecutorModel", ["flash", "flash_lite", "same_low"]], "--delivery-test-gate": ["deliveryTestGate", ON_OFF],
   "--delivery-test-cmd": ["deliveryTestCmd", null], "--integrity-guard": ["integrityGuard", ON_OFF],
-  "--strict-delivery": ["strictDelivery", ON_OFF], "--free-fallback": ["freeFallback", ON_OFF],
+  "--strict-delivery": ["strictDelivery", ON_OFF], "--repro-before-fix": ["reproBeforeFix", ON_OFF],
+  "--anti-bloat-guard": ["antiBloatGuard", ON_OFF], "--free-fallback": ["freeFallback", ON_OFF],
   "--plan-fallback": ["planFallback", ON_OFF], "--auto-update-check": ["autoUpdateCheck", ON_OFF],
   "--auto-update-install": ["autoUpdateInstall", ON_OFF], "--update-source": ["updateSource", ["auto", "official", "cn"]],
   "--config-dir": ["configDir", null], "--state-dir": ["stateDir", null]

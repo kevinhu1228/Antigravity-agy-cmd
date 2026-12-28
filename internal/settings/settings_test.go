@@ -23,7 +23,7 @@ func seed(t *testing.T, dir, text string) {
 
 func TestReadMigrateAndWrite(t *testing.T) {
 	dir := t.TempDir()
-	if got := Read(dir); !reflect.DeepEqual(got, Default()) || got.PlanTier != "free" || got.BoostEnabled || !got.IntegrityGuardEnabled || got.GateEnabled() || got.AutoUpdateInstall {
+	if got := Read(dir); !reflect.DeepEqual(got, Default()) || got.PlanTier != "free" || got.BoostEnabled || !got.IntegrityGuardEnabled || got.GateEnabled() || got.AutoUpdateInstall || got.ReproBeforeFixEnabled || got.AntiBloatGuardEnabled {
 		t.Fatalf("unsafe defaults %+v", got)
 	}
 	for _, tc := range []struct {
@@ -68,6 +68,44 @@ func TestRequireExplicitSubagents(t *testing.T) {
 		got := Read(dir)
 		if got.RequireExplicitSubagents != enabled || got.LightExecutorMode != "auto" || !got.FreePlanReviewEnabled || !got.StrictDeliveryMode {
 			t.Fatal(got)
+		}
+	}
+}
+
+func TestDisciplineSwitches(t *testing.T) {
+	dir := t.TempDir()
+	for _, raw := range []string{
+		`{"version":1}`,
+		`{"version":2,"reproBeforeFixEnabled":"true","antiBloatGuardEnabled":1}`,
+		`{"version":3,"reproBeforeFixEnabled":null,"antiBloatGuardEnabled":"on"}`,
+	} {
+		seed(t, dir, raw)
+		got := Read(dir)
+		if got.ReproBeforeFixEnabled || got.AntiBloatGuardEnabled {
+			t.Fatalf("%s: expected both switches off, got %+v", raw, got)
+		}
+	}
+	seed(t, dir, `{"version":3,"planTier":"free","boostEnabled":false}`)
+	for _, tc := range []struct {
+		patch       map[string]any
+		repro, anti bool
+	}{
+		{map[string]any{"reproBeforeFixEnabled": true}, true, false},
+		{map[string]any{"antiBloatGuardEnabled": true}, true, true},
+		{map[string]any{"reproBeforeFixEnabled": false}, false, true},
+		{map[string]any{"antiBloatGuardEnabled": false}, false, false},
+	} {
+		got, err := Update(dir, tc.patch, true)
+		if err != nil || got.ReproBeforeFixEnabled != tc.repro || got.AntiBloatGuardEnabled != tc.anti || got.PlanTier != "free" || got.BoostEnabled {
+			t.Fatalf("patch %+v: %+v %v", tc.patch, got, err)
+		}
+	}
+	before := Read(dir)
+	for _, bad := range []map[string]any{{"reproBeforeFixEnabled": "on"}, {"antiBloatGuardEnabled": 1}, {"reproBeforeFixEnabled": nil}} {
+		_, err := Update(dir, bad, true)
+		var issue *Error
+		if !errors.As(err, &issue) || issue.Status != 400 || !reflect.DeepEqual(before, Read(dir)) {
+			t.Fatalf("bad %+v: err=%v, settings mutated", bad, err)
 		}
 	}
 }
@@ -225,6 +263,10 @@ func TestNodeSettingsParity(t *testing.T) {
 	}
 	cases := []map[string]any{
 		{"requireExplicitSubagents": true, "freePlanReviewEnabled": true}, {"requireExplicitSubagents": "true"},
+		{"reproBeforeFixEnabled": true}, {"antiBloatGuardEnabled": true},
+		{"version": 3, "reproBeforeFixEnabled": true, "antiBloatGuardEnabled": true},
+		{"version": 2, "reproBeforeFixEnabled": "true", "antiBloatGuardEnabled": 1},
+		{"version": 2, "reproBeforeFixEnabled": true, "antiBloatGuardEnabled": nil},
 		{}, {"version": nil, "autoRetryMax": nil, "autoRetryScope": "goal_only", "boostAfterPlanApproval": true},
 		{"version": "1", "configuredByUser": false, "autoRetryScope": "goal_only", "deliveryTestGateEnabled": true, "deliveryTestCommand": "  npm run test && go test ./... "},
 		{"planTier": "paid", "boostEnabled": true, "boostAfterPlanApproval": true, "autoRetryMode": "infinite", "autoRetryMax": 800, "strictDeliveryMode": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "prePlanReviewEnabled": true, "freePlanReviewEnabled": true},

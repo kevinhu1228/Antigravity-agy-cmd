@@ -1097,7 +1097,7 @@
     <div id="onboard-card" class="onboard-card" hidden>
       <div class="onboard-title">⚠️ 首次使用提示</div>
       <p class="onboard-desc">
-        默认按<strong>「免费版 + 最多自动重试 3 次」</strong>开启，避免免费账号误触付费功能；下方随时可改，立即生效。
+        默认按<strong>「免费版 + 最多自动重试 3 次」</strong>开启，避免免费账号误触付费功能；下方随时可改，工程纪律开关在下次新主会话生效。
       </p>
       <button id="btn-ack-onboard" class="onboard-btn" type="button">知道了，先用默认</button>
     </div>
@@ -1259,6 +1259,22 @@
             当前「自动重试」已关闭：漏测最多提醒补跑 1 次，测挂后不会自动续修；想修到全绿请在上方开启自动重试。
           </div>
         </div>
+
+        <label class="toggle-row" id="row-repro-before-fix">
+          <div class="row-text">
+            <b id="repro-before-fix-label">缺陷先复现</b>
+            <small id="repro-before-fix-help">缺陷修前先在授权内复现；仅高危项在实跑/单测/隔离均受阻时凭源码逐行证据立项修复。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
+          </div>
+          <input id="chk-repro-before-fix" type="checkbox" role="switch" aria-labelledby="repro-before-fix-label" aria-describedby="repro-before-fix-help">
+        </label>
+
+        <label class="toggle-row" id="row-anti-bloat-guard">
+          <div class="row-text">
+            <b id="anti-bloat-guard-label">反过度设计</b>
+            <small id="anti-bloat-guard-help">高危最小防、低频低危不设特例；新增防御须按频次与成本举证否则删并；交付前全审 diff。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
+          </div>
+          <input id="chk-anti-bloat-guard" type="checkbox" role="switch" aria-labelledby="anti-bloat-guard-label" aria-describedby="anti-bloat-guard-help">
+        </label>
       </div>
 
       <div class="hint-foot">
@@ -1657,6 +1673,8 @@
       const chkIntegrityGuard = $("chk-integrity-guard");
       const chkStrictDelivery = $("chk-strict-delivery");
       const chkDeliveryGate = $("chk-delivery-gate");
+      const chkReproBeforeFix = $("chk-repro-before-fix");
+      const chkAntiBloatGuard = $("chk-anti-bloat-guard");
       const deliveryGateBox = $("delivery-gate-box");
       const inpDeliveryCmd = $("inp-delivery-cmd");
       const btnSaveDeliveryCmd = $("btn-save-delivery-cmd");
@@ -2578,6 +2596,8 @@
         const gateOn = s.deliveryTestGateEnabled === true;
         const effectiveGateOn = gateOn || strictOn;
         if (chkDeliveryGate) chkDeliveryGate.checked = gateOn;
+        if (chkReproBeforeFix) chkReproBeforeFix.checked = s.reproBeforeFixEnabled === true;
+        if (chkAntiBloatGuard) chkAntiBloatGuard.checked = s.antiBloatGuardEnabled === true;
         setElementHidden(deliveryGateBox, !effectiveGateOn);
         const savedCmd = typeof s.deliveryTestCommand === "string" ? s.deliveryTestCommand : "";
         lastSavedDeliveryCmd = savedCmd;
@@ -2841,6 +2861,30 @@
           return savePatch(
             { deliveryTestGateEnabled: on },
             on ? "已开启交付前必跑测试" : "已关闭交付前必跑测试"
+          );
+        });
+      }
+
+      if (chkReproBeforeFix) {
+        chkReproBeforeFix.addEventListener("change", () => {
+          const on = chkReproBeforeFix.checked;
+          return savePatch(
+            { reproBeforeFixEnabled: on },
+            on
+              ? "已保存，下次新主会话生效（缺陷先复现已开启）"
+              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
+          );
+        });
+      }
+
+      if (chkAntiBloatGuard) {
+        chkAntiBloatGuard.addEventListener("change", () => {
+          const on = chkAntiBloatGuard.checked;
+          return savePatch(
+            { antiBloatGuardEnabled: on },
+            on
+              ? "已保存，下次新主会话生效（反过度设计已开启）"
+              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
           );
         });
       }

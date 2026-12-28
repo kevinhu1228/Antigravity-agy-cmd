@@ -352,6 +352,47 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
     assert.match(cfgFreePayload.strictDeliveryStatusZh || "", /首次盲审 1 次，未通过最多复审 2 次/);
     assert.equal(cfgFreePayload.integrityGuardStatusZh, "防偷懒硬护栏：关闭");
 
+    const cfgReproCall = await client.request("tools/call", {
+      name: "cmd_configure",
+      arguments: { reproBeforeFixEnabled: true }
+    });
+    const cfgReproPayload = assertStructuredSuccess(cfgReproCall, "cmd_configure");
+    assert.equal(cfgReproPayload.settings?.reproBeforeFixEnabled, true);
+    assert.equal(cfgReproPayload.settings?.antiBloatGuardEnabled, false);
+
+    const cfgAntiCall = await client.request("tools/call", {
+      name: "cmd_configure",
+      arguments: { antiBloatGuardEnabled: true }
+    });
+    const cfgAntiPayload = assertStructuredSuccess(cfgAntiCall, "cmd_configure");
+    assert.equal(cfgAntiPayload.settings?.reproBeforeFixEnabled, true);
+    assert.equal(cfgAntiPayload.settings?.antiBloatGuardEnabled, true);
+
+    const disciplineStatusCall = await client.request("tools/call", {
+      name: "cmd_status",
+      arguments: {}
+    });
+    const disciplineStatus = assertStructuredSuccess(disciplineStatusCall, "cmd_status");
+    assert.equal(disciplineStatus.settings?.reproBeforeFixEnabled, true);
+    assert.equal(disciplineStatus.settings?.antiBloatGuardEnabled, true);
+
+    const cfgDisciplineOffCall = await client.request("tools/call", {
+      name: "cmd_configure",
+      arguments: { reproBeforeFixEnabled: false, antiBloatGuardEnabled: false }
+    });
+    const cfgDisciplineOff = assertStructuredSuccess(cfgDisciplineOffCall, "cmd_configure");
+    assert.equal(cfgDisciplineOff.settings?.reproBeforeFixEnabled, false);
+    assert.equal(cfgDisciplineOff.settings?.antiBloatGuardEnabled, false);
+
+    for (const badDiscipline of [{ reproBeforeFixEnabled: "yes" }, { antiBloatGuardEnabled: 1 }]) {
+      const badDisciplineCall = await client.request("tools/call", {
+        name: "cmd_configure",
+        arguments: badDiscipline
+      });
+      assert.equal(badDisciplineCall.result?.isError, true);
+      assert.equal(badDisciplineCall.result?.structuredContent, undefined);
+    }
+
     const cfgBadKey = await client.request("tools/call", {
       name: "cmd_configure",
       arguments: { unexpectedField: true }

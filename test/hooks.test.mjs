@@ -128,6 +128,7 @@ import { runPostToolUse } from "../hooks/post-tool-use.mjs";
 import { runPreInvocation } from "../hooks/pre-invocation.mjs";
 import { runStop } from "../hooks/stop.mjs";
 import {
+  claimOnboarding,
   formatLightExecutorSummaryZh,
   readSettings,
   SettingsCorruptError,
@@ -22513,4 +22514,118 @@ test("Codex A6 & A7: UTF-8 BOM transcript head/tail/worker parsing and plan-veri
   });
   const proj = detectDeliveryProject(pkgDir, tmpDir);
   assert.equal(proj.command, "npm test", "readdirSync EACCES must fall back to existsSync manifest probing");
+});
+
+test("SessionStart engineering discipline switches: fast-exit, single-message merge, atomic claimOnboarding & lock-timeout fallback, worker/empty-workspace skip", async (t) => {
+  const dir = makeTmpDir("agy-cmd-discipline-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const env = makeEnv(stateDir);
+  const settingsFile = path.join(stateDir, "settings.json");
+
+  const REPRO_RULE =
+    "[agy-cmd 工程纪律：缺陷先复现] 缺陷修前须在授权内复现；仅安全绕过/数据损毁或丢失/不可逆破坏/崩溃死锁等高危项在实跑、单测、隔离复现均受阻时，可凭源码逐行证据（入口→触发→违规→后果）立项修复（不豁免授权与验收）；其余未证实项待核不改。";
+  const ANTI_RULE =
+    "[agy-cmd 工程纪律：反过度设计] 高危确证即做最小防护，低频低危不设特例；新增分支/特例/用例须按频次与成本举证（高频/低成本边界或确证高危），否则删并；提案与审后列删减及理由（无则写无）；交付前逐块审本次源码与测试全量差异（含暂存与新文件）。";
+
+  // 1. claimOnboarding is atomic: claims once, second call returns false, pre-configured returns false
+  assert.equal(claimOnboarding(stateDir, { nowIso: "2026-12-28T00:00:00.000Z" }), true);
+  assert.equal(readSettings(stateDir).onboardingShown, true);
+  assert.equal(readSettings(stateDir).configuredByUser, false);
+  assert.equal(claimOnboarding(stateDir, { nowIso: "2026-12-28T00:01:00.000Z" }), false);
+  fs.writeFileSync(settingsFile, JSON.stringify({ version: 3, configuredByUser: true, onboardingShown: false }) + "\n");
+  assert.equal(claimOnboarding(stateDir), false);
+  assert.equal(readSettings(stateDir).onboardingShown, false);
+
+  // 2. Both switches off + configured -> fast exit {}
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: true, onboardingShown: true, reproBeforeFixEnabled: false, antiBloatGuardEnabled: false }) + "\n"
+  );
+  assert.deepEqual(
+    await runSessionStart({ conversationId: "d-off", workspacePaths: [dir], transcriptPath: path.join(dir, "missing.jsonl") }, env),
+    {}
+  );
+
+  // 3. Configured (onboardingShown: false) with solo repro / solo anti / both -> single message, never writes onboardingShown, no E:\work path
+  for (const [repro, anti, expected] of [
+    [true, false, REPRO_RULE],
+    [false, true, ANTI_RULE],
+    [true, true, `${REPRO_RULE}\n\n${ANTI_RULE}`]
+  ]) {
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({ version: 3, configuredByUser: true, onboardingShown: false, reproBeforeFixEnabled: repro, antiBloatGuardEnabled: anti }) + "\n"
+    );
+    const out = await runSessionStart({ conversationId: "d-cfg", workspacePaths: [dir] }, env);
+    assert.equal(out.injectSteps.length, 1);
+    assert.deepEqual(Object.keys(out.injectSteps[0].systemMessage), ["systemMessage"]);
+    assert.equal(out.injectSteps[0].systemMessage.systemMessage, expected);
+    assert.doesNotMatch(expected, /E:\\work/i);
+    assert.equal(readSettings(stateDir).onboardingShown, false, "configured session must not mutate onboardingShown");
+  }
+
+  // 4. Unonboarded v3 on disk + both enabled -> single merged message (App & IDE), onboarding claimed once
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: false, onboardingShown: false, reproBeforeFixEnabled: true, antiBloatGuardEnabled: true }) + "\n"
+  );
+  const firstApp = await runSessionStart({ conversationId: "d-onb-app", workspacePaths: [dir] }, env);
+  assert.equal(firstApp.injectSteps.length, 1);
+  const firstText = firstApp.injectSteps[0].systemMessage.systemMessage;
+  assert.ok(firstText.startsWith("[agy-cmd 首次启用引导]"));
+  assert.ok(firstText.endsWith(`\n\n${REPRO_RULE}\n\n${ANTI_RULE}`));
+  assert.equal(readSettings(stateDir).onboardingShown, true);
+  assert.equal(readSettings(stateDir).configuredByUser, false);
+  const secondApp = await runSessionStart({ conversationId: "d-onb-app-2", workspacePaths: [dir] }, env);
+  assert.equal(secondApp.injectSteps.length, 1);
+  assert.equal(secondApp.injectSteps[0].systemMessage.systemMessage, `${REPRO_RULE}\n\n${ANTI_RULE}`);
+
+  // IDE surface keeps CLI command path in onboarding segment and merges both rules
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: false, onboardingShown: false, reproBeforeFixEnabled: true, antiBloatGuardEnabled: true }) + "\n"
+  );
+  const firstIde = await runSessionStart({ conversationId: "d-onb-ide", hostSurface: "ide", workspacePaths: [dir] }, env);
+  assert.equal(firstIde.injectSteps.length, 1);
+  const ideText = firstIde.injectSteps[0].systemMessage.systemMessage;
+  assert.match(ideText, /setup-auto-router\.mjs/);
+  assert.ok(ideText.endsWith(`\n\n${REPRO_RULE}\n\n${ANTI_RULE}`));
+
+  // 5. Held .settings.lock (lock timeout) skips onboarding without swallowing enabled discipline rules
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: false, onboardingShown: false, reproBeforeFixEnabled: true, antiBloatGuardEnabled: true }) + "\n"
+  );
+  const lockPath = path.join(stateDir, ".settings.lock");
+  fs.writeFileSync(lockPath, JSON.stringify({ pid: process.pid, token: "holder", ts: Date.now() }) + "\n");
+  const prevWait = process.env.AGY_CMD_SETTINGS_LOCK_WAIT_MS;
+  process.env.AGY_CMD_SETTINGS_LOCK_WAIT_MS = "30";
+  try {
+    const lockedOut = await runSessionStart({ conversationId: "d-lock", workspacePaths: [dir] }, env);
+    assert.equal(lockedOut.injectSteps.length, 1);
+    assert.equal(lockedOut.injectSteps[0].systemMessage.systemMessage, `${REPRO_RULE}\n\n${ANTI_RULE}`);
+  } finally {
+    fs.rmSync(lockPath, { force: true });
+    if (prevWait === undefined) delete process.env.AGY_CMD_SETTINGS_LOCK_WAIT_MS;
+    else process.env.AGY_CMD_SETTINGS_LOCK_WAIT_MS = prevWait;
+  }
+
+  // 6. Implicit fork worker transcript & empty workspacePaths skip injection even when both switches are on
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: true, onboardingShown: true, reproBeforeFixEnabled: true, antiBloatGuardEnabled: true }) + "\n"
+  );
+  assert.deepEqual(await runSessionStart({ conversationId: "d-empty-ws", workspacePaths: [] }, env), {});
+  const workerTx = path.join(dir, "fork-worker.jsonl");
+  fs.writeFileSync(
+    workerTx,
+    JSON.stringify({ type: "USER_INPUT", content: "hi" }) + "\n" +
+      JSON.stringify({ type: "SYSTEM_MESSAGE", content: "<swarm_worker>lane-a</swarm_worker>" }) + "\n"
+  );
+  assert.deepEqual(
+    await runSessionStart({ conversationId: "d-worker", workspacePaths: [dir], transcriptPath: workerTx }, env),
+    {}
+  );
 });

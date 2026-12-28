@@ -21,6 +21,9 @@ node scripts/setup-auto-router.mjs --delivery-test-gate on --delivery-test-cmd "
 # 注：--strict-delivery 适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启
 node scripts/setup-auto-router.mjs --integrity-guard on --strict-delivery off
 
+# 工程纪律双开关（默认关；仅在下次新主会话 SessionStart 单条注入，不改常驻前缀）
+node scripts/setup-auto-router.mjs --repro-before-fix on --anti-bloat-guard on
+
 # 写前计划冷审 / 完工独立盲审（默认关；各 <=1 轮内置只读 1x research，强制全局查引用方；盲审 Stop 核验）
 # 注：--pre-plan-review 适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启
 node scripts/setup-auto-router.mjs --pre-plan-review on --free-plan-review on
@@ -48,7 +51,7 @@ node scripts/setup-auto-router.mjs --remove
 node scripts/setup-auto-router.mjs --install --standalone --config-dir <DIR> --state-dir <DIR> --json
 node scripts/setup-auto-router.mjs --sync-check --standalone --config-dir <DIR> --state-dir <DIR> --json
 
-# 查看完整 28 项参数说明
+# 查看完整参数说明
 node scripts/setup-auto-router.mjs -h
 node scripts/setup-auto-router.mjs --help
 ```

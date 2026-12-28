@@ -74,8 +74,8 @@ func summary(s settings.Settings) string {
 	case "cn":
 		source = "国内镜像优先"
 	}
-	return fmt.Sprintf("自动重试=%s | 交付门禁=%s | 防偷懒硬护栏=%s | 严格交付模式=%s | 套餐档位=%s | 写前计划冷审=%s | 独立盲审=%s | 轻执行=%s | 更新源=%s",
-		retry, gate, integrity, strict, tier, whenOn(s.PrePlanReviewEnabled, "开启（1x research）"), whenOn(s.FreePlanReviewEnabled, "开启（1x research）"), light, source)
+	return fmt.Sprintf("自动重试=%s | 交付门禁=%s | 防偷懒硬护栏=%s | 严格交付模式=%s | 缺陷先复现=%s | 反过度设计=%s | 套餐档位=%s | 写前计划冷审=%s | 独立盲审=%s | 轻执行=%s | 更新源=%s",
+		retry, gate, integrity, strict, whenOn(s.ReproBeforeFixEnabled, "开启（新主会话）"), whenOn(s.AntiBloatGuardEnabled, "开启（新主会话）"), tier, whenOn(s.PrePlanReviewEnabled, "开启（1x research）"), whenOn(s.FreePlanReviewEnabled, "开启（1x research）"), light, source)
 }
 
 func githubAuthenticated() bool {

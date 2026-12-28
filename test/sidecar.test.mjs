@@ -4309,3 +4309,147 @@ test("Audit P2-5g: standalone shutdownCleanly does not stall on dead recovery or
     assert.ok(elapsed < 2000, `shutdown must not stall on dead ${phase} marker (took ${elapsed}ms)`);
   }
 });
+
+test("Sidecar API & UI index.html: engineering discipline switches default off, 400 validation, real HTML placement & ARIA, VM toggle & poll sync", async (t) => {
+  const dir = makeTmpDir("agy-cmd-discipline-ui-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  // 1. Normalization & 400 validation
+  for (const legacy of [
+    { version: 1 },
+    { version: 2, reproBeforeFixEnabled: "true", antiBloatGuardEnabled: 1 },
+    { version: 3, reproBeforeFixEnabled: null, antiBloatGuardEnabled: "on" }
+  ]) {
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(legacy) + "\n");
+    const s = readSettings(dir);
+    assert.equal(s.reproBeforeFixEnabled, false);
+    assert.equal(s.antiBloatGuardEnabled, false);
+  }
+  assert.equal(dispatchPanelApi("/api/settings", { reproBeforeFixEnabled: "yes" }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { antiBloatGuardEnabled: 1 }, { stateDir: dir }).status, 400);
+  assert.equal(readSettings(dir).reproBeforeFixEnabled, false);
+  assert.equal(readSettings(dir).antiBloatGuardEnabled, false);
+
+  // 2. Real HTML placement (outside #delivery-gate-box, inside Card 1), unique IDs, ARIA, honest copy
+  const htmlSource = renderPanelHtml("vm-csrf-discipline");
+  const gateBoxStart = htmlSource.indexOf('id="delivery-gate-box"');
+  const offWarnIdx = htmlSource.indexOf('id="delivery-off-warn"', gateBoxStart);
+  const gateBoxCloseEnd = htmlSource.indexOf("</div>", htmlSource.indexOf("</div>", offWarnIdx) + 6);
+  const card2Idx = htmlSource.indexOf("<!-- 卡片 2");
+  for (const [rowId, chkId, lblId, helpId] of [
+    ["row-repro-before-fix", "chk-repro-before-fix", "repro-before-fix-label", "repro-before-fix-help"],
+    ["row-anti-bloat-guard", "chk-anti-bloat-guard", "anti-bloat-guard-label", "anti-bloat-guard-help"]
+  ]) {
+    assert.equal([...htmlSource.matchAll(new RegExp(`id="${rowId}"`, "g"))].length, 1, `duplicate or missing #${rowId}`);
+    assert.equal([...htmlSource.matchAll(new RegExp(`id="${chkId}"`, "g"))].length, 1, `duplicate or missing #${chkId}`);
+    const rowIdx = htmlSource.indexOf(`id="${rowId}"`);
+    assert.ok(rowIdx > gateBoxCloseEnd && rowIdx < card2Idx, `#${rowId} must sit outside #delivery-gate-box inside Card 1`);
+    assert.match(
+      htmlSource,
+      new RegExp(`id="${chkId}"[^>]*role="switch"[^>]*aria-labelledby="${lblId}"[^>]*aria-describedby="${helpId}"`),
+      `#${chkId} must declare switch role and ARIA labels`
+    );
+  }
+  assert.match(htmlSource, /repro-before-fix-help[^>]*>[^<]*下次新主会话生效/);
+  assert.match(htmlSource, /anti-bloat-guard-help[^>]*>[^<]*下次新主会话生效/);
+
+  // 3. VM toggle & poll sync across free tier
+  const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
+  const mainScript = scriptBlocks[scriptBlocks.length - 1][1];
+  const elements = new Map();
+  const makeEl = (id) => {
+    const listeners = new Map();
+    return {
+      id,
+      hidden: id === "delivery-gate-box" || id === "light-exec-box" || id === "light-exec-boost-warn",
+      value: id === "inp-max" ? "3" : "",
+      checked: false,
+      disabled: false,
+      textContent: "",
+      style: { getPropertyValue: () => "" },
+      dataset: {},
+      classList: {
+        _s: new Set(),
+        add(c) { this._s.add(c); },
+        remove(c) { this._s.delete(c); },
+        toggle(c, force) {
+          const on = force === undefined ? !this._s.has(c) : Boolean(force);
+          if (on) this._s.add(c);
+          else this._s.delete(c);
+          return on;
+        },
+        contains(c) { return this._s.has(c); }
+      },
+      setAttribute() {},
+      addEventListener(type, fn) {
+        if (!listeners.has(type)) listeners.set(type, []);
+        listeners.get(type).push(fn);
+      },
+      async trigger(type, ev = { preventDefault() {} }) {
+        for (const fn of listeners.get(type) || []) {
+          await fn(ev);
+        }
+      }
+    };
+  };
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  let pollCb = null;
+  const ctx = {
+    document: {
+      hidden: false,
+      activeElement: null,
+      documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
+      getElementById: getEl,
+      querySelectorAll: () => []
+    },
+    window: {
+      addEventListener() {},
+      fetch: async (urlPath, opts = {}) => {
+        const out = dispatchPanelApi(urlPath, JSON.parse(opts.body || "{}"), { stateDir: dir });
+        return { ok: out.status >= 200 && out.status < 300, status: out.status, json: async () => structuredClone(out.body) };
+      }
+    },
+    navigator: {},
+    requestAnimationFrame: (fn) => fn(),
+    setTimeout: () => 1,
+    clearTimeout() {},
+    setInterval: (fn) => {
+      pollCb = fn;
+      return 1;
+    }
+  };
+  ctx.window.window = ctx.window;
+  vm.runInNewContext(mainScript, ctx);
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.equal(getEl("chk-repro-before-fix").checked, false);
+  assert.equal(getEl("chk-anti-bloat-guard").checked, false);
+
+  getEl("chk-repro-before-fix").checked = true;
+  await getEl("chk-repro-before-fix").trigger("change");
+  assert.equal(readSettings(dir).reproBeforeFixEnabled, true);
+  assert.equal(readSettings(dir).antiBloatGuardEnabled, false);
+  assert.equal(readSettings(dir).planTier, "free");
+  assert.match(getEl("toast").textContent, /下次新主会话生效/);
+
+  getEl("chk-anti-bloat-guard").checked = true;
+  await getEl("chk-anti-bloat-guard").trigger("change");
+  assert.equal(readSettings(dir).antiBloatGuardEnabled, true);
+  assert.match(getEl("toast").textContent, /下次新主会话生效/);
+
+  getEl("chk-repro-before-fix").checked = false;
+  await getEl("chk-repro-before-fix").trigger("change");
+  assert.equal(readSettings(dir).reproBeforeFixEnabled, false);
+  assert.match(getEl("toast").textContent, /不撤回当前会话已注入内容/);
+
+  // External update synced on poll
+  updateSettings(dir, { reproBeforeFixEnabled: true, antiBloatGuardEnabled: false });
+  assert.equal(typeof pollCb, "function");
+  pollCb();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(getEl("chk-repro-before-fix").checked, true);
+  assert.equal(getEl("chk-anti-bloat-guard").checked, false);
+});

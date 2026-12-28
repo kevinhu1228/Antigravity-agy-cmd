@@ -1040,7 +1040,8 @@ test("Phase 2 / Suite 8: rules/AGENTS.md exact RULE_BODY parity, skill/playbooks
     "--install", "--remove", "--status", "--tier", "--sync-check", "--reset-stats", "--standalone", "--json",
     "--auto-retry", "--retry-scope", "--plan-tier", "--boost", "--boost-after-plan-approval",
     "--pre-plan-review", "--free-plan-review", "--light-executor", "--light-executor-model",
-    "--delivery-test-gate", "--delivery-test-cmd", "--free-fallback", "--plan-fallback",
+    "--delivery-test-gate", "--delivery-test-cmd", "--repro-before-fix", "--anti-bloat-guard",
+    "--free-fallback", "--plan-fallback",
     "--auto-update-check", "--auto-update-install", "--update-source", "--config-dir", "--state-dir",
     "-h", "--help", "setup_auto_router.py"
   ]) {
@@ -2075,4 +2076,70 @@ test("Audit P2-5c, P2-5f & P2-5h: CLI lock-after-version-check, standalone fallb
     const savedQuoted = JSON.parse(fs.readFileSync(path.join(psSt, "settings.json"), "utf8"));
     assert.equal(savedQuoted.deliveryTestCommand, quotedCmd, "PS 5.1 must preserve embedded double quotes");
   }
+});
+
+test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard validation, status summary, and standalone fallback preservation", (t) => {
+  const tmp = makeTmpDir(t, "agy-cmd-cli-discipline-");
+  const st = path.join(tmp, "state");
+  const cfg = path.join(tmp, "cfg");
+  fs.mkdirSync(st, { recursive: true });
+  createValidPluginSkeleton(path.join(cfg, "plugins", "agy-cmd"));
+
+  // 1. Invalid choices exit 2
+  for (const bad of [
+    ["--repro-before-fix", "yes"],
+    ["--anti-bloat-guard", "always"]
+  ]) {
+    const r = runCli(["--config-dir", cfg, "--state-dir", st, ...bad]);
+    assert.equal(r.status, 2, `${bad.join(" ")} must exit 2`);
+  }
+
+  // 2. Toggle ON independently & verify JSON + human summary
+  const rOn = runCli(["--config-dir", cfg, "--state-dir", st, "--repro-before-fix", "on", "--anti-bloat-guard", "on", "--json"]);
+  assert.equal(rOn.status, 0, rOn.stderr);
+  const sOn = JSON.parse(rOn.stdout).settings;
+  assert.equal(sOn.reproBeforeFixEnabled, true);
+  assert.equal(sOn.antiBloatGuardEnabled, true);
+  assert.equal(sOn.planTier, "free");
+  assert.equal(sOn.boostEnabled, false);
+
+  const rStatusOn = runCli(["--config-dir", cfg, "--state-dir", st, "--status"]);
+  assert.equal(rStatusOn.status, 0, rStatusOn.stderr);
+  assert.match(rStatusOn.stdout, /缺陷先复现=开启（新主会话） \| 反过度设计=开启（新主会话）/);
+
+  // 3. Toggle OFF & verify human summary
+  const rOff = runCli(["--config-dir", cfg, "--state-dir", st, "--repro-before-fix", "off", "--anti-bloat-guard", "off"]);
+  assert.equal(rOff.status, 0, rOff.stderr);
+  assert.match(rOff.stdout, /缺陷先复现=关闭 \| 反过度设计=关闭/);
+
+  // 4. Standalone fallback (no hooks/lib) preserves reproBeforeFixEnabled, antiBloatGuardEnabled, and requireExplicitSubagents across unrelated write
+  const isoDir = path.join(tmp, "standalone-discipline");
+  fs.mkdirSync(isoDir, { recursive: true });
+  const isoScript = path.join(isoDir, "setup-auto-router.mjs");
+  fs.copyFileSync(MJS_SCRIPT, isoScript);
+  const isoSt = path.join(tmp, "iso-st");
+  const isoCfg = path.join(tmp, "iso-cfg");
+  fs.mkdirSync(isoSt, { recursive: true });
+  createValidPluginSkeleton(path.join(isoCfg, "plugins", "agy-cmd"));
+  fs.writeFileSync(
+    path.join(isoSt, "settings.json"),
+    JSON.stringify({
+      version: 3,
+      reproBeforeFixEnabled: true,
+      antiBloatGuardEnabled: true,
+      requireExplicitSubagents: true
+    }, null, 2) + "\n",
+    "utf8"
+  );
+  const rPreserve = spawnSync(
+    process.execPath,
+    [isoScript, "--auto-retry", "5", "--config-dir", isoCfg, "--state-dir", isoSt, "--json"],
+    { encoding: "utf8", windowsHide: true }
+  );
+  assert.equal(rPreserve.status, 0, rPreserve.stderr);
+  const preserved = JSON.parse(rPreserve.stdout).settings;
+  assert.equal(preserved.autoRetryMax, 5);
+  assert.equal(preserved.reproBeforeFixEnabled, true);
+  assert.equal(preserved.antiBloatGuardEnabled, true);
+  assert.equal(preserved.requireExplicitSubagents, true);
 });

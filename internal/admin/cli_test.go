@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/zou172866/Antigravity-agy-cmd/internal/settings"
 )
 
 type harness struct {
@@ -91,7 +93,7 @@ func TestNodeCLIParity(t *testing.T) {
 	cases := [][]string{
 		{}, {"--help"}, {"--status", "--tier"}, {"--status=abc"}, {"--sync-check", "--json"}, {"--status", "--json"}, {"--tier", "--json"},
 		{"--auto-retry", "--json"}, {"--auto-retry=-1", "--boost", "bad"}, {"--plan-tier", "free", "--boost=on"}, {"--auto-retry", "-2"}, {"--auto-retry", "bad"},
-		{"--light-executor-model", "xhigh"}, {"--delivery-test-cmd", "--status"}, {"constructor"}, {"--pre-plan-review", "on", "--nonexistent"}, {"--integrity-guard=on", "--strict-delivery=off", "--json"},
+		{"--light-executor-model", "xhigh"}, {"--delivery-test-cmd", "--status"}, {"constructor"}, {"--pre-plan-review", "on", "--nonexistent"}, {"--integrity-guard=on", "--strict-delivery=off", "--json"}, {"--repro-before-fix=on", "--anti-bloat-guard=off", "--json"}, {"--repro-before-fix", "bad"},
 	}
 	for _, args := range cases {
 		file := filepath.Join(h.state, "settings.json")
@@ -140,9 +142,9 @@ func TestAllSettingsFlags(t *testing.T) {
 	got := h.json(0, "--auto-retry", "5", "--retry-scope", "goal_only", "--plan-tier", "paid", "--boost", "off",
 		"--boost-after-plan-approval", "on", "--pre-plan-review", "on", "--free-plan-review", "on", "--light-executor", "plan_approved",
 		"--light-executor-model", "same_low", "--delivery-test-gate", "on", "--delivery-test-cmd", "  npm run typecheck  &&  npm test  ",
-		"--free-fallback", "off", "--plan-fallback", "off", "--auto-update-check", "off", "--auto-update-install", "off", "--update-source", "cn", "--strict-delivery", "on", "--integrity-guard=off")
+		"--free-fallback", "off", "--plan-fallback", "off", "--auto-update-check", "off", "--auto-update-install", "off", "--update-source", "cn", "--strict-delivery", "on", "--integrity-guard=off", "--repro-before-fix", "on", "--anti-bloat-guard=on")
 	s := got["settings"].(map[string]any)
-	fields := map[string]any{"autoRetryMode": "count", "autoRetryMax": float64(5), "autoRetryScope": "goal_only", "planTier": "paid", "boostEnabled": false, "boostAfterPlanApproval": true, "prePlanReviewEnabled": true, "freePlanReviewEnabled": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "deliveryTestGateEnabled": true, "deliveryTestCommand": "npm run typecheck && npm test", "freeFallbackEnabled": false, "planFallbackEnabled": false, "autoUpdateCheck": false, "autoUpdateInstall": false, "updateSource": "cn", "strictDeliveryMode": true, "integrityGuardEnabled": false, "onboardingShown": true, "configuredByUser": true}
+	fields := map[string]any{"autoRetryMode": "count", "autoRetryMax": float64(5), "autoRetryScope": "goal_only", "planTier": "paid", "boostEnabled": false, "boostAfterPlanApproval": true, "prePlanReviewEnabled": true, "freePlanReviewEnabled": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "deliveryTestGateEnabled": true, "deliveryTestCommand": "npm run typecheck && npm test", "freeFallbackEnabled": false, "planFallbackEnabled": false, "autoUpdateCheck": false, "autoUpdateInstall": false, "updateSource": "cn", "strictDeliveryMode": true, "integrityGuardEnabled": false, "reproBeforeFixEnabled": true, "antiBloatGuardEnabled": true, "onboardingShown": true, "configuredByUser": true}
 	for key, want := range fields {
 		if s[key] != want {
 			t.Errorf("%s=%v, want %v", key, s[key], want)
@@ -155,6 +157,14 @@ func TestAllSettingsFlags(t *testing.T) {
 		if read(t, path) != before {
 			t.Fatalf("invalid command changed file: %v", args)
 		}
+	}
+	if sum := summary(settings.Default()); !strings.Contains(sum, "缺陷先复现=关闭 | 反过度设计=关闭") {
+		t.Fatalf("unexpected default summary: %s", sum)
+	}
+	onS := settings.Default()
+	onS.ReproBeforeFixEnabled, onS.AntiBloatGuardEnabled = true, true
+	if sum := summary(onS); !strings.Contains(sum, "缺陷先复现=开启（新主会话） | 反过度设计=开启（新主会话）") {
+		t.Fatalf("unexpected enabled summary: %s", sum)
 	}
 	s = h.json(0, "--reset-stats", "--plan-tier", "free", "--auto-retry", "-1", "--auto-update-install", "on", "--delivery-test-cmd=")["settings"].(map[string]any)
 	if s["deliveryTestCommand"] != "" || s["autoRetryMode"] != "infinite" || s["autoUpdateCheck"] != true || s["boostEnabled"] != false {
