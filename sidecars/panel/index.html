@@ -1263,7 +1263,7 @@
         <label class="toggle-row" id="row-repro-before-fix">
           <div class="row-text">
             <b id="repro-before-fix-label">缺陷先复现</b>
-            <small id="repro-before-fix-help">缺陷修前先在授权内复现；仅高危项在实跑/单测/隔离均受阻时凭源码逐行证据立项修复。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
+            <small id="repro-before-fix-help">修前在授权内隔离实测留证；仅就所测场景判定是否符合预期，仅只读推理或证据不足待核；高危且复现途径均受阻时可凭逐行源码证据立项，仍须验收。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
           </div>
           <input id="chk-repro-before-fix" type="checkbox" role="switch" aria-labelledby="repro-before-fix-label" aria-describedby="repro-before-fix-help">
         </label>
