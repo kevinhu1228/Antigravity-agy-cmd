@@ -1263,7 +1263,7 @@
         <label class="toggle-row" id="row-repro-before-fix">
           <div class="row-text">
             <b id="repro-before-fix-label">缺陷先复现</b>
-            <small id="repro-before-fix-help">修前在授权内隔离实测留证；仅就所测场景判定是否符合预期，仅只读推理或证据不足待核；高危且复现途径均受阻时可凭逐行源码证据立项，仍须验收。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
+            <small id="repro-before-fix-help">先隔离实测拿证据再下结论，没实测不瞎改、不硬判对错（下次新主会话生效）。</small>
           </div>
           <input id="chk-repro-before-fix" type="checkbox" role="switch" aria-labelledby="repro-before-fix-label" aria-describedby="repro-before-fix-help">
         </label>
@@ -1271,7 +1271,7 @@
         <label class="toggle-row" id="row-anti-bloat-guard">
           <div class="row-text">
             <b id="anti-bloat-guard-label">反过度设计</b>
-            <small id="anti-bloat-guard-help">高危最小防、低频低危不设特例；新增防御须按频次与成本举证否则删并；交付前全审 diff。下次新主会话生效（关闭不撤回当前会话已注入内容）。</small>
+            <small id="anti-bloat-guard-help">不乱加多余防御和复杂特例，交付前把改动通读一遍（下次新主会话生效）。</small>
           </div>
           <input id="chk-anti-bloat-guard" type="checkbox" role="switch" aria-labelledby="anti-bloat-guard-label" aria-describedby="anti-bloat-guard-help">
         </label>
