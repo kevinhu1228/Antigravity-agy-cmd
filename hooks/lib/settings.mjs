@@ -72,6 +72,7 @@ export function createDefaultSettings() {
     strictDeliveryMode: false,
     reproBeforeFixEnabled: false,
     antiBloatGuardEnabled: false,
+    plainExplainReminderEnabled: false,
     freeFallbackEnabled: true,
     planFallbackEnabled: true,
     autoUpdateCheck: true,
@@ -353,6 +354,7 @@ export function normalizeSettings(raw = {}) {
     strictDeliveryMode,
     reproBeforeFixEnabled: src.reproBeforeFixEnabled === true,
     antiBloatGuardEnabled: src.antiBloatGuardEnabled === true,
+    plainExplainReminderEnabled: src.plainExplainReminderEnabled === true,
     freeFallbackEnabled,
     planFallbackEnabled,
     autoUpdateCheck,
@@ -579,6 +581,15 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         throw err;
       }
       next.antiBloatGuardEnabled = patch.antiBloatGuardEnabled;
+    }
+
+    if (Object.hasOwn(patch, "plainExplainReminderEnabled")) {
+      if (typeof patch.plainExplainReminderEnabled !== "boolean") {
+        const err = new Error("plainExplainReminderEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.plainExplainReminderEnabled = patch.plainExplainReminderEnabled;
     }
 
     if (Object.hasOwn(patch, "boostAfterPlanApproval")) {

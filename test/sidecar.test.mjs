@@ -4317,33 +4317,37 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   // 1. Normalization & 400 validation
   for (const legacy of [
     { version: 1 },
-    { version: 2, reproBeforeFixEnabled: "true", antiBloatGuardEnabled: 1 },
-    { version: 3, reproBeforeFixEnabled: null, antiBloatGuardEnabled: "on" }
+    { version: 2, reproBeforeFixEnabled: "true", antiBloatGuardEnabled: 1, plainExplainReminderEnabled: "yes" },
+    { version: 3, reproBeforeFixEnabled: null, antiBloatGuardEnabled: "on", plainExplainReminderEnabled: 1 }
   ]) {
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(legacy) + "\n");
     const s = readSettings(dir);
     assert.equal(s.reproBeforeFixEnabled, false);
     assert.equal(s.antiBloatGuardEnabled, false);
+    assert.equal(s.plainExplainReminderEnabled, false);
   }
   assert.equal(dispatchPanelApi("/api/settings", { reproBeforeFixEnabled: "yes" }, { stateDir: dir }).status, 400);
   assert.equal(dispatchPanelApi("/api/settings", { antiBloatGuardEnabled: 1 }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { plainExplainReminderEnabled: "on" }, { stateDir: dir }).status, 400);
   assert.equal(readSettings(dir).reproBeforeFixEnabled, false);
   assert.equal(readSettings(dir).antiBloatGuardEnabled, false);
+  assert.equal(readSettings(dir).plainExplainReminderEnabled, false);
 
   // 2. Real HTML placement (outside #delivery-gate-box, inside Card 1), unique IDs, ARIA, honest copy
   const htmlSource = renderPanelHtml("vm-csrf-discipline");
   const gateBoxStart = htmlSource.indexOf('id="delivery-gate-box"');
   const offWarnIdx = htmlSource.indexOf('id="delivery-off-warn"', gateBoxStart);
   const gateBoxCloseEnd = htmlSource.indexOf("</div>", htmlSource.indexOf("</div>", offWarnIdx) + 6);
-  const card2Idx = htmlSource.indexOf("<!-- 卡片 2");
+  const card1HintFootIdx = htmlSource.indexOf('<div class="hint-foot">', gateBoxCloseEnd);
   for (const [rowId, chkId, lblId, helpId] of [
     ["row-repro-before-fix", "chk-repro-before-fix", "repro-before-fix-label", "repro-before-fix-help"],
-    ["row-anti-bloat-guard", "chk-anti-bloat-guard", "anti-bloat-guard-label", "anti-bloat-guard-help"]
+    ["row-anti-bloat-guard", "chk-anti-bloat-guard", "anti-bloat-guard-label", "anti-bloat-guard-help"],
+    ["row-plain-explain-reminder", "chk-plain-explain-reminder", "plain-explain-reminder-label", "plain-explain-reminder-help"]
   ]) {
     assert.equal([...htmlSource.matchAll(new RegExp(`id="${rowId}"`, "g"))].length, 1, `duplicate or missing #${rowId}`);
     assert.equal([...htmlSource.matchAll(new RegExp(`id="${chkId}"`, "g"))].length, 1, `duplicate or missing #${chkId}`);
     const rowIdx = htmlSource.indexOf(`id="${rowId}"`);
-    assert.ok(rowIdx > gateBoxCloseEnd && rowIdx < card2Idx, `#${rowId} must sit outside #delivery-gate-box inside Card 1`);
+    assert.ok(rowIdx > gateBoxCloseEnd && rowIdx < card1HintFootIdx, `#${rowId} must sit outside #delivery-gate-box inside Card 1 .gate-section`);
     assert.match(
       htmlSource,
       new RegExp(`id="${chkId}"[^>]*role="switch"[^>]*aria-labelledby="${lblId}"[^>]*aria-describedby="${helpId}"`),
@@ -4352,6 +4356,7 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   }
   assert.match(htmlSource, /repro-before-fix-help[^>]*>[^<]*下次新主会话生效/);
   assert.match(htmlSource, /anti-bloat-guard-help[^>]*>[^<]*下次新主会话生效/);
+  assert.match(htmlSource, /plain-explain-reminder-help[^>]*>[^<]*宝宝我可能听不懂/);
 
   // 3. VM toggle & poll sync across free tier
   const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
@@ -4427,6 +4432,7 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
 
   assert.equal(getEl("chk-repro-before-fix").checked, false);
   assert.equal(getEl("chk-anti-bloat-guard").checked, false);
+  assert.equal(getEl("chk-plain-explain-reminder").checked, false);
 
   getEl("chk-repro-before-fix").checked = true;
   await getEl("chk-repro-before-fix").trigger("change");
@@ -4445,11 +4451,22 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   assert.equal(readSettings(dir).reproBeforeFixEnabled, false);
   assert.match(getEl("toast").textContent, /不撤回当前会话已注入内容/);
 
+  getEl("chk-plain-explain-reminder").checked = true;
+  await getEl("chk-plain-explain-reminder").trigger("change");
+  assert.equal(readSettings(dir).plainExplainReminderEnabled, true);
+  assert.match(getEl("toast").textContent, /下轮回复前生效/);
+
+  getEl("chk-plain-explain-reminder").checked = false;
+  await getEl("chk-plain-explain-reminder").trigger("change");
+  assert.equal(readSettings(dir).plainExplainReminderEnabled, false);
+  assert.match(getEl("toast").textContent, /已关闭回复前白话提醒/);
+
   // External update synced on poll
-  updateSettings(dir, { reproBeforeFixEnabled: true, antiBloatGuardEnabled: false });
+  updateSettings(dir, { reproBeforeFixEnabled: true, antiBloatGuardEnabled: false, plainExplainReminderEnabled: true });
   assert.equal(typeof pollCb, "function");
   pollCb();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(getEl("chk-repro-before-fix").checked, true);
   assert.equal(getEl("chk-anti-bloat-guard").checked, false);
+  assert.equal(getEl("chk-plain-explain-reminder").checked, true);
 });

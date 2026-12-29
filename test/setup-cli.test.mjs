@@ -2127,6 +2127,7 @@ test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard 
       version: 3,
       reproBeforeFixEnabled: true,
       antiBloatGuardEnabled: true,
+      plainExplainReminderEnabled: true,
       requireExplicitSubagents: true
     }, null, 2) + "\n",
     "utf8"
@@ -2141,5 +2142,6 @@ test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard 
   assert.equal(preserved.autoRetryMax, 5);
   assert.equal(preserved.reproBeforeFixEnabled, true);
   assert.equal(preserved.antiBloatGuardEnabled, true);
+  assert.equal(preserved.plainExplainReminderEnabled, true);
   assert.equal(preserved.requireExplicitSubagents, true);
 });

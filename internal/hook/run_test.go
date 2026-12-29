@@ -410,3 +410,122 @@ process.stdout.write(out.injectSteps?.[0]?.systemMessage?.systemMessage || "");
 		}
 	}
 }
+
+func TestPreInvocationPlainExplainReminder(t *testing.T) {
+	root := isolate(t)
+	stateDir := fsx.StateDir()
+	if err := os.MkdirAll(stateDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	seed := func(raw string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(stateDir, "settings.json"), []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	now := time.UnixMilli(1700000000000)
+
+	// 1. Default off -> {}
+	seed(`{"version":3,"configuredByUser":true,"onboardingShown":true}`)
+	if got := Run("PreInvocation", root, Object{"conversationId": "pe-off", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "解释一下这段代码"}, now); len(got) != 0 {
+		t.Fatalf("expected empty when off, got %#v", got)
+	}
+
+	// 2. Enabled -> fires on real new user turn (invocationNum 0 / "0"), skips same-turn repeat, bg wakeup, mid-turn (1), missing, and 0.5
+	seed(`{"version":3,"configuredByUser":true,"onboardingShown":true,"plainExplainReminderEnabled":true}`)
+	txPath := filepath.Join(root, "pe-turn.jsonl")
+	if err := os.WriteFile(txPath, []byte(`{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>\n解释一下这段代码\n</USER_REQUEST>"}`+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if msg := sessionMessage(t, Run("PreInvocation", root, Object{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 1, "transcriptPath": txPath, "lastUserInput": "解释一下这段代码"}, now)); msg != plainExplainReminderText {
+		t.Fatalf("got %q, want %q", msg, plainExplainReminderText)
+	}
+	for _, skip := range []Object{
+		{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 1, "transcriptPath": txPath, "lastUserInput": "解释一下这段代码"}, // same turn repeat
+		{"conversationId": "pe-1", "invocationNum": 1, "initialNumSteps": 1, "transcriptPath": txPath, "lastUserInput": "解释一下这段代码"}, // mid-turn
+		{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 3, "transcriptPath": txPath, "lastUserInput": "解释一下这段代码"}, // bg wakeup / Stop retry on same tx key
+		{"conversationId": "pe-1", "invocationNum": 0.5, "initialNumSteps": 3, "lastUserInput": "新的问题"},
+		{"conversationId": "pe-1", "initialNumSteps": 4, "lastUserInput": "没有 invocationNum"},
+	} {
+		if got := Run("PreInvocation", root, skip, now.Add(time.Second)); len(got) != 0 {
+			t.Fatalf("should skip %#v, got %#v", skip, got)
+		}
+	}
+
+	// 3. Genuine second user turn (even same text with new transcript step) fires again
+	if err := os.WriteFile(txPath, []byte(
+		`{"step_index":1,"type":"USER_INPUT","content":"<USER_REQUEST>\n解释一下这段代码\n</USER_REQUEST>"}`+"\n"+
+			`{"step_index":5,"type":"USER_INPUT","content":"<USER_REQUEST>\n解释一下这段代码\n</USER_REQUEST>"}`+"\n",
+	), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if msg := sessionMessage(t, Run("PreInvocation", root, Object{"conversationId": "pe-1", "invocationNum": "0", "initialNumSteps": 5, "transcriptPath": txPath, "lastUserInput": "解释一下这段代码"}, now.Add(2*time.Second))); msg != plainExplainReminderText {
+		t.Fatalf("second genuine turn got %q", msg)
+	}
+
+	// 4. Bare /compact (compact_reset) & Plan approval click (empty USER_REQUEST) skip; /compact <task> (compact_continue) fires
+	if got := Run("PreInvocation", root, Object{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 6, "lastUserInput": "/compact"}, now.Add(3*time.Second)); len(got) != 0 {
+		t.Fatalf("bare /compact should skip, got %#v", got)
+	}
+	approvalClick := "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.\n<USER_REQUEST>\n</USER_REQUEST>"
+	if got := Run("PreInvocation", root, Object{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 7, "lastUserInput": approvalClick}, now.Add(4*time.Second)); len(got) != 0 {
+		t.Fatalf("empty approval button click should skip, got %#v", got)
+	}
+	if msg := sessionMessage(t, Run("PreInvocation", root, Object{"conversationId": "pe-1", "invocationNum": 0, "initialNumSteps": 8, "lastUserInput": "/compact 接下来继续修单测"}, now.Add(5*time.Second))); msg != plainExplainReminderText {
+		t.Fatalf("compact_continue got %q", msg)
+	}
+
+	// 5. Merges cleanly after existing PreInvocation routing message (/goal) without breaking single injectStep or leading badge
+	merged := sessionMessage(t, Run("PreInvocation", root, Object{"conversationId": "pe-merge", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "Keep going until all tests pass. I am going to sleep."}, now))
+	if !strings.HasPrefix(merged, "[agy-cmd]") || !strings.HasSuffix(merged, "\n\n"+plainExplainReminderText) {
+		t.Fatalf("merged message malformed: %q", merged)
+	}
+
+	// 6. No convId real turn fires; AGY_CMD_UI_ONLY=1 suppresses
+	if msg := sessionMessage(t, Run("PreInvocation", root, Object{"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "无会话 ID 提问"}, now)); msg != plainExplainReminderText {
+		t.Fatalf("no-convId turn got %q", msg)
+	}
+	t.Setenv("AGY_CMD_UI_ONLY", "1")
+	if got := Run("PreInvocation", root, Object{"conversationId": "pe-ui", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "静默模式"}, now); len(got) != 0 {
+		t.Fatalf("UI_ONLY must suppress reminder, got %#v", got)
+	}
+	t.Setenv("AGY_CMD_UI_ONLY", "")
+
+	// 7. Byte-for-byte Go/Node parity on plain turn, merged /goal turn, and bare /compact skip
+	if _, err := exec.LookPath("node"); err == nil {
+		for _, tc := range []struct {
+			name    string
+			payload Object
+		}{
+			{"plain", Object{"conversationId": "par-1", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "讲讲这个函数"}},
+			{"merged", Object{"conversationId": "par-2", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "Keep going until all tests pass. I am going to sleep."}},
+			{"compact-skip", Object{"conversationId": "par-3", "invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "/compact"}},
+		} {
+			goOut := Run("PreInvocation", root, tc.payload, now)
+			goMsg := ""
+			if len(goOut) > 0 {
+				goMsg = sessionMessage(t, goOut)
+			}
+			nodeDir := filepath.Join(t.TempDir(), "state")
+			if err := os.MkdirAll(nodeDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(nodeDir, "settings.json"), []byte(`{"version":3,"configuredByUser":true,"onboardingShown":true,"plainExplainReminderEnabled":true}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			payloadJSON, _ := json.Marshal(tc.payload)
+			cmd := exec.Command("node", "--input-type=module", "-e", `
+import { runPreInvocation } from "../../hooks/pre-invocation.mjs";
+const out = await runPreInvocation(JSON.parse(process.argv[2]), { AGY_CMD_STATE_DIR: process.argv[1] }, 1700000000000);
+process.stdout.write(out.injectSteps?.[0]?.systemMessage?.systemMessage || "");
+`, nodeDir, string(payloadJSON))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%s node parity failed: %v: %s", tc.name, err, out)
+			}
+			if string(out) != goMsg {
+				t.Fatalf("%s Go/Node mismatch:\nGo:   %q\nNode: %q", tc.name, goMsg, string(out))
+			}
+		}
+	}
+}

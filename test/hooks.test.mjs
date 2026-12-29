@@ -22629,3 +22629,105 @@ test("SessionStart engineering discipline switches: fast-exit, single-message me
     {}
   );
 });
+
+test("PreInvocation plainExplainReminderEnabled: fires once per real user turn, merges cleanly, skips bg wakeups/Stop retries/bare /compact/approval click/UI_ONLY/workers", async (t) => {
+  const dir = makeTmpDir("agy-cmd-plain-explain-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const env = makeEnv(stateDir);
+  const REMINDER = "宝宝我可能听不懂";
+
+  // 1. Default off -> {}
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-off", invocationNum: 0, initialNumSteps: 1, lastUserInput: "解释一下" }, env, 1000),
+    {}
+  );
+
+  // 2. Enable switch
+  updateSettings(stateDir, { plainExplainReminderEnabled: true });
+
+  // 3. Real new turn (invocationNum: 0) emits exact sentence; mid-turn (1), missing, and 0.5 skip
+  const txPath = path.join(dir, "turn.jsonl");
+  fs.writeFileSync(
+    txPath,
+    JSON.stringify({ step_index: 1, type: "USER_INPUT", content: "<USER_REQUEST>\n解释一下这段代码\n</USER_REQUEST>" }) + "\n"
+  );
+  const turn1 = await runPreInvocation(
+    { conversationId: "pe-1", invocationNum: 0, initialNumSteps: 1, transcriptPath: txPath, lastUserInput: "解释一下这段代码" },
+    env,
+    2000
+  );
+  assert.equal(turn1.injectSteps.length, 1);
+  assert.equal(turn1.injectSteps[0].systemMessage.systemMessage, REMINDER);
+
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-1", invocationNum: 1, initialNumSteps: 1, transcriptPath: txPath, lastUserInput: "解释一下这段代码" }, env, 2100),
+    {}
+  );
+
+  // 4. Background wakeup / Stop continuation repeating same transcript key skips reminder
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-1", invocationNum: 0, initialNumSteps: 3, transcriptPath: txPath, lastUserInput: "解释一下这段代码" }, env, 2200),
+    {}
+  );
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-frac", invocationNum: 0.5, initialNumSteps: 1, lastUserInput: "新问题" }, env, 2300),
+    {}
+  );
+
+  // 5. Genuine second user turn with same text (new transcript step) fires again
+  fs.appendFileSync(
+    txPath,
+    JSON.stringify({ step_index: 4, type: "USER_INPUT", content: "<USER_REQUEST>\n解释一下这段代码\n</USER_REQUEST>" }) + "\n"
+  );
+  const turn2 = await runPreInvocation(
+    { conversationId: "pe-1", invocationNum: "0", initialNumSteps: 4, transcriptPath: txPath, lastUserInput: "解释一下这段代码" },
+    env,
+    2400
+  );
+  assert.equal(turn2.injectSteps.length, 1);
+  assert.equal(turn2.injectSteps[0].systemMessage.systemMessage, REMINDER);
+
+  // 6. Bare /compact & empty Plan approval button click skip; /compact <task> fires
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-1", invocationNum: 0, initialNumSteps: 5, lastUserInput: "/compact" }, env, 2500),
+    {}
+  );
+  const emptyApproval =
+    "Comments on artifact URI: file:///tmp/implementation_plan.md\nThe user has approved this document.\n<USER_REQUEST>\n</USER_REQUEST>";
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-1", invocationNum: 0, initialNumSteps: 6, lastUserInput: emptyApproval }, env, 2600),
+    {}
+  );
+  const compactCont = await runPreInvocation(
+    { conversationId: "pe-1", invocationNum: 0, initialNumSteps: 7, lastUserInput: "/compact 接下来继续修单测" },
+    env,
+    2700
+  );
+  assert.equal(compactCont.injectSteps.length, 1);
+  assert.equal(compactCont.injectSteps[0].systemMessage.systemMessage, REMINDER);
+
+  // 7. Merges after existing PreInvocation routing injection (/goal) preserving leading badge & single step
+  const merged = await runPreInvocation(
+    { conversationId: "pe-goal", invocationNum: 0, initialNumSteps: 1, lastUserInput: "Keep going until all tests pass. I am going to sleep." },
+    env,
+    3000
+  );
+  assert.equal(merged.injectSteps.length, 1);
+  const mergedText = merged.injectSteps[0].systemMessage.systemMessage;
+  assert.match(mergedText, /^\[agy-cmd\]/);
+  assert.ok(mergedText.endsWith(`\n\n${REMINDER}`));
+
+  // 8. No convId real turn fires; AGY_CMD_UI_ONLY=1 & subagent skip
+  const noConv = await runPreInvocation({ invocationNum: 0, initialNumSteps: 1, lastUserInput: "无 convId 提问" }, env, 3100);
+  assert.equal(noConv.injectSteps[0].systemMessage.systemMessage, REMINDER);
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-ui", invocationNum: 0, initialNumSteps: 1, lastUserInput: "静默模式" }, { ...env, AGY_CMD_UI_ONLY: "1" }, 3200),
+    {}
+  );
+  assert.deepEqual(
+    await runPreInvocation({ conversationId: "pe-sub", metadata: { parent_session_id: "p" }, invocationNum: 0, initialNumSteps: 1, lastUserInput: "子任务" }, env, 3300),
+    {}
+  );
+});

@@ -40,9 +40,10 @@ type Settings struct {
 	DeliveryTestCommand     string          `json:"deliveryTestCommand"`
 	IntegrityGuardEnabled   bool            `json:"integrityGuardEnabled"`
 	StrictDeliveryMode      bool            `json:"strictDeliveryMode"`
-	ReproBeforeFixEnabled   bool            `json:"reproBeforeFixEnabled"`
-	AntiBloatGuardEnabled   bool            `json:"antiBloatGuardEnabled"`
-	FreeFallbackEnabled     bool            `json:"freeFallbackEnabled"`
+	ReproBeforeFixEnabled       bool            `json:"reproBeforeFixEnabled"`
+	AntiBloatGuardEnabled       bool            `json:"antiBloatGuardEnabled"`
+	PlainExplainReminderEnabled bool            `json:"plainExplainReminderEnabled"`
+	FreeFallbackEnabled         bool            `json:"freeFallbackEnabled"`
 	PlanFallbackEnabled     bool            `json:"planFallbackEnabled"`
 	AutoUpdateCheck         bool            `json:"autoUpdateCheck"`
 	AutoUpdateInstall       bool            `json:"autoUpdateInstall"`
@@ -235,6 +236,7 @@ func Normalize(raw map[string]any) Settings {
 	s.StrictDeliveryMode = raw["strictDeliveryMode"] == true
 	s.ReproBeforeFixEnabled = raw["reproBeforeFixEnabled"] == true
 	s.AntiBloatGuardEnabled = raw["antiBloatGuardEnabled"] == true
+	s.PlainExplainReminderEnabled = raw["plainExplainReminderEnabled"] == true
 	s.FreeFallbackEnabled = raw["freeFallbackEnabled"] != false
 	s.PlanFallbackEnabled = raw["planFallbackEnabled"] != false
 	s.AutoUpdateCheck = raw["autoUpdateCheck"] != false

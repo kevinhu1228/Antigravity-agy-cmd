@@ -13,8 +13,38 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/transcript"
 )
 
-func injection(decision Object) Object {
-	if step := p.Obj(decision["injectStep"]); step != nil {
+const plainExplainReminderText = "宝宝我可能听不懂"
+
+func shouldAppendPlainExplain(payload, decision Object, s settings.Settings, uiOnly bool, prevTurns int) bool {
+	if !s.PlainExplainReminderEnabled || uiOnly || decision == nil {
+		return false
+	}
+	n := p.Pick(payload, "invocationNum", "invocation_num")
+	if p.Int(n, -1) != 0 && n != "0" {
+		return false
+	}
+	if p.Str(decision["reasonCode"]) == "compact_reset" {
+		return false
+	}
+	base := prevTurns
+	if decision["shouldResetEvents"] == true {
+		base = 0
+	}
+	next := p.Obj(decision["nextState"])
+	return p.Int(next["userTurnCount"], 0) > base && p.Str(next["lastUserInputHash"]) != ""
+}
+
+func injection(decision, payload Object, s settings.Settings, uiOnly bool, prevTurns int) Object {
+	step := p.Obj(decision["injectStep"])
+	if shouldAppendPlainExplain(payload, decision, s, uiOnly, prevTurns) {
+		if step != nil {
+			if existing := p.Str(p.At(step, "systemMessage", "systemMessage")); existing != "" {
+				return Object{"injectSteps": []Object{{"systemMessage": Object{"systemMessage": existing + "\n\n" + plainExplainReminderText}}}}
+			}
+		}
+		return Object{"injectSteps": []Object{{"systemMessage": Object{"systemMessage": plainExplainReminderText}}}}
+	}
+	if step != nil {
 		return Object{"injectSteps": []Object{step}}
 	}
 	return Object{}
@@ -33,19 +63,22 @@ func beforeInvocation(payload Object, source transcript.Source, dir, id, root st
 	if tail["tailRolledOverWithoutUserInput"] == true && !p.OneOf(p.Str(p.At(tail, "adapter", "readStatus")), "malformed", "unreadable", "truncated_empty") {
 		store.Diagnostic(dir, payload, "transcript_rolled_over_unknown")
 	}
+	s := settings.Read(dir)
+	uiOnly := p.OneOf(strings.ToLower(strings.TrimSpace(os.Getenv("AGY_CMD_UI_ONLY"))), "1", "true", "yes")
 	opts := Object{
-		"nowMs": clock.UnixMilli(), "settings": settings.Read(dir), "transcriptTail": tail,
-		"uiOnly": p.OneOf(strings.ToLower(strings.TrimSpace(os.Getenv("AGY_CMD_UI_ONLY"))), "1", "true", "yes"),
+		"nowMs": clock.UnixMilli(), "settings": s, "transcriptTail": tail, "uiOnly": uiOnly,
 	}
 	if p.OneOf(p.Surface(payload), "ide", "cli") {
 		opts["retryCLI"] = fsx.RouterCommand(root) + " --auto-retry 5"
 	}
 	if id == "" {
-		return injection(policy.New(payload, nil, nil, opts).BeforeInvocation())
+		return injection(policy.New(payload, nil, nil, opts).BeforeInvocation(), payload, s, uiOnly, 0)
 	}
 	session := store.New(dir, id)
 	var decision Object
+	var prevTurns int
 	err := session.Transaction(func(tx *store.Tx) error {
+		prevTurns = p.Int(tx.State["userTurnCount"], 0)
 		opts["journalGap"] = tx.Gap
 		decision = policy.New(payload, tx.Events, tx.State, opts).BeforeInvocation()
 		next := p.Obj(decision["nextState"])
@@ -73,5 +106,5 @@ func beforeInvocation(payload Object, source transcript.Source, dir, id, root st
 		return Object{}
 	}
 	store.GC(dir, id, clock)
-	return injection(decision)
+	return injection(decision, payload, s, uiOnly, prevTurns)
 }

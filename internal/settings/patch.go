@@ -85,6 +85,7 @@ func (s *Settings) apply(patch map[string]any, markConfigured bool) error {
 		{"strictDeliveryMode", &s.StrictDeliveryMode},
 		{"reproBeforeFixEnabled", &s.ReproBeforeFixEnabled},
 		{"antiBloatGuardEnabled", &s.AntiBloatGuardEnabled},
+		{"plainExplainReminderEnabled", &s.PlainExplainReminderEnabled},
 		{"boostAfterPlanApproval", &s.BoostAfterPlanApproval},
 		{"requireExplicitSubagents", &s.RequireExplicitSubagents},
 		{"prePlanReviewEnabled", &s.PrePlanReviewEnabled},

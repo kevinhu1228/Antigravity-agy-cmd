@@ -1275,6 +1275,14 @@
           </div>
           <input id="chk-anti-bloat-guard" type="checkbox" role="switch" aria-labelledby="anti-bloat-guard-label" aria-describedby="anti-bloat-guard-help">
         </label>
+
+        <label class="toggle-row" id="row-plain-explain-reminder">
+          <div class="row-text">
+            <b id="plain-explain-reminder-label">回复前白话提醒</b>
+            <small id="plain-explain-reminder-help">每次回复前自动发一句「宝宝我可能听不懂」，提醒模型用大白话讲（下轮立即生效）。</small>
+          </div>
+          <input id="chk-plain-explain-reminder" type="checkbox" role="switch" aria-labelledby="plain-explain-reminder-label" aria-describedby="plain-explain-reminder-help">
+        </label>
       </div>
 
       <div class="hint-foot">
@@ -1675,6 +1683,7 @@
       const chkDeliveryGate = $("chk-delivery-gate");
       const chkReproBeforeFix = $("chk-repro-before-fix");
       const chkAntiBloatGuard = $("chk-anti-bloat-guard");
+      const chkPlainExplainReminder = $("chk-plain-explain-reminder");
       const deliveryGateBox = $("delivery-gate-box");
       const inpDeliveryCmd = $("inp-delivery-cmd");
       const btnSaveDeliveryCmd = $("btn-save-delivery-cmd");
@@ -2598,6 +2607,7 @@
         if (chkDeliveryGate) chkDeliveryGate.checked = gateOn;
         if (chkReproBeforeFix) chkReproBeforeFix.checked = s.reproBeforeFixEnabled === true;
         if (chkAntiBloatGuard) chkAntiBloatGuard.checked = s.antiBloatGuardEnabled === true;
+        if (chkPlainExplainReminder) chkPlainExplainReminder.checked = s.plainExplainReminderEnabled === true;
         setElementHidden(deliveryGateBox, !effectiveGateOn);
         const savedCmd = typeof s.deliveryTestCommand === "string" ? s.deliveryTestCommand : "";
         lastSavedDeliveryCmd = savedCmd;
@@ -2885,6 +2895,16 @@
             on
               ? "已保存，下次新主会话生效（反过度设计已开启）"
               : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
+          );
+        });
+      }
+
+      if (chkPlainExplainReminder) {
+        chkPlainExplainReminder.addEventListener("change", () => {
+          const on = chkPlainExplainReminder.checked;
+          return savePatch(
+            { plainExplainReminderEnabled: on },
+            on ? "已开启回复前白话提醒（下轮回复前生效）" : "已关闭回复前白话提醒"
           );
         });
       }
