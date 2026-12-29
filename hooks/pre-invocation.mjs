@@ -44,7 +44,8 @@ import {
   resolveWorkerTranscriptIdentity
 } from "./lib/transcript.mjs";
 
-const PLAIN_EXPLAIN_REMINDER_TEXT = "宝宝我可能听不懂";
+const PLAIN_EXPLAIN_REMINDER_TEXT =
+  "宝宝我可能听不懂（思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清）。";
 
 function shouldAppendPlainExplain(payload, decision, settings, uiOnly, prevTurns) {
   if (settings?.plainExplainReminderEnabled !== true || uiOnly || !decision) {

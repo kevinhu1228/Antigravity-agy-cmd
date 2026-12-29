@@ -13,7 +13,7 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/transcript"
 )
 
-const plainExplainReminderText = "宝宝我可能听不懂"
+const plainExplainReminderText = "宝宝我可能听不懂（思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清）。"
 
 func shouldAppendPlainExplain(payload, decision Object, s settings.Settings, uiOnly bool, prevTurns int) bool {
 	if !s.PlainExplainReminderEnabled || uiOnly || decision == nil {
