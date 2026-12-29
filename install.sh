@@ -2,14 +2,14 @@
 # Pinned-release, SHA-256-verified POSIX installer for agy-cmd (platform bundle or Node.js 20+ portable).
 # Supports:
 #   - Pinned remote release install:
-#       curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.2.2/install.sh | sh
+#       curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v3.3.0/install.sh | sh
 #   - Local checkout / extracted archive install:
 #       sh ./install.sh
 #   - Offline SHA-256-verified ZIP install:
-#       sh ./install.sh --archive ./agy-cmd-v3.2.2.zip --checksums ./SHA256SUMS.txt
+#       sh ./install.sh --archive ./agy-cmd-v3.3.0.zip --checksums ./SHA256SUMS.txt
 set -eu
 
-DEFAULT_VERSION="v3.2.2"
+DEFAULT_VERSION="v3.3.0"
 RELEASE_DOWNLOAD_BASE="https://github.com/zou172866/Antigravity-agy-cmd/releases/download"
 
 SCRIPT_DIR=""
