@@ -1,99 +1,99 @@
 {
-  "version": "3.3.0",
-  "tag": "v3.3.0",
-  "publishedAt": "2026-12-29T12:48:39Z",
-  "assetName": "agy-cmd-v3.3.0.zip",
-  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0.zip",
-  "assetSha256": "5b2e3b5b9a9aeade7af1494eccfb979d840f5cd3dcb6923f9bc7e1c909e605b7",
+  "version": "3.3.1",
+  "tag": "v3.3.1",
+  "publishedAt": "2026-12-29T13:28:27Z",
+  "assetName": "agy-cmd-v3.3.1.zip",
+  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1.zip",
+  "assetSha256": "91d00a4b04ee2fedc248b9d51305c2b5257e5ec4c7deac6f2beb947518264788",
   "assetFormat": "zip",
   "signature": {
     "alg": "ed25519",
     "keyId": "agy-cmd-release-2026-01",
-    "value": "DYTLkoKebZro92xxqd21/qHkUIemV5Jxse1yyoATUmZ2gZgHkRUOBggIBfBF32pml/pknf0Fd0LCYBAohyZ0CQ=="
+    "value": "+125oQEAKcX5uA9lUvR+4tOj/RA1UrHcxj1aeLfVh+QHxbL/wYVNz87JOzzbEQIfMw076x01m3N34U5XRGpwCw=="
   },
   "platforms": {
     "windows-amd64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-windows-amd64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-windows-amd64.zip",
-      "assetSha256": "8b40e6851e31128360badabdf0d7cf3d6c640c4cd2eed62e41c4747e3b527e84",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-windows-amd64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-windows-amd64.zip",
+      "assetSha256": "68b8d1f516a56e558ac66296cc709dca8a9994aac6ff3cfed35fa2433faf8fd3",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "gi4vYRT85QpsyHesXZOPMV9/sg80fWN2Q4BU2a1P8xGRLxuH8uizCLRepJBVWOD3/JMT8FJeeJkvQM57U/HxAA=="
+        "value": "XkaaXFHdv5uLU5T61lr1K9MYAOpqlFFZdjvsF5i4PuGW+a5lpUlEqUg/E1nCm9rdiRZK2H+2WTCj+YP1zyXKCw=="
       }
     },
     "windows-arm64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-windows-arm64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-windows-arm64.zip",
-      "assetSha256": "21e0085733a16de86a24dbc911898fbca75997382a43f38c7df06d5917fea0ba",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-windows-arm64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-windows-arm64.zip",
+      "assetSha256": "f527bfec11ef1d5d64fa5179bbf1c59e7b36c0f01fb76b797c8f19ffc1477dd5",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "Q/qezw3n1udNV3B/sv+HS6tXWFKGQcc5cy0PZDmGgGt+HJGbst3jD/18SecL165dfrkqbq0SceKcIRGKijH4Dg=="
+        "value": "qBuD2/esuYF7DTRCzFXDlCeXr2HD2kNUSiwN+ViWeYVGjwhXnECp+Wu5ZgZJ4qloUPOpCUu/yvEvh6Fn4iRuDg=="
       }
     },
     "darwin-amd64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-darwin-amd64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-darwin-amd64.zip",
-      "assetSha256": "73ff1f69bcb9eb005e2032d13305b8f6f6da76e587fb5801a705dfccc9a7f3d2",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-darwin-amd64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-darwin-amd64.zip",
+      "assetSha256": "277f1ffc6561d7872ee893427997b5ae8d57f6b7dc30d25d5c555267f1a3b9ce",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "ptR2Ih3eDRRNUj8rcOM02lYfMWZm9Kaw/3EEfcaphu9JTMhNYj8FF13l6zY5nh7hDA7PImMJ5/EtKppfUysUBg=="
+        "value": "E32S6d+UYj+m+fxDRYbYRiXPXVRNMrX41ui+k5d0hHNp2AbAKEQApAj6+7uGpt59KSj8SUNEILWdGycMPyRIBg=="
       }
     },
     "darwin-arm64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-darwin-arm64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-darwin-arm64.zip",
-      "assetSha256": "26918d3578ebb08f785d6b4f3d4b7ea92c0fec62ff42c8f872cc8dbcfc134db8",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-darwin-arm64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-darwin-arm64.zip",
+      "assetSha256": "42ed0de75ad00997121df318383ca748dea4530aeef0806247d3434aa552e8a3",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "q3gql17qBoudQNPUCK7YWZfzPPboVqjrMo2IJIRRr/TfT/ZumehKEspmiNN4IHKVD5kJfeaVgJIlm2MU/4ZAAw=="
+        "value": "TUvs0eAPCtXsjX8DtwPQXKCmhwHIcg/qFEBtY3LfoKhTIgF6Gu5ULNRSPOdu/vU+W7JGaxFdaUqC/YlVRKogAg=="
       }
     },
     "linux-amd64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-linux-amd64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-linux-amd64.zip",
-      "assetSha256": "9d6207503e8ad5062576bb8371e80fda33ab146b83f7b5b1636ddd82a06ebef9",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-linux-amd64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-linux-amd64.zip",
+      "assetSha256": "d3b19c60d2c6b7847eb68f9f48a1ca6f3686aebedfcac882995b1a7e82421d43",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "WFfDqLGdRQod7Cmh3IfrLP1cHWsV/yzjLbsQPHheABtmTJloRKghivtsNyRyLxpArVmB0KqDJH5WU49ptSsFBQ=="
+        "value": "/KqxL64hqYpKALyqpy6pSzCVQBkV4cyBQxnTeEEQA2t5MqGE0FeuXs5+etu1YcufOtZwfOgxskw+x3vx9STYAw=="
       }
     },
     "linux-arm64": {
-      "version": "3.3.0",
-      "tag": "v3.3.0",
-      "publishedAt": "2026-12-29T12:48:39Z",
-      "assetName": "agy-cmd-v3.3.0-linux-arm64.zip",
-      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.0/agy-cmd-v3.3.0-linux-arm64.zip",
-      "assetSha256": "21041aedeee7da2d00b87c14ee6af5dc9c198f71225f5de32135b080b141de77",
+      "version": "3.3.1",
+      "tag": "v3.3.1",
+      "publishedAt": "2026-12-29T13:28:27Z",
+      "assetName": "agy-cmd-v3.3.1-linux-arm64.zip",
+      "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v3.3.1/agy-cmd-v3.3.1-linux-arm64.zip",
+      "assetSha256": "347fddfdf7a60cbac34a207790b42978318ad592b40fa7623b68731342f58813",
       "assetFormat": "zip",
       "signature": {
         "alg": "ed25519",
         "keyId": "agy-cmd-release-2026-01",
-        "value": "XqT3GuW1RipfohUqvEgcuynzEFGHPGSniYEYsD1Le8fa6OA0K7loejB90GXIOfK7tnq/QaVBA9wBXdgxUmPkAw=="
+        "value": "4tP8hp+t7oYcZOgzFg2ZA8phWFUnnUF/K45RBtM8SyNo+fUxSlWQIbNPv4P+zwwNHhsAowjH9n/LX0IVK5OFAw=="
       }
     }
   }
