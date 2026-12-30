@@ -411,6 +411,28 @@ const RAW_TOOL_DEFINITIONS = [
           description:
             "Whether SessionStart injects the anti-over-engineering and full-diff audit discipline rule into future main sessions (default false)."
         },
+        confirmRequirementsEnabled: {
+          type: "boolean",
+          description:
+            "Whether SessionStart instructs future main sessions to restate requirements in plain language and await confirmation before editing tasks (default false)."
+        },
+        externalReviewEnabled: {
+          type: "boolean",
+          description:
+            "Whether SessionStart enables read-only external cross-model plan and post-edit review via local CLI or Orca without replacing execution (default false)."
+        },
+        externalReviewer: {
+          type: "string",
+          enum: ["auto", "codex", "claude", "orca"],
+          description:
+            "External read-only reviewer backend used when externalReviewEnabled is true: 'auto' (default), 'codex', 'claude', or 'orca'."
+        },
+        externalReviewEffort: {
+          type: "string",
+          enum: ["max", "default", "codex_63_ultra"],
+          description:
+            "Reasoning effort policy for external cross-model review: 'max' (default, dynamically selects highest supported non-persistent effort without hardcoding models), 'default' (inherits external tool settings), or 'codex_63_ultra' (explicitly passes gpt-6.3-astra + ultra for Codex with safe fallback)."
+        },
         freeFallbackEnabled: {
           type: "boolean",
           description:

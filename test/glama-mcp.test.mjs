@@ -384,7 +384,14 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
     assert.equal(cfgDisciplineOff.settings?.reproBeforeFixEnabled, false);
     assert.equal(cfgDisciplineOff.settings?.antiBloatGuardEnabled, false);
 
-    for (const badDiscipline of [{ reproBeforeFixEnabled: "yes" }, { antiBloatGuardEnabled: 1 }]) {
+    for (const badDiscipline of [
+      { reproBeforeFixEnabled: "yes" },
+      { antiBloatGuardEnabled: 1 },
+      { confirmRequirementsEnabled: "yes" },
+      { externalReviewEnabled: 1 },
+      { externalReviewer: "gemini" },
+      { externalReviewEffort: "ultra" }
+    ]) {
       const badDisciplineCall = await client.request("tools/call", {
         name: "cmd_configure",
         arguments: badDiscipline
@@ -392,6 +399,36 @@ test("Glama 2: TDQS schema rubric, MCP annotations, and end-to-end sandbox execu
       assert.equal(badDisciplineCall.result?.isError, true);
       assert.equal(badDisciplineCall.result?.structuredContent, undefined);
     }
+
+    const cfgExtCall = await client.request("tools/call", {
+      name: "cmd_configure",
+      arguments: {
+        confirmRequirementsEnabled: true,
+        externalReviewEnabled: true,
+        externalReviewer: "codex",
+        externalReviewEffort: "codex_63_ultra"
+      }
+    });
+    const cfgExtPayload = assertStructuredSuccess(cfgExtCall, "cmd_configure");
+    assert.equal(cfgExtPayload.settings?.confirmRequirementsEnabled, true);
+    assert.equal(cfgExtPayload.settings?.externalReviewEnabled, true);
+    assert.equal(cfgExtPayload.settings?.externalReviewer, "codex");
+    assert.equal(cfgExtPayload.settings?.externalReviewEffort, "codex_63_ultra");
+
+    const cfgExtOffCall = await client.request("tools/call", {
+      name: "cmd_configure",
+      arguments: {
+        confirmRequirementsEnabled: false,
+        externalReviewEnabled: false,
+        externalReviewer: "auto",
+        externalReviewEffort: "max"
+      }
+    });
+    const cfgExtOffPayload = assertStructuredSuccess(cfgExtOffCall, "cmd_configure");
+    assert.equal(cfgExtOffPayload.settings?.confirmRequirementsEnabled, false);
+    assert.equal(cfgExtOffPayload.settings?.externalReviewEnabled, false);
+    assert.equal(cfgExtOffPayload.settings?.externalReviewer, "auto");
+    assert.equal(cfgExtOffPayload.settings?.externalReviewEffort, "max");
 
     const cfgBadKey = await client.request("tools/call", {
       name: "cmd_configure",

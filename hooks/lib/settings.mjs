@@ -21,6 +21,8 @@ export const VALID_PLAN_TIERS = new Set(["free", "paid"]);
 export const VALID_LIGHT_EXECUTOR_MODES = new Set(["off", "plan_approved", "auto"]);
 export const VALID_LIGHT_EXECUTOR_MODELS = new Set(["flash", "flash_lite", "same_low"]);
 export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
+export const VALID_EXTERNAL_REVIEWERS = new Set(["auto", "codex", "claude", "orca"]);
+export const VALID_EXTERNAL_REVIEW_EFFORTS = new Set(["max", "default", "codex_63_ultra"]);
 
 const CN_DIGIT_MAP = {
   零: 0,
@@ -73,6 +75,10 @@ export function createDefaultSettings() {
     reproBeforeFixEnabled: false,
     antiBloatGuardEnabled: false,
     plainExplainReminderEnabled: false,
+    confirmRequirementsEnabled: false,
+    externalReviewEnabled: false,
+    externalReviewer: "auto",
+    externalReviewEffort: "max",
     freeFallbackEnabled: true,
     planFallbackEnabled: true,
     autoUpdateCheck: true,
@@ -311,6 +317,12 @@ export function normalizeSettings(raw = {}) {
   const updateSource = VALID_UPDATE_SOURCES.has(src.updateSource)
     ? src.updateSource
     : def.updateSource;
+  const externalReviewer = VALID_EXTERNAL_REVIEWERS.has(src.externalReviewer)
+    ? src.externalReviewer
+    : def.externalReviewer;
+  const externalReviewEffort = VALID_EXTERNAL_REVIEW_EFFORTS.has(src.externalReviewEffort)
+    ? src.externalReviewEffort
+    : def.externalReviewEffort;
   const configuredByUser =
     typeof src.configuredByUser === "boolean" ? src.configuredByUser : def.configuredByUser;
   const onboardingShown =
@@ -355,6 +367,10 @@ export function normalizeSettings(raw = {}) {
     reproBeforeFixEnabled: src.reproBeforeFixEnabled === true,
     antiBloatGuardEnabled: src.antiBloatGuardEnabled === true,
     plainExplainReminderEnabled: src.plainExplainReminderEnabled === true,
+    confirmRequirementsEnabled: src.confirmRequirementsEnabled === true,
+    externalReviewEnabled: src.externalReviewEnabled === true,
+    externalReviewer,
+    externalReviewEffort,
     freeFallbackEnabled,
     planFallbackEnabled,
     autoUpdateCheck,
@@ -590,6 +606,46 @@ export function updateSettings(stateDir, patch = {}, options = {}) {
         throw err;
       }
       next.plainExplainReminderEnabled = patch.plainExplainReminderEnabled;
+    }
+
+    if (Object.hasOwn(patch, "confirmRequirementsEnabled")) {
+      if (typeof patch.confirmRequirementsEnabled !== "boolean") {
+        const err = new Error("confirmRequirementsEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.confirmRequirementsEnabled = patch.confirmRequirementsEnabled;
+    }
+
+    if (Object.hasOwn(patch, "externalReviewEnabled")) {
+      if (typeof patch.externalReviewEnabled !== "boolean") {
+        const err = new Error("externalReviewEnabled must be a boolean");
+        err.statusCode = 400;
+        throw err;
+      }
+      next.externalReviewEnabled = patch.externalReviewEnabled;
+    }
+
+    if (Object.hasOwn(patch, "externalReviewer")) {
+      if (!VALID_EXTERNAL_REVIEWERS.has(patch.externalReviewer)) {
+        const err = new Error(
+          `Invalid externalReviewer '${patch.externalReviewer}'. Expected 'auto', 'codex', 'claude', or 'orca'.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      next.externalReviewer = patch.externalReviewer;
+    }
+
+    if (Object.hasOwn(patch, "externalReviewEffort")) {
+      if (!VALID_EXTERNAL_REVIEW_EFFORTS.has(patch.externalReviewEffort)) {
+        const err = new Error(
+          `Invalid externalReviewEffort '${patch.externalReviewEffort}'. Expected 'max', 'default', or 'codex_63_ultra'.`
+        );
+        err.statusCode = 400;
+        throw err;
+      }
+      next.externalReviewEffort = patch.externalReviewEffort;
     }
 
     if (Object.hasOwn(patch, "boostAfterPlanApproval")) {

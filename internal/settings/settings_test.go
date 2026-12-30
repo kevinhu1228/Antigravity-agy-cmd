@@ -76,34 +76,46 @@ func TestDisciplineSwitches(t *testing.T) {
 	dir := t.TempDir()
 	for _, raw := range []string{
 		`{"version":1}`,
-		`{"version":2,"reproBeforeFixEnabled":"true","antiBloatGuardEnabled":1,"plainExplainReminderEnabled":"yes"}`,
-		`{"version":3,"reproBeforeFixEnabled":null,"antiBloatGuardEnabled":"on","plainExplainReminderEnabled":1}`,
+		`{"version":2,"reproBeforeFixEnabled":"true","antiBloatGuardEnabled":1,"plainExplainReminderEnabled":"yes","confirmRequirementsEnabled":"yes","externalReviewEnabled":1,"externalReviewer":"unknown","externalReviewEffort":"ultra"}`,
+		`{"version":3,"reproBeforeFixEnabled":null,"antiBloatGuardEnabled":"on","plainExplainReminderEnabled":1,"confirmRequirementsEnabled":null,"externalReviewEnabled":"true","externalReviewer":123,"externalReviewEffort":9}`,
 	} {
 		seed(t, dir, raw)
 		got := Read(dir)
-		if got.ReproBeforeFixEnabled || got.AntiBloatGuardEnabled || got.PlainExplainReminderEnabled {
-			t.Fatalf("%s: expected all switches off, got %+v", raw, got)
+		if got.ReproBeforeFixEnabled || got.AntiBloatGuardEnabled || got.PlainExplainReminderEnabled || got.ConfirmRequirementsEnabled || got.ExternalReviewEnabled || got.ExternalReviewer != "auto" || got.ExternalReviewEffort != "max" {
+			t.Fatalf("%s: expected all switches off, reviewer=auto, effort=max, got %+v", raw, got)
 		}
 	}
 	seed(t, dir, `{"version":3,"planTier":"free","boostEnabled":false}`)
 	for _, tc := range []struct {
-		patch              map[string]any
-		repro, anti, plain bool
+		patch                                  map[string]any
+		repro, anti, plain, confirm, extReview bool
+		reviewer, effort                       string
 	}{
-		{map[string]any{"reproBeforeFixEnabled": true}, true, false, false},
-		{map[string]any{"antiBloatGuardEnabled": true}, true, true, false},
-		{map[string]any{"plainExplainReminderEnabled": true}, true, true, true},
-		{map[string]any{"reproBeforeFixEnabled": false}, false, true, true},
-		{map[string]any{"antiBloatGuardEnabled": false}, false, false, true},
-		{map[string]any{"plainExplainReminderEnabled": false}, false, false, false},
+		{map[string]any{"reproBeforeFixEnabled": true}, true, false, false, false, false, "auto", "max"},
+		{map[string]any{"antiBloatGuardEnabled": true}, true, true, false, false, false, "auto", "max"},
+		{map[string]any{"plainExplainReminderEnabled": true}, true, true, true, false, false, "auto", "max"},
+		{map[string]any{"confirmRequirementsEnabled": true}, true, true, true, true, false, "auto", "max"},
+		{map[string]any{"externalReviewEnabled": true, "externalReviewer": "codex", "externalReviewEffort": "default"}, true, true, true, true, true, "codex", "default"},
+		{map[string]any{"externalReviewer": "codex", "externalReviewEffort": "codex_63_ultra"}, true, true, true, true, true, "codex", "codex_63_ultra"},
+		{map[string]any{"externalReviewer": "claude", "externalReviewEffort": "max"}, true, true, true, true, true, "claude", "max"},
+		{map[string]any{"externalReviewer": "orca"}, true, true, true, true, true, "orca", "max"},
+		{map[string]any{"reproBeforeFixEnabled": false}, false, true, true, true, true, "orca", "max"},
+		{map[string]any{"antiBloatGuardEnabled": false}, false, false, true, true, true, "orca", "max"},
+		{map[string]any{"plainExplainReminderEnabled": false}, false, false, false, true, true, "orca", "max"},
+		{map[string]any{"confirmRequirementsEnabled": false, "externalReviewEnabled": false, "externalReviewer": "auto", "externalReviewEffort": "max"}, false, false, false, false, false, "auto", "max"},
 	} {
 		got, err := Update(dir, tc.patch, true)
-		if err != nil || got.ReproBeforeFixEnabled != tc.repro || got.AntiBloatGuardEnabled != tc.anti || got.PlainExplainReminderEnabled != tc.plain || got.PlanTier != "free" || got.BoostEnabled {
+		if err != nil || got.ReproBeforeFixEnabled != tc.repro || got.AntiBloatGuardEnabled != tc.anti || got.PlainExplainReminderEnabled != tc.plain || got.ConfirmRequirementsEnabled != tc.confirm || got.ExternalReviewEnabled != tc.extReview || got.ExternalReviewer != tc.reviewer || got.ExternalReviewEffort != tc.effort || got.PlanTier != "free" || got.BoostEnabled {
 			t.Fatalf("patch %+v: %+v %v", tc.patch, got, err)
 		}
 	}
 	before := Read(dir)
-	for _, bad := range []map[string]any{{"reproBeforeFixEnabled": "on"}, {"antiBloatGuardEnabled": 1}, {"plainExplainReminderEnabled": "true"}, {"reproBeforeFixEnabled": nil}} {
+	for _, bad := range []map[string]any{
+		{"reproBeforeFixEnabled": "on"}, {"antiBloatGuardEnabled": 1}, {"plainExplainReminderEnabled": "true"},
+		{"reproBeforeFixEnabled": nil}, {"confirmRequirementsEnabled": "on"}, {"externalReviewEnabled": 1},
+		{"externalReviewer": "gemini"}, {"externalReviewer": 123}, {"externalReviewer": nil},
+		{"externalReviewEffort": "ultra"}, {"externalReviewEffort": 1}, {"externalReviewEffort": nil},
+	} {
 		_, err := Update(dir, bad, true)
 		var issue *Error
 		if !errors.As(err, &issue) || issue.Status != 400 || !reflect.DeepEqual(before, Read(dir)) {

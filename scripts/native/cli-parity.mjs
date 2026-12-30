@@ -101,7 +101,7 @@ function replay(scratch, engine, binary = "") {
   for (const { status } of cli) exits[status] = (exits[status] || 0) + 1;
   console.log(JSON.stringify({ engine, direct: cli.length, counts, flags: [...flags].sort(), exits }));
   if (result.status !== 0) process.exitCode = 1;
-  else assert.equal(flags.size, 30, "expected 28 baseline flags plus --repro-before-fix and --anti-bloat-guard");
+  else assert.equal(flags.size, 34, "expected 30 baseline flags plus --confirm-requirements, --external-review, --external-reviewer, and --external-review-effort");
   return cli;
 }
 

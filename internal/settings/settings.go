@@ -43,6 +43,10 @@ type Settings struct {
 	ReproBeforeFixEnabled       bool            `json:"reproBeforeFixEnabled"`
 	AntiBloatGuardEnabled       bool            `json:"antiBloatGuardEnabled"`
 	PlainExplainReminderEnabled bool            `json:"plainExplainReminderEnabled"`
+	ConfirmRequirementsEnabled  bool            `json:"confirmRequirementsEnabled"`
+	ExternalReviewEnabled       bool            `json:"externalReviewEnabled"`
+	ExternalReviewer            string          `json:"externalReviewer"`
+	ExternalReviewEffort        string          `json:"externalReviewEffort"`
 	FreeFallbackEnabled         bool            `json:"freeFallbackEnabled"`
 	PlanFallbackEnabled     bool            `json:"planFallbackEnabled"`
 	AutoUpdateCheck         bool            `json:"autoUpdateCheck"`
@@ -88,7 +92,7 @@ func Default() Settings {
 	return Settings{
 		Version: Version, PlanTier: "free", LightExecutorMode: "off", LightExecutorModel: "flash",
 		AutoRetryMode: "count", AutoRetryMax: DefaultRetryMax, AutoRetryScope: "smart",
-		IntegrityGuardEnabled: true, FreeFallbackEnabled: true, PlanFallbackEnabled: true,
+		IntegrityGuardEnabled: true, ExternalReviewer: "auto", ExternalReviewEffort: "max", FreeFallbackEnabled: true, PlanFallbackEnabled: true,
 		AutoUpdateCheck: true, UpdateSource: "auto", StarPrompt: StarPrompt{State: "pending"},
 	}
 }
@@ -237,6 +241,10 @@ func Normalize(raw map[string]any) Settings {
 	s.ReproBeforeFixEnabled = raw["reproBeforeFixEnabled"] == true
 	s.AntiBloatGuardEnabled = raw["antiBloatGuardEnabled"] == true
 	s.PlainExplainReminderEnabled = raw["plainExplainReminderEnabled"] == true
+	s.ConfirmRequirementsEnabled = raw["confirmRequirementsEnabled"] == true
+	s.ExternalReviewEnabled = raw["externalReviewEnabled"] == true
+	s.ExternalReviewer = choice(raw["externalReviewer"], s.ExternalReviewer, "codex", "claude", "orca")
+	s.ExternalReviewEffort = choice(raw["externalReviewEffort"], s.ExternalReviewEffort, "default", "codex_63_ultra")
 	s.FreeFallbackEnabled = raw["freeFallbackEnabled"] != false
 	s.PlanFallbackEnabled = raw["planFallbackEnabled"] != false
 	s.AutoUpdateCheck = raw["autoUpdateCheck"] != false

@@ -1283,6 +1283,68 @@
           </div>
           <input id="chk-plain-explain-reminder" type="checkbox" role="switch" aria-labelledby="plain-explain-reminder-label" aria-describedby="plain-explain-reminder-help">
         </label>
+
+        <label class="toggle-row" id="row-confirm-requirements">
+          <div class="row-text">
+            <b id="confirm-requirements-label">动工前先复述需求</b>
+            <small id="confirm-requirements-help">改代码前先在正文用大白话复述目标与改动范围，等你确认后再动工；纯提问直答（下次新主会话生效）。</small>
+          </div>
+          <input id="chk-confirm-requirements" type="checkbox" role="switch" aria-labelledby="confirm-requirements-label" aria-describedby="confirm-requirements-help">
+        </label>
+
+        <label class="toggle-row" id="row-external-review">
+          <div class="row-text">
+            <b id="external-review-label">外部跨模型复核</b>
+            <small id="external-review-help">写码前外部只读初审方案、施工验证后复查并由主会话汇总（只读不改文件、不接管施工；下次新主会话生效）。</small>
+          </div>
+          <input id="chk-external-review" type="checkbox" role="switch" aria-labelledby="external-review-label" aria-describedby="external-review-help">
+        </label>
+
+        <div id="external-review-box" class="gate-box" hidden>
+          <div class="gate-cmd-label">外部只读复核方式（沿用外部工具自身默认模型与思考强度）</div>
+          <div class="seg-grid-2" role="radiogroup" aria-label="外部复核方式">
+            <button class="seg-btn" data-external-reviewer="auto" type="button">
+              <strong>自动（推荐）</strong>
+              <span>优先 Orca，否则本机 CLI</span>
+            </button>
+            <button class="seg-btn" data-external-reviewer="codex" type="button">
+              <strong>Codex</strong>
+              <span>只读 CLI 或 Orca Codex</span>
+            </button>
+            <button class="seg-btn" data-external-reviewer="claude" type="button">
+              <strong>Claude</strong>
+              <span>只读工具集或 Orca Claude</span>
+            </button>
+            <button class="seg-btn" data-external-reviewer="orca" type="button">
+              <strong>Orca 编排</strong>
+              <span>动态选异构只读审查员</span>
+            </button>
+          </div>
+          <div class="gate-cmd-label" style="margin-top:8px;">复核思考强度（默认无硬编码；可选指定 Codex 6.3 Ultra 预设）</div>
+          <div class="seg-grid" role="radiogroup" aria-label="外部复核思考强度">
+            <button class="seg-btn" data-external-review-effort="max" type="button">
+              <strong>尽量最高思考</strong>
+              <span>自动探测最高档</span>
+            </button>
+            <button class="seg-btn" data-external-review-effort="default" type="button">
+              <strong>跟随外部设置</strong>
+              <span>按默认更省额度</span>
+            </button>
+            <button class="seg-btn" data-external-review-effort="codex_63_ultra" type="button">
+              <strong>Codex 6.3 Ultra</strong>
+              <span>指定 6.3 Ultra</span>
+            </button>
+          </div>
+          <div class="gate-sub-hint">
+            开启后可能产生外部模型费用，并将相关方案/代码片段发送至所选外部工具；不可用时退回常规流程，不擅自切换供应商。
+          </div>
+          <div id="external-review-explicit-warn" class="gate-warn-note" hidden>
+            已开启「禁止自动调用子智能体」，当前暂停自动外部复核（已存偏好保留，关闭限制后自动恢复）。
+          </div>
+          <div id="external-review-overlap-warn" class="gate-warn-note" hidden>
+            外部跨模型复核独立于内置冷审/盲审/严格交付，不会自动抵扣内置盲审；可按需二选一或叠加。
+          </div>
+        </div>
       </div>
 
       <div class="hint-foot">
@@ -1684,6 +1746,11 @@
       const chkReproBeforeFix = $("chk-repro-before-fix");
       const chkAntiBloatGuard = $("chk-anti-bloat-guard");
       const chkPlainExplainReminder = $("chk-plain-explain-reminder");
+      const chkConfirmRequirements = $("chk-confirm-requirements");
+      const chkExternalReview = $("chk-external-review");
+      const externalReviewBox = $("external-review-box");
+      const externalReviewExplicitWarn = $("external-review-explicit-warn");
+      const externalReviewOverlapWarn = $("external-review-overlap-warn");
       const deliveryGateBox = $("delivery-gate-box");
       const inpDeliveryCmd = $("inp-delivery-cmd");
       const btnSaveDeliveryCmd = $("btn-save-delivery-cmd");
@@ -1833,6 +1900,8 @@
       const tierBtns = Array.from(document.querySelectorAll("[data-tier]"));
       const lightExecModeBtns = Array.from(document.querySelectorAll("[data-light-exec-mode]"));
       const lightExecModelBtns = Array.from(document.querySelectorAll("[data-light-exec-model]"));
+      const externalReviewerBtns = Array.from(document.querySelectorAll("[data-external-reviewer]"));
+      const externalReviewEffortBtns = Array.from(document.querySelectorAll("[data-external-review-effort]"));
       const scopeRadios = Array.from(document.querySelectorAll('input[name="retry-scope"]'));
 
       function setElementHidden(el, isHidden) {
@@ -2608,6 +2677,21 @@
         if (chkReproBeforeFix) chkReproBeforeFix.checked = s.reproBeforeFixEnabled === true;
         if (chkAntiBloatGuard) chkAntiBloatGuard.checked = s.antiBloatGuardEnabled === true;
         if (chkPlainExplainReminder) chkPlainExplainReminder.checked = s.plainExplainReminderEnabled === true;
+        if (chkConfirmRequirements) chkConfirmRequirements.checked = s.confirmRequirementsEnabled === true;
+        const extReviewOn = s.externalReviewEnabled === true;
+        const extReviewer = ["codex", "claude", "orca"].includes(s.externalReviewer) ? s.externalReviewer : "auto";
+        const extEffort = ["default", "codex_63_ultra"].includes(s.externalReviewEffort) ? s.externalReviewEffort : "max";
+        if (chkExternalReview) chkExternalReview.checked = extReviewOn;
+        externalReviewerBtns.forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.externalReviewer === extReviewer);
+        });
+        externalReviewEffortBtns.forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.externalReviewEffort === extEffort);
+        });
+        setElementHidden(externalReviewBox, !extReviewOn);
+        setElementHidden(externalReviewExplicitWarn, !(extReviewOn && explicitOnly));
+        const hasBuiltinReview = s.prePlanReviewEnabled === true || s.freePlanReviewEnabled === true || strictOn;
+        setElementHidden(externalReviewOverlapWarn, !(extReviewOn && !explicitOnly && hasBuiltinReview));
         setElementHidden(deliveryGateBox, !effectiveGateOn);
         const savedCmd = typeof s.deliveryTestCommand === "string" ? s.deliveryTestCommand : "";
         lastSavedDeliveryCmd = savedCmd;
@@ -2908,6 +2992,52 @@
           );
         });
       }
+
+      if (chkConfirmRequirements) {
+        chkConfirmRequirements.addEventListener("change", () => {
+          const on = chkConfirmRequirements.checked;
+          return savePatch(
+            { confirmRequirementsEnabled: on },
+            on
+              ? "已保存，下次新主会话生效（动工前先复述需求已开启）"
+              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
+          );
+        });
+      }
+
+      if (chkExternalReview) {
+        chkExternalReview.addEventListener("change", () => {
+          const on = chkExternalReview.checked;
+          return savePatch(
+            { externalReviewEnabled: on },
+            on
+              ? "已保存，下次新主会话生效（外部跨模型复核已开启）"
+              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
+          );
+        });
+      }
+
+      externalReviewerBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const reviewer = btn.dataset.externalReviewer;
+          const labels = { auto: "自动", codex: "Codex", claude: "Claude", orca: "Orca 编排" };
+          return savePatch(
+            { externalReviewer: reviewer },
+            `已切换外部复核方式：${labels[reviewer] || reviewer}（下次新主会话生效）`
+          );
+        });
+      });
+
+      externalReviewEffortBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const effort = btn.dataset.externalReviewEffort;
+          const labels = { max: "尽量最高思考", default: "跟随外部设置", codex_63_ultra: "Codex 6.3 Ultra" };
+          return savePatch(
+            { externalReviewEffort: effort },
+            `已切换外部复核思考强度：${labels[effort] || effort}（下次新主会话生效）`
+          );
+        });
+      });
 
       let updateSourceSwitchSeq = 0;
       document.querySelectorAll("[data-update-source]").forEach((btn) => {

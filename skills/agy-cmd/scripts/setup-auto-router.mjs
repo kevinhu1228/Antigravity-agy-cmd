@@ -517,6 +517,7 @@ function fallbackDefaults() {
     autoRetryMode: "count", autoRetryMax: DEFAULT_RETRY_MAX, autoRetryScope: "smart",
     deliveryTestGateEnabled: false, deliveryTestCommand: "", integrityGuardEnabled: true, strictDeliveryMode: false,
     reproBeforeFixEnabled: false, antiBloatGuardEnabled: false, plainExplainReminderEnabled: false,
+    confirmRequirementsEnabled: false, externalReviewEnabled: false, externalReviewer: "auto", externalReviewEffort: "max",
     freeFallbackEnabled: true, planFallbackEnabled: true,
     autoUpdateCheck: true, autoUpdateInstall: false, updateSource: "auto",
     autoUpdateState: { lastAutoUpdatedVersion: "", lastAutoUpdatedFrom: "", lastAutoUpdatedAt: "", lastAutoUpdatedUrl: "", lastAutoUpdatedAssetName: "", lastAutoUpdatedSha256: "", failedVersion: "", failedReason: "", failedAt: "" },
@@ -531,6 +532,8 @@ const VALID_RETRY_SCOPES = new Set(["smart", "all_failures", "goal_only"]);
 const VALID_LIGHT_MODES = new Set(["off", "plan_approved", "auto"]);
 const VALID_LIGHT_MODELS = new Set(["flash", "flash_lite", "same_low"]);
 const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
+const VALID_EXTERNAL_REVIEWERS = new Set(["auto", "codex", "claude", "orca"]);
+const VALID_EXTERNAL_REVIEW_EFFORTS = new Set(["max", "default", "codex_63_ultra"]);
 const VALID_STAR_STATES = new Set(["pending", "clicked", "dismissed", "copied_cli"]);
 const CD_SEG_RE = /^(?:cd(?:\s+\/d)?|pushd|(?:Set-Location|Push-Location)(?:\s+-(?:Literal)?Path)?)\s+(.+)$/i;
 
@@ -661,6 +664,10 @@ function fallbackReadSettings(stateDir, { strict = false } = {}) {
     reproBeforeFixEnabled: raw.reproBeforeFixEnabled === true,
     antiBloatGuardEnabled: raw.antiBloatGuardEnabled === true,
     plainExplainReminderEnabled: raw.plainExplainReminderEnabled === true,
+    confirmRequirementsEnabled: raw.confirmRequirementsEnabled === true,
+    externalReviewEnabled: raw.externalReviewEnabled === true,
+    externalReviewer: VALID_EXTERNAL_REVIEWERS.has(raw.externalReviewer) ? raw.externalReviewer : def.externalReviewer,
+    externalReviewEffort: VALID_EXTERNAL_REVIEW_EFFORTS.has(raw.externalReviewEffort) ? raw.externalReviewEffort : def.externalReviewEffort,
     freeFallbackEnabled: typeof raw.freeFallbackEnabled === "boolean" ? raw.freeFallbackEnabled : def.freeFallbackEnabled,
     planFallbackEnabled: typeof raw.planFallbackEnabled === "boolean" ? raw.planFallbackEnabled : def.planFallbackEnabled,
     autoUpdateCheck: typeof raw.autoUpdateCheck === "boolean" ? raw.autoUpdateCheck : def.autoUpdateCheck,
@@ -710,7 +717,19 @@ export function formatSettingsSummary(s, libs = null) {
   const lm = s.lightExecutorModel || "flash";
   const light = s.lightExecutorMode === "auto" ? `全自动一条龙·内置 self(${lm}, 1x)` : s.lightExecutorMode === "plan_approved" ? `获批后派工·内置 self(${lm}, 1x)` : "关闭";
   const src = s.updateSource === "official" ? "官方 GitHub" : s.updateSource === "cn" ? "国内镜像优先" : "自动（按语言）";
-  return `自动重试=${retry} | 交付门禁=${gate} | 防偷懒硬护栏=${integrity} | 严格交付模式=${strict} | 缺陷先复现=${s.reproBeforeFixEnabled ? "开启（新主会话）" : "关闭"} | 反过度设计=${s.antiBloatGuardEnabled ? "开启（新主会话）" : "关闭"} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
+  const extRev = VALID_EXTERNAL_REVIEWERS.has(s.externalReviewer) ? s.externalReviewer : "auto";
+  const extEffort =
+    s.externalReviewEffort === "default"
+      ? "跟随设置"
+      : s.externalReviewEffort === "codex_63_ultra"
+        ? "Codex 6.3 Ultra"
+        : "最高思考";
+  const extReviewSummary = !s.externalReviewEnabled
+    ? "关闭"
+    : s.requireExplicitSubagents
+      ? `已暂停（受禁派工限制，${extRev}·${extEffort}）`
+      : `开启（${extRev}·${extEffort}，新主会话）`;
+  return `自动重试=${retry} | 交付门禁=${gate} | 防偷懒硬护栏=${integrity} | 严格交付模式=${strict} | 缺陷先复现=${s.reproBeforeFixEnabled ? "开启（新主会话）" : "关闭"} | 反过度设计=${s.antiBloatGuardEnabled ? "开启（新主会话）" : "关闭"} | 动工前复述=${s.confirmRequirementsEnabled ? "开启（新主会话）" : "关闭"} | 外部跨模型复核=${extReviewSummary} | 套餐档位=${tier} | 写前计划冷审=${s.prePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 独立盲审=${s.freePlanReviewEnabled ? "开启（1x research）" : "关闭"} | 轻执行=${light} | 更新源=${src}`;
 }
 
 export function parseAutoRetryArg(raw) {
@@ -729,7 +748,8 @@ const ON_OFF_TO_SETTING = [
   ["prePlanReview", "prePlanReviewEnabled"], ["freePlanReview", "freePlanReviewEnabled"],
   ["deliveryTestGate", "deliveryTestGateEnabled"], ["integrityGuard", "integrityGuardEnabled"],
   ["strictDelivery", "strictDeliveryMode"], ["reproBeforeFix", "reproBeforeFixEnabled"],
-  ["antiBloatGuard", "antiBloatGuardEnabled"], ["freeFallback", "freeFallbackEnabled"],
+  ["antiBloatGuard", "antiBloatGuardEnabled"], ["confirmRequirements", "confirmRequirementsEnabled"],
+  ["externalReview", "externalReviewEnabled"], ["freeFallback", "freeFallbackEnabled"],
   ["planFallback", "planFallbackEnabled"], ["autoUpdateCheck", "autoUpdateCheck"],
   ["autoUpdateInstall", "autoUpdateInstall"]
 ];
@@ -749,6 +769,8 @@ function applySettingsCli(stateDir, args, libs) {
   for (const [argKey, field] of ON_OFF_TO_SETTING) if (args[argKey] !== null) patch[field] = args[argKey] === "on";
   if (args.lightExecutor !== null) patch.lightExecutorMode = args.lightExecutor;
   if (args.lightExecutorModel !== null) patch.lightExecutorModel = args.lightExecutorModel;
+  if (args.externalReviewer !== null) patch.externalReviewer = args.externalReviewer;
+  if (args.externalReviewEffort !== null) patch.externalReviewEffort = args.externalReviewEffort;
   if (args.updateSource !== null) patch.updateSource = args.updateSource;
   if (args.resetStats) patch.resetStats = true;
   if (args.deliveryTestCmd !== null) {
@@ -1448,6 +1470,8 @@ const USAGE = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--light-executor-model {flash,flash_lite,same_low}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
   [--integrity-guard {on,off}] [--strict-delivery {on,off}]
   [--repro-before-fix {on,off}] [--anti-bloat-guard {on,off}]
+  [--confirm-requirements {on,off}] [--external-review {on,off}] [--external-reviewer {auto,codex,claude,orca}]
+  [--external-review-effort {max,default,codex_63_ultra}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
   [--standalone] [--config-dir DIR] [--state-dir DIR] [--json]`;
@@ -1465,7 +1489,10 @@ const VAL_MAP = {
   "--light-executor-model": ["lightExecutorModel", ["flash", "flash_lite", "same_low"]], "--delivery-test-gate": ["deliveryTestGate", ON_OFF],
   "--delivery-test-cmd": ["deliveryTestCmd", null], "--integrity-guard": ["integrityGuard", ON_OFF],
   "--strict-delivery": ["strictDelivery", ON_OFF], "--repro-before-fix": ["reproBeforeFix", ON_OFF],
-  "--anti-bloat-guard": ["antiBloatGuard", ON_OFF], "--free-fallback": ["freeFallback", ON_OFF],
+  "--anti-bloat-guard": ["antiBloatGuard", ON_OFF], "--confirm-requirements": ["confirmRequirements", ON_OFF],
+  "--external-review": ["externalReview", ON_OFF], "--external-reviewer": ["externalReviewer", ["auto", "codex", "claude", "orca"]],
+  "--external-review-effort": ["externalReviewEffort", ["max", "default", "codex_63_ultra"]],
+  "--free-fallback": ["freeFallback", ON_OFF],
   "--plan-fallback": ["planFallback", ON_OFF], "--auto-update-check": ["autoUpdateCheck", ON_OFF],
   "--auto-update-install": ["autoUpdateInstall", ON_OFF], "--update-source": ["updateSource", ["auto", "official", "cn"]],
   "--config-dir": ["configDir", null], "--state-dir": ["stateDir", null]

@@ -57,6 +57,10 @@
             "description": "Whether to enable automatic Boost subagent dispatch on hard debugging tasks and repeated failures.",
             "type": "boolean"
           },
+          "confirmRequirementsEnabled": {
+            "description": "Whether SessionStart instructs future main sessions to restate requirements in plain language and await confirmation before editing tasks (default false).",
+            "type": "boolean"
+          },
           "deliveryTestCommand": {
             "description": "Optional custom single-line verification command or strict && chain (up to 240 chars, e.g. 'npm run typecheck && npm test'); empty string reverts to auto-detected tests.",
             "maxLength": 240,
@@ -65,6 +69,29 @@
           "deliveryTestGateEnabled": {
             "description": "Whether substantive source-code edits require passing project tests (or deliveryTestCommand) after the final edit before the agent may stop.",
             "type": "boolean"
+          },
+          "externalReviewEffort": {
+            "description": "Reasoning effort policy for external cross-model review: 'max' (default, dynamically selects highest supported non-persistent effort without hardcoding models), 'default' (inherits external tool settings), or 'codex_63_ultra' (explicitly passes gpt-6.3-astra + ultra for Codex with safe fallback).",
+            "enum": [
+              "max",
+              "default",
+              "codex_63_ultra"
+            ],
+            "type": "string"
+          },
+          "externalReviewEnabled": {
+            "description": "Whether SessionStart enables read-only external cross-model plan and post-edit review via local CLI or Orca without replacing execution (default false).",
+            "type": "boolean"
+          },
+          "externalReviewer": {
+            "description": "External read-only reviewer backend used when externalReviewEnabled is true: 'auto' (default), 'codex', 'claude', or 'orca'.",
+            "enum": [
+              "auto",
+              "codex",
+              "claude",
+              "orca"
+            ],
+            "type": "string"
           },
           "freeFallbackEnabled": {
             "description": "Whether repeated failures in free-tier mode automatically dispatch a 1x read-only research subagent for fresh-perspective root-cause analysis.",

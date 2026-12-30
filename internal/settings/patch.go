@@ -58,6 +58,8 @@ func (s *Settings) apply(patch map[string]any, markConfigured bool) error {
 		{"lightExecutorMode", &s.LightExecutorMode, []string{"off", "plan_approved", "auto"}, "'off', 'plan_approved', or 'auto'"},
 		{"lightExecutorModel", &s.LightExecutorModel, []string{"flash", "flash_lite", "same_low"}, "'flash', 'flash_lite' or 'same_low' (built-in self 1x quota only)"},
 		{"updateSource", &s.UpdateSource, []string{"auto", "official", "cn"}, ""},
+		{"externalReviewer", &s.ExternalReviewer, []string{"auto", "codex", "claude", "orca"}, "'auto', 'codex', 'claude', or 'orca'"},
+		{"externalReviewEffort", &s.ExternalReviewEffort, []string{"max", "default", "codex_63_ultra"}, "'max', 'default', or 'codex_63_ultra'"},
 	} {
 		if raw, ok := patch[field.key]; ok {
 			if !slices.Contains(field.allowed, str(raw)) {
@@ -86,6 +88,8 @@ func (s *Settings) apply(patch map[string]any, markConfigured bool) error {
 		{"reproBeforeFixEnabled", &s.ReproBeforeFixEnabled},
 		{"antiBloatGuardEnabled", &s.AntiBloatGuardEnabled},
 		{"plainExplainReminderEnabled", &s.PlainExplainReminderEnabled},
+		{"confirmRequirementsEnabled", &s.ConfirmRequirementsEnabled},
+		{"externalReviewEnabled", &s.ExternalReviewEnabled},
 		{"boostAfterPlanApproval", &s.BoostAfterPlanApproval},
 		{"requireExplicitSubagents", &s.RequireExplicitSubagents},
 		{"prePlanReviewEnabled", &s.PrePlanReviewEnabled},

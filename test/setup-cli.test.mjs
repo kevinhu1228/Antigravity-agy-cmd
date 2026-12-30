@@ -2112,7 +2112,35 @@ test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard 
   assert.equal(rOff.status, 0, rOff.stderr);
   assert.match(rOff.stdout, /缺陷先复现=关闭 \| 反过度设计=关闭/);
 
-  // 4. Standalone fallback (no hooks/lib) preserves reproBeforeFixEnabled, antiBloatGuardEnabled, and requireExplicitSubagents across unrelated write
+  // 3b. Confirm requirements & external review flags + validation
+  const rExtOn = runCli([
+    "--config-dir", cfg, "--state-dir", st,
+    "--confirm-requirements", "on", "--external-review", "on", "--external-reviewer", "codex", "--external-review-effort", "codex_63_ultra", "--json"
+  ]);
+  assert.equal(rExtOn.status, 0, rExtOn.stderr);
+  const extOnJson = JSON.parse(rExtOn.stdout);
+  assert.equal(extOnJson.settings.confirmRequirementsEnabled, true);
+  assert.equal(extOnJson.settings.externalReviewEnabled, true);
+  assert.equal(extOnJson.settings.externalReviewer, "codex");
+  assert.equal(extOnJson.settings.externalReviewEffort, "codex_63_ultra");
+
+  const rExtStatus = runCli(["--config-dir", cfg, "--state-dir", st, "--status"]);
+  assert.equal(rExtStatus.status, 0, rExtStatus.stderr);
+  assert.match(rExtStatus.stdout, /动工前复述=开启（新主会话） \| 外部跨模型复核=开启（codex·Codex 6\.3 Ultra，新主会话）/);
+
+  const rExtBad = runCli(["--config-dir", cfg, "--state-dir", st, "--external-reviewer", "invalid"]);
+  assert.equal(rExtBad.status, 2);
+  const rExtEffortBad = runCli(["--config-dir", cfg, "--state-dir", st, "--external-review-effort", "ultra"]);
+  assert.equal(rExtEffortBad.status, 2);
+
+  const rExtOff = runCli([
+    "--config-dir", cfg, "--state-dir", st,
+    "--confirm-requirements", "off", "--external-review", "off", "--external-reviewer", "auto", "--external-review-effort", "max"
+  ]);
+  assert.equal(rExtOff.status, 0, rExtOff.stderr);
+  assert.match(rExtOff.stdout, /动工前复述=关闭 \| 外部跨模型复核=关闭/);
+
+  // 4. Standalone fallback (no hooks/lib) preserves reproBeforeFixEnabled, antiBloatGuardEnabled, confirmRequirementsEnabled, externalReviewEnabled, externalReviewer, externalReviewEffort, and requireExplicitSubagents across unrelated write
   const isoDir = path.join(tmp, "standalone-discipline");
   fs.mkdirSync(isoDir, { recursive: true });
   const isoScript = path.join(isoDir, "setup-auto-router.mjs");
@@ -2128,6 +2156,10 @@ test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard 
       reproBeforeFixEnabled: true,
       antiBloatGuardEnabled: true,
       plainExplainReminderEnabled: true,
+      confirmRequirementsEnabled: true,
+      externalReviewEnabled: true,
+      externalReviewer: "claude",
+      externalReviewEffort: "default",
       requireExplicitSubagents: true
     }, null, 2) + "\n",
     "utf8"
@@ -2143,5 +2175,9 @@ test("Engineering discipline CLI flags: --repro-before-fix & --anti-bloat-guard 
   assert.equal(preserved.reproBeforeFixEnabled, true);
   assert.equal(preserved.antiBloatGuardEnabled, true);
   assert.equal(preserved.plainExplainReminderEnabled, true);
+  assert.equal(preserved.confirmRequirementsEnabled, true);
+  assert.equal(preserved.externalReviewEnabled, true);
+  assert.equal(preserved.externalReviewer, "claude");
+  assert.equal(preserved.externalReviewEffort, "default");
   assert.equal(preserved.requireExplicitSubagents, true);
 });

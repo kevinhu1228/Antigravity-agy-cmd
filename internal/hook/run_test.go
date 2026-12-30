@@ -374,7 +374,15 @@ func TestSessionStartDisciplineSwitches(t *testing.T) {
 		t.Fatalf("implicit worker injected: %#v", got)
 	}
 
-	// 6. Byte-for-byte parity with Node session-start.mjs across solo, both, and unonboarded App merge
+	// 5b. Orca worker env skips only confirmRequirements & externalReview while preserving discipline rules
+	seed(`{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"confirmRequirementsEnabled":true,"externalReviewEnabled":true,"externalReviewer":"codex"}`)
+	t.Setenv("ORCA_DISPATCH_ID", " disp-99 ")
+	if msg := sessionMessage(t, Run("SessionStart", root, Object{"conversationId": "c6-orca", "workspacePaths": []any{root}}, now)); msg != reproBeforeFixRule {
+		t.Fatalf("orca worker env did not isolate new rules: %q", msg)
+	}
+	t.Setenv("ORCA_DISPATCH_ID", "")
+
+	// 6. Byte-for-byte parity with Node session-start.mjs across solo, both, confirm/external modes, explicit-subagents suppression, and unonboarded App merge
 	if _, err := exec.LookPath("node"); err == nil {
 		t.Setenv("AGY_CMD_SETTINGS_LOCK_WAIT_MS", "1000")
 		for _, tc := range []struct {
@@ -384,6 +392,15 @@ func TestSessionStartDisciplineSwitches(t *testing.T) {
 			{"repro", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":false}`},
 			{"anti", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":false,"antiBloatGuardEnabled":true}`},
 			{"both", `{"version":3,"configuredByUser":true,"onboardingShown":true,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`},
+			{"confirm-only", `{"version":3,"configuredByUser":true,"onboardingShown":true,"confirmRequirementsEnabled":true}`},
+			{"ext-auto", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"auto"}`},
+			{"ext-codex", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"codex","externalReviewEffort":"max"}`},
+			{"ext-codex-def", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"codex","externalReviewEffort":"default"}`},
+			{"ext-codex-63", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"codex","externalReviewEffort":"codex_63_ultra"}`},
+			{"ext-claude", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"claude"}`},
+			{"ext-orca", `{"version":3,"configuredByUser":true,"onboardingShown":true,"externalReviewEnabled":true,"externalReviewer":"orca"}`},
+			{"ext-suppressed", `{"version":3,"configuredByUser":true,"onboardingShown":true,"confirmRequirementsEnabled":true,"externalReviewEnabled":true,"externalReviewer":"codex","requireExplicitSubagents":true}`},
+			{"all-four-merged", `{"version":3,"configuredByUser":false,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true,"confirmRequirementsEnabled":true,"externalReviewEnabled":true,"externalReviewer":"auto"}`},
 			{"merged-app", `{"version":3,"configuredByUser":false,"onboardingShown":false,"reproBeforeFixEnabled":true,"antiBloatGuardEnabled":true}`},
 		} {
 			seed(tc.raw)

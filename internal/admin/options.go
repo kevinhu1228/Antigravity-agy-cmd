@@ -17,6 +17,8 @@ const usage = `usage: setup-auto-router.mjs [-h] [--install | --remove | --statu
   [--light-executor-model {flash,flash_lite,same_low}] [--delivery-test-gate {on,off}] [--delivery-test-cmd CMD]
   [--integrity-guard {on,off}] [--strict-delivery {on,off}]
   [--repro-before-fix {on,off}] [--anti-bloat-guard {on,off}]
+  [--confirm-requirements {on,off}] [--external-review {on,off}] [--external-reviewer {auto,codex,claude,orca}]
+  [--external-review-effort {max,default,codex_63_ultra}]
   [--free-fallback {on,off}] [--plan-fallback {on,off}] [--auto-update-check {on,off}]
   [--auto-update-install {on,off}] [--update-source {auto,official,cn}] [--reset-stats]
   [--standalone] [--config-dir DIR] [--state-dir DIR] [--json]`
@@ -43,7 +45,10 @@ func optionTable() map[string]option {
 		"--light-executor-model": {"lightExecutorModel", "flash flash_lite same_low"}, "--delivery-test-gate": {"deliveryTestGateEnabled", toggle},
 		"--delivery-test-cmd": {"deliveryTestCommand", ""}, "--integrity-guard": {"integrityGuardEnabled", toggle},
 		"--strict-delivery": {"strictDeliveryMode", toggle}, "--repro-before-fix": {"reproBeforeFixEnabled", toggle},
-		"--anti-bloat-guard": {"antiBloatGuardEnabled", toggle}, "--free-fallback": {"freeFallbackEnabled", toggle},
+		"--anti-bloat-guard": {"antiBloatGuardEnabled", toggle}, "--confirm-requirements": {"confirmRequirementsEnabled", toggle},
+		"--external-review": {"externalReviewEnabled", toggle}, "--external-reviewer": {"externalReviewer", "auto codex claude orca"},
+		"--external-review-effort": {"externalReviewEffort", "max default codex_63_ultra"},
+		"--free-fallback": {"freeFallbackEnabled", toggle},
 		"--plan-fallback": {"planFallbackEnabled", toggle}, "--auto-update-check": {"autoUpdateCheck", toggle},
 		"--auto-update-install": {"autoUpdateInstall", toggle}, "--update-source": {"updateSource", "auto official cn"},
 		"--config-dir": {"config", ""}, "--state-dir": {"state", ""},

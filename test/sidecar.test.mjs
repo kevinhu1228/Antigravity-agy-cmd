@@ -755,6 +755,16 @@ test("Sidecar UI index.html: Delivery Test Gate toggle, custom command save/clea
     return elements.get(id);
   };
 
+  const extReviewerBtns = ["auto", "codex", "claude", "orca"].map((v) => {
+    const el = makeEl(`btn-ext-${v}`);
+    el.dataset = { externalReviewer: v };
+    return el;
+  });
+  const extEffortBtns = ["max", "default", "codex_63_ultra"].map((v) => {
+    const el = makeEl(`btn-ext-effort-${v}`);
+    el.dataset = { externalReviewEffort: v };
+    return el;
+  });
   let pollCb = null;
   const ctx = {
     document: {
@@ -762,7 +772,12 @@ test("Sidecar UI index.html: Delivery Test Gate toggle, custom command save/clea
       activeElement: null,
       documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
       getElementById: getEl,
-      querySelectorAll: () => []
+      querySelectorAll: (sel) =>
+        sel === "[data-external-reviewer]"
+          ? extReviewerBtns
+          : sel === "[data-external-review-effort]"
+            ? extEffortBtns
+            : []
     },
     window: {
       addEventListener() {},
@@ -4317,21 +4332,53 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   // 1. Normalization & 400 validation
   for (const legacy of [
     { version: 1 },
-    { version: 2, reproBeforeFixEnabled: "true", antiBloatGuardEnabled: 1, plainExplainReminderEnabled: "yes" },
-    { version: 3, reproBeforeFixEnabled: null, antiBloatGuardEnabled: "on", plainExplainReminderEnabled: 1 }
+    {
+      version: 2,
+      reproBeforeFixEnabled: "true",
+      antiBloatGuardEnabled: 1,
+      plainExplainReminderEnabled: "yes",
+      confirmRequirementsEnabled: "yes",
+      externalReviewEnabled: 1,
+      externalReviewer: "unknown",
+      externalReviewEffort: "ultra"
+    },
+    {
+      version: 3,
+      reproBeforeFixEnabled: null,
+      antiBloatGuardEnabled: "on",
+      plainExplainReminderEnabled: 1,
+      confirmRequirementsEnabled: null,
+      externalReviewEnabled: "true",
+      externalReviewer: 123,
+      externalReviewEffort: 99
+    }
   ]) {
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify(legacy) + "\n");
     const s = readSettings(dir);
     assert.equal(s.reproBeforeFixEnabled, false);
     assert.equal(s.antiBloatGuardEnabled, false);
     assert.equal(s.plainExplainReminderEnabled, false);
+    assert.equal(s.confirmRequirementsEnabled, false);
+    assert.equal(s.externalReviewEnabled, false);
+    assert.equal(s.externalReviewer, "auto");
+    assert.equal(s.externalReviewEffort, "max");
   }
   assert.equal(dispatchPanelApi("/api/settings", { reproBeforeFixEnabled: "yes" }, { stateDir: dir }).status, 400);
   assert.equal(dispatchPanelApi("/api/settings", { antiBloatGuardEnabled: 1 }, { stateDir: dir }).status, 400);
   assert.equal(dispatchPanelApi("/api/settings", { plainExplainReminderEnabled: "on" }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { confirmRequirementsEnabled: "on" }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { externalReviewEnabled: 1 }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { externalReviewer: "gemini" }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { externalReviewer: 123 }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { externalReviewEffort: "ultra" }, { stateDir: dir }).status, 400);
+  assert.equal(dispatchPanelApi("/api/settings", { externalReviewEffort: 1 }, { stateDir: dir }).status, 400);
   assert.equal(readSettings(dir).reproBeforeFixEnabled, false);
   assert.equal(readSettings(dir).antiBloatGuardEnabled, false);
   assert.equal(readSettings(dir).plainExplainReminderEnabled, false);
+  assert.equal(readSettings(dir).confirmRequirementsEnabled, false);
+  assert.equal(readSettings(dir).externalReviewEnabled, false);
+  assert.equal(readSettings(dir).externalReviewer, "auto");
+  assert.equal(readSettings(dir).externalReviewEffort, "max");
 
   // 2. Real HTML placement (outside #delivery-gate-box, inside Card 1), unique IDs, ARIA, honest copy
   const htmlSource = renderPanelHtml("vm-csrf-discipline");
@@ -4342,7 +4389,9 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   for (const [rowId, chkId, lblId, helpId] of [
     ["row-repro-before-fix", "chk-repro-before-fix", "repro-before-fix-label", "repro-before-fix-help"],
     ["row-anti-bloat-guard", "chk-anti-bloat-guard", "anti-bloat-guard-label", "anti-bloat-guard-help"],
-    ["row-plain-explain-reminder", "chk-plain-explain-reminder", "plain-explain-reminder-label", "plain-explain-reminder-help"]
+    ["row-plain-explain-reminder", "chk-plain-explain-reminder", "plain-explain-reminder-label", "plain-explain-reminder-help"],
+    ["row-confirm-requirements", "chk-confirm-requirements", "confirm-requirements-label", "confirm-requirements-help"],
+    ["row-external-review", "chk-external-review", "external-review-label", "external-review-help"]
   ]) {
     assert.equal([...htmlSource.matchAll(new RegExp(`id="${rowId}"`, "g"))].length, 1, `duplicate or missing #${rowId}`);
     assert.equal([...htmlSource.matchAll(new RegExp(`id="${chkId}"`, "g"))].length, 1, `duplicate or missing #${chkId}`);
@@ -4357,6 +4406,10 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   assert.match(htmlSource, /repro-before-fix-help[^>]*>[^<]*下次新主会话生效/);
   assert.match(htmlSource, /anti-bloat-guard-help[^>]*>[^<]*下次新主会话生效/);
   assert.match(htmlSource, /plain-explain-reminder-help[^>]*>[^<]*宝宝我可能听不懂/);
+  assert.match(htmlSource, /confirm-requirements-help[^>]*>[^<]*下次新主会话生效/);
+  assert.match(htmlSource, /external-review-help[^>]*>[^<]*只读不改文件/);
+  assert.match(htmlSource, /id="external-review-box"[^>]*hidden/);
+  assert.match(htmlSource, /可能产生外部模型费用/);
 
   // 3. VM toggle & poll sync across free tier
   const scriptBlocks = [...htmlSource.matchAll(/<script>([\s\S]*?)<\/script>/gi)];
@@ -4401,6 +4454,16 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
     if (!elements.has(id)) elements.set(id, makeEl(id));
     return elements.get(id);
   };
+  const extReviewerBtns = ["auto", "codex", "claude", "orca"].map((v) => {
+    const el = makeEl(`btn-ext-${v}`);
+    el.dataset = { externalReviewer: v };
+    return el;
+  });
+  const extEffortBtns = ["max", "default", "codex_63_ultra"].map((v) => {
+    const el = makeEl(`btn-ext-effort-${v}`);
+    el.dataset = { externalReviewEffort: v };
+    return el;
+  });
   let pollCb = null;
   const ctx = {
     document: {
@@ -4408,7 +4471,12 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
       activeElement: null,
       documentElement: { style: { getPropertyValue: () => "" }, setAttribute() {} },
       getElementById: getEl,
-      querySelectorAll: () => []
+      querySelectorAll: (sel) =>
+        sel === "[data-external-reviewer]"
+          ? extReviewerBtns
+          : sel === "[data-external-review-effort]"
+            ? extEffortBtns
+            : []
     },
     window: {
       addEventListener() {},
@@ -4433,6 +4501,9 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   assert.equal(getEl("chk-repro-before-fix").checked, false);
   assert.equal(getEl("chk-anti-bloat-guard").checked, false);
   assert.equal(getEl("chk-plain-explain-reminder").checked, false);
+  assert.equal(getEl("chk-confirm-requirements").checked, false);
+  assert.equal(getEl("chk-external-review").checked, false);
+  assert.equal(getEl("external-review-box").hidden, true);
 
   getEl("chk-repro-before-fix").checked = true;
   await getEl("chk-repro-before-fix").trigger("change");
@@ -4461,12 +4532,61 @@ test("Sidecar API & UI index.html: engineering discipline switches default off, 
   assert.equal(readSettings(dir).plainExplainReminderEnabled, false);
   assert.match(getEl("toast").textContent, /已关闭回复前白话提醒/);
 
-  // External update synced on poll
-  updateSettings(dir, { reproBeforeFixEnabled: true, antiBloatGuardEnabled: false, plainExplainReminderEnabled: true });
+  // Confirm requirements & external review toggles + reviewer selector + conflict warnings
+  getEl("chk-confirm-requirements").checked = true;
+  await getEl("chk-confirm-requirements").trigger("change");
+  assert.equal(readSettings(dir).confirmRequirementsEnabled, true);
+  assert.match(getEl("toast").textContent, /动工前先复述需求已开启/);
+
+  getEl("chk-external-review").checked = true;
+  await getEl("chk-external-review").trigger("change");
+  assert.equal(readSettings(dir).externalReviewEnabled, true);
+  assert.equal(getEl("external-review-box").hidden, false);
+  assert.equal(getEl("external-review-explicit-warn").hidden, true);
+  assert.equal(getEl("external-review-overlap-warn").hidden, true);
+
+  await extReviewerBtns[1].trigger("click");
+  assert.equal(readSettings(dir).externalReviewer, "codex");
+  assert.equal(extReviewerBtns[1].classList.contains("active"), true);
+  assert.equal(extEffortBtns[0].classList.contains("active"), true);
+
+  await extEffortBtns[1].trigger("click");
+  assert.equal(readSettings(dir).externalReviewEffort, "default");
+  assert.equal(extEffortBtns[1].classList.contains("active"), true);
+
+  await extEffortBtns[2].trigger("click");
+  assert.equal(readSettings(dir).externalReviewEffort, "codex_63_ultra");
+  assert.equal(extEffortBtns[2].classList.contains("active"), true);
+  assert.match(getEl("toast").textContent, /Codex 6\.3 Ultra/);
+
+  // External update synced on poll (including explicit-subagents pause warning)
+  updateSettings(dir, {
+    reproBeforeFixEnabled: true,
+    antiBloatGuardEnabled: false,
+    plainExplainReminderEnabled: true,
+    confirmRequirementsEnabled: false,
+    externalReviewEnabled: true,
+    externalReviewer: "claude",
+    externalReviewEffort: "max",
+    requireExplicitSubagents: true
+  });
   assert.equal(typeof pollCb, "function");
   pollCb();
   await new Promise((r) => setTimeout(r, 15));
   assert.equal(getEl("chk-repro-before-fix").checked, true);
   assert.equal(getEl("chk-anti-bloat-guard").checked, false);
   assert.equal(getEl("chk-plain-explain-reminder").checked, true);
+  assert.equal(getEl("chk-confirm-requirements").checked, false);
+  assert.equal(getEl("chk-external-review").checked, true);
+  assert.equal(extReviewerBtns[2].classList.contains("active"), true);
+  assert.equal(extEffortBtns[0].classList.contains("active"), true);
+  assert.equal(getEl("external-review-explicit-warn").hidden, false);
+  assert.equal(getEl("external-review-overlap-warn").hidden, true);
+
+  // Overlap warning appears when explicitOnly is off and built-in review is on
+  updateSettings(dir, { requireExplicitSubagents: false, freePlanReviewEnabled: true });
+  pollCb();
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(getEl("external-review-explicit-warn").hidden, true);
+  assert.equal(getEl("external-review-overlap-warn").hidden, false);
 });

@@ -142,9 +142,10 @@ func TestAllSettingsFlags(t *testing.T) {
 	got := h.json(0, "--auto-retry", "5", "--retry-scope", "goal_only", "--plan-tier", "paid", "--boost", "off",
 		"--boost-after-plan-approval", "on", "--pre-plan-review", "on", "--free-plan-review", "on", "--light-executor", "plan_approved",
 		"--light-executor-model", "same_low", "--delivery-test-gate", "on", "--delivery-test-cmd", "  npm run typecheck  &&  npm test  ",
-		"--free-fallback", "off", "--plan-fallback", "off", "--auto-update-check", "off", "--auto-update-install", "off", "--update-source", "cn", "--strict-delivery", "on", "--integrity-guard=off", "--repro-before-fix", "on", "--anti-bloat-guard=on")
+		"--free-fallback", "off", "--plan-fallback", "off", "--auto-update-check", "off", "--auto-update-install", "off", "--update-source", "cn", "--strict-delivery", "on", "--integrity-guard=off", "--repro-before-fix", "on", "--anti-bloat-guard=on",
+		"--confirm-requirements", "on", "--external-review=on", "--external-reviewer", "claude", "--external-review-effort", "default")
 	s := got["settings"].(map[string]any)
-	fields := map[string]any{"autoRetryMode": "count", "autoRetryMax": float64(5), "autoRetryScope": "goal_only", "planTier": "paid", "boostEnabled": false, "boostAfterPlanApproval": true, "prePlanReviewEnabled": true, "freePlanReviewEnabled": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "deliveryTestGateEnabled": true, "deliveryTestCommand": "npm run typecheck && npm test", "freeFallbackEnabled": false, "planFallbackEnabled": false, "autoUpdateCheck": false, "autoUpdateInstall": false, "updateSource": "cn", "strictDeliveryMode": true, "integrityGuardEnabled": false, "reproBeforeFixEnabled": true, "antiBloatGuardEnabled": true, "onboardingShown": true, "configuredByUser": true}
+	fields := map[string]any{"autoRetryMode": "count", "autoRetryMax": float64(5), "autoRetryScope": "goal_only", "planTier": "paid", "boostEnabled": false, "boostAfterPlanApproval": true, "prePlanReviewEnabled": true, "freePlanReviewEnabled": true, "lightExecutorMode": "plan_approved", "lightExecutorModel": "same_low", "deliveryTestGateEnabled": true, "deliveryTestCommand": "npm run typecheck && npm test", "freeFallbackEnabled": false, "planFallbackEnabled": false, "autoUpdateCheck": false, "autoUpdateInstall": false, "updateSource": "cn", "strictDeliveryMode": true, "integrityGuardEnabled": false, "reproBeforeFixEnabled": true, "antiBloatGuardEnabled": true, "confirmRequirementsEnabled": true, "externalReviewEnabled": true, "externalReviewer": "claude", "externalReviewEffort": "default", "onboardingShown": true, "configuredByUser": true}
 	for key, want := range fields {
 		if s[key] != want {
 			t.Errorf("%s=%v, want %v", key, s[key], want)
@@ -158,13 +159,22 @@ func TestAllSettingsFlags(t *testing.T) {
 			t.Fatalf("invalid command changed file: %v", args)
 		}
 	}
-	if sum := summary(settings.Default()); !strings.Contains(sum, "缺陷先复现=关闭 | 反过度设计=关闭") {
+	if sum := summary(settings.Default()); !strings.Contains(sum, "缺陷先复现=关闭 | 反过度设计=关闭 | 动工前复述=关闭 | 外部跨模型复核=关闭") {
 		t.Fatalf("unexpected default summary: %s", sum)
 	}
 	onS := settings.Default()
-	onS.ReproBeforeFixEnabled, onS.AntiBloatGuardEnabled = true, true
-	if sum := summary(onS); !strings.Contains(sum, "缺陷先复现=开启（新主会话） | 反过度设计=开启（新主会话）") {
+	onS.ReproBeforeFixEnabled, onS.AntiBloatGuardEnabled, onS.ConfirmRequirementsEnabled, onS.ExternalReviewEnabled, onS.ExternalReviewer = true, true, true, true, "codex"
+	if sum := summary(onS); !strings.Contains(sum, "缺陷先复现=开启（新主会话） | 反过度设计=开启（新主会话） | 动工前复述=开启（新主会话） | 外部跨模型复核=开启（codex·最高思考，新主会话）") {
 		t.Fatalf("unexpected enabled summary: %s", sum)
+	}
+	onS.RequireExplicitSubagents = true
+	if sum := summary(onS); !strings.Contains(sum, "外部跨模型复核=已暂停（受禁派工限制，codex·最高思考）") {
+		t.Fatalf("unexpected paused summary: %s", sum)
+	}
+	onS.RequireExplicitSubagents = false
+	onS.ExternalReviewEffort = "codex_63_ultra"
+	if sum := summary(onS); !strings.Contains(sum, "外部跨模型复核=开启（codex·Codex 6.3 Ultra，新主会话）") {
+		t.Fatalf("unexpected codex_63_ultra summary: %s", sum)
 	}
 	s = h.json(0, "--reset-stats", "--plan-tier", "free", "--auto-retry", "-1", "--auto-update-install", "on", "--delivery-test-cmd=")["settings"].(map[string]any)
 	if s["deliveryTestCommand"] != "" || s["autoRetryMode"] != "infinite" || s["autoUpdateCheck"] != true || s["boostEnabled"] != false {

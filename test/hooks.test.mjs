@@ -22732,3 +22732,152 @@ test("PreInvocation plainExplainReminderEnabled: fires once per real user turn, 
     {}
   );
 });
+
+test("SessionStart confirmRequirementsEnabled & externalReviewEnabled: solo, reviewer modes, explicit-subagents guard, Orca worker env bypass, and UTF-8 byte budget", async (t) => {
+  const dir = makeTmpDir("agy-cmd-ext-review-");
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const stateDir = path.join(dir, "state");
+  fs.mkdirSync(stateDir, { recursive: true });
+  const env = makeEnv(stateDir);
+  const settingsFile = path.join(stateDir, "settings.json");
+
+  // 1. Both off (configured) -> {}
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({ version: 3, configuredByUser: true, onboardingShown: true }) + "\n"
+  );
+  assert.deepEqual(await runSessionStart({ conversationId: "er-off", workspacePaths: [dir] }, env), {});
+
+  // 2. confirmRequirementsEnabled solo (not blocked by requireExplicitSubagents)
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: true,
+      onboardingShown: true,
+      confirmRequirementsEnabled: true,
+      requireExplicitSubagents: true
+    }) + "\n"
+  );
+  const confirmOnly = await runSessionStart({ conversationId: "er-confirm", workspacePaths: [dir] }, env);
+  assert.equal(confirmOnly.injectSteps.length, 1);
+  const confirmMsg = confirmOnly.injectSteps[0].systemMessage.systemMessage;
+  assert.match(confirmMsg, /^\[agy-cmd 动工前先复述需求\]/);
+  assert.match(confirmMsg, /禁带 \[agy-cmd → \/plan 审批\] 徽标或审批产物/);
+
+  // 3. externalReviewEnabled suppressed when requireExplicitSubagents is true (confirmRequirements still fires)
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: true,
+      onboardingShown: true,
+      confirmRequirementsEnabled: true,
+      externalReviewEnabled: true,
+      externalReviewer: "codex",
+      requireExplicitSubagents: true
+    }) + "\n"
+  );
+  const suppressed = await runSessionStart({ conversationId: "er-suppressed", workspacePaths: [dir] }, env);
+  assert.equal(suppressed.injectSteps.length, 1);
+  assert.equal(suppressed.injectSteps[0].systemMessage.systemMessage, confirmMsg);
+
+  // 4. All 4 externalReviewer modes + default max effort & explicit default effort
+  for (const [reviewer, expectedPattern] of [
+    ["auto", /自动：Orca 运行中优先 Orca 只读编排.*orca-ide/],
+    ["codex", /指定 Codex：经 stdin 只读调用（codex exec -s read-only --ephemeral -/],
+    ["claude", /指定 Claude：须显式限纯只读工具并禁写入与未授权 MCP/],
+    ["orca", /指定 Orca：仅走 Orca 只读编排.*orca agent installed --json/]
+  ]) {
+    fs.writeFileSync(
+      settingsFile,
+      JSON.stringify({
+        version: 3,
+        configuredByUser: true,
+        onboardingShown: true,
+        externalReviewEnabled: true,
+        externalReviewer: reviewer
+      }) + "\n"
+    );
+    const out = await runSessionStart({ conversationId: `er-${reviewer}`, workspacePaths: [dir] }, env);
+    assert.equal(out.injectSteps.length, 1);
+    const text = out.injectSteps[0].systemMessage.systemMessage;
+    assert.match(text, /^\[agy-cmd 外部跨模型复核\]/);
+    assert.match(text, expectedPattern);
+    assert.match(text, /深度：尽量用当前主力模型最高思考档.*models_cache\.json/);
+    assert.match(text, /CLI 须经 stdin 传正文/);
+    assert.match(text, /不抵扣内置盲审与门禁/);
+  }
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: true,
+      onboardingShown: true,
+      externalReviewEnabled: true,
+      externalReviewer: "codex",
+      externalReviewEffort: "default"
+    }) + "\n"
+  );
+  const extDefaultEffort = await runSessionStart({ conversationId: "er-def-effort", workspacePaths: [dir] }, env);
+  assert.doesNotMatch(extDefaultEffort.injectSteps[0].systemMessage.systemMessage, /深度：/);
+
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: true,
+      onboardingShown: true,
+      externalReviewEnabled: true,
+      externalReviewer: "codex",
+      externalReviewEffort: "codex_63_ultra"
+    }) + "\n"
+  );
+  const extUltra63 = await runSessionStart({ conversationId: "er-63-ultra", workspacePaths: [dir] }, env);
+  assert.match(extUltra63.injectSteps[0].systemMessage.systemMessage, /深度：调用 Codex 时显式传 -m gpt-6\.3-astra --effort ultra/);
+
+  // 5. Orca worker env (ORCA_DISPATCH_ID / ORCA_TASK_ID) skips ONLY confirmRequirements & externalReview, preserving discipline rules
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: true,
+      onboardingShown: true,
+      reproBeforeFixEnabled: true,
+      confirmRequirementsEnabled: true,
+      externalReviewEnabled: true,
+      externalReviewer: "codex"
+    }) + "\n"
+  );
+  const wsEnv = { ...env, ORCA_DISPATCH_ID: "  disp-123  " };
+  const workerOut = await runSessionStart({ conversationId: "er-orca-w", workspacePaths: [dir] }, wsEnv);
+  assert.equal(workerOut.injectSteps.length, 1);
+  const workerText = workerOut.injectSteps[0].systemMessage.systemMessage;
+  assert.match(workerText, /^\[agy-cmd 工程纪律：缺陷先复现\]/);
+  assert.doesNotMatch(workerText, /动工前先复述需求|外部跨模型复核/);
+
+  // Whitespace-only ORCA_TASK_ID does NOT suppress
+  const blankTaskOut = await runSessionStart(
+    { conversationId: "er-blank-task", workspacePaths: [dir] },
+    { ...env, ORCA_TASK_ID: "   " }
+  );
+  assert.match(blankTaskOut.injectSteps[0].systemMessage.systemMessage, /外部跨模型复核/);
+
+  // 6. Combined SessionStart UTF-8 byte budget (onboarding + all 4 rules) stays bounded
+  fs.writeFileSync(
+    settingsFile,
+    JSON.stringify({
+      version: 3,
+      configuredByUser: false,
+      onboardingShown: false,
+      reproBeforeFixEnabled: true,
+      antiBloatGuardEnabled: true,
+      confirmRequirementsEnabled: true,
+      externalReviewEnabled: true,
+      externalReviewer: "auto"
+    }) + "\n"
+  );
+  const allCombined = await runSessionStart({ conversationId: "er-budget", workspacePaths: [dir] }, env);
+  const combinedBytes = Buffer.byteLength(allCombined.injectSteps[0].systemMessage.systemMessage, "utf8");
+  assert.ok(combinedBytes > 0 && combinedBytes <= 3200, `combined SessionStart payload too large: ${combinedBytes} B`);
+});
