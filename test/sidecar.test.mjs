@@ -115,6 +115,9 @@ test("Panel index.html: strict Source Han Sans CN font compliance, valid script,
   assert.match(raw, /window\.sidecar\?\.fetch/);
   assert.doesNotMatch(raw, /conversationId/);
   assert.match(raw, /'Source Han Sans CN', sans-serif/);
+  assert.match(raw, /data-palette="macaron"/);
+  assert.match(raw, /:root\[data-palette="sakura"\]/);
+  assert.match(raw, /id="palette-toggle-btn"/);
 
   const forbiddenFonts =
     /Microsoft YaHei|微软雅黑|PingFang SC|Hiragino Sans GB|STSong|SimSun|SimHei|FangSong|KaiTi|DengXian|Bahnschrift|Consolas|Segoe UI|Arial|Helvetica|Times New Roman|Cambria|Georgia|SF Pro|SF Mono|Menlo|Monaco/i;

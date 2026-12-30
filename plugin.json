@@ -2,9 +2,9 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "agy-cmd",
   "displayName": "agy-cmd (自动路由与 6 开关面板)",
-  "version": "5.0.0",
+  "version": "5.0.1",
   "license": "MIT",
-  "description": "纯 Node 20+ Antigravity 桌面端/IDE 极简工程规则与路由插件（v5.0.0）：单 SessionStart 钩子、6 个可按需开关的工程规则、右侧边栏控制面板与强制 Ed25519 + SHA-256 验签在线自更新。",
+  "description": "纯 Node 20+ Antigravity 桌面端/IDE 极简工程规则与路由插件（v5.0.1）：单 SessionStart 钩子、6 个可按需开关的工程规则、右侧边栏控制面板与强制 Ed25519 + SHA-256 验签在线自更新。",
   "logo": "assets/logo.svg",
   "author": {
     "name": "zou172866",

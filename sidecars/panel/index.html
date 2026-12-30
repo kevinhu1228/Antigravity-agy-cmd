@@ -1,659 +1,1125 @@
 <!doctype html>
-<html lang="zh-CN" data-color-scheme="light">
+<html lang="zh-CN" data-color-scheme="light" data-palette="macaron">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>agy-cmd 自动路由</title>
+  <title>agy-cmd 自动路由控制面板</title>
   <script src="/preload.js"></script>
+  <script data-palette-init>
+    (() => {
+      try {
+        const stored = window.localStorage && window.localStorage.getItem("agy-cmd-ui-palette");
+        const palette = stored === "classic" || stored === "macaron" || stored === "sakura" ? stored : "macaron";
+        document.documentElement.setAttribute("data-palette", palette);
+      } catch {
+        document.documentElement.setAttribute("data-palette", "macaron");
+      }
+    })();
+  </script>
   <style>
+    /* Default strictly to high-contrast Light palette; Dark only activates when host background is dark. */
     :root,
     :root[data-color-scheme="light"] {
       color-scheme: light;
-      --bg-canvas: #f4f5f7;
+      --bg-canvas: #f6f8fa;
       --bg-card: #ffffff;
-      --bg-subtle: #eef1f5;
-      --bg-hover: #e5eaf0;
-      --border: #d5dce4;
-      --border-strong: #9aa7b8;
-      --text-primary: #111827;
-      --text-secondary: #374151;
-      --text-muted: #5b6575;
-      --accent: #3b49df;
-      --accent-soft: #eef0ff;
-      --accent-border: #6370f1;
+      --bg-subtle: #f1f5f9;
+      --bg-hover: #e2e8f0;
+      --border: #cbd5e1;
+      --border-strong: #94a3b8;
+      --text-primary: #0f172a;
+      --text-secondary: #1e293b;
+      --text-muted: #475569;
+      --accent: #4338ca;
+      --accent-soft: #eef2ff;
+      --accent-border: #6366f1;
       --ok-dot: #10b981;
       --ok-text: #065f46;
       --ok-soft: #ecfdf5;
       --ok-border: #6ee7b7;
-      --warn-text: #7c3f00;
+      --warn-text: #78350f;
       --warn-soft: #fffbeb;
       --warn-border: #f59e0b;
       --danger-text: #991b1b;
       --danger-soft: #fef2f2;
       --danger-border: #fca5a5;
-      --btn-primary-bg: #3b49df;
-      --btn-primary-hover: #2f3cc2;
+      --star-glyph: #d97706;
+      --btn-primary-bg: #4338ca;
+      --btn-primary-hover: #3730a3;
       --btn-primary-fg: #ffffff;
-      --radius: 10px;
+      --radius: 11px;
     }
 
     :root[data-color-scheme="dark"] {
       color-scheme: dark;
-      --bg-canvas: #0f131a;
-      --bg-card: #171d27;
-      --bg-subtle: #1f2735;
-      --bg-hover: #2a3446;
-      --border: #2f3a4d;
-      --border-strong: #4a5870;
-      --text-primary: #f3f6fb;
-      --text-secondary: #d2dae6;
-      --text-muted: #98a6bb;
-      --accent: #909cff;
-      --accent-soft: rgba(99, 112, 241, 0.22);
-      --accent-border: #7c89ff;
+      --bg-canvas: #0f172a;
+      --bg-card: #1e293b;
+      --bg-subtle: #0f172a;
+      --bg-hover: #334155;
+      --border: #334155;
+      --border-strong: #475569;
+      --text-primary: #f8fafc;
+      --text-secondary: #e2e8f0;
+      --text-muted: #cbd5e1;
+      --accent: #a5b4fc;
+      --accent-soft: rgba(99, 102, 241, 0.24);
+      --accent-border: #818cf8;
       --ok-dot: #34d399;
       --ok-text: #d1fae5;
-      --ok-soft: rgba(16, 185, 129, 0.16);
+      --ok-soft: rgba(16, 185, 129, 0.18);
       --ok-border: rgba(52, 211, 153, 0.45);
-      --warn-text: #fde68a;
-      --warn-soft: rgba(245, 158, 11, 0.16);
-      --warn-border: rgba(251, 191, 36, 0.52);
+      --warn-text: #fef3c7;
+      --warn-soft: rgba(245, 158, 11, 0.18);
+      --warn-border: rgba(251, 191, 36, 0.55);
       --danger-text: #fecaca;
       --danger-soft: rgba(239, 68, 68, 0.18);
-      --danger-border: rgba(248, 113, 113, 0.52);
-      --btn-primary-bg: #4f5df0;
-      --btn-primary-hover: #6370f5;
+      --danger-border: rgba(248, 113, 113, 0.55);
+      --star-glyph: #fbbf24;
+      --btn-primary-bg: #4f46e5;
+      --btn-primary-hover: #6366f1;
       --btn-primary-fg: #ffffff;
     }
 
-    * {
+    :root[data-palette="macaron"][data-color-scheme="light"] {
+      color-scheme: light;
+      --bg-canvas: #F4F4F0;
+      --bg-card: #FFFFFF;
+      --bg-subtle: #ECECE4;
+      --bg-hover: #FFF5C4;
+      --border: rgba(20, 20, 20, 0.24);
+      --border-strong: #141414;
+      --text-primary: #141414;
+      --text-secondary: #2F3136;
+      --text-muted: #57595E;
+      --accent: #8A5A00;
+      --accent-soft: #FFF7CC;
+      --accent-border: #141414;
+      --ok-dot: #246300;
+      --ok-text: #246300;
+      --ok-soft: #EEFFDE;
+      --ok-border: #246300;
+      --warn-text: #7A4F00;
+      --warn-soft: #FFF7CC;
+      --warn-border: #141414;
+      --danger-text: #B42318;
+      --danger-soft: #FFEDE8;
+      --danger-border: #FF6B4A;
+      --star-glyph: #B45309;
+      --btn-primary-bg: #FFC900;
+      --btn-primary-hover: #F0BC00;
+      --btn-primary-fg: #141414;
+      --macaron-ink: #141414;
+      --macaron-yellow: #FFC900;
+      --macaron-lime: #B1FF6B;
+      --macaron-sky: #98F5FF;
+      --macaron-pink: #FF90E8;
+      --macaron-pink-soft: #FFEAF9;
+      --macaron-coral: #FF6B4A;
+      --macaron-card-border: #141414;
+      --macaron-shadow: #141414;
+    }
+
+    :root[data-palette="macaron"][data-color-scheme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #0F1116;
+      --bg-card: #171A22;
+      --bg-subtle: #1E222D;
+      --bg-hover: #252A38;
+      --border: #353B4E;
+      --border-strong: #4B536D;
+      --text-primary: #F4F5F7;
+      --text-secondary: #C6CDDC;
+      --text-muted: #9AA2B4;
+      --accent: #FFC900;
+      --accent-soft: rgba(255, 201, 0, 0.16);
+      --accent-border: #FFC900;
+      --ok-dot: #B1FF6B;
+      --ok-text: #B1FF6B;
+      --ok-soft: rgba(177, 255, 107, 0.16);
+      --ok-border: rgba(177, 255, 107, 0.52);
+      --warn-text: #FFC900;
+      --warn-soft: rgba(255, 201, 0, 0.14);
+      --warn-border: #FFC900;
+      --danger-text: #FFA38F;
+      --danger-soft: rgba(255, 107, 74, 0.18);
+      --danger-border: #FF6B4A;
+      --star-glyph: #FFC900;
+      --btn-primary-bg: #FFC900;
+      --btn-primary-hover: #FFD633;
+      --btn-primary-fg: #141414;
+      --macaron-ink: #141414;
+      --macaron-yellow: #FFC900;
+      --macaron-lime: #B1FF6B;
+      --macaron-sky: #98F5FF;
+      --macaron-pink: #FF90E8;
+      --macaron-pink-soft: rgba(255, 144, 232, 0.16);
+      --macaron-coral: #FF6B4A;
+      --macaron-card-border: #353B4E;
+      --macaron-shadow: #050608;
+    }
+
+    :root[data-palette="sakura"][data-color-scheme="light"] {
+      color-scheme: light;
+      --bg-canvas: #FFF5F8;
+      --bg-card: #FFE5EC;
+      --bg-subtle: #FFF9FB;
+      --bg-hover: #FFD6E1;
+      --border: #FFC2D1;
+      --border-strong: #F4A5BA;
+      --text-primary: #733146;
+      --text-secondary: #7E3A50;
+      --text-muted: #85455A;
+      --accent: #8F2447;
+      --accent-soft: #FFD6E1;
+      --accent-border: #FF8FAB;
+      --ok-dot: #E87498;
+      --ok-text: #8C2B4B;
+      --ok-soft: #FFEAF0;
+      --ok-border: #FFB3C6;
+      --warn-text: #8A3E2D;
+      --warn-soft: #FFF0EB;
+      --warn-border: #F2B8A6;
+      --danger-text: #8E1B3A;
+      --danger-soft: #FFE0E9;
+      --danger-border: #E87A98;
+      --star-glyph: #C74B77;
+      --btn-primary-bg: #FF8FAB;
+      --btn-primary-hover: #F57596;
+      --btn-primary-fg: #4E182A;
+      --radius: 12px;
+    }
+
+    :root[data-palette="sakura"][data-color-scheme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #1A0E14;
+      --bg-card: #25141C;
+      --bg-subtle: #301A24;
+      --bg-hover: #3A202D;
+      --border: #5C2E42;
+      --border-strong: #7C3F59;
+      --text-primary: #FCEAF0;
+      --text-secondary: #E2BAC8;
+      --text-muted: #C48EA2;
+      --accent: #FFA6BE;
+      --accent-soft: rgba(255, 143, 171, 0.16);
+      --accent-border: #FF8FAB;
+      --ok-dot: #FF8FAB;
+      --ok-text: #FF9BB4;
+      --ok-soft: rgba(255, 143, 171, 0.16);
+      --ok-border: rgba(255, 143, 171, 0.48);
+      --warn-text: #F7BCA4;
+      --warn-soft: rgba(247, 188, 164, 0.15);
+      --warn-border: rgba(247, 188, 164, 0.45);
+      --danger-text: #FF7F9F;
+      --danger-soft: rgba(224, 82, 123, 0.18);
+      --danger-border: #E0527B;
+      --star-glyph: #FFA6BE;
+      --btn-primary-bg: #FF8FAB;
+      --btn-primary-hover: #FFA6BE;
+      --btn-primary-fg: #2B0D18;
+      --radius: 12px;
+    }
+
+    *, *::before, *::after {
       box-sizing: border-box;
       font-family: 'Source Han Sans CN', sans-serif;
     }
 
-    html,
-    body {
-      margin: 0;
-      padding: 0;
-      background: var(--bg-canvas);
-      color: var(--text-primary);
-      font-family: 'Source Han Sans CN', sans-serif;
+    .hidden, [hidden] { display: none !important; }
+
+    html, body {
+      margin: 0 !important;
+      padding: 0 !important;
+      background-color: var(--bg-canvas) !important;
+      color: var(--text-primary) !important;
+      font-family: 'Source Han Sans CN', sans-serif !important;
+      font-synthesis-weight: none;
       font-size: 13px;
       line-height: 1.5;
-      font-synthesis-weight: none;
       -webkit-font-smoothing: antialiased;
     }
 
-    button,
-    input,
-    select,
-    textarea {
+    button, input {
       font-family: 'Source Han Sans CN', sans-serif;
-      font-size: inherit;
-      color: inherit;
     }
 
     .wrap {
-      max-width: 520px;
+      max-width: 480px;
       margin: 0 auto;
-      padding: 12px 12px 24px;
+      padding: 14px 13px 28px;
       display: flex;
       flex-direction: column;
-      gap: 10px;
+      gap: 12px;
     }
 
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 8px;
       flex-wrap: wrap;
+      gap: 6px 8px;
+      padding-bottom: 2px;
     }
 
-    .title-group {
+    .brand {
       display: flex;
       align-items: center;
       gap: 8px;
-    }
-
-    .title {
-      font-size: 16px;
+      min-width: 0;
       font-weight: 700;
-      letter-spacing: -0.01em;
-      margin: 0;
+      font-size: 15px;
+      color: var(--text-primary);
     }
 
-    .ver-pill {
-      display: inline-flex;
-      align-items: center;
-      padding: 1px 7px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-muted);
-      font-size: 11px;
-      font-weight: 500;
-      font-variant-numeric: lining-nums tabular-nums;
-    }
-
-    .header-actions {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    .btn {
+    .brand-icon {
+      width: 24px;
+      height: 24px;
+      flex-shrink: 0;
+      border-radius: 7px;
+      background: linear-gradient(135deg, #0ea5e9, #4f46e5, #7c3aed);
+      color: #ffffff;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 5px;
-      padding: 5px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease;
+      font-weight: 900;
+      font-size: 13px;
     }
 
-    .btn:hover:not(:disabled) {
-      background: var(--bg-hover);
-      border-color: var(--border-strong);
-    }
-
-    .btn:disabled {
-      opacity: 0.55;
-      cursor: not-allowed;
-    }
-
-    .btn-primary {
-      background: var(--btn-primary-bg);
-      border-color: var(--btn-primary-bg);
-      color: var(--btn-primary-fg);
-    }
-
-    .btn-primary:hover:not(:disabled) {
-      background: var(--btn-primary-hover);
-      border-color: var(--btn-primary-hover);
-    }
-
-    .btn-sm {
-      padding: 4px 9px;
-      font-size: 11.5px;
-    }
-
-    .update-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--ok-dot);
-      display: inline-block;
-    }
-
-    .banner {
-      border-radius: var(--radius);
-      padding: 10px 12px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      display: flex;
-      flex-direction: column;
+    .header-actions {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      flex-shrink: 0;
+      margin-left: auto;
       gap: 6px;
     }
 
-    .banner-warn {
-      background: var(--warn-soft);
-      border-color: var(--warn-border);
-      color: var(--warn-text);
-    }
-
-    .banner-danger {
-      background: var(--danger-soft);
-      border-color: var(--danger-border);
-      color: var(--danger-text);
-    }
-
-    .banner-ok {
-      background: var(--ok-soft);
-      border-color: var(--ok-border);
-      color: var(--ok-text);
-    }
-
-    .banner-title {
-      font-size: 12.5px;
-      font-weight: 700;
-    }
-
-    .banner-detail {
-      font-size: 11.5px;
-      line-height: 1.45;
-      word-break: break-all;
-      font-variant-numeric: lining-nums tabular-nums;
-    }
-
-    .banner-actions {
-      display: flex;
+    .star-link-tag,
+    .ver-check-btn {
+      display: inline-flex;
       align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-      margin-top: 2px;
-    }
-
-    .banner-link {
-      font-size: 11.5px;
-      color: var(--accent);
-      text-decoration: underline;
-    }
-
-    .card {
+      gap: 4px;
+      height: 24px;
+      padding: 0 8px;
+      border-radius: 999px;
       background: var(--bg-card);
       border: 1px solid var(--border);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 500;
+      white-space: nowrap;
+      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+    }
+    .star-link-tag { font-weight: 700; text-decoration: none; }
+    .ver-check-btn { cursor: pointer; }
+    .star-link-tag:hover,
+    .ver-check-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    .star-link-glyph { color: var(--star-glyph); font-size: 12px; line-height: 1; }
+
+    .ver-pill {
+      font-size: 11px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      background: var(--accent-soft);
+      border: 1px solid var(--accent-border);
+      color: var(--accent);
+      font-weight: 700;
+      font-variant-numeric: lining-nums tabular-nums;
+      white-space: nowrap;
+    }
+
+    .ver-check-btn:disabled { opacity: 0.65; cursor: default; }
+    .ver-check-btn.has-update {
+      border-color: var(--accent-border);
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-weight: 700;
+    }
+    .ver-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+    .palette-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--accent);
+      border: 1px solid var(--border-strong);
+    }
+
+    .update-banner,
+    .onboard-card {
+      border: 1.5px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--text-primary);
       border-radius: var(--radius);
-      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .update-banner { padding: 10px 12px; }
+    .update-banner[data-state="available"],
+    .update-banner[data-state="updating"] { border-color: var(--accent-border); background: var(--accent-soft); }
+    .update-banner[data-state="current"],
+    .update-banner[data-state="updated"],
+    .update-banner[data-state="auto-updated"] { border-color: var(--ok-border); background: var(--ok-soft); }
+    .update-banner[data-state="error"],
+    .update-banner[data-state="check-error"] { border-color: var(--danger-border); background: var(--danger-soft); }
+    .update-banner-main { display: flex; flex-direction: column; gap: 3px; }
+    .update-banner-title { font-size: 12.5px; font-weight: 700; color: var(--text-primary); line-height: 1.4; }
+    .update-banner[data-state="error"] .update-banner-title,
+    .update-banner[data-state="check-error"] .update-banner-title { color: var(--danger-text); }
+    .update-banner-detail {
+      font-size: 11.5px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+      word-break: break-word;
+      font-variant-numeric: lining-nums tabular-nums;
+    }
+    .update-banner-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+
+    .update-btn-primary {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--btn-primary-bg);
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+      transition: background-color 0.15s ease;
+    }
+    .update-btn-primary:hover:not(:disabled) {
+      background: var(--btn-primary-hover);
+      border-color: var(--btn-primary-hover);
+    }
+    .update-btn-primary:disabled,
+    .update-btn-ghost:disabled { opacity: 0.65; cursor: default; }
+
+    .update-btn-ghost {
+      display: inline-flex;
+      align-items: center;
+      padding: 4px 10px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.15s ease, color 0.15s ease;
+    }
+    .update-btn-ghost:hover:not(:disabled) {
+      background: var(--bg-hover);
+      color: var(--text-primary);
+    }
+
+    .onboard-card {
+      border-color: var(--warn-border);
+      background: var(--warn-soft);
+      color: var(--warn-text);
+      padding: 11px 12px;
+      gap: 6px;
+    }
+    .onboard-title { font-weight: 700; font-size: 13px; color: var(--warn-text); }
+    .onboard-desc { font-size: 12px; margin: 0; color: var(--warn-text); line-height: 1.5; }
+
+    .card {
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border-radius: var(--radius);
+      padding: 12px;
       display: flex;
       flex-direction: column;
       gap: 10px;
+      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
 
-    .card-title {
-      font-size: 12px;
-      font-weight: 700;
-      color: var(--text-muted);
-      letter-spacing: 0.02em;
-      margin: 0;
-    }
+    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .card-title { font-weight: 700; font-size: 13.5px; margin: 0; color: var(--text-primary); }
+    .card-sub { font-size: 12px; color: var(--text-muted); margin: -4px 0 0; }
 
-    .switch-item {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-      padding-top: 9px;
-      border-top: 1px solid var(--border);
-    }
-
-    .switch-item:first-of-type {
-      padding-top: 0;
-      border-top: none;
-    }
-
-    .switch-row {
+    .toggle-list { display: flex; flex-direction: column; gap: 7px; }
+    .toggle-row {
       display: flex;
       align-items: flex-start;
       justify-content: space-between;
       gap: 10px;
-    }
-
-    .switch-meta {
-      flex: 1;
-      min-width: 0;
-    }
-
-    .switch-name {
-      font-size: 13px;
-      font-weight: 700;
-      color: var(--text-primary);
-      display: block;
-    }
-
-    .switch-desc {
-      font-size: 11.5px;
-      color: var(--text-muted);
-      margin-top: 2px;
-    }
-
-    .toggle {
-      position: relative;
-      display: inline-block;
-      width: 38px;
-      height: 22px;
-      flex-shrink: 0;
-      margin-top: 1px;
-    }
-
-    .toggle input {
-      opacity: 0;
-      width: 0;
-      height: 0;
-      position: absolute;
-    }
-
-    .toggle-track {
-      position: absolute;
-      inset: 0;
-      border-radius: 999px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border-strong);
-      cursor: pointer;
-      transition: background 0.16s ease, border-color 0.16s ease;
-    }
-
-    .toggle-track::after {
-      content: "";
-      position: absolute;
-      width: 16px;
-      height: 16px;
-      left: 2px;
-      top: 2px;
-      border-radius: 50%;
-      background: var(--bg-card);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
-      transition: transform 0.16s ease;
-    }
-
-    .toggle input:checked + .toggle-track {
-      background: var(--accent);
-      border-color: var(--accent);
-    }
-
-    .toggle input:checked + .toggle-track::after {
-      transform: translateX(16px);
-    }
-
-    .toggle input:disabled + .toggle-track {
-      opacity: 0.5;
-      cursor: not-allowed;
-    }
-
-    .sub-box {
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      border-radius: 8px;
       padding: 8px 10px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      cursor: pointer;
+    }
+    .toggle-row:hover { border-color: var(--border-strong); }
+
+    .row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+    .row-text b { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
+    .row-text small { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
+
+    input[role="switch"] {
+      appearance: none;
+      flex: none;
+      align-self: center;
+      width: 32px;
+      height: 18px;
+      margin: 0;
+      border: 1px solid var(--border-strong);
+      border-radius: 12px;
+      background: var(--bg-card);
+      cursor: pointer;
+      transition: background-color 0.14s ease, border-color 0.14s ease;
+    }
+    input[role="switch"]::before {
+      content: "";
+      display: block;
+      width: 12px;
+      height: 12px;
+      margin: 2px;
+      border-radius: 50%;
+      background: var(--text-secondary);
+      transition: transform 0.14s ease, background-color 0.14s ease;
+    }
+    input[role="switch"]:checked { background: var(--accent); border-color: var(--accent); }
+    input[role="switch"]:checked::before { transform: translateX(14px); background: #ffffff; }
+    input[role="switch"]:disabled { opacity: 0.5; cursor: not-allowed; }
+
+    .gate-box {
+      border: 1px dashed var(--border-strong);
+      background: var(--bg-subtle);
+      border-radius: 9px;
+      padding: 9px 10px;
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 7px;
     }
 
-    .sub-label {
-      font-size: 11.5px;
-      font-weight: 500;
-      color: var(--text-secondary);
-    }
+    .gate-cmd-label { font-size: 11.5px; font-weight: 700; color: var(--text-secondary); }
+    .gate-sub-hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
 
-    .seg-group {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 6px;
-    }
+    .seg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    .seg-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
+    .seg-btn-wide { grid-column: 1 / -1; }
 
     .seg-btn {
-      padding: 4px 9px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      border-radius: 9px;
+      padding: 7px 6px;
+      cursor: pointer;
+      text-align: center;
+      transition: all 0.12s ease;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 2px;
+    }
+    .seg-btn:hover { border-color: var(--border-strong); }
+    .seg-btn strong { font-size: 12px; font-weight: 700; color: var(--text-primary); }
+    .seg-btn span { font-size: 10.5px; color: var(--text-muted); font-weight: 500; }
+    .seg-btn.active {
+      border: 1.5px solid var(--accent-border);
+      background: var(--accent-soft);
+    }
+    .seg-btn.active strong { color: var(--accent); }
+    .seg-btn.active span { color: var(--text-secondary); }
+
+    .cmd-row { display: flex; align-items: center; gap: 6px; }
+    .cmd-input {
+      flex: 1;
+      min-width: 0;
+      height: 28px;
+      padding: 0 8px;
       border-radius: 7px;
       border: 1px solid var(--border);
       background: var(--bg-card);
-      color: var(--text-secondary);
+      color: var(--text-primary);
+      font-variant-numeric: lining-nums tabular-nums;
       font-size: 11.5px;
-      font-weight: 500;
+    }
+    .cmd-input:focus { outline: none; border-color: var(--accent-border); }
+    .cmd-btn {
+      flex: none;
+      height: 28px;
+      padding: 0 10px;
+      border-radius: 7px;
+      border: 1px solid var(--btn-primary-bg);
+      background: var(--btn-primary-bg);
+      color: var(--btn-primary-fg);
+      font-size: 11.5px;
+      font-weight: 700;
       cursor: pointer;
-      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+    .cmd-btn:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
+
+    .status-bar { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-primary); }
+    .status-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--ok-dot);
+      display: inline-block;
+      margin-right: 6px;
     }
 
-    .seg-btn:hover:not(:disabled) {
-      background: var(--bg-hover);
+    .update-source-fold { margin: 2px 0; padding: 0 2px; font-size: 12px; color: var(--text-secondary); }
+    .update-source-fold > summary {
+      cursor: pointer;
+      list-style: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 2px 4px;
+      border-radius: 6px;
+      user-select: none;
+      transition: background 0.15s ease;
     }
-
-    .seg-btn.active {
-      background: var(--accent-soft);
+    .update-source-fold > summary::-webkit-details-marker { display: none; }
+    .update-source-fold > summary:hover { background: rgba(127, 127, 127, 0.1); }
+    .update-source-fold .fold-arrow { display: inline-block; font-size: 10px; transition: transform 0.15s ease; }
+    .update-source-fold[open] .fold-arrow { transform: rotate(90deg); }
+    .update-source-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; padding-left: 14px; }
+    .update-source-pill {
+      border: 1px solid rgba(127, 127, 127, 0.28);
+      background: transparent;
+      color: inherit;
+      font-size: 11.5px;
+      padding: 3px 10px;
+      border-radius: 999px;
+      cursor: pointer;
+    }
+    .update-source-pill.active,
+    .update-source-pill.is-active {
       border-color: var(--accent-border);
+      background: var(--accent-soft);
       color: var(--accent);
       font-weight: 700;
     }
 
-    .custom-row {
-      display: flex;
-      gap: 6px;
-      align-items: center;
-    }
-
-    .text-input {
-      flex: 1;
-      min-width: 0;
-      padding: 5px 8px;
-      border-radius: 7px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-card);
+    .hint-foot { font-size: 11.5px; color: var(--text-muted); line-height: 1.5; }
+    code {
+      padding: 1px 5px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
       color: var(--text-primary);
-      font-size: 12px;
-      outline: none;
-    }
-
-    .text-input:focus {
-      border-color: var(--accent-border);
-    }
-
-    .hint-text {
+      font-variant-numeric: lining-nums tabular-nums;
       font-size: 11px;
-      color: var(--text-muted);
-      line-height: 1.45;
-    }
-
-    .footer-note {
-      font-size: 11px;
-      color: var(--text-muted);
-      text-align: center;
-      padding: 2px 4px;
     }
 
     .toast {
       position: fixed;
+      bottom: 12px;
       left: 50%;
-      bottom: 14px;
       transform: translateX(-50%);
-      padding: 6px 12px;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 6px 14px;
       border-radius: 999px;
-      background: var(--text-primary);
-      color: var(--bg-card);
       font-size: 12px;
       font-weight: 500;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
       z-index: 50;
       max-width: 90%;
       text-align: center;
     }
 
-    [hidden],
-    .hidden {
-      display: none !important;
+    /* Light Neo-Brutalist Macaron polish scoped strictly under [data-palette="macaron"] */
+    :root[data-palette="macaron"] .brand-icon {
+      background: var(--macaron-yellow);
+      color: var(--macaron-ink);
+      border: 1.5px solid var(--macaron-ink);
+      box-shadow: 2px 2px 0 var(--macaron-shadow);
+    }
+    :root[data-palette="macaron"][data-color-scheme="light"] .ver-pill {
+      background: var(--macaron-sky);
+      border: 1.5px solid var(--macaron-ink);
+      color: var(--macaron-ink);
+    }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-pill {
+      background: rgba(152, 245, 255, 0.15);
+      border: 1.5px solid rgba(152, 245, 255, 0.55);
+      color: var(--macaron-sky);
+    }
+    :root[data-palette="macaron"] .palette-dot {
+      background: linear-gradient(135deg, #FFC900 0%, #FFC900 50%, #FF90E8 50%, #FF90E8 100%);
+      border: 1.25px solid var(--macaron-ink);
+    }
+    :root[data-palette="macaron"] .star-link-tag,
+    :root[data-palette="macaron"] .ver-check-btn {
+      border: 1.5px solid var(--macaron-card-border);
+      background: var(--bg-card);
+      color: var(--text-primary);
+      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
+    }
+    :root[data-palette="macaron"] .star-link-tag:hover,
+    :root[data-palette="macaron"] .ver-check-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: var(--accent-border);
+      color: var(--text-primary);
+    }
+    :root[data-palette="macaron"][data-color-scheme="light"] .ver-check-btn.has-update {
+      background: var(--macaron-pink);
+      border-color: var(--macaron-ink);
+      color: var(--macaron-ink);
+    }
+    :root[data-palette="macaron"][data-color-scheme="light"] .ver-check-btn.has-update .ver-dot { background: var(--macaron-ink); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-check-btn.has-update {
+      background: var(--macaron-pink-soft);
+      border-color: var(--macaron-pink);
+      color: var(--macaron-pink);
+    }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-check-btn.has-update .ver-dot { background: var(--macaron-pink); }
+    :root[data-palette="macaron"] .card,
+    :root[data-palette="macaron"] .update-banner,
+    :root[data-palette="macaron"] .onboard-card {
+      border: 1.5px solid var(--macaron-card-border);
+      box-shadow: 2px 2px 0 var(--macaron-shadow);
+    }
+    :root[data-palette="macaron"] .onboard-card { background: var(--warn-soft); color: var(--text-primary); }
+    :root[data-palette="macaron"][data-color-scheme="light"] .onboard-title { color: var(--macaron-ink); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .onboard-card { border-color: var(--macaron-yellow); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .onboard-title { color: var(--macaron-yellow); }
+    :root[data-palette="macaron"] .onboard-desc { color: var(--text-secondary); }
+    :root[data-palette="macaron"] .update-banner[data-state="error"],
+    :root[data-palette="macaron"] .update-banner[data-state="check-error"] { border-color: var(--danger-border); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="available"],
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="updating"] { border-color: var(--macaron-yellow); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="current"],
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="updated"],
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="auto-updated"] { border-color: var(--macaron-lime); }
+    :root[data-palette="macaron"] .update-btn-primary,
+    :root[data-palette="macaron"] .cmd-btn {
+      border: 1.5px solid var(--macaron-ink);
+      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
+    }
+    :root[data-palette="macaron"] .update-btn-primary:hover:not(:disabled),
+    :root[data-palette="macaron"] .cmd-btn:hover {
+      background: var(--btn-primary-hover);
+      border-color: var(--macaron-ink);
+    }
+    :root[data-palette="macaron"] .seg-btn.active {
+      border: 1.5px solid var(--accent-border);
+      background: var(--macaron-yellow);
+      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
+    }
+    :root[data-palette="macaron"] .seg-btn.active strong { color: var(--macaron-ink); }
+    :root[data-palette="macaron"] .seg-btn.active span { color: #2F3136; }
+    :root[data-palette="macaron"][data-color-scheme="light"] .update-source-pill.active,
+    :root[data-palette="macaron"][data-color-scheme="light"] .update-source-pill.is-active {
+      border: 1.5px solid var(--macaron-ink);
+      background: var(--macaron-yellow);
+      color: var(--macaron-ink);
+      font-weight: 700;
+    }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-source-pill.active,
+    :root[data-palette="macaron"][data-color-scheme="dark"] .update-source-pill.is-active {
+      border: 1.5px solid var(--macaron-yellow);
+      background: var(--accent-soft);
+      color: var(--macaron-yellow);
+      font-weight: 700;
+    }
+    :root[data-palette="macaron"] .gate-box { border-width: 1.5px; }
+    :root[data-palette="macaron"] input[role="switch"] { border: 1.5px solid var(--border-strong); background: var(--bg-subtle); }
+    :root[data-palette="macaron"] input[role="switch"]::before { width: 11px; height: 11px; }
+    :root[data-palette="macaron"][data-color-scheme="light"] input[role="switch"]:checked { background: var(--macaron-lime); border-color: var(--macaron-ink); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] input[role="switch"]:checked { background: var(--macaron-lime); border-color: var(--macaron-lime); }
+    :root[data-palette="macaron"] input[role="switch"]:checked::before { background: var(--macaron-ink); }
+    :root[data-palette="macaron"][data-color-scheme="light"] .dot { background: var(--macaron-lime); border: 1.5px solid var(--ok-dot); }
+    :root[data-palette="macaron"][data-color-scheme="dark"] .dot { background: var(--macaron-lime); }
+    :root[data-palette="macaron"] .toast {
+      background: var(--macaron-ink);
+      color: var(--macaron-yellow);
+      border: 1.5px solid var(--macaron-yellow);
+      box-shadow: 2px 2px 0 var(--macaron-shadow);
+      font-weight: 700;
+    }
+
+    /* Sakura Pink Milkshake (Light) & Deep Berry Night Sakura (Dark) polish scoped under [data-palette="sakura"] */
+    :root[data-palette="sakura"] .brand-icon {
+      background: #FF8FAB;
+      color: var(--btn-primary-fg);
+      border: 1px solid #F27496;
+      border-radius: 8px;
+      box-shadow: 0 2px 6px rgba(255, 143, 171, 0.35);
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .brand-icon {
+      border-color: #FFA6BE;
+      box-shadow: 0 2px 10px rgba(255, 143, 171, 0.28);
+    }
+    :root[data-palette="sakura"] .card,
+    :root[data-palette="sakura"] .update-banner { box-shadow: 0 3px 12px rgba(115, 49, 70, 0.06); }
+    :root[data-palette="sakura"] .update-banner { border-width: 1px; }
+    :root[data-palette="sakura"] .onboard-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-left: 3.5px solid #FF8FAB;
+      color: var(--text-primary);
+      box-shadow: 0 3px 12px rgba(115, 49, 70, 0.06);
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .card,
+    :root[data-palette="sakura"][data-color-scheme="dark"] .update-banner,
+    :root[data-palette="sakura"][data-color-scheme="dark"] .onboard-card {
+      box-shadow: 0 4px 16px rgba(10, 4, 8, 0.42);
+    }
+    :root[data-palette="sakura"] .onboard-title { color: var(--text-primary); }
+    :root[data-palette="sakura"] .onboard-desc { color: var(--text-secondary); }
+    :root[data-palette="sakura"] .ver-check-btn,
+    :root[data-palette="sakura"] .star-link-tag,
+    :root[data-palette="sakura"] .seg-btn,
+    :root[data-palette="sakura"] .toggle-row {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+      box-shadow: none;
+    }
+    :root[data-palette="sakura"] .ver-check-btn,
+    :root[data-palette="sakura"] .star-link-tag { color: var(--text-secondary); }
+    :root[data-palette="sakura"] .ver-check-btn:hover:not(:disabled),
+    :root[data-palette="sakura"] .star-link-tag:hover {
+      background: var(--bg-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+    :root[data-palette="sakura"] .seg-btn:hover,
+    :root[data-palette="sakura"] .toggle-row:hover { border-color: var(--accent-border); }
+    :root[data-palette="sakura"] .ver-check-btn.has-update {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+      font-weight: 700;
+    }
+    :root[data-palette="sakura"][data-color-scheme="light"] .ver-pill {
+      background: #FFE5EC;
+      border: 1px solid #FF8FAB;
+      color: #733146;
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .ver-pill {
+      background: rgba(255, 143, 171, 0.16);
+      border: 1px solid #FF8FAB;
+      color: #FFA6BE;
+    }
+    :root[data-palette="sakura"] .palette-dot { background: #FF8FAB; border: 1px solid var(--text-primary); }
+    :root[data-palette="sakura"] .seg-btn.active {
+      background: #FF8FAB;
+      border: 1px solid #F27496;
+      color: var(--btn-primary-fg);
+      box-shadow: 0 2px 8px rgba(255, 143, 171, 0.28);
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .seg-btn.active {
+      border-color: #FFA6BE;
+      box-shadow: 0 2px 10px rgba(255, 143, 171, 0.24);
+    }
+    :root[data-palette="sakura"] .seg-btn.active strong,
+    :root[data-palette="sakura"] .seg-btn.active span { color: var(--btn-primary-fg); }
+    :root[data-palette="sakura"] .gate-box {
+      background: var(--bg-canvas);
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .gate-box { border-color: var(--border-strong); }
+    :root[data-palette="sakura"] .cmd-input {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+      color: var(--text-primary);
+    }
+    :root[data-palette="sakura"] .cmd-input:focus { border-color: var(--accent-border); }
+    :root[data-palette="sakura"] .update-btn-primary,
+    :root[data-palette="sakura"] .cmd-btn {
+      border: 1px solid #F27496;
+      border-radius: 8px;
+      box-shadow: 0 2px 6px rgba(255, 143, 171, 0.28);
+    }
+    :root[data-palette="sakura"] .update-btn-primary:hover:not(:disabled),
+    :root[data-palette="sakura"] .cmd-btn:hover {
+      background: var(--btn-primary-hover);
+      border-color: var(--btn-primary-hover);
+    }
+    :root[data-palette="sakura"] .update-btn-ghost {
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-strong);
+      color: var(--text-secondary);
+      border-radius: 8px;
+    }
+    :root[data-palette="sakura"] .update-source-pill {
+      border-color: var(--border);
+      background: var(--bg-subtle);
+      color: var(--text-secondary);
+    }
+    :root[data-palette="sakura"] .update-source-pill.active,
+    :root[data-palette="sakura"] .update-source-pill.is-active {
+      border: 1px solid #F27496;
+      background: #FF8FAB;
+      color: var(--btn-primary-fg);
+      font-weight: 700;
+    }
+    :root[data-palette="sakura"] input[role="switch"] { background: var(--bg-canvas); }
+    :root[data-palette="sakura"] input[role="switch"]::before { background: var(--text-muted); }
+    :root[data-palette="sakura"] input[role="switch"]:checked { background: #FF8FAB; border-color: #F27496; }
+    :root[data-palette="sakura"][data-color-scheme="dark"] input[role="switch"]:checked { border-color: #FFA6BE; }
+    :root[data-palette="sakura"] input[role="switch"]:checked::before { background: var(--btn-primary-fg); }
+    :root[data-palette="sakura"][data-color-scheme="light"] .toast {
+      background: #733146;
+      color: #FFF5F8;
+      border: 1px solid #FF8FAB;
+      box-shadow: 0 4px 16px rgba(115, 49, 70, 0.24);
+      font-weight: 700;
+    }
+    :root[data-palette="sakura"][data-color-scheme="dark"] .toast {
+      background: #FFA6BE;
+      color: #2B0D18;
+      border: 1px solid #FCEAF0;
+      box-shadow: 0 4px 18px rgba(10, 4, 8, 0.48);
+      font-weight: 700;
     }
   </style>
 </head>
 <body>
   <main class="wrap">
     <header class="header">
-      <div class="title-group">
-        <h1 class="title">agy-cmd</h1>
-        <span class="ver-pill">v5.0.0</span>
+      <div class="brand">
+        <span class="brand-icon">/</span>
+        <span>agy-cmd 自动路由</span>
       </div>
       <div class="header-actions">
-        <button id="version-check-btn" type="button" class="btn">
-          <span id="version-check-dot" class="update-dot" hidden></span>
+        <button
+          id="palette-toggle-btn"
+          class="ver-check-btn palette-toggle-btn"
+          type="button"
+          data-palette="macaron"
+          aria-pressed="true"
+          title="当前：马卡龙主题（点击切换至樱花粉雪）"
+        >
+          <span id="palette-toggle-dot" class="palette-dot" aria-hidden="true"></span>
+          <span id="palette-toggle-label">马卡龙</span>
+        </button>
+        <a
+          id="github-star-link"
+          class="star-link-tag"
+          href="https://github.com/zou172866/Antigravity-agy-cmd"
+          target="_blank"
+          rel="noopener noreferrer"
+          title="去 GitHub 点 Star 或 Watch Releases"
+        >
+          <span class="star-link-glyph" aria-hidden="true">★</span>
+          <span>Star</span>
+        </a>
+        <button id="version-check-btn" type="button" class="ver-check-btn" title="检查 agy-cmd 新版本">
+          <span id="version-check-dot" class="ver-dot" aria-hidden="true" hidden></span>
           <span id="version-check-label">检查更新</span>
         </button>
+        <span class="ver-pill">v5.0.1</span>
       </div>
     </header>
 
-    <section id="recovery-banner" class="banner banner-warn" hidden>
-      <div class="banner-title">检测到上次插件更新未完成</div>
-      <div class="banner-detail">请重启 Antigravity 自动恢复；若仍异常，请重新运行官方一键安装命令或从完整发行包重新安装修复。</div>
+    <section id="recovery-banner" class="onboard-card" role="alert" hidden>
+      <div class="onboard-title">⚠️ 检测到上次插件更新未完成</div>
+      <p class="onboard-desc">请重启 Antigravity 自动恢复；若仍异常，请重新运行官方一键安装命令或从完整发行包重新安装修复。</p>
     </section>
 
-    <section id="corrupt-banner" class="banner banner-danger" hidden>
-      <div class="banner-title">配置文件 settings.v5.json 解析失败</div>
-      <div id="corrupt-detail" class="banner-detail"></div>
-    </section>
-
-    <section id="version-banner" class="banner" hidden>
-      <div id="version-status-text" class="banner-title"></div>
-      <div id="version-detail-text" class="banner-detail" hidden></div>
-      <div class="banner-actions">
-        <button id="version-update-btn" type="button" class="btn btn-primary btn-sm" hidden>立即更新</button>
-        <a id="version-release-link" class="banner-link" target="_blank" rel="noopener noreferrer" hidden>查看更新说明</a>
-        <button id="version-dismiss-btn" type="button" class="btn btn-sm" hidden>关闭</button>
+    <section id="corrupt-banner" class="update-banner" data-state="error" role="alert" hidden>
+      <div class="update-banner-main">
+        <div class="update-banner-title">配置文件 settings.v5.json 解析失败</div>
+        <div id="corrupt-detail" class="update-banner-detail"></div>
       </div>
     </section>
 
+    <section id="version-banner" class="update-banner" role="status" aria-live="polite" data-state="" hidden>
+      <div class="update-banner-main">
+        <div id="version-status-text" class="update-banner-title"></div>
+        <div id="version-detail-text" class="update-banner-detail" hidden></div>
+      </div>
+      <div class="update-banner-actions">
+        <button id="version-update-btn" type="button" class="update-btn-primary" hidden>立即更新</button>
+        <a id="version-release-link" class="update-btn-ghost" target="_blank" rel="noopener noreferrer" hidden>查看更新说明</a>
+        <button id="version-dismiss-btn" type="button" class="update-btn-ghost" hidden>关闭</button>
+      </div>
+    </section>
+
+    <!-- 卡片 1：工程规则与协作开关 -->
     <section class="card" aria-label="核心规则开关">
-      <h2 class="card-title">工程规则与协作开关（新主会话生效）</h2>
-
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">1. 缺陷先复现</span>
-            <div class="switch-desc">修运行时问题前先实测复现留证，证据不足先核查不瞎改。</div>
-          </div>
-          <label class="toggle" aria-label="开关缺陷先复现">
-            <input id="chk-repro" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+      <div class="card-head">
+        <h2 class="card-title">1. 工程规则与协作开关</h2>
       </div>
+      <p class="card-sub">默认全关闭，按需开启，修改后在下次新主会话生效。</p>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">2. 反过度设计</span>
-            <div class="switch-desc">拒绝给低频低危边界堆特例，交付前逐块复核全量 diff 并说明删减点。</div>
+      <div class="toggle-list">
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>缺陷先复现</b>
+            <small>修运行时问题前先实测复现留证，证据不足先核查不瞎改。</small>
           </div>
-          <label class="toggle" aria-label="开关反过度设计">
-            <input id="chk-antibloat" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-      </div>
+          <input id="chk-repro" type="checkbox" role="switch" aria-label="开关缺陷先复现">
+        </label>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">3. 动工前先复述需求</span>
-            <div class="switch-desc">改文件或发起派工/外审前先用大白话确认目标与改/不改范围。</div>
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>反过度设计</b>
+            <small>拒绝给低频低危边界堆特例，交付前逐块复核全量 diff 并说明删减点。</small>
           </div>
-          <label class="toggle" aria-label="开关动工前先复述需求">
-            <input id="chk-confirm" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-      </div>
+          <input id="chk-antibloat" type="checkbox" role="switch" aria-label="开关反过度设计">
+        </label>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">4. 外部跨模型复核</span>
-            <div class="switch-desc">方案成稿前与改后验证完成时，请异模型做只读复核，主会话拍板验收。</div>
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>动工前先复述需求</b>
+            <small>改文件或发起派工/外审前先用大白话确认目标与改/不改范围；纯提问直答。</small>
           </div>
-          <label class="toggle" aria-label="开关外部跨模型复核">
-            <input id="chk-ext-review" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div id="ext-review-box" class="sub-box" hidden>
-          <div>
-            <div class="sub-label">复核通道</div>
-            <div class="seg-group" style="margin-top:4px;">
-              <button type="button" class="seg-btn" data-reviewer="auto">自动探测</button>
-              <button type="button" class="seg-btn" data-reviewer="codex">Codex</button>
-              <button type="button" class="seg-btn" data-reviewer="claude">Claude</button>
-              <button type="button" class="seg-btn" data-reviewer="orca">Orca</button>
-              <button type="button" class="seg-btn" data-reviewer="custom">自定义</button>
-            </div>
+          <input id="chk-confirm" type="checkbox" role="switch" aria-label="开关动工前先复述需求">
+        </label>
+
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>外部跨模型复核</b>
+            <small>方案成稿前与改后验证完成时，请异模型做只读复核，主会话拍板验收。</small>
           </div>
+          <input id="chk-ext-review" type="checkbox" role="switch" aria-label="开关外部跨模型复核">
+        </label>
+
+        <div id="ext-review-box" class="gate-box" hidden>
+          <div class="gate-cmd-label">外部只读复核通道</div>
+          <div class="seg-grid-2" role="radiogroup" aria-label="外部复核通道">
+            <button type="button" class="seg-btn" data-reviewer="auto">
+              <strong>自动（推荐）</strong>
+              <span>优先 Orca，否则本机 CLI</span>
+            </button>
+            <button type="button" class="seg-btn" data-reviewer="codex">
+              <strong>Codex</strong>
+              <span>只读 CLI 或 Orca Codex</span>
+            </button>
+            <button type="button" class="seg-btn" data-reviewer="claude">
+              <strong>Claude</strong>
+              <span>只读工具集或 Orca Claude</span>
+            </button>
+            <button type="button" class="seg-btn" data-reviewer="orca">
+              <strong>Orca 编排</strong>
+              <span>动态选异构只读审查员</span>
+            </button>
+            <button type="button" class="seg-btn seg-btn-wide" data-reviewer="custom">
+              <strong>自定义偏好</strong>
+              <span>填入纯文本只读审查偏好（≤ 160 字）</span>
+            </button>
+          </div>
+
           <div id="ext-effort-wrap">
-            <div class="sub-label">思考深度</div>
-            <div class="seg-group" style="margin-top:4px;">
-              <button type="button" class="seg-btn" data-effort="max">尽量最高思考</button>
-              <button type="button" class="seg-btn" data-effort="default">跟随默认</button>
-              <button type="button" class="seg-btn" data-effort="codex_63_ultra">Codex 6.3 Ultra</button>
+            <div class="gate-cmd-label" style="margin-top:4px;">复核思考深度</div>
+            <div class="seg-grid" role="radiogroup" aria-label="外部复核思考深度" style="margin-top:6px;">
+              <button type="button" class="seg-btn" data-effort="max">
+                <strong>尽量最高思考</strong>
+                <span>自动探测最高档</span>
+              </button>
+              <button type="button" class="seg-btn" data-effort="default">
+                <strong>跟随外部设置</strong>
+                <span>按默认更省额度</span>
+              </button>
+              <button type="button" class="seg-btn" data-effort="codex_63_ultra">
+                <strong>Codex 6.3 Ultra</strong>
+                <span>指定 6.3 Ultra</span>
+              </button>
             </div>
           </div>
+
           <div id="ext-custom-wrap" hidden>
-            <div class="sub-label">自定义只读审查偏好（≤ 160 字）</div>
-            <div class="custom-row" style="margin-top:4px;">
-              <input id="inp-ext-custom" class="text-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 只读检查边界与回归风险">
-              <button id="btn-save-ext-custom" type="button" class="btn btn-primary btn-sm">保存</button>
+            <div class="gate-cmd-label" style="margin-top:4px;">自定义只读审查偏好（≤ 160 字）</div>
+            <div class="cmd-row" style="margin-top:6px;">
+              <input id="inp-ext-custom" class="cmd-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 只读检查边界与回归风险">
+              <button id="btn-save-ext-custom" type="button" class="cmd-btn">保存</button>
             </div>
-            <div class="hint-text" style="margin-top:4px;">仅作为纯文本只读偏好写入提示词，不赋予写权限、不拼入 shell 命令，不支持换行。</div>
+            <div class="gate-sub-hint" style="margin-top:4px;">仅作为纯文本只读偏好写入提示词，不赋予写权限、不拼入 shell 命令，不支持换行。</div>
           </div>
         </div>
-      </div>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">5. 强规划 · 轻执行</span>
-            <div class="switch-desc">方案确认后派内置轻量 self 模型写码跑测，主会话核对全量改动并验收。</div>
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>强规划 · 轻执行</b>
+            <small>方案确认后派内置轻量 self 模型写码跑测，主会话核对全量改动并验收。</small>
           </div>
-          <label class="toggle" aria-label="开关强规划轻执行">
-            <input id="chk-light-exec" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
-        <div id="light-exec-box" class="sub-box" hidden>
-          <div class="sub-label">内置轻量执行档位（1× 配额）</div>
-          <div class="seg-group">
-            <button type="button" class="seg-btn" data-light-model="flash">Flash</button>
-            <button type="button" class="seg-btn" data-light-model="flash_lite">Flash Lite</button>
-            <button type="button" class="seg-btn" data-light-model="same_low">本模型低思考 (same_low)</button>
-          </div>
-        </div>
-      </div>
+          <input id="chk-light-exec" type="checkbox" role="switch" aria-label="开关强规划轻执行">
+        </label>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">6. 最终回复用大白话</span>
-            <div class="switch-desc">思考、排查、写码与验证保持完整专业深度，仅最终回复讲通俗大白话。</div>
+        <div id="light-exec-box" class="gate-box" hidden>
+          <div class="gate-cmd-label">轻量助手档位（内置 <code>self</code>，1× 原价）</div>
+          <div class="seg-grid" role="radiogroup" aria-label="轻执行模型档位">
+            <button type="button" class="seg-btn" data-light-model="flash">
+              <strong>flash（推荐）</strong>
+              <span>写码与测试更稳</span>
+            </button>
+            <button type="button" class="seg-btn" data-light-model="flash_lite">
+              <strong>flash_lite</strong>
+              <span>仅限简单机械活</span>
+            </button>
+            <button type="button" class="seg-btn" data-light-model="same_low">
+              <strong>本模型低思考</strong>
+              <span>same_low</span>
+            </button>
           </div>
-          <label class="toggle" aria-label="开关最终回复用大白话">
-            <input id="chk-plain" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
         </div>
+
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>最终回复用大白话</b>
+            <small>思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清。</small>
+          </div>
+          <input id="chk-plain" type="checkbox" role="switch" aria-label="开关最终回复用大白话">
+        </label>
       </div>
     </section>
 
+    <!-- 卡片 2：状态与安全自更新 -->
     <section class="card" aria-label="在线更新设置">
-      <h2 class="card-title">安全自更新（强制 Ed25519 + SHA-256 验签）</h2>
-
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">后台定时检查更新</span>
-            <div class="switch-desc">启动后与每 6 小时自动查新，发现新版时在顶部提示。</div>
-          </div>
-          <label class="toggle" aria-label="开关后台定时检查更新">
-            <input id="chk-auto-check" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
+      <div class="status-bar">
+        <div class="status-line">
+          <span><span class="dot"></span><strong id="lbl-summary">加载中…</strong></span>
         </div>
       </div>
 
-      <div class="switch-item">
-        <div class="switch-row">
-          <div class="switch-meta">
-            <span class="switch-name">同主版本静默自动安装</span>
-            <div class="switch-desc">仅自动安装同大版本（如 5.0.x）且通过签名与校验的正式包，不跨大版本。</div>
+      <div class="toggle-list">
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>后台定时检查更新</b>
+            <small>启动后与每 6 小时自动查新，发现新版时在顶部提示（强制 Ed25519 + SHA-256 验签）。</small>
           </div>
-          <label class="toggle" aria-label="开关同主版本静默自动安装">
-            <input id="chk-auto-install" type="checkbox">
-            <span class="toggle-track"></span>
-          </label>
-        </div>
+          <input id="chk-auto-check" type="checkbox" role="switch" aria-label="开关后台定时检查更新">
+        </label>
+
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>同主版本静默自动安装</b>
+            <small>仅自动安装同大版本（如 5.0.x）且通过签名与校验的正式包，不跨大版本。</small>
+          </div>
+          <input id="chk-auto-install" type="checkbox" role="switch" aria-label="开关同主版本静默自动安装">
+        </label>
       </div>
 
-      <div class="switch-item">
-        <div class="sub-label">更新源</div>
-        <div class="seg-group">
-          <button type="button" class="seg-btn" data-update-source="auto">自动</button>
-          <button type="button" class="seg-btn" data-update-source="official">官方直连</button>
-          <button type="button" class="seg-btn" data-update-source="cn">国内镜像</button>
+      <details id="update-source-fold" class="update-source-fold">
+        <summary>
+          <span class="fold-arrow" aria-hidden="true">▸</span>
+          <span>更新源：<strong id="lbl-update-source-current">自动</strong></span>
+        </summary>
+        <div class="update-source-pills" role="radiogroup" aria-label="更新源">
+          <button type="button" class="update-source-pill" data-update-source="auto">自动（按语言）</button>
+          <button type="button" class="update-source-pill" data-update-source="official">官方直连</button>
+          <button type="button" class="update-source-pill" data-update-source="cn">国内镜像</button>
         </div>
+      </details>
+
+      <div class="hint-foot">
+        配置保存于 <code>plugin_data/agy-cmd/settings.v5.json</code>（绝不修改旧 <code>settings.json</code>）。
       </div>
     </section>
-
-    <div class="footer-note">配置保存于 plugin_data/agy-cmd/settings.v5.json（绝不修改旧 settings.json）</div>
   </main>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" hidden>已保存生效</div>
 
   <script>
     (() => {
@@ -664,35 +1130,49 @@
         if (!raw || typeof raw !== "string") return null;
         const s = raw.trim().toLowerCase();
         if (!s || s === "transparent") return null;
-        let r, g, b;
-        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(s);
-        if (hex) {
-          const h = hex[1].length === 3 ? hex[1].split("").map((c) => c + c).join("") : hex[1];
-          r = parseInt(h.slice(0, 2), 16);
-          g = parseInt(h.slice(2, 4), 16);
-          b = parseInt(h.slice(4, 6), 16);
-        } else {
-          const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(s);
-          if (!rgb) return null;
-          r = Number(rgb[1]);
-          g = Number(rgb[2]);
-          b = Number(rgb[3]);
+        if (s.startsWith("#")) {
+          const h = s.slice(1);
+          if (h.length === 3) {
+            const r = parseInt(h[0] + h[0], 16);
+            const g = parseInt(h[1] + h[1], 16);
+            const b = parseInt(h[2] + h[2], 16);
+            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          }
+          if (h.length >= 6) {
+            const r = parseInt(h.slice(0, 2), 16);
+            const g = parseInt(h.slice(2, 4), 16);
+            const b = parseInt(h.slice(4, 6), 16);
+            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+          }
         }
-        return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+        const m = s.match(/^rgba?\(([^)]+)\)$/);
+        if (m) {
+          const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
+          if (p.length >= 3 && p.every(Number.isFinite)) {
+            return (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) / 255;
+          }
+        }
+        return null;
       }
 
       function syncHostTheme() {
         const root = document.documentElement;
-        const style = getComputedStyle(root);
+        let style = null;
+        try {
+          if (typeof window.getComputedStyle === "function") style = window.getComputedStyle(root);
+          else if (typeof getComputedStyle === "function") style = getComputedStyle(root);
+        } catch {}
         let lum = null;
         for (const varName of [
           "--background",
-          "--vscode-editor-background",
+          "--surface-bg",
           "--vscode-sideBar-background",
-          "--surface-background",
-          "--surface-bg"
+          "--vscode-editor-background",
+          "--surface-background"
         ]) {
-          const val = root.style.getPropertyValue(varName) || style.getPropertyValue(varName);
+          const val =
+            (root.style && typeof root.style.getPropertyValue === "function" ? root.style.getPropertyValue(varName) : "") ||
+            (style && typeof style.getPropertyValue === "function" ? style.getPropertyValue(varName) : "");
           const parsed = parseLuminance(val);
           if (parsed !== null) {
             lum = parsed;
@@ -705,6 +1185,31 @@
         if (ev.data?.type === "theme-change") requestAnimationFrame(syncHostTheme);
       });
       syncHostTheme();
+
+      const paletteToggleBtn = $("palette-toggle-btn");
+      const paletteToggleLabel = $("palette-toggle-label");
+      const PALETTE_STORAGE_KEY = "agy-cmd-ui-palette";
+      const PALETTE_ORDER = ["macaron", "sakura", "classic"];
+      const PALETTE_META = {
+        macaron: {
+          label: "马卡龙",
+          title: "当前：马卡龙主题（点击切换至樱花粉雪）",
+          toast: "已切换至马卡龙主题",
+          pressed: "true"
+        },
+        sakura: {
+          label: "樱花粉雪",
+          title: "当前：樱花粉雪主题（点击切回经典配色）",
+          toast: "已切换至樱花粉雪主题",
+          pressed: "true"
+        },
+        classic: {
+          label: "经典",
+          title: "当前：经典主题（点击切回马卡龙配色）",
+          toast: "已切回经典主题",
+          pressed: "false"
+        }
+      };
 
       const recoveryBanner = $("recovery-banner");
       const corruptBanner = $("corrupt-banner");
@@ -733,6 +1238,8 @@
       const chkPlain = $("chk-plain");
       const chkAutoCheck = $("chk-auto-check");
       const chkAutoInstall = $("chk-auto-install");
+      const lblSummary = $("lbl-summary");
+      const lblUpdateSourceCurrent = $("lbl-update-source-current");
       const toastEl = $("toast");
 
       const reviewerBtns = Array.from(document.querySelectorAll("[data-reviewer]"));
@@ -771,6 +1278,55 @@
         toastEl.hidden = false;
         toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2000);
       }
+
+      function normalizePalette(value) {
+        return value === "classic" || value === "macaron" || value === "sakura" ? value : "macaron";
+      }
+
+      function readStoredPalette() {
+        try {
+          const stored = window.localStorage?.getItem?.(PALETTE_STORAGE_KEY);
+          if (stored === "classic" || stored === "macaron" || stored === "sakura") return stored;
+        } catch {}
+        const attr = document.documentElement?.getAttribute?.("data-palette");
+        return normalizePalette(attr);
+      }
+
+      let currentPalette = readStoredPalette();
+
+      function applyPalette(palette, { persist = false, announce = false } = {}) {
+        const next = normalizePalette(palette);
+        const meta = PALETTE_META[next];
+        currentPalette = next;
+        document.documentElement?.setAttribute?.("data-palette", next);
+        if (persist) {
+          try {
+            window.localStorage?.setItem?.(PALETTE_STORAGE_KEY, next);
+          } catch {}
+        }
+        if (paletteToggleLabel) paletteToggleLabel.textContent = meta.label;
+        if (paletteToggleBtn) {
+          paletteToggleBtn.setAttribute?.("aria-pressed", meta.pressed);
+          paletteToggleBtn.setAttribute?.("data-palette", next);
+          if (paletteToggleBtn.dataset) paletteToggleBtn.dataset.palette = next;
+          paletteToggleBtn.title = meta.title;
+        }
+        if (announce) showToast(meta.toast);
+      }
+
+      applyPalette(currentPalette);
+      if (paletteToggleBtn) {
+        paletteToggleBtn.addEventListener("click", () => {
+          const idx = PALETTE_ORDER.indexOf(currentPalette);
+          const next = PALETTE_ORDER[(idx >= 0 ? idx + 1 : 1) % PALETTE_ORDER.length];
+          applyPalette(next, { persist: true, announce: true });
+        });
+      }
+      window.addEventListener("storage", (ev) => {
+        if (ev && (ev.key === PALETTE_STORAGE_KEY || ev.key === null)) {
+          applyPalette(normalizePalette(ev.newValue));
+        }
+      });
 
       async function postApi(pathname, bodyObj = {}) {
         try {
@@ -862,6 +1418,7 @@
         else if (autoNotice) mode = "auto-updated";
 
         versionCheckBtn.disabled = versionState.checking || versionState.updating;
+        versionCheckBtn.classList?.toggle?.("has-update", hasUpdate && !versionState.updated);
         versionCheckDot.hidden = !(hasUpdate && !versionState.updated);
         versionCheckLabel.textContent = versionState.checking
           ? "检查中..."
@@ -869,8 +1426,8 @@
             ? "更新中..."
             : "检查更新";
 
+        if (versionBanner.dataset) versionBanner.dataset.state = mode;
         versionBanner.hidden = !mode;
-        versionBanner.className = "banner";
         if (!mode) return;
 
         let title = "";
@@ -884,7 +1441,6 @@
           title = "正在检查新版本…";
           showDismiss = false;
         } else if (mode === "current") {
-          versionBanner.classList.add("banner-ok");
           title = `当前已是最新版本（v${versionState.lastCheck?.currentVersion || currentVersion || "--"}）`;
         } else if (mode === "available") {
           title = `发现新版本：v${avail.currentVersion || currentVersion || "--"} → v${avail.latestVersion}`;
@@ -899,24 +1455,20 @@
           title = `正在下载、验签并安装 v${avail?.latestVersion || "--"}…`;
           showDismiss = false;
         } else if (mode === "updated") {
-          versionBanner.classList.add("banner-ok");
           const ver = versionState.lastUpdate?.version || "--";
           title = `已安全更新至 v${ver}`;
           detail = "面板将自动重启生效；重新加载或重启 Antigravity 后 Hook 与规则即生效。";
           showDismiss = false;
         } else if (mode === "auto-updated") {
-          versionBanner.classList.add("banner-ok");
           title = `后台已静默更新至 v${autoNotice.version}`;
           detail = "已通过 Ed25519 签名与 SHA-256 校验，重启 Antigravity 后新规则完整生效。";
           linkHref = isSafeReleaseUrl(autoNotice.releaseUrl) ? autoNotice.releaseUrl : "";
         } else if (mode === "check-error") {
-          versionBanner.classList.add("banner-danger");
           title = "检查更新失败";
           detail = formatError(versionState.lastCheck, false);
           showUpdate = true;
           updateLabel = "重试";
         } else if (mode === "error") {
-          versionBanner.classList.add("banner-danger");
           title = "更新失败";
           detail = formatError(versionState.lastUpdate, true);
           showUpdate = true;
@@ -943,6 +1495,8 @@
         extCustomWrap.hidden = !isCustom;
       }
 
+      const UPDATE_SOURCE_LABELS = { auto: "自动", official: "官方直连", cn: "国内镜像" };
+
       function renderSettingsControls(data) {
         const s = data.settings || {};
         chkRepro.checked = s.reproBeforeFixEnabled === true;
@@ -951,6 +1505,20 @@
         chkExtReview.checked = s.externalReviewEnabled === true;
         chkLightExec.checked = s.lightExecutorEnabled === true;
         chkPlain.checked = s.plainExplainReminderEnabled === true;
+
+        const enabledCount = [
+          chkRepro.checked,
+          chkAntiBloat.checked,
+          chkConfirm.checked,
+          chkExtReview.checked,
+          chkLightExec.checked,
+          chkPlain.checked
+        ].filter(Boolean).length;
+        if (lblSummary) {
+          lblSummary.textContent = enabledCount
+            ? `已开启 ${enabledCount} / 6 项工程规则（下次新主会话生效）`
+            : "当前 6 项工程规则均关闭（零额外 Token 开销）";
+        }
 
         extReviewBox.hidden = !chkExtReview.checked;
         renderReviewerControls(s);
@@ -969,7 +1537,14 @@
         chkAutoInstall.disabled = installEnvLock || autoInstallPending > 0;
 
         const srcVal = s.updateSource || "auto";
-        updateSourceBtns.forEach((b) => b.classList.toggle("active", b.dataset.updateSource === srcVal));
+        if (lblUpdateSourceCurrent) {
+          lblUpdateSourceCurrent.textContent = UPDATE_SOURCE_LABELS[srcVal] || "自动";
+        }
+        updateSourceBtns.forEach((b) => {
+          const on = b.dataset.updateSource === srcVal;
+          b.classList.toggle("active", on);
+          b.classList.toggle("is-active", on);
+        });
       }
 
       function renderState(data, { syncVersion = true } = {}) {

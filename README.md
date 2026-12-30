@@ -18,7 +18,7 @@
 
 ## Highlights in v5.0.0
 
-- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.0.zip`).
+- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.1.zip`).
 - **Single `SessionStart` hook**: zero per-tool or per-turn hot-path hooks, zero session state machines or transcript scans, zero token overhead when all switches are off.
 - **6 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
 - **Mandatory Ed25519 + SHA-256 verified self-update**: both manual and scheduled background same-major updates enforce manifest signature and archive digest verification with atomic rollback.
@@ -31,17 +31,17 @@ Requires **Node.js 20+**. Restart Antigravity after installation.
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.0/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.1/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.0/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.1/install.sh | sh
 ```
 
-- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.0.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.0.zip --checksums .\SHA256SUMS.txt`
-  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.0.zip --checksums ./SHA256SUMS.txt`
+- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.1.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
+  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.1.zip --checksums .\SHA256SUMS.txt`
+  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.1.zip --checksums ./SHA256SUMS.txt`
 - **Upgrading from v4**: re-run the installer above. Your existing `enabled` state is preserved, legacy `settings.json` is never modified or deleted, and the 6 matching switches are inherited read-only until your first v5 save.
 
 ---
