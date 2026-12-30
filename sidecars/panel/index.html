@@ -1,2750 +1,1003 @@
 <!doctype html>
-<html lang="zh-CN" data-color-scheme="light" data-palette="macaron">
+<html lang="zh-CN" data-color-scheme="light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>agy-cmd 自动路由控制面板</title>
+  <title>agy-cmd 自动路由</title>
   <script src="/preload.js"></script>
-  <script data-palette-init>
-    (() => {
-      try {
-        const stored = window.localStorage && window.localStorage.getItem("agy-cmd-ui-palette");
-        const palette = stored === "classic" || stored === "macaron" || stored === "sakura" ? stored : "macaron";
-        document.documentElement.setAttribute("data-palette", palette);
-      } catch {
-        document.documentElement.setAttribute("data-palette", "macaron");
-      }
-    })();
-  </script>
   <style>
-    /* Default strictly to high-contrast Light palette (never rely on OS prefers-color-scheme,
-       which causes white-on-white text when Windows is Dark but Antigravity is Light).
-       Dark palette only activates when Antigravity's own --background variable is dark. */
     :root,
     :root[data-color-scheme="light"] {
-      --bg-canvas: #f6f8fa;
+      color-scheme: light;
+      --bg-canvas: #f4f5f7;
       --bg-card: #ffffff;
-      --bg-subtle: #f1f5f9;
-      --bg-hover: #e2e8f0;
-      --border: #cbd5e1;
-      --border-strong: #94a3b8;
-      --text-primary: #0f172a;
-      --text-secondary: #1e293b;
-      --text-muted: #475569;
-      --accent: #4338ca;
-      --accent-soft: #eef2ff;
-      --accent-border: #6366f1;
+      --bg-subtle: #eef1f5;
+      --bg-hover: #e5eaf0;
+      --border: #d5dce4;
+      --border-strong: #9aa7b8;
+      --text-primary: #111827;
+      --text-secondary: #374151;
+      --text-muted: #5b6575;
+      --accent: #3b49df;
+      --accent-soft: #eef0ff;
+      --accent-border: #6370f1;
       --ok-dot: #10b981;
       --ok-text: #065f46;
       --ok-soft: #ecfdf5;
       --ok-border: #6ee7b7;
-      --warn-text: #78350f;
+      --warn-text: #7c3f00;
       --warn-soft: #fffbeb;
       --warn-border: #f59e0b;
-      --warn-btn-bg: #fef3c7;
       --danger-text: #991b1b;
       --danger-soft: #fef2f2;
       --danger-border: #fca5a5;
-      --star-glyph: #d97706;
-      --btn-primary-bg: #4338ca;
-      --btn-primary-hover: #3730a3;
+      --btn-primary-bg: #3b49df;
+      --btn-primary-hover: #2f3cc2;
       --btn-primary-fg: #ffffff;
-      --radius: 11px;
+      --radius: 10px;
     }
 
     :root[data-color-scheme="dark"] {
-      --bg-canvas: #0f172a;
-      --bg-card: #1e293b;
-      --bg-subtle: #0f172a;
-      --bg-hover: #334155;
-      --border: #334155;
-      --border-strong: #475569;
-      --text-primary: #f8fafc;
-      --text-secondary: #e2e8f0;
-      --text-muted: #cbd5e1;
-      --accent: #a5b4fc;
-      --accent-soft: rgba(99, 102, 241, 0.24);
-      --accent-border: #818cf8;
+      color-scheme: dark;
+      --bg-canvas: #0f131a;
+      --bg-card: #171d27;
+      --bg-subtle: #1f2735;
+      --bg-hover: #2a3446;
+      --border: #2f3a4d;
+      --border-strong: #4a5870;
+      --text-primary: #f3f6fb;
+      --text-secondary: #d2dae6;
+      --text-muted: #98a6bb;
+      --accent: #909cff;
+      --accent-soft: rgba(99, 112, 241, 0.22);
+      --accent-border: #7c89ff;
       --ok-dot: #34d399;
       --ok-text: #d1fae5;
-      --ok-soft: rgba(16, 185, 129, 0.18);
+      --ok-soft: rgba(16, 185, 129, 0.16);
       --ok-border: rgba(52, 211, 153, 0.45);
-      --warn-text: #fef3c7;
-      --warn-soft: rgba(245, 158, 11, 0.18);
-      --warn-border: rgba(251, 191, 36, 0.55);
-      --warn-btn-bg: rgba(245, 158, 11, 0.28);
+      --warn-text: #fde68a;
+      --warn-soft: rgba(245, 158, 11, 0.16);
+      --warn-border: rgba(251, 191, 36, 0.52);
       --danger-text: #fecaca;
       --danger-soft: rgba(239, 68, 68, 0.18);
-      --danger-border: rgba(248, 113, 113, 0.55);
-      --star-glyph: #fbbf24;
-      --btn-primary-bg: #4f46e5;
-      --btn-primary-hover: #6366f1;
+      --danger-border: rgba(248, 113, 113, 0.52);
+      --btn-primary-bg: #4f5df0;
+      --btn-primary-hover: #6370f5;
       --btn-primary-fg: #ffffff;
     }
 
-    :root[data-palette="macaron"][data-color-scheme="light"] {
-      color-scheme: light;
-      --bg-canvas: #F4F4F0;
-      --bg-card: #FFFFFF;
-      --bg-subtle: #ECECE4;
-      --bg-hover: #FFF5C4;
-      --border: rgba(20, 20, 20, 0.24);
-      --border-strong: #141414;
-      --text-primary: #141414;
-      --text-secondary: #2F3136;
-      --text-muted: #57595E;
-      --accent: #8A5A00;
-      --accent-soft: #FFF7CC;
-      --accent-border: #141414;
-      --ok-dot: #246300;
-      --ok-text: #246300;
-      --ok-soft: #EEFFDE;
-      --ok-border: #246300;
-      --warn-text: #7A4F00;
-      --warn-soft: #FFF7CC;
-      --warn-border: #141414;
-      --warn-btn-bg: #FFC900;
-      --danger-text: #B42318;
-      --danger-soft: #FFEDE8;
-      --danger-border: #FF6B4A;
-      --star-glyph: #B45309;
-      --btn-primary-bg: #FFC900;
-      --btn-primary-hover: #F0BC00;
-      --btn-primary-fg: #141414;
-      --macaron-ink: #141414;
-      --macaron-yellow: #FFC900;
-      --macaron-lime: #B1FF6B;
-      --macaron-sky: #98F5FF;
-      --macaron-pink: #FF90E8;
-      --macaron-pink-soft: #FFEAF9;
-      --macaron-coral: #FF6B4A;
-      --macaron-card-border: #141414;
-      --macaron-shadow: #141414;
+    * {
+      box-sizing: border-box;
+      font-family: 'Source Han Sans CN', sans-serif;
     }
 
-    :root[data-palette="macaron"][data-color-scheme="dark"] {
-      color-scheme: dark;
-      --bg-canvas: #0F1116;
-      --bg-card: #171A22;
-      --bg-subtle: #1E222D;
-      --bg-hover: #252A38;
-      --border: #353B4E;
-      --border-strong: #4B536D;
-      --text-primary: #F4F5F7;
-      --text-secondary: #C6CDDC;
-      --text-muted: #9AA2B4;
-      --accent: #FFC900;
-      --accent-soft: rgba(255, 201, 0, 0.16);
-      --accent-border: #FFC900;
-      --ok-dot: #B1FF6B;
-      --ok-text: #B1FF6B;
-      --ok-soft: rgba(177, 255, 107, 0.16);
-      --ok-border: rgba(177, 255, 107, 0.52);
-      --warn-text: #FFC900;
-      --warn-soft: rgba(255, 201, 0, 0.14);
-      --warn-border: #FFC900;
-      --warn-btn-bg: #FFC900;
-      --danger-text: #FFA38F;
-      --danger-soft: rgba(255, 107, 74, 0.18);
-      --danger-border: #FF6B4A;
-      --star-glyph: #FFC900;
-      --btn-primary-bg: #FFC900;
-      --btn-primary-hover: #FFD633;
-      --btn-primary-fg: #141414;
-      --macaron-ink: #141414;
-      --macaron-yellow: #FFC900;
-      --macaron-lime: #B1FF6B;
-      --macaron-sky: #98F5FF;
-      --macaron-pink: #FF90E8;
-      --macaron-pink-soft: rgba(255, 144, 232, 0.16);
-      --macaron-coral: #FF6B4A;
-      --macaron-card-border: #353B4E;
-      --macaron-shadow: #050608;
-    }
-
-    :root[data-palette="sakura"][data-color-scheme="light"] {
-      color-scheme: light;
-      --bg-canvas: #FFF5F8;
-      --bg-card: #FFE5EC;
-      --bg-subtle: #FFF9FB;
-      --bg-hover: #FFD6E1;
-      --border: #FFC2D1;
-      --border-strong: #F4A5BA;
-      --text-primary: #733146;
-      --text-secondary: #7E3A50;
-      --text-muted: #85455A;
-      --accent: #8F2447;
-      --accent-soft: #FFD6E1;
-      --accent-border: #FF8FAB;
-      --ok-dot: #E87498;
-      --ok-text: #8C2B4B;
-      --ok-soft: #FFEAF0;
-      --ok-border: #FFB3C6;
-      --warn-text: #8A3E2D;
-      --warn-soft: #FFF0EB;
-      --warn-border: #F2B8A6;
-      --warn-btn-bg: #FF8FAB;
-      --danger-text: #8E1B3A;
-      --danger-soft: #FFE0E9;
-      --danger-border: #E87A98;
-      --star-glyph: #C74B77;
-      --btn-primary-bg: #FF8FAB;
-      --btn-primary-hover: #F57596;
-      --btn-primary-fg: #4E182A;
-      --radius: 12px;
-    }
-
-    :root[data-palette="sakura"][data-color-scheme="dark"] {
-      color-scheme: dark;
-      --bg-canvas: #1A0E14;
-      --bg-card: #25141C;
-      --bg-subtle: #301A24;
-      --bg-hover: #3A202D;
-      --border: #5C2E42;
-      --border-strong: #7C3F59;
-      --text-primary: #FCEAF0;
-      --text-secondary: #E2BAC8;
-      --text-muted: #C48EA2;
-      --accent: #FFA6BE;
-      --accent-soft: rgba(255, 143, 171, 0.16);
-      --accent-border: #FF8FAB;
-      --ok-dot: #FF8FAB;
-      --ok-text: #FF9BB4;
-      --ok-soft: rgba(255, 143, 171, 0.16);
-      --ok-border: rgba(255, 143, 171, 0.48);
-      --warn-text: #F7BCA4;
-      --warn-soft: rgba(247, 188, 164, 0.15);
-      --warn-border: rgba(247, 188, 164, 0.45);
-      --warn-btn-bg: #FF8FAB;
-      --danger-text: #FF7F9F;
-      --danger-soft: rgba(224, 82, 123, 0.18);
-      --danger-border: #E0527B;
-      --star-glyph: #FFA6BE;
-      --btn-primary-bg: #FF8FAB;
-      --btn-primary-hover: #FFA6BE;
-      --btn-primary-fg: #2B0D18;
-      --radius: 12px;
-    }
-
-    *, *::before, *::after { box-sizing: border-box; }
-    .hidden, [hidden] { display: none !important; }
-
-    html, body {
-      margin: 0 !important;
-      padding: 0 !important;
-      background-color: var(--bg-canvas) !important;
-      color: var(--text-primary) !important;
-      font-family: 'Source Han Sans CN', sans-serif !important;
-      font-synthesis-weight: none;
+    html,
+    body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg-canvas);
+      color: var(--text-primary);
+      font-family: 'Source Han Sans CN', sans-serif;
       font-size: 13px;
       line-height: 1.5;
+      font-synthesis-weight: none;
       -webkit-font-smoothing: antialiased;
     }
-    button, input {
-      font-family: inherit;
+
+    button,
+    input,
+    select,
+    textarea {
+      font-family: 'Source Han Sans CN', sans-serif;
+      font-size: inherit;
+      color: inherit;
     }
 
     .wrap {
-      max-width: 480px;
+      max-width: 520px;
       margin: 0 auto;
-      padding: 14px 13px 28px;
+      padding: 12px 12px 24px;
       display: flex;
       flex-direction: column;
-      gap: 12px;
+      gap: 10px;
     }
 
     .header {
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 8px;
       flex-wrap: wrap;
-      gap: 6px 8px;
-      padding-bottom: 2px;
     }
 
-    .brand {
+    .title-group {
       display: flex;
       align-items: center;
       gap: 8px;
-      min-width: 0;
-      font-weight: 700;
-      font-size: 15px;
-      color: var(--text-primary);
     }
 
-    .brand-icon {
-      width: 24px;
-      height: 24px;
-      flex-shrink: 0;
-      border-radius: 7px;
-      background: linear-gradient(135deg, #0ea5e9, #4f46e5, #7c3aed);
-      color: #ffffff;
+    .title {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      margin: 0;
+    }
+
+    .ver-pill {
       display: inline-flex;
       align-items: center;
-      justify-content: center;
-      font-weight: 900;
-      font-size: 13px;
+      padding: 1px 7px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 500;
+      font-variant-numeric: lining-nums tabular-nums;
     }
 
     .header-actions {
-      display: inline-flex;
+      display: flex;
       align-items: center;
-      flex-wrap: wrap;
-      justify-content: flex-end;
-      flex-shrink: 0;
-      margin-left: auto;
       gap: 6px;
     }
 
-    .star-link-tag,
-    .ver-check-btn {
+    .btn {
       display: inline-flex;
       align-items: center;
-      gap: 4px;
-      height: 24px;
-      padding: 0 8px;
-      border-radius: 999px;
-      background: var(--bg-card);
+      justify-content: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 8px;
       border: 1px solid var(--border);
-      color: var(--text-secondary);
-      font-size: 11.5px;
+      background: var(--bg-card);
+      color: var(--text-primary);
+      font-size: 12px;
       font-weight: 500;
-      white-space: nowrap;
-      transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
     }
-    .star-link-tag { font-weight: 700; text-decoration: none; }
-    .ver-check-btn { cursor: pointer; }
-    .star-link-tag:hover,
-    .ver-check-btn:hover:not(:disabled) {
+
+    .btn:hover:not(:disabled) {
       background: var(--bg-hover);
       border-color: var(--border-strong);
-      color: var(--text-primary);
-    }
-    .star-link-glyph { color: var(--star-glyph); font-size: 12px; line-height: 1; }
-
-    .ver-pill {
-      font-size: 11px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      background: var(--accent-soft);
-      border: 1px solid var(--accent-border);
-      color: var(--accent);
-      font-weight: 700;
-      white-space: nowrap;
     }
 
-    .ver-check-btn:disabled { opacity: 0.65; cursor: default; }
-    .ver-check-btn.has-update {
-      border-color: var(--accent-border);
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
-    }
-    .ver-check-btn.is-on {
-      border-color: var(--ok-border);
-      background: var(--ok-soft);
-      color: var(--ok-text);
-      font-weight: 700;
-    }
-    .ver-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
-    .palette-dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      background: var(--accent);
-      border: 1px solid var(--border-strong);
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
     }
 
-    .update-banner,
-    .star-banner,
-    .onboard-card {
-      border: 1.5px solid var(--border-strong);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      border-radius: var(--radius);
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .update-banner { padding: 10px 12px; }
-    .update-banner[data-state="available"],
-    .update-banner[data-state="updating"] { border-color: var(--accent-border); background: var(--accent-soft); }
-    .update-banner[data-state="current"],
-    .update-banner[data-state="updated"],
-    .update-banner[data-state="auto-updated"] { border-color: var(--ok-border); background: var(--ok-soft); }
-    .update-banner[data-state="error"],
-    .update-banner[data-state="check-error"] { border-color: var(--danger-border); background: var(--danger-soft); }
-    .update-banner-main { display: flex; flex-direction: column; gap: 3px; }
-    .update-banner-title { font-size: 12.5px; font-weight: 700; color: var(--text-primary); line-height: 1.4; }
-    .update-banner[data-state="error"] .update-banner-title,
-    .update-banner[data-state="check-error"] .update-banner-title { color: var(--danger-text); }
-    .update-banner-detail { font-size: 11.5px; color: var(--text-secondary); line-height: 1.45; word-break: break-word; }
-    .update-banner-actions,
-    .star-banner-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
-
-    .update-source-fold > summary,
-    .rule-fold > summary {
-      cursor: pointer;
-      list-style: none;
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      user-select: none;
-    }
-    .update-source-fold > summary::-webkit-details-marker,
-    .rule-fold > summary::-webkit-details-marker { display: none; }
-    .update-source-fold .fold-arrow,
-    .rule-fold .fold-arrow { display: inline-block; font-size: 10px; transition: transform 0.15s ease; }
-    .update-source-fold[open] .fold-arrow,
-    .rule-fold[open] .fold-arrow { transform: rotate(90deg); }
-
-    .update-source-fold { margin: 4px 0 8px; padding: 0 2px; font-size: 12px; color: var(--text-secondary, #6b7280); }
-    .update-source-fold > summary { padding: 2px 4px; border-radius: 6px; transition: background 0.15s ease; }
-    .update-source-fold > summary:hover { background: rgba(127, 127, 127, 0.1); }
-    .update-source-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; padding-left: 14px; }
-    .update-source-pill {
-      border: 1px solid rgba(127, 127, 127, 0.28);
-      background: transparent;
-      color: inherit;
-      font-family: inherit;
-      font-size: 11.5px;
-      padding: 3px 10px;
-      border-radius: 999px;
-      cursor: pointer;
-    }
-    .update-source-pill.is-active {
-      border-color: var(--accent-border, var(--accent, #4f46e5));
-      background: var(--accent-soft);
-      color: var(--accent, #4f46e5);
-      font-weight: 500;
-    }
-
-    .update-btn-primary,
-    .star-btn-primary {
-      display: inline-flex;
-      align-items: center;
-      padding: 4px 10px;
-      border-radius: 7px;
-      border: 1px solid var(--btn-primary-bg);
+    .btn-primary {
       background: var(--btn-primary-bg);
+      border-color: var(--btn-primary-bg);
       color: var(--btn-primary-fg);
-      font-size: 12px;
-      font-weight: 700;
-      cursor: pointer;
-      transition: background-color 0.15s ease;
-    }
-    .star-btn-primary { gap: 4px; text-decoration: none; }
-    .update-btn-primary:hover:not(:disabled),
-    .star-btn-primary:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
-    .update-btn-primary:disabled,
-    .update-btn-ghost:disabled { opacity: 0.65; cursor: default; }
-
-    .update-btn-ghost,
-    .star-btn-ghost {
-      padding: 4px 10px;
-      border-radius: 7px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-card);
-      color: var(--text-secondary);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background-color 0.15s ease, color 0.15s ease;
-    }
-    .update-btn-ghost { display: inline-flex; align-items: center; text-decoration: none; }
-    .update-btn-ghost:hover:not(:disabled),
-    .star-btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
-
-    .star-banner { border-color: var(--accent-border); background: var(--accent-soft); padding: 11px 12px; }
-    .star-banner-msg { font-size: 12px; line-height: 1.5; color: var(--text-primary); margin: 0; }
-    .star-cli-link {
-      border: none;
-      background: transparent;
-      color: var(--text-muted);
-      font-size: 11.5px;
-      font-weight: 500;
-      padding: 3px 6px;
-      border-radius: 6px;
-      cursor: pointer;
-      transition: background-color 0.15s ease, color 0.15s ease;
-    }
-    .star-cli-link:hover { color: var(--text-primary); background: var(--bg-hover); }
-    .star-banner-feedback { font-size: 11.5px; color: var(--ok-text); font-weight: 500; }
-
-    .onboard-card { border-color: var(--warn-border); background: var(--warn-soft); color: var(--warn-text); padding: 11px 12px; gap: 7px; }
-    .onboard-title { font-weight: 700; font-size: 13px; color: var(--warn-text); }
-    .onboard-desc { font-size: 12px; margin: 0; color: var(--warn-text); line-height: 1.5; }
-    .onboard-btn {
-      align-self: flex-start;
-      border: 1px solid var(--warn-border);
-      background: var(--warn-btn-bg);
-      color: var(--warn-text);
-      border-radius: 7px;
-      padding: 5px 11px;
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .onboard-btn:hover { filter: brightness(0.96); }
-
-    .card {
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      border-radius: var(--radius);
-      padding: 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
     }
 
-    .card-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
-    .card-title { font-weight: 700; font-size: 13.5px; margin: 0; color: var(--text-primary); }
-    .card-sub { font-size: 12px; color: var(--text-muted); margin: -4px 0 0; }
-
-    .seg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
-    .seg-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
-
-    .seg-btn {
-      border: 1px solid var(--border);
-      background: var(--bg-subtle);
-      color: var(--text-primary);
-      border-radius: 9px;
-      padding: 8px 6px;
-      cursor: pointer;
-      text-align: center;
-      transition: all 0.12s ease;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      gap: 2px;
-    }
-    .seg-btn:hover { border-color: var(--border-strong); }
-    .seg-btn strong { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
-    .seg-btn span { font-size: 11px; color: var(--text-muted); font-weight: 500; }
-    .seg-btn.active {
-      border: 1.5px solid var(--accent-border);
-      background: var(--accent-soft);
-    }
-    .seg-btn.active strong { color: var(--accent); }
-    .seg-btn.active span { color: var(--text-secondary); }
-
-    .count-box,
-    .gate-box {
-      border: 1px dashed var(--border-strong);
-      background: var(--bg-subtle);
-      border-radius: 9px;
-      padding: 9px 10px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .count-box { transition: opacity 0.15s ease; }
-    .count-box.dimmed { opacity: 0.48; pointer-events: none; }
-    .gate-box { gap: 7px; }
-
-    .chips-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
-    .chips { display: flex; gap: 5px; flex-wrap: wrap; }
-
-    .chip {
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-secondary);
-      border-radius: 999px;
-      padding: 3px 9px;
-      font-size: 11.5px;
-      font-weight: 500;
-      cursor: pointer;
-    }
-    .chip:hover { border-color: var(--border-strong); }
-    .chip.active {
-      border-color: var(--accent-border);
-      background: var(--accent-soft);
-      color: var(--accent);
-      font-weight: 700;
+    .btn-primary:hover:not(:disabled) {
+      background: var(--btn-primary-hover);
+      border-color: var(--btn-primary-hover);
     }
 
-    .stepper { display: inline-flex; align-items: center; gap: 4px; }
-    .step-btn {
-      width: 26px;
-      height: 26px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      font-weight: 700;
-      font-size: 14px;
-      cursor: pointer;
-    }
-    .step-btn:hover { background: var(--bg-hover); }
-    .step-input {
-      width: 48px;
-      height: 26px;
-      text-align: center;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      font-weight: 700;
-      font-size: 12.5px;
-    }
-
-    .scope-list, .toggle-list { display: flex; flex-direction: column; gap: 7px; }
-    .radio-row, .toggle-row {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      cursor: pointer;
-    }
-    .radio-row:hover, .toggle-row:hover { border-color: var(--border-strong); }
-    .radio-row.active {
-      border-color: var(--accent-border);
-      background: var(--accent-soft);
-    }
-
-    .toggle-item {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-    }
-    .toggle-item:hover { border-color: var(--border-strong); }
-    .toggle-head {
-      display: flex;
-      align-items: flex-start;
-      justify-content: space-between;
-      gap: 10px;
-      cursor: pointer;
-    }
-    .rule-fold { font-size: 11.5px; color: var(--text-muted); line-height: 1.45; }
-    .rule-fold > summary {
-      color: var(--text-muted);
-      font-weight: 500;
-      padding: 1px 4px;
-      margin-left: -4px;
-      border-radius: 5px;
-      transition: background-color 0.15s ease, color 0.15s ease;
-    }
-    .rule-fold > summary:hover { background: var(--bg-subtle); color: var(--text-primary); }
-    .rule-fold-body {
-      margin-top: 5px;
-      padding: 6px 8px;
-      border-radius: 6px;
-      background: var(--bg-subtle);
-      border: 1px solid var(--border);
-      color: var(--text-secondary);
-      font-size: 11px;
-      line-height: 1.5;
-    }
-    .rule-fold-body p { margin: 0; }
-    .rule-fold-body p + p { margin-top: 4px; }
-
-    .row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; }
-    .row-text b { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
-    .row-text small { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
-
-    input[type="checkbox"], input[type="radio"] {
-      accent-color: var(--accent);
-      width: 16px;
-      height: 16px;
-      margin-top: 2px;
-      cursor: pointer;
-    }
-
-    input[role="switch"] {
-      appearance: none;
-      flex: none;
-      align-self: center;
-      width: 32px;
-      height: 18px;
-      margin: 0;
-      border: 1px solid var(--border-strong);
-      border-radius: 12px;
-      background: var(--bg-card);
-    }
-    input[role="switch"]::before {
-      content: "";
-      display: block;
-      width: 12px;
-      height: 12px;
-      margin: 2px;
-      border-radius: 50%;
-      background: var(--text-secondary);
-    }
-    input[role="switch"]:checked { background: var(--accent); }
-    input[role="switch"]:checked::before { transform: translateX(14px); background: white; }
-
-    .free-lock-note {
-      font-size: 12px;
-      padding: 8px 10px;
-      border-radius: 8px;
-      background: var(--ok-soft);
-      border: 1px solid var(--ok-border);
-      color: var(--ok-text);
-      line-height: 1.45;
-    }
-
-    .gate-section { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px dashed var(--border); }
-    .gate-cmd-label { font-size: 11.5px; font-weight: 700; color: var(--text-secondary); }
-    .cmd-row { display: flex; align-items: center; gap: 6px; }
-    .cmd-input {
-      flex: 1;
-      min-width: 0;
-      height: 28px;
-      padding: 0 8px;
-      border-radius: 7px;
-      border: 1px solid var(--border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      font-family: 'Source Han Sans CN', sans-serif;
-      font-variant-numeric: lining-nums tabular-nums;
+    .btn-sm {
+      padding: 4px 9px;
       font-size: 11.5px;
     }
-    .cmd-input:focus { outline: none; border-color: var(--accent-border); }
-    .cmd-btn,
-    .cmd-btn-ghost { flex: none; height: 28px; border-radius: 7px; font-size: 11.5px; cursor: pointer; }
-    .cmd-btn {
-      padding: 0 10px;
-      border: 1px solid var(--btn-primary-bg);
-      background: var(--btn-primary-bg);
-      color: var(--btn-primary-fg);
-      font-weight: 700;
-    }
-    .cmd-btn:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
-    .cmd-btn-ghost {
-      padding: 0 8px;
-      border: 1px solid var(--border-strong);
-      background: var(--bg-card);
-      color: var(--text-secondary);
-      font-weight: 500;
-    }
-    .cmd-btn-ghost:hover { background: var(--bg-hover); color: var(--text-primary); }
-    .gate-sub-hint { font-size: 11px; color: var(--text-muted); line-height: 1.4; }
-    .gate-warn-note {
-      font-size: 11.5px;
-      padding: 7px 9px;
-      border-radius: 7px;
-      background: var(--warn-soft);
-      border: 1px solid var(--warn-border);
-      color: var(--warn-text);
-      line-height: 1.45;
-    }
 
-    .status-bar { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-primary); }
-    .status-line { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
-    .status-muted { color: var(--text-secondary); }
-    .dot {
-      width: 8px;
-      height: 8px;
+    .update-dot {
+      width: 7px;
+      height: 7px;
       border-radius: 50%;
       background: var(--ok-dot);
       display: inline-block;
-      margin-right: 6px;
     }
-    .link-btn {
-      border: none;
-      background: transparent;
+
+    .banner {
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .banner-warn {
+      background: var(--warn-soft);
+      border-color: var(--warn-border);
+      color: var(--warn-text);
+    }
+
+    .banner-danger {
+      background: var(--danger-soft);
+      border-color: var(--danger-border);
+      color: var(--danger-text);
+    }
+
+    .banner-ok {
+      background: var(--ok-soft);
+      border-color: var(--ok-border);
+      color: var(--ok-text);
+    }
+
+    .banner-title {
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .banner-detail {
+      font-size: 11.5px;
+      line-height: 1.45;
+      word-break: break-all;
+      font-variant-numeric: lining-nums tabular-nums;
+    }
+
+    .banner-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+      margin-top: 2px;
+    }
+
+    .banner-link {
+      font-size: 11.5px;
       color: var(--accent);
-      font-size: 12px;
-      font-weight: 500;
-      cursor: pointer;
-      padding: 0;
       text-decoration: underline;
     }
 
-    .hint-foot { font-size: 11.5px; color: var(--text-muted); line-height: 1.5; }
-    code {
-      padding: 1px 5px;
-      border-radius: 4px;
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .card-title {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text-muted);
+      letter-spacing: 0.02em;
+      margin: 0;
+    }
+
+    .switch-item {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 9px;
+      border-top: 1px solid var(--border);
+    }
+
+    .switch-item:first-of-type {
+      padding-top: 0;
+      border-top: none;
+    }
+
+    .switch-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .switch-meta {
+      flex: 1;
+      min-width: 0;
+    }
+
+    .switch-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--text-primary);
+      display: block;
+    }
+
+    .switch-desc {
+      font-size: 11.5px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .toggle {
+      position: relative;
+      display: inline-block;
+      width: 38px;
+      height: 22px;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .toggle input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+
+    .toggle-track {
+      position: absolute;
+      inset: 0;
+      border-radius: 999px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border-strong);
+      cursor: pointer;
+      transition: background 0.16s ease, border-color 0.16s ease;
+    }
+
+    .toggle-track::after {
+      content: "";
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      left: 2px;
+      top: 2px;
+      border-radius: 50%;
+      background: var(--bg-card);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+      transition: transform 0.16s ease;
+    }
+
+    .toggle input:checked + .toggle-track {
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+
+    .toggle input:checked + .toggle-track::after {
+      transform: translateX(16px);
+    }
+
+    .toggle input:disabled + .toggle-track {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
+
+    .sub-box {
       background: var(--bg-subtle);
       border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .sub-label {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--text-secondary);
+    }
+
+    .seg-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .seg-btn {
+      padding: 4px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-secondary);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+    }
+
+    .seg-btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+    }
+
+    .seg-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent-border);
+      color: var(--accent);
+      font-weight: 700;
+    }
+
+    .custom-row {
+      display: flex;
+      gap: 6px;
+      align-items: center;
+    }
+
+    .text-input {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 8px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--bg-card);
       color: var(--text-primary);
-      font-family: 'Source Han Sans CN', sans-serif;
-      font-variant-numeric: lining-nums tabular-nums;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .text-input:focus {
+      border-color: var(--accent-border);
+    }
+
+    .hint-text {
       font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.45;
+    }
+
+    .footer-note {
+      font-size: 11px;
+      color: var(--text-muted);
+      text-align: center;
+      padding: 2px 4px;
     }
 
     .toast {
       position: fixed;
-      bottom: 12px;
       left: 50%;
+      bottom: 14px;
       transform: translateX(-50%);
-      background: #0f172a;
-      color: #ffffff;
-      padding: 6px 14px;
+      padding: 6px 12px;
       border-radius: 999px;
+      background: var(--text-primary);
+      color: var(--bg-card);
       font-size: 12px;
       font-weight: 500;
-      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.25);
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.22);
       z-index: 50;
+      max-width: 90%;
+      text-align: center;
     }
 
-    /* Light Neo-Brutalist Macaron polish scoped strictly under [data-palette="macaron"] */
-    :root[data-palette="macaron"],
-    :root[data-palette="macaron"] body { font-family: 'Source Han Sans CN', sans-serif !important; font-synthesis-weight: none; }
-    :root[data-palette="macaron"] .ver-pill,
-    :root[data-palette="macaron"] .step-input,
-    :root[data-palette="macaron"] #lbl-total-retries,
-    :root[data-palette="macaron"] .cmd-input,
-    :root[data-palette="macaron"] code { font-family: 'Source Han Sans CN', sans-serif; font-variant-numeric: lining-nums tabular-nums; }
-    :root[data-palette="macaron"] .brand-icon {
-      background: var(--macaron-yellow);
-      color: var(--macaron-ink);
-      border: 1.5px solid var(--macaron-ink);
-      box-shadow: 2px 2px 0 var(--macaron-shadow);
+    [hidden],
+    .hidden {
+      display: none !important;
     }
-    :root[data-palette="macaron"][data-color-scheme="light"] .ver-pill { background: var(--macaron-sky); border: 1.5px solid var(--macaron-ink); color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-pill { background: rgba(152, 245, 255, 0.15); border: 1.5px solid rgba(152, 245, 255, 0.55); color: var(--macaron-sky); }
-    :root[data-palette="macaron"] .palette-dot {
-      background: linear-gradient(135deg, #FFC900 0%, #FFC900 50%, #FF90E8 50%, #FF90E8 100%);
-      border: 1.25px solid var(--macaron-ink);
-    }
-    :root[data-palette="macaron"] .star-link-tag,
-    :root[data-palette="macaron"] .ver-check-btn {
-      border: 1.5px solid var(--macaron-card-border);
-      background: var(--bg-card);
-      color: var(--text-primary);
-      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
-    }
-    :root[data-palette="macaron"] .star-link-tag:hover,
-    :root[data-palette="macaron"] .ver-check-btn:hover:not(:disabled) { background: var(--bg-hover); border-color: var(--accent-border); color: var(--text-primary); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .ver-check-btn.is-on { background: var(--macaron-lime); border-color: var(--macaron-ink); color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-check-btn.is-on { background: var(--ok-soft); border-color: var(--macaron-lime); color: var(--macaron-lime); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .ver-check-btn.has-update { background: var(--macaron-pink); border-color: var(--macaron-ink); color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .ver-check-btn.has-update .ver-dot { background: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-check-btn.has-update { background: var(--macaron-pink-soft); border-color: var(--macaron-pink); color: var(--macaron-pink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .ver-check-btn.has-update .ver-dot { background: var(--macaron-pink); }
-    :root[data-palette="macaron"] .card,
-    :root[data-palette="macaron"] .update-banner,
-    :root[data-palette="macaron"] .star-banner,
-    :root[data-palette="macaron"] .onboard-card { border: 1.5px solid var(--macaron-card-border); box-shadow: 2px 2px 0 var(--macaron-shadow); }
-    :root[data-palette="macaron"] .star-banner { background: var(--macaron-pink-soft); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .star-banner { border-color: var(--macaron-pink); }
-    :root[data-palette="macaron"] .onboard-card { background: var(--warn-soft); color: var(--text-primary); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .onboard-title { color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .onboard-card { border-color: var(--macaron-yellow); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .onboard-title { color: var(--macaron-yellow); }
-    :root[data-palette="macaron"] .onboard-desc { color: var(--text-secondary); }
-    :root[data-palette="macaron"] .onboard-btn {
-      background: var(--macaron-yellow);
-      color: var(--macaron-ink);
-      border: 1.5px solid var(--macaron-ink);
-      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
-      font-weight: 700;
-    }
-    :root[data-palette="macaron"] .update-banner[data-state="error"],
-    :root[data-palette="macaron"] .update-banner[data-state="check-error"] { border-color: var(--danger-border); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="available"],
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="updating"] { border-color: var(--macaron-yellow); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="current"],
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="updated"],
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-banner[data-state="auto-updated"] { border-color: var(--macaron-lime); }
-    :root[data-palette="macaron"] .update-btn-primary,
-    :root[data-palette="macaron"] .star-btn-primary,
-    :root[data-palette="macaron"] .cmd-btn { border: 1.5px solid var(--macaron-ink); box-shadow: 1.5px 1.5px 0 var(--macaron-shadow); }
-    :root[data-palette="macaron"] .update-btn-primary:hover:not(:disabled),
-    :root[data-palette="macaron"] .star-btn-primary:hover,
-    :root[data-palette="macaron"] .cmd-btn:hover { background: var(--btn-primary-hover); border-color: var(--macaron-ink); }
-    :root[data-palette="macaron"] .seg-btn.active,
-    :root[data-palette="macaron"] .chip.active {
-      border: 1.5px solid var(--accent-border);
-      background: var(--macaron-yellow);
-      box-shadow: 1.5px 1.5px 0 var(--macaron-shadow);
-    }
-    :root[data-palette="macaron"] .seg-btn.active strong,
-    :root[data-palette="macaron"] .chip.active { color: var(--macaron-ink); }
-    :root[data-palette="macaron"] .seg-btn.active span { color: #2F3136; }
-    :root[data-palette="macaron"] .radio-row.active { border: 1.5px solid var(--accent-border); background: var(--accent-soft); box-shadow: 1.5px 1.5px 0 var(--macaron-shadow); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .update-source-pill.is-active { border: 1.5px solid var(--macaron-ink); background: var(--macaron-yellow); color: var(--macaron-ink); font-weight: 700; }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .update-source-pill.is-active { border: 1.5px solid var(--macaron-yellow); background: var(--accent-soft); color: var(--macaron-yellow); font-weight: 700; }
-    :root[data-palette="macaron"] .count-box,
-    :root[data-palette="macaron"] .gate-box,
-    :root[data-palette="macaron"] .free-lock-note,
-    :root[data-palette="macaron"] .gate-warn-note { border-width: 1.5px; }
-    :root[data-palette="macaron"][data-color-scheme="light"] input[type="checkbox"]:not([role="switch"]),
-    :root[data-palette="macaron"][data-color-scheme="light"] input[type="radio"] { accent-color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] input[type="checkbox"]:not([role="switch"]),
-    :root[data-palette="macaron"][data-color-scheme="dark"] input[type="radio"] { accent-color: var(--macaron-yellow); }
-    :root[data-palette="macaron"] input[role="switch"] { border: 1.5px solid var(--border-strong); background: var(--bg-subtle); transition: background-color 0.14s ease, border-color 0.14s ease; }
-    :root[data-palette="macaron"] input[role="switch"]::before { width: 11px; height: 11px; transition: transform 0.14s ease, background-color 0.14s ease; }
-    :root[data-palette="macaron"][data-color-scheme="light"] input[role="switch"]:checked { background: var(--macaron-lime); border-color: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] input[role="switch"]:checked { background: var(--macaron-lime); border-color: var(--macaron-lime); }
-    :root[data-palette="macaron"] input[role="switch"]:checked::before { background: var(--macaron-ink); }
-    :root[data-palette="macaron"][data-color-scheme="light"] .dot { background: var(--macaron-lime); border: 1.5px solid var(--ok-dot); }
-    :root[data-palette="macaron"][data-color-scheme="dark"] .dot { background: var(--macaron-lime); }
-    :root[data-palette="macaron"] .toast {
-      background: var(--macaron-ink);
-      color: var(--macaron-yellow);
-      border: 1.5px solid var(--macaron-yellow);
-      box-shadow: 2px 2px 0 var(--macaron-shadow);
-      font-weight: 700;
-    }
-
-    /* S19 Sakura Pink Milkshake (Light) & Deep Berry Night Sakura (Dark) polish scoped strictly under [data-palette="sakura"] */
-    :root[data-palette="sakura"],
-    :root[data-palette="sakura"] body,
-    :root[data-palette="sakura"] button,
-    :root[data-palette="sakura"] input { font-family: 'Source Han Sans CN', sans-serif !important; font-synthesis-weight: none; }
-    :root[data-palette="sakura"] .ver-pill,
-    :root[data-palette="sakura"] .step-input,
-    :root[data-palette="sakura"] #lbl-total-retries,
-    :root[data-palette="sakura"] .cmd-input,
-    :root[data-palette="sakura"] code { font-family: 'Source Han Sans CN', sans-serif !important; font-variant-numeric: lining-nums tabular-nums; }
-    :root[data-palette="sakura"] .brand-icon {
-      background: #FF8FAB;
-      color: var(--btn-primary-fg);
-      border: 1px solid #F27496;
-      border-radius: 8px;
-      box-shadow: 0 2px 6px rgba(255, 143, 171, 0.35);
-    }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .brand-icon { border-color: #FFA6BE; box-shadow: 0 2px 10px rgba(255, 143, 171, 0.28); }
-    :root[data-palette="sakura"] .card,
-    :root[data-palette="sakura"] .update-banner,
-    :root[data-palette="sakura"] .star-banner { box-shadow: 0 3px 12px rgba(115, 49, 70, 0.06); }
-    :root[data-palette="sakura"] .update-banner,
-    :root[data-palette="sakura"] .star-banner { border-width: 1px; }
-    :root[data-palette="sakura"] .onboard-card {
-      background: var(--bg-card);
-      border: 1px solid var(--border);
-      border-left: 3.5px solid #FF8FAB;
-      color: var(--text-primary);
-      box-shadow: 0 3px 12px rgba(115, 49, 70, 0.06);
-    }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .card,
-    :root[data-palette="sakura"][data-color-scheme="dark"] .update-banner,
-    :root[data-palette="sakura"][data-color-scheme="dark"] .star-banner,
-    :root[data-palette="sakura"][data-color-scheme="dark"] .onboard-card { box-shadow: 0 4px 16px rgba(10, 4, 8, 0.42); }
-    :root[data-palette="sakura"] .onboard-title { color: var(--text-primary); }
-    :root[data-palette="sakura"] .onboard-desc { color: var(--text-secondary); }
-    :root[data-palette="sakura"] .onboard-btn {
-      background: #FF8FAB;
-      border: 1px solid #F27496;
-      color: var(--btn-primary-fg);
-      border-radius: 8px;
-      font-weight: 700;
-      box-shadow: 0 2px 6px rgba(255, 143, 171, 0.28);
-    }
-    :root[data-palette="sakura"] .onboard-btn:hover,
-    :root[data-palette="sakura"] .update-btn-primary:hover:not(:disabled),
-    :root[data-palette="sakura"] .star-btn-primary:hover,
-    :root[data-palette="sakura"] .cmd-btn:hover { background: var(--btn-primary-hover); border-color: var(--btn-primary-hover); }
-    :root[data-palette="sakura"] .ver-check-btn,
-    :root[data-palette="sakura"] .star-link-tag,
-    :root[data-palette="sakura"] .seg-btn,
-    :root[data-palette="sakura"] .radio-row,
-    :root[data-palette="sakura"] .toggle-row,
-    :root[data-palette="sakura"] .toggle-item,
-    :root[data-palette="sakura"] .chip,
-    :root[data-palette="sakura"] .step-btn,
-    :root[data-palette="sakura"] .step-input { background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-primary); box-shadow: none; }
-    :root[data-palette="sakura"] .ver-check-btn,
-    :root[data-palette="sakura"] .star-link-tag { color: var(--text-secondary); }
-    :root[data-palette="sakura"] .ver-check-btn:hover:not(:disabled),
-    :root[data-palette="sakura"] .star-link-tag:hover,
-    :root[data-palette="sakura"] .step-btn:hover { background: var(--bg-hover); border-color: var(--border-strong); color: var(--text-primary); }
-    :root[data-palette="sakura"] .seg-btn:hover,
-    :root[data-palette="sakura"] .radio-row:hover,
-    :root[data-palette="sakura"] .toggle-row:hover,
-    :root[data-palette="sakura"] .toggle-item:hover,
-    :root[data-palette="sakura"] .chip:hover { border-color: var(--accent-border); }
-    :root[data-palette="sakura"] .ver-check-btn.is-on { background: var(--ok-soft); border-color: var(--ok-border); color: var(--ok-text); font-weight: 700; }
-    :root[data-palette="sakura"] .ver-check-btn.has-update { background: var(--accent-soft); border-color: var(--accent-border); color: var(--accent); font-weight: 700; }
-    :root[data-palette="sakura"][data-color-scheme="light"] .ver-pill { background: #FFE5EC; border: 1px solid #FF8FAB; color: #733146; }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .ver-pill { background: rgba(255, 143, 171, 0.16); border: 1px solid #FF8FAB; color: #FFA6BE; }
-    :root[data-palette="sakura"] .palette-dot { background: #FF8FAB; border: 1px solid var(--text-primary); }
-    :root[data-palette="sakura"] .seg-btn.active,
-    :root[data-palette="sakura"] .chip.active {
-      background: #FF8FAB;
-      border: 1px solid #F27496;
-      color: var(--btn-primary-fg);
-      box-shadow: 0 2px 8px rgba(255, 143, 171, 0.28);
-    }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .seg-btn.active,
-    :root[data-palette="sakura"][data-color-scheme="dark"] .chip.active { border-color: #FFA6BE; box-shadow: 0 2px 10px rgba(255, 143, 171, 0.24); }
-    :root[data-palette="sakura"] .seg-btn.active strong,
-    :root[data-palette="sakura"] .seg-btn.active span,
-    :root[data-palette="sakura"] .chip.active { color: var(--btn-primary-fg); }
-    :root[data-palette="sakura"][data-color-scheme="light"] .radio-row.active { background: #FFD6E2; border: 1px solid #FF8FAB; color: var(--text-primary); }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .radio-row.active { background: #3A1E2B; border: 1px solid #FF8FAB; color: var(--text-primary); }
-    :root[data-palette="sakura"] .radio-row.active b { color: var(--text-primary); }
-    :root[data-palette="sakura"] .radio-row.active small { color: var(--text-secondary); }
-    :root[data-palette="sakura"] .count-box,
-    :root[data-palette="sakura"] .gate-box { background: var(--bg-canvas); border: 1px dashed var(--border); border-radius: 10px; }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .count-box,
-    :root[data-palette="sakura"][data-color-scheme="dark"] .gate-box { border-color: var(--border-strong); }
-    :root[data-palette="sakura"] .rule-fold-body { background: var(--bg-canvas); border: 1px solid var(--border); color: var(--text-secondary); }
-    :root[data-palette="sakura"] .cmd-input { background: var(--bg-subtle); border: 1px solid var(--border); color: var(--text-primary); }
-    :root[data-palette="sakura"] .cmd-input:focus { border-color: var(--accent-border); }
-    :root[data-palette="sakura"] .update-btn-primary,
-    :root[data-palette="sakura"] .star-btn-primary,
-    :root[data-palette="sakura"] .cmd-btn {
-      border: 1px solid #F27496;
-      border-radius: 8px;
-      box-shadow: 0 2px 6px rgba(255, 143, 171, 0.28);
-    }
-    :root[data-palette="sakura"] .update-btn-ghost,
-    :root[data-palette="sakura"] .star-btn-ghost,
-    :root[data-palette="sakura"] .cmd-btn-ghost { background: var(--bg-subtle); border: 1px solid var(--border-strong); color: var(--text-secondary); border-radius: 8px; }
-    :root[data-palette="sakura"] .update-source-pill { border-color: var(--border); background: var(--bg-subtle); color: var(--text-secondary); }
-    :root[data-palette="sakura"] .update-source-pill.is-active { border: 1px solid #F27496; background: #FF8FAB; color: var(--btn-primary-fg); font-weight: 700; }
-    :root[data-palette="sakura"] input[type="checkbox"]:not([role="switch"]),
-    :root[data-palette="sakura"] input[type="radio"] { accent-color: var(--accent); }
-    :root[data-palette="sakura"] input[role="switch"] { background: var(--bg-canvas); transition: background-color 0.14s ease, border-color 0.14s ease; }
-    :root[data-palette="sakura"] input[role="switch"]::before { background: var(--text-muted); transition: transform 0.14s ease, background-color 0.14s ease; }
-    :root[data-palette="sakura"] input[role="switch"]:checked { background: #FF8FAB; border-color: #F27496; }
-    :root[data-palette="sakura"][data-color-scheme="dark"] input[role="switch"]:checked { border-color: #FFA6BE; }
-    :root[data-palette="sakura"] input[role="switch"]:checked::before { background: var(--btn-primary-fg); }
-    :root[data-palette="sakura"][data-color-scheme="light"] .toast { background: #733146; color: #FFF5F8; border: 1px solid #FF8FAB; box-shadow: 0 4px 16px rgba(115, 49, 70, 0.24); font-weight: 700; }
-    :root[data-palette="sakura"][data-color-scheme="dark"] .toast { background: #FFA6BE; color: #2B0D18; border: 1px solid #FCEAF0; box-shadow: 0 4px 18px rgba(10, 4, 8, 0.48); font-weight: 700; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="header">
-      <div class="brand">
-        <span class="brand-icon">/</span>
-        <span>agy-cmd 自动路由</span>
+  <main class="wrap">
+    <header class="header">
+      <div class="title-group">
+        <h1 class="title">agy-cmd</h1>
+        <span class="ver-pill">v5.0.0</span>
       </div>
       <div class="header-actions">
-        <button
-          id="palette-toggle-btn"
-          class="ver-check-btn palette-toggle-btn"
-          type="button"
-          data-palette="macaron"
-          aria-pressed="true"
-          title="当前：马卡龙主题（点击切换至樱花粉雪）"
-        >
-          <span id="palette-toggle-dot" class="palette-dot" aria-hidden="true"></span>
-          <span id="palette-toggle-label">马卡龙</span>
-        </button>
-        <a
-          id="github-star-link"
-          class="star-link-tag"
-          href="https://github.com/zou172866/Antigravity-agy-cmd"
-          target="_blank"
-          rel="noopener noreferrer"
-          title="去 GitHub 点 Star 或 Watch Releases，及时获取 Antigravity 兼容性更新"
-        >
-          <span class="star-link-glyph" aria-hidden="true">★</span>
-          <span>Star</span>
-        </a>
-        <button
-          id="version-check-btn"
-          class="ver-check-btn"
-          type="button"
-          title="从 GitHub Releases 检查 agy-cmd 新版本"
-        >
-          <span id="version-check-dot" class="ver-dot hidden" aria-hidden="true" hidden></span>
+        <button id="version-check-btn" type="button" class="btn">
+          <span id="version-check-dot" class="update-dot" hidden></span>
           <span id="version-check-label">检查更新</span>
         </button>
-        <button
-          id="auto-update-install-btn"
-          class="ver-check-btn"
-          type="button"
-          aria-pressed="false"
-          title="默认关闭。开启后仅对同主版本且通过 SHA-256 校验的 Release 自动静默升级，单版本失败自动熔断，跨大版本仍需手动确认。"
-        >自动更新：关</button>
-        <span class="ver-pill">v4.1.0</span>
       </div>
-    </div>
+    </header>
 
-    <section
-      id="version-update-banner"
-      class="update-banner hidden"
-      role="status"
-      aria-live="polite"
-      data-state=""
-      hidden
-    >
-      <div class="update-banner-main">
-        <div id="version-status-text" class="update-banner-title"></div>
-        <div id="version-detail-text" class="update-banner-detail hidden" hidden></div>
-      </div>
-      <div class="update-banner-actions">
-        <button id="version-update-btn" class="update-btn-primary hidden" type="button" hidden>立即更新</button>
-        <a
-          id="version-release-link"
-          class="update-btn-ghost hidden"
-          href="https://github.com/zou172866/Antigravity-agy-cmd/releases"
-          target="_blank"
-          rel="noopener noreferrer"
-          hidden
-        >查看更新说明</a>
-        <button id="version-dismiss-btn" class="update-btn-ghost" type="button">关闭</button>
+    <section id="recovery-banner" class="banner banner-warn" hidden>
+      <div class="banner-title">检测到上次插件更新未完成</div>
+      <div class="banner-detail">请重启 Antigravity 自动恢复；若仍异常，请重新运行官方一键安装命令或从完整发行包重新安装修复。</div>
+    </section>
+
+    <section id="corrupt-banner" class="banner banner-danger" hidden>
+      <div class="banner-title">配置文件 settings.v5.json 解析失败</div>
+      <div id="corrupt-detail" class="banner-detail"></div>
+    </section>
+
+    <section id="version-banner" class="banner" hidden>
+      <div id="version-status-text" class="banner-title"></div>
+      <div id="version-detail-text" class="banner-detail" hidden></div>
+      <div class="banner-actions">
+        <button id="version-update-btn" type="button" class="btn btn-primary btn-sm" hidden>立即更新</button>
+        <a id="version-release-link" class="banner-link" target="_blank" rel="noopener noreferrer" hidden>查看更新说明</a>
+        <button id="version-dismiss-btn" type="button" class="btn btn-sm" hidden>关闭</button>
       </div>
     </section>
 
-    <div id="recovery-banner" class="onboard-card hidden" role="alert" hidden>
-      <div class="onboard-title">⚠️ 检测到上次插件更新未完成（待恢复）</div>
-      <p class="onboard-desc">
-        <span id="recovery-desc-text"></span>
-        <code id="recovery-cmd-text" hidden></code>
-      </p>
-    </div>
+    <section class="card" aria-label="核心规则开关">
+      <h2 class="card-title">工程规则与协作开关（新主会话生效）</h2>
 
-    <div id="onboard-card" class="onboard-card" hidden>
-      <div class="onboard-title">⚠️ 首次使用提示</div>
-      <p class="onboard-desc">
-        默认按<strong>「免费版 + 最多自动重试 3 次」</strong>开启，避免免费账号误触付费功能；下方随时可改，工程纪律开关在下次新主会话生效。
-      </p>
-      <button id="btn-ack-onboard" class="onboard-btn" type="button">知道了，先用默认</button>
-    </div>
-
-    <!-- 达标一次性 GitHub Star 横幅（默认隐藏；累计自动续跑 ≥3 次触发，操作后永久收起） -->
-    <section id="star-milestone-banner" class="star-banner hidden" role="region" aria-label="GitHub Star 里程碑提示" hidden>
-      <p id="star-banner-msg" class="star-banner-msg"></p>
-      <div id="star-banner-actions" class="star-banner-actions">
-        <a
-          id="star-banner-open-btn"
-          class="star-btn-primary"
-          href="https://github.com/zou172866/Antigravity-agy-cmd"
-          target="_blank"
-          rel="noopener noreferrer"
-        >★ 去 GitHub 点 Star</a>
-        <button id="star-banner-dismiss-btn" class="star-btn-ghost" type="button">不再提示</button>
-        <button
-          id="star-banner-copy-cli-btn"
-          class="star-cli-link"
-          type="button"
-          title="仅将 gh api -X PUT /user/starred/zou172866/Antigravity-agy-cmd 复制到剪贴板，绝不自动执行"
-        >复制 gh 命令</button>
-        <span id="star-banner-feedback" class="star-banner-feedback hidden" hidden></span>
-      </div>
-    </section>
-
-    <!-- 卡片 1：失败自动重试 -->
-    <section class="card">
-      <div class="card-head">
-        <h2 class="card-title">1. 失败自动重试</h2>
-      </div>
-      <p class="card-sub">测试或命令没跑通时，自动拦住 AI 继续修，不让它提前收工。</p>
-
-      <div class="seg-grid" role="radiogroup" aria-label="自动重试模式">
-        <button class="seg-btn" data-retry-mode="off" type="button">
-          <strong>不用重试</strong>
-          <span>关闭</span>
-        </button>
-        <button class="seg-btn" data-retry-mode="count" type="button">
-          <strong>指定次数</strong>
-          <span id="seg-count-sub">最多 3 次</span>
-        </button>
-        <button class="seg-btn" data-retry-mode="infinite" type="button">
-          <strong>一直重试</strong>
-          <span>修到全绿</span>
-        </button>
-      </div>
-
-      <div id="count-box" class="count-box">
-        <div class="chips-row">
-          <div class="chips">
-            <button class="chip" data-preset="1" type="button">1 次</button>
-            <button class="chip" data-preset="3" type="button">3 次 (推荐)</button>
-            <button class="chip" data-preset="5" type="button">5 次</button>
-            <button class="chip" data-preset="10" type="button">10 次</button>
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">1. 缺陷先复现</span>
+            <div class="switch-desc">修运行时问题前先实测复现留证，证据不足先核查不瞎改。</div>
           </div>
-          <div class="stepper">
-            <button id="btn-dec" class="step-btn" type="button" aria-label="减少次数">−</button>
-            <input id="inp-max" class="step-input" type="number" min="1" max="50" value="3" aria-label="最大重试次数">
-            <button id="btn-inc" class="step-btn" type="button" aria-label="增加次数">+</button>
-          </div>
-        </div>
-      </div>
-
-      <div class="scope-list">
-        <label id="scope-smart" class="radio-row">
-          <div class="row-text">
-            <b>智能判断（推荐）</b>
-            <small>改代码或修错没跑通时自动续跑；纯问答和排查分析直接放行。</small>
-          </div>
-          <input type="radio" name="retry-scope" value="smart">
-        </label>
-        <label id="scope-all" class="radio-row">
-          <div class="row-text">
-            <b>失败就重试</b>
-            <small>只要本轮跑过非只读命令且最后仍失败，就继续修。</small>
-          </div>
-          <input type="radio" name="retry-scope" value="all_failures">
-        </label>
-        <label id="scope-goal" class="radio-row">
-          <div class="row-text">
-            <b>仅口令触发</b>
-            <small>平时不介入，只有你说「修到全绿 / 别停 / 重试 N 次」时才开启。</small>
-          </div>
-          <input type="radio" name="retry-scope" value="goal_only">
-        </label>
-      </div>
-
-      <div class="gate-section">
-        <div class="toggle-item" id="row-integrity-guard">
-          <label class="toggle-head" for="chk-integrity-guard">
-            <div class="row-text">
-              <b id="integrity-guard-label">防偷懒硬护栏（默认开启 · 0 额度）</b>
-              <small id="integrity-guard-help">拦截弱化/删减断言、伪绿命令、篡改测试配置、红灯改测试与未实现空壳。</small>
-            </div>
-            <input id="chk-integrity-guard" type="checkbox" role="switch" checked aria-labelledby="integrity-guard-label" aria-describedby="integrity-guard-help">
+          <label class="toggle" aria-label="开关缺陷先复现">
+            <input id="chk-repro" type="checkbox">
+            <span class="toggle-track"></span>
           </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>纯本地确定性检查，不消耗额外模型额度：硬拒绝 <code>|| true</code> / <code>; exit 0</code> / <code>--passWithNoTests</code> 等伪绿命令；弱化断言、删减用例、篡改 <code>package.json</code> / <code>tsconfig</code> 或测试红灯期改已有测试会弹窗确认；Stop 阶段复核磁盘仍残留的新增可执行空壳并拦回补全。</p>
-            </div>
-          </details>
         </div>
+      </div>
 
-        <div class="toggle-item" id="row-strict-delivery">
-          <label class="toggle-head" for="chk-strict-delivery">
-            <div class="row-text">
-              <b id="strict-delivery-label">严格交付模式</b>
-              <small id="strict-delivery-help">一键启用必跑测试 + 实质改码独立盲审（首次盲审 1 次，未通过最多复审 2 次）。</small>
-            </div>
-            <input id="chk-strict-delivery" type="checkbox" role="switch" aria-labelledby="strict-delivery-label" aria-describedby="strict-delivery-help">
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">2. 反过度设计</span>
+            <div class="switch-desc">拒绝给低频低危边界堆特例，交付前逐块复核全量 diff 并说明删减点。</div>
+          </div>
+          <label class="toggle" aria-label="开关反过度设计">
+            <input id="chk-antibloat" type="checkbox">
+            <span class="toggle-track"></span>
           </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>默认关闭。开启后自动生效「交付前必跑测试」（不会改写下方独立开关，关闭本模式即恢复原设置），并对改 ≥2 个源码文件、多条需求或无现成测试目录的改动派发只读 <code>research</code> 盲审并由宿主直注真值清单（首次盲审 1 次，未通过最多复审 2 次；单文件微改且测试全绿自动豁免）。</p>
-              <p>档位与成本提示：适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启。</p>
-            </div>
-          </details>
         </div>
+      </div>
 
-        <div class="toggle-item" id="row-delivery-gate">
-          <label class="toggle-head" for="chk-delivery-gate">
-            <div class="row-text">
-              <b id="delivery-gate-label">交付前必跑测试</b>
-              <small id="delivery-gate-help">改完代码后必须先跑通测试才能收工（默认关闭）。</small>
-            </div>
-            <input id="chk-delivery-gate" type="checkbox" role="switch" aria-labelledby="delivery-gate-label" aria-describedby="delivery-gate-help">
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">3. 动工前先复述需求</span>
+            <div class="switch-desc">改文件或发起派工/外审前先用大白话确认目标与改/不改范围。</div>
+          </div>
+          <label class="toggle" aria-label="开关动工前先复述需求">
+            <input id="chk-confirm" type="checkbox">
+            <span class="toggle-track"></span>
           </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>未填自定义命令时自动探测项目测试；项目本身没有现成测试时会保守放行，但要求 AI 说明缺测。</p>
+        </div>
+      </div>
+
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">4. 外部跨模型复核</span>
+            <div class="switch-desc">方案成稿前与改后验证完成时，请异模型做只读复核，主会话拍板验收。</div>
+          </div>
+          <label class="toggle" aria-label="开关外部跨模型复核">
+            <input id="chk-ext-review" type="checkbox">
+            <span class="toggle-track"></span>
+          </label>
+        </div>
+        <div id="ext-review-box" class="sub-box" hidden>
+          <div>
+            <div class="sub-label">复核通道</div>
+            <div class="seg-group" style="margin-top:4px;">
+              <button type="button" class="seg-btn" data-reviewer="auto">自动探测</button>
+              <button type="button" class="seg-btn" data-reviewer="codex">Codex</button>
+              <button type="button" class="seg-btn" data-reviewer="claude">Claude</button>
+              <button type="button" class="seg-btn" data-reviewer="orca">Orca</button>
+              <button type="button" class="seg-btn" data-reviewer="custom">自定义</button>
             </div>
-          </details>
-        </div>
-
-        <div id="delivery-gate-box" class="gate-box" hidden>
-          <label class="gate-cmd-label" for="inp-delivery-cmd">自定义测试命令（选填，留空自动探测）</label>
-          <div class="cmd-row">
-            <input
-              id="inp-delivery-cmd"
-              class="cmd-input"
-              type="text"
-              maxlength="240"
-              placeholder="例如：npm run typecheck &amp;&amp; npm test"
-              autocomplete="off"
-              spellcheck="false"
-            >
-            <button id="btn-save-delivery-cmd" class="cmd-btn" type="button">保存</button>
-            <button id="btn-clear-delivery-cmd" class="cmd-btn-ghost" type="button" hidden>清空</button>
           </div>
-          <div class="gate-sub-hint">
-            可用 <code>&amp;&amp;</code> 串联最多 8 条命令；关闭开关时已填命令会保留。
+          <div id="ext-effort-wrap">
+            <div class="sub-label">思考深度</div>
+            <div class="seg-group" style="margin-top:4px;">
+              <button type="button" class="seg-btn" data-effort="max">尽量最高思考</button>
+              <button type="button" class="seg-btn" data-effort="default">跟随默认</button>
+              <button type="button" class="seg-btn" data-effort="codex_63_ultra">Codex 6.3 Ultra</button>
+            </div>
           </div>
-          <div id="delivery-cmd-error" class="gate-warn-note" hidden></div>
-          <div id="delivery-off-warn" class="gate-warn-note" hidden>
-            当前「自动重试」已关闭：漏测最多提醒补跑 1 次，测挂后不会自动续修；想修到全绿请在上方开启自动重试。
-          </div>
-        </div>
-
-        <label class="toggle-row" id="row-repro-before-fix">
-          <div class="row-text">
-            <b id="repro-before-fix-label">缺陷先复现</b>
-            <small id="repro-before-fix-help">先隔离实测拿证据再下结论，没实测不瞎改、不硬判对错（下次新主会话生效）。</small>
-          </div>
-          <input id="chk-repro-before-fix" type="checkbox" role="switch" aria-labelledby="repro-before-fix-label" aria-describedby="repro-before-fix-help">
-        </label>
-
-        <label class="toggle-row" id="row-anti-bloat-guard">
-          <div class="row-text">
-            <b id="anti-bloat-guard-label">反过度设计</b>
-            <small id="anti-bloat-guard-help">不乱加多余防御和复杂特例，交付前把改动通读一遍（下次新主会话生效）。</small>
-          </div>
-          <input id="chk-anti-bloat-guard" type="checkbox" role="switch" aria-labelledby="anti-bloat-guard-label" aria-describedby="anti-bloat-guard-help">
-        </label>
-
-        <label class="toggle-row" id="row-plain-explain-reminder">
-          <div class="row-text">
-            <b id="plain-explain-reminder-label">回复前白话提醒</b>
-            <small id="plain-explain-reminder-help">每轮提问前附一句「宝宝我可能听不懂」（干活思考保持专业，仅回复用大白话；下轮生效）。</small>
-          </div>
-          <input id="chk-plain-explain-reminder" type="checkbox" role="switch" aria-labelledby="plain-explain-reminder-label" aria-describedby="plain-explain-reminder-help">
-        </label>
-
-        <label class="toggle-row" id="row-confirm-requirements">
-          <div class="row-text">
-            <b id="confirm-requirements-label">动工前先复述需求</b>
-            <small id="confirm-requirements-help">改代码前先在正文用大白话复述目标与改动范围，等你确认后再动工；纯提问直答（下次新主会话生效）。</small>
-          </div>
-          <input id="chk-confirm-requirements" type="checkbox" role="switch" aria-labelledby="confirm-requirements-label" aria-describedby="confirm-requirements-help">
-        </label>
-
-        <label class="toggle-row" id="row-external-review">
-          <div class="row-text">
-            <b id="external-review-label">外部跨模型复核</b>
-            <small id="external-review-help">写码前外部只读初审方案、施工验证后复查并由主会话汇总（只读不改文件、不接管施工；下次新主会话生效）。</small>
-          </div>
-          <input id="chk-external-review" type="checkbox" role="switch" aria-labelledby="external-review-label" aria-describedby="external-review-help">
-        </label>
-
-        <div id="external-review-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">外部只读复核方式（沿用外部工具自身默认模型与思考强度）</div>
-          <div class="seg-grid-2" role="radiogroup" aria-label="外部复核方式">
-            <button class="seg-btn" data-external-reviewer="auto" type="button">
-              <strong>自动（推荐）</strong>
-              <span>优先 Orca，否则本机 CLI</span>
-            </button>
-            <button class="seg-btn" data-external-reviewer="codex" type="button">
-              <strong>Codex</strong>
-              <span>只读 CLI 或 Orca Codex</span>
-            </button>
-            <button class="seg-btn" data-external-reviewer="claude" type="button">
-              <strong>Claude</strong>
-              <span>只读工具集或 Orca Claude</span>
-            </button>
-            <button class="seg-btn" data-external-reviewer="orca" type="button">
-              <strong>Orca 编排</strong>
-              <span>动态选异构只读审查员</span>
-            </button>
-          </div>
-          <div class="gate-cmd-label" style="margin-top:8px;">复核思考强度（默认无硬编码；可选指定 Codex 6.3 Ultra 预设）</div>
-          <div class="seg-grid" role="radiogroup" aria-label="外部复核思考强度">
-            <button class="seg-btn" data-external-review-effort="max" type="button">
-              <strong>尽量最高思考</strong>
-              <span>自动探测最高档</span>
-            </button>
-            <button class="seg-btn" data-external-review-effort="default" type="button">
-              <strong>跟随外部设置</strong>
-              <span>按默认更省额度</span>
-            </button>
-            <button class="seg-btn" data-external-review-effort="codex_63_ultra" type="button">
-              <strong>Codex 6.3 Ultra</strong>
-              <span>指定 6.3 Ultra</span>
-            </button>
-          </div>
-          <div class="gate-sub-hint">
-            开启后可能产生外部模型费用，并将相关方案/代码片段发送至所选外部工具；不可用时退回常规流程，不擅自切换供应商。
-          </div>
-          <div id="external-review-explicit-warn" class="gate-warn-note" hidden>
-            已开启「禁止自动调用子智能体」，当前暂停自动外部复核（已存偏好保留，关闭限制后自动恢复）。
-          </div>
-          <div id="external-review-overlap-warn" class="gate-warn-note" hidden>
-            外部跨模型复核独立于内置冷审/盲审/严格交付，不会自动抵扣内置盲审；可按需二选一或叠加。
+          <div id="ext-custom-wrap" hidden>
+            <div class="sub-label">自定义只读审查偏好（≤ 160 字）</div>
+            <div class="custom-row" style="margin-top:4px;">
+              <input id="inp-ext-custom" class="text-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 只读检查边界与回归风险">
+              <button id="btn-save-ext-custom" type="button" class="btn btn-primary btn-sm">保存</button>
+            </div>
+            <div class="hint-text" style="margin-top:4px;">仅作为纯文本只读偏好写入提示词，不赋予写权限、不拼入 shell 命令，不支持换行。</div>
           </div>
         </div>
       </div>
 
-      <div class="hint-foot">
-        安全刹车：手动点停止、AI 停下向你提问，或触及宿主上限时，都会立即停下。
-      </div>
-    </section>
-
-    <!-- 卡片 2：账号档位与计划执行 -->
-    <section class="card">
-      <div class="card-head">
-        <h2 class="card-title">2. 账号档位与计划执行</h2>
-      </div>
-      <p class="card-sub">选好账号档位，再按需开启写码前后审查与省额执行。</p>
-
-      <div class="seg-grid-2" role="radiogroup" aria-label="账号套餐档位">
-        <button class="seg-btn" data-tier="free" type="button">
-          <strong>免费版（默认）</strong>
-          <span>主会话顺序执行</span>
-        </button>
-        <button class="seg-btn" data-tier="paid" type="button">
-          <strong>Pro / Ultra 会员</strong>
-          <span>可用会员 Boost</span>
-        </button>
-      </div>
-
-      <div id="free-note" class="free-lock-note">
-        <strong>免费版安全模式：</strong>自动跳过付费指令，按顺序在主会话完成任务，帮免费号省配额。
-      </div>
-
-      <div class="toggle-list">
-        <div class="toggle-item" id="row-explicit-subagents">
-          <label class="toggle-head" for="chk-explicit-subagents">
-            <div class="row-text">
-              <b id="explicit-subagents-label">禁止自动调用子智能体</b>
-              <small id="explicit-subagents-help">只有你在本轮明确要求时才派工。同模型助手、失败后重派和向已有助手续派都受限制。</small>
-            </div>
-            <input id="chk-explicit-subagents" type="checkbox" role="switch" aria-labelledby="explicit-subagents-label" aria-describedby="explicit-subagents-help">
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">5. 强规划 · 轻执行</span>
+            <div class="switch-desc">方案确认后派内置轻量 self 模型写码跑测，主会话核对全量改动并验收。</div>
+          </div>
+          <label class="toggle" aria-label="开关强规划轻执行">
+            <input id="chk-light-exec" type="checkbox">
+            <span class="toggle-track"></span>
           </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>默认关闭。开启后优先于轻执行、Boost、卡壳排查和独立审查，也限制团队协作和工作流派工。仅批准计划不会授权派工。</p>
-              <p>说「请派一个子智能体检查测试」只授权一次，失败后由主会话接手。其他设置会保留，必跑测试仍生效，未完成的盲审保留待审状态。</p>
-            </div>
-          </details>
         </div>
-
-        <div class="toggle-item" id="row-pre-plan-review">
-          <label class="toggle-head" for="chk-pre-plan-review">
-            <div class="row-text">
-              <b id="pre-plan-review-label">写码前计划冷审</b>
-              <small id="pre-plan-review-help">大改动动工前，先让独立只读助手挑一遍刺，排查漏项和风险；单轮说「跳过计划审查」可跳过。</small>
-            </div>
-            <input id="chk-pre-plan-review" type="checkbox" role="switch" aria-labelledby="pre-plan-review-label" aria-describedby="pre-plan-review-help">
-          </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>默认关闭，全套餐可用。改 ≥3 个文件/高风险方案待审前，或「强规划·轻执行」派工前触发 1 轮内置只读 <code>research</code> 零聊天历史盲审（核查隐含假设、遗漏需求、边界矛盾并全仓检索跨文件引用方），消耗 1× 配额。</p>
-              <p>档位与成本提示：适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启。</p>
-            </div>
-          </details>
-        </div>
-
-        <div class="toggle-item" id="row-free-plan-review">
-          <label class="toggle-head" for="chk-free-plan-review">
-            <div class="row-text">
-              <b id="free-plan-review-label">完工后独立盲审</b>
-              <small id="free-plan-review-help">计划或轻执行改完代码后，派独立只读助手按原方案核对改动、引用方与测试结果。</small>
-            </div>
-            <input id="chk-free-plan-review" type="checkbox" role="switch" aria-labelledby="free-plan-review-label" aria-describedby="free-plan-review-help">
-          </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>默认关闭，全套餐可用。获批计划或轻执行 <code>self</code> 完工后，最多调用 1 轮内置只读 <code>research</code> 零历史盲审：逐条核销「已实现 / 遗漏 / 偏离原方案」、全仓搜索被改符号的跨文件引用方、核查测试断言弱化与原始终端证据，并在 Stop 阶段校验真实调起（漏调最多提醒 1 次），消耗 1× 配额。</p>
-            </div>
-          </details>
-        </div>
-
-        <label class="toggle-row" id="row-boost" hidden>
-          <div class="row-text">
-            <b>开启 <code>/boost</code> 自动接入</b>
-            <small>遇到死锁、竞态等难题，或反复修错仍失败时，自动切入会员 Boost 协助。</small>
+        <div id="light-exec-box" class="sub-box" hidden>
+          <div class="sub-label">内置轻量执行档位（1× 配额）</div>
+          <div class="seg-group">
+            <button type="button" class="seg-btn" data-light-model="flash">Flash</button>
+            <button type="button" class="seg-btn" data-light-model="flash_lite">Flash Lite</button>
+            <button type="button" class="seg-btn" data-light-model="same_low">本模型低思考 (same_low)</button>
           </div>
-          <input id="chk-boost" type="checkbox">
-        </label>
-
-        <div class="toggle-item" id="row-plan-boost" hidden>
-          <label class="toggle-head" for="chk-plan-boost">
-            <div class="row-text">
-              <b id="plan-boost-label">计划获批后自动用 Boost</b>
-              <small id="plan-boost-help">开启后，点「批准」或回复「按计划执行」时自动交给会员 Boost 执行。</small>
-            </div>
-            <input id="chk-plan-boost" type="checkbox" role="switch" aria-labelledby="plan-boost-label" aria-describedby="plan-boost-help">
-          </label>
-          <details class="rule-fold">
-            <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-            <div class="rule-fold-body">
-              <p>默认关闭，需同时开启上方 <code>/boost</code> 自动接入。适合单点深度或高耦合计划；多模块独立并行更建议用 <code>/swarm execute our plan</code>。</p>
-              <p>档位与成本提示：适合中低档模型或高危改动；顶配旗舰模型高思考模式下会额外消耗约 20%–55% 额度，按需开启。</p>
-            </div>
-          </details>
         </div>
-
-        <label class="toggle-row">
-          <div class="row-text">
-            <b>卡壳时自动换视角排查</b>
-            <small>反复修错没进展时，先停手不再盲改，派独立只读助手查清根因。</small>
-          </div>
-          <input id="chk-free-fb" type="checkbox">
-        </label>
-
-        <label class="toggle-row">
-          <div class="row-text">
-            <b>只读 Plan Mode 审批兜底</b>
-            <small>只读模式写不了方案文件时，直接在对话里输出方案等你确认，防止跳过审批。</small>
-          </div>
-          <input id="chk-plan-fb" type="checkbox">
-        </label>
       </div>
 
-      <div class="gate-section">
-        <div class="row-text">
-          <b>强规划 · 轻执行</b>
-          <small>全自动模式优先由主会话完成小任务。明确且能独立交付的大任务才考虑派工，额外交接和复核也会消耗时间与额度。</small>
-        </div>
-        <details class="rule-fold">
-          <summary><span class="fold-arrow" aria-hidden="true">▸</span><span>详细规则</span></summary>
-          <div class="rule-fold-body">
-            <p>仅派发官方内置 <code>self</code>（1× 原价，避开自定义 Agent 历史 4× 溢价），附带 <code>OWNS / DONE_WHEN</code> 边界与同错 2 次熔断。</p>
-            <p>小任务留在主会话。文件多或上下文长都不会单独触发派工。单文件需有实质开发和测试任务，并达到 XHigh ≥60k / 常规 ≥100k。同价模型仅 ≥120k 才隔离。</p>
-            <p>本模型低思考只用当前模型的 Low 档。High 或更高档可降档，Medium / Low 仅在 ≥120k 时隔离，Minimal 留在主会话。没有匹配项时由主会话完成并说明原因。</p>
-            <p>使用原生 Orchestrator 时自动跳过，避免套娃。</p>
-            <p>「关闭」仅拦截未经要求的降档 <code>self</code> 轻执行和向旧轻执行助手续派。要限制所有自动派工，请开启上方「禁止自动调用子智能体」。仅想限制本会话时，可说「禁止调用子智能体」（跨 <code>/compact</code> 持续生效，说「允许调用子智能体」解除）。</p>
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">6. 最终回复用大白话</span>
+            <div class="switch-desc">思考、排查、写码与验证保持完整专业深度，仅最终回复讲通俗大白话。</div>
           </div>
-        </details>
-
-        <div class="seg-grid" role="radiogroup" aria-label="强规划轻执行模式">
-          <button class="seg-btn" data-light-exec-mode="off" type="button">
-            <strong>关闭</strong>
-            <span>仅关轻执行</span>
-          </button>
-          <button class="seg-btn" data-light-exec-mode="plan_approved" type="button">
-            <strong>获批后派工</strong>
-            <span>你批准后再派</span>
-          </button>
-          <button class="seg-btn" data-light-exec-mode="auto" type="button">
-            <strong>全自动一条龙</strong>
-            <span>小改直接做，大任务按需派工</span>
-          </button>
-        </div>
-
-        <div id="light-exec-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">轻量助手档位（内置 <code>self</code>，1× 原价）</div>
-          <div class="seg-grid" role="radiogroup" aria-label="轻执行模型档位">
-            <button class="seg-btn" data-light-exec-model="flash" type="button">
-              <strong>flash（推荐）</strong>
-              <span>写码与测试更稳</span>
-            </button>
-            <button class="seg-btn" data-light-exec-model="flash_lite" type="button">
-              <strong>flash_lite</strong>
-              <span>仅限简单机械活</span>
-            </button>
-            <button class="seg-btn" data-light-exec-model="same_low" type="button">
-              <strong>本模型低思考</strong>
-              <span>same_low</span>
-            </button>
-          </div>
-          <div class="gate-sub-hint">
-            推荐「获批后派工 + flash」；使用原生 Orchestrator 时自动跳过防套娃。
-          </div>
-          <div id="light-exec-boost-warn" class="gate-warn-note" hidden>
-            已开启「计划获批后自动用 Boost」，批准计划时会优先走 Boost；想改用轻量执行请先关闭上方该开关。
-          </div>
+          <label class="toggle" aria-label="开关最终回复用大白话">
+            <input id="chk-plain" type="checkbox">
+            <span class="toggle-track"></span>
+          </label>
         </div>
       </div>
     </section>
 
-    <!-- 卡片 3：实时生效概览 -->
-    <section class="card">
-      <div class="status-bar">
-        <div class="status-line">
-          <span><span class="dot"></span><strong id="lbl-summary">加载中…</strong></span>
-        </div>
-        <div class="status-line" id="row-explicit-subagents-status" hidden>
-          <strong>已禁止自动调用子智能体。下列派工设置仅保留偏好。</strong>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-boost-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-gate-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-integrity-guard-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-strict-delivery-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-light-exec-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-pre-plan-review-status">—</span>
-        </div>
-        <div class="status-line">
-          <span class="status-muted" id="lbl-plan-review-status">—</span>
-        </div>
-        <div class="status-line" id="row-swarm-resume" hidden>
-          <span class="status-muted" id="lbl-active-mode-exempt">当前会话处于 Swarm 协调器豁免模式</span>
-          <button id="btn-resume-normal" class="link-btn" type="button">恢复普通会话</button>
-        </div>
-        <div class="status-line" id="row-stop-outcome" hidden>
-          <span class="status-muted" id="lbl-stop-outcome">—</span>
-        </div>
-        <div class="status-line" id="row-host-diagnostics" hidden>
-          <span class="status-muted" id="lbl-host-diagnostics">—</span>
-          <button id="btn-reset-diagnostics" class="link-btn" type="button">清零诊断</button>
-        </div>
-        <div class="status-line" style="margin-top:2px">
-          <span class="status-muted">累计自动拦截续跑：<strong id="lbl-total-retries">0</strong> 次</span>
-          <button id="btn-reset-stats" class="link-btn" type="button">清零统计</button>
+    <section class="card" aria-label="在线更新设置">
+      <h2 class="card-title">安全自更新（强制 Ed25519 + SHA-256 验签）</h2>
+
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">后台定时检查更新</span>
+            <div class="switch-desc">启动后与每 6 小时自动查新，发现新版时在顶部提示。</div>
+          </div>
+          <label class="toggle" aria-label="开关后台定时检查更新">
+            <input id="chk-auto-check" type="checkbox">
+            <span class="toggle-track"></span>
+          </label>
         </div>
       </div>
-      <label class="toggle-row" id="row-auto-update-check">
-        <div class="row-text">
-          <b id="auto-update-check-label">后台自动检查更新</b>
-          <small id="auto-update-check-help">允许后台定期检查新版本（为「自动更新」前置开关）；关闭后仍可点顶部「检查更新」手动查看。</small>
+
+      <div class="switch-item">
+        <div class="switch-row">
+          <div class="switch-meta">
+            <span class="switch-name">同主版本静默自动安装</span>
+            <div class="switch-desc">仅自动安装同大版本（如 5.0.x）且通过签名与校验的正式包，不跨大版本。</div>
+          </div>
+          <label class="toggle" aria-label="开关同主版本静默自动安装">
+            <input id="chk-auto-install" type="checkbox">
+            <span class="toggle-track"></span>
+          </label>
         </div>
-        <input id="chk-auto-update-check" type="checkbox" role="switch" checked aria-labelledby="auto-update-check-label" aria-describedby="auto-update-check-help">
-      </label>
-      <details id="update-source-fold" class="update-source-fold">
-        <summary>
-          <span class="fold-arrow" aria-hidden="true">▸</span>
-          <span>更新源：<strong id="lbl-update-source-current">自动</strong></span>
-        </summary>
-        <div class="update-source-pills" role="radiogroup" aria-label="更新源">
-          <button type="button" class="update-source-pill is-active" data-update-source="auto" aria-pressed="true">自动（按语言）</button>
-          <button type="button" class="update-source-pill" data-update-source="official" aria-pressed="false">官方直连</button>
-          <button type="button" class="update-source-pill" data-update-source="cn" aria-pressed="false">国内镜像</button>
+      </div>
+
+      <div class="switch-item">
+        <div class="sub-label">更新源</div>
+        <div class="seg-group">
+          <button type="button" class="seg-btn" data-update-source="auto">自动</button>
+          <button type="button" class="seg-btn" data-update-source="official">官方直连</button>
+          <button type="button" class="seg-btn" data-update-source="cn">国内镜像</button>
         </div>
-      </details>
-      <div class="hint-foot">
-        💡 口令：说 <code>这次最多重试 5 次</code>、<code>这次不用重试</code>、<code>这次跳过测试</code>、<code>跳过计划审查</code>（仅本轮）；说 <code>禁止调用子智能体</code>（本会话持续生效，跨 <code>/compact</code> 保留，说「允许调用子智能体」解除）。
       </div>
     </section>
-  </div>
 
-  <div id="toast" class="toast" hidden>已保存生效</div>
+    <div class="footer-note">配置保存于 plugin_data/agy-cmd/settings.v5.json（绝不修改旧 settings.json）</div>
+  </main>
+
+  <div id="toast" class="toast" hidden></div>
 
   <script>
     (() => {
-      "use strict";
-      const CSRF_TOKEN = "__AGY_CMD_CSRF__";
-      const GITHUB_REPO_URL = "https://github.com/zou172866/Antigravity-agy-cmd";
-      const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
-      const GH_STAR_CLI_CMD = "gh api -X PUT /user/starred/zou172866/Antigravity-agy-cmd";
-      let toastTimer = null;
-      let cachedStarPrompt = null;
-      let starPromptResolvedLocally = false;
-      let starPromptPersisted = false;
-      let starPromptInFlight = false;
-      let pendingStarResolution = null;
-      let starCopyHideTimer = null;
-      let deliveryCmdDirty = false;
-      let lastSavedDeliveryCmd = "";
-      let deliveryCmdEditSeq = 0;
-      let apiMutationSeq = 0;
-      let latestAppliedMutationSeq = 0;
-      let mutationQueue = Promise.resolve();
-      let pendingMutations = 0;
-      let lastRenderedData = null;
-      let currentPluginVersion = "";
-      let currentServerInstanceId = "";
-      let autoUpdateInstallEnabled = false;
-      let autoUpdateInstallPreference = false;
-      let autoUpdateInstallOverrideReason = "";
-      let versionReloadTimer = null;
-      let versionCheckSeq = 0;
-      const versionCheckState = {
-        checking: false,
-        updating: false,
-        updated: false,
-        reloadPending: false,
-        manual: false,
-        refreshedNoticeVersion: "",
-        refreshedAssetOnly: false,
-        dismissedVersion: "",
-        dismissedAutoNoticeVersion: "",
-        autoUpdatedNotice: null,
-        available: null,
-        lastCheck: null,
-        lastUpdate: null
-      };
+      const GITHUB_RELEASES_URL = "https://github.com/zou172866/Antigravity-agy-cmd/releases";
+      const $ = (id) => document.getElementById(id);
 
-      // Sync theme strictly from Antigravity's actual host --background luminance
-      // (never from OS prefers-color-scheme, avoiding dark-OS + light-App white text mismatch).
       function parseLuminance(raw) {
-        const s = String(raw || "").trim().toLowerCase();
+        if (!raw || typeof raw !== "string") return null;
+        const s = raw.trim().toLowerCase();
         if (!s || s === "transparent") return null;
-        if (s.startsWith("#")) {
-          const h = s.slice(1);
-          if (h.length === 3) {
-            const r = parseInt(h[0] + h[0], 16);
-            const g = parseInt(h[1] + h[1], 16);
-            const b = parseInt(h[2] + h[2], 16);
-            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-          }
-          if (h.length >= 6) {
-            const r = parseInt(h.slice(0, 2), 16);
-            const g = parseInt(h.slice(2, 4), 16);
-            const b = parseInt(h.slice(4, 6), 16);
-            return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
-          }
+        let r, g, b;
+        const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/.exec(s);
+        if (hex) {
+          const h = hex[1].length === 3 ? hex[1].split("").map((c) => c + c).join("") : hex[1];
+          r = parseInt(h.slice(0, 2), 16);
+          g = parseInt(h.slice(2, 4), 16);
+          b = parseInt(h.slice(4, 6), 16);
+        } else {
+          const rgb = /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/.exec(s);
+          if (!rgb) return null;
+          r = Number(rgb[1]);
+          g = Number(rgb[2]);
+          b = Number(rgb[3]);
         }
-        const m = s.match(/^rgba?\(([^)]+)\)$/);
-        if (m) {
-          const p = m[1].split(/[\s,/]+/).filter(Boolean).map(Number);
-          if (p.length >= 3 && p.every(Number.isFinite)) {
-            return (0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]) / 255;
-          }
-        }
-        return null;
+        return (0.299 * r + 0.587 * g + 0.114 * b) / 255;
       }
 
       function syncHostTheme() {
         const root = document.documentElement;
-        let computed = null;
-        try {
-          if (typeof window.getComputedStyle === "function") {
-            computed = window.getComputedStyle(root);
-          } else if (typeof getComputedStyle === "function") {
-            computed = getComputedStyle(root);
-          }
-        } catch {}
-        const hostVars = [
-          "--background",
-          "--surface-bg",
-          "--vscode-sideBar-background",
-          "--vscode-editor-background"
-        ];
+        const style = getComputedStyle(root);
         let lum = null;
-        for (const varName of hostVars) {
-          const inlineVal =
-            root.style && typeof root.style.getPropertyValue === "function"
-              ? String(root.style.getPropertyValue(varName) || "").trim()
-              : "";
-          const computedVal =
-            !inlineVal && computed && typeof computed.getPropertyValue === "function"
-              ? String(computed.getPropertyValue(varName) || "").trim()
-              : "";
-          const parsed = parseLuminance(inlineVal || computedVal);
+        for (const varName of [
+          "--background",
+          "--vscode-editor-background",
+          "--vscode-sideBar-background",
+          "--surface-background",
+          "--surface-bg"
+        ]) {
+          const val = root.style.getPropertyValue(varName) || style.getPropertyValue(varName);
+          const parsed = parseLuminance(val);
           if (parsed !== null) {
             lum = parsed;
             break;
           }
         }
-        if (lum !== null) {
-          root.setAttribute("data-color-scheme", lum < 0.42 ? "dark" : "light");
-        } else {
-          root.setAttribute("data-color-scheme", "light");
-        }
+        root.setAttribute("data-color-scheme", lum !== null && lum < 0.42 ? "dark" : "light");
       }
-
       window.addEventListener("message", (ev) => {
-        if (ev.data?.type === "theme-change") {
-          requestAnimationFrame(syncHostTheme);
-        }
+        if (ev.data?.type === "theme-change") requestAnimationFrame(syncHostTheme);
       });
       syncHostTheme();
 
-      const $ = (id) => document.getElementById(id);
-      const recoveryBannerEl = $("recovery-banner");
-      const recoveryCmdTextEl = $("recovery-cmd-text");
-      const onboardCard = $("onboard-card");
-      const btnAckOnboard = $("btn-ack-onboard");
-      const countBox = $("count-box");
-      const segCountSub = $("seg-count-sub");
-      const inpMax = $("inp-max");
-      const btnDec = $("btn-dec");
-      const btnInc = $("btn-inc");
-      const scopeSmart = $("scope-smart");
-      const scopeGoal = $("scope-goal");
-      const scopeAll = $("scope-all");
-      const freeNote = $("free-note");
-      const chkBoost = $("chk-boost");
-      const chkExplicitSubagents = $("chk-explicit-subagents");
-      const chkPlanBoost = $("chk-plan-boost");
-      const chkPrePlanReview = $("chk-pre-plan-review");
-      const chkFreePlanReview = $("chk-free-plan-review");
-      const chkFreeFb = $("chk-free-fb");
-      const chkPlanFb = $("chk-plan-fb");
-      const chkAutoUpdateCheck = $("chk-auto-update-check");
-      const autoUpdateInstallBtn = $("auto-update-install-btn");
-      const chkIntegrityGuard = $("chk-integrity-guard");
-      const chkStrictDelivery = $("chk-strict-delivery");
-      const chkDeliveryGate = $("chk-delivery-gate");
-      const chkReproBeforeFix = $("chk-repro-before-fix");
-      const chkAntiBloatGuard = $("chk-anti-bloat-guard");
-      const chkPlainExplainReminder = $("chk-plain-explain-reminder");
-      const chkConfirmRequirements = $("chk-confirm-requirements");
-      const chkExternalReview = $("chk-external-review");
-      const externalReviewBox = $("external-review-box");
-      const externalReviewExplicitWarn = $("external-review-explicit-warn");
-      const externalReviewOverlapWarn = $("external-review-overlap-warn");
-      const deliveryGateBox = $("delivery-gate-box");
-      const inpDeliveryCmd = $("inp-delivery-cmd");
-      const btnSaveDeliveryCmd = $("btn-save-delivery-cmd");
-      const btnClearDeliveryCmd = $("btn-clear-delivery-cmd");
-      const deliveryCmdError = $("delivery-cmd-error");
-      const deliveryOffWarn = $("delivery-off-warn");
-      const lblSummary = $("lbl-summary");
-      const lblBoostStatus = $("lbl-boost-status");
-      const lblGateStatus = $("lbl-gate-status");
-      const lblIntegrityGuardStatus = $("lbl-integrity-guard-status");
-      const lblStrictDeliveryStatus = $("lbl-strict-delivery-status");
-      const lblLightExecStatus = $("lbl-light-exec-status");
-      const lblPrePlanReviewStatus = $("lbl-pre-plan-review-status");
-      const lblPlanReviewStatus = $("lbl-plan-review-status");
-      const lightExecBox = $("light-exec-box");
-      const lightExecBoostWarn = $("light-exec-boost-warn");
-      const rowSwarmResume = $("row-swarm-resume");
-      const lblActiveModeExempt = $("lbl-active-mode-exempt");
-      const btnResumeNormal = $("btn-resume-normal");
-      const rowStopOutcome = $("row-stop-outcome");
-      const lblStopOutcome = $("lbl-stop-outcome");
-      const rowHostDiagnostics = $("row-host-diagnostics");
-      const lblHostDiagnostics = $("lbl-host-diagnostics");
-      const btnResetDiagnostics = $("btn-reset-diagnostics");
-      const lblTotalRetries = $("lbl-total-retries");
-      const btnResetStats = $("btn-reset-stats");
-      const toastEl = $("toast");
-      const paletteToggleBtn = $("palette-toggle-btn");
-      const paletteToggleLabel = $("palette-toggle-label");
-      const PALETTE_STORAGE_KEY = "agy-cmd-ui-palette";
-      const PALETTE_ORDER = ["macaron", "sakura", "classic"];
-      const PALETTE_META = {
-        macaron: {
-          label: "马卡龙",
-          title: "当前：马卡龙主题（点击切换至樱花粉雪）",
-          toast: "已切换至马卡龙主题",
-          pressed: "true"
-        },
-        sakura: {
-          label: "樱花粉雪",
-          title: "当前：樱花粉雪主题（点击切回经典配色）",
-          toast: "已切换至樱花粉雪主题",
-          pressed: "true"
-        },
-        classic: {
-          label: "经典",
-          title: "当前：经典主题（点击切回马卡龙配色）",
-          toast: "已切回经典主题",
-          pressed: "false"
-        }
-      };
-
-      function normalizePalette(value) {
-        return value === "classic" || value === "macaron" || value === "sakura" ? value : "macaron";
-      }
-
-      function readStoredPalette() {
-        try {
-          const storage = typeof window !== "undefined" ? window.localStorage : null;
-          const stored = storage && typeof storage.getItem === "function"
-            ? storage.getItem(PALETTE_STORAGE_KEY)
-            : null;
-          if (stored === "classic" || stored === "macaron" || stored === "sakura") return stored;
-        } catch {}
-        const root = document.documentElement;
-        const attr = root && typeof root.getAttribute === "function"
-          ? root.getAttribute("data-palette")
-          : null;
-        return normalizePalette(attr);
-      }
-
-      let currentPalette = readStoredPalette();
-
-      function applyPalette(palette, { persist = false, announce = false } = {}) {
-        const next = normalizePalette(palette);
-        const meta = PALETTE_META[next];
-        currentPalette = next;
-        const root = document.documentElement;
-        if (root && typeof root.setAttribute === "function") {
-          root.setAttribute("data-palette", next);
-        }
-        if (persist) {
-          try {
-            const storage = typeof window !== "undefined" ? window.localStorage : null;
-            if (storage && typeof storage.setItem === "function") {
-              storage.setItem(PALETTE_STORAGE_KEY, next);
-            }
-          } catch {}
-        }
-        if (paletteToggleLabel) {
-          paletteToggleLabel.textContent = meta.label;
-        }
-        if (paletteToggleBtn) {
-          if (typeof paletteToggleBtn.setAttribute === "function") {
-            paletteToggleBtn.setAttribute("aria-pressed", meta.pressed);
-            paletteToggleBtn.setAttribute("data-palette", next);
-          }
-          if (paletteToggleBtn.dataset) {
-            paletteToggleBtn.dataset.palette = next;
-          }
-          paletteToggleBtn.title = meta.title;
-          if (paletteToggleBtn.classList && typeof paletteToggleBtn.classList.toggle === "function") {
-            paletteToggleBtn.classList.toggle("is-macaron", next === "macaron");
-            paletteToggleBtn.classList.toggle("is-sakura", next === "sakura");
-          }
-        }
-        if (announce) {
-          showToast(meta.toast);
-        }
-      }
-
-      applyPalette(currentPalette);
-      if (paletteToggleBtn) {
-        paletteToggleBtn.addEventListener("click", () => {
-          const idx = PALETTE_ORDER.indexOf(currentPalette);
-          const next = PALETTE_ORDER[(idx >= 0 ? idx + 1 : 1) % PALETTE_ORDER.length];
-          applyPalette(next, {
-            persist: true,
-            announce: true
-          });
-        });
-      }
-      window.addEventListener("storage", (ev) => {
-        if (ev && (ev.key === PALETTE_STORAGE_KEY || ev.key === null)) {
-          applyPalette(normalizePalette(ev.newValue));
-        }
-      });
-      const githubStarLink = $("github-star-link");
-      const starBannerEl = $("star-milestone-banner");
-      const starBannerMsgEl = $("star-banner-msg");
-      const starBannerOpenBtn = $("star-banner-open-btn");
-      const starBannerDismissBtn = $("star-banner-dismiss-btn");
-      const starBannerCopyCliBtn = $("star-banner-copy-cli-btn");
-      const starBannerFeedbackEl = $("star-banner-feedback");
-      const versionCheckBtn = $("version-check-btn");
-      const versionCheckDot = $("version-check-dot");
-      const versionCheckLabel = $("version-check-label");
-      const versionBannerEl = $("version-update-banner");
+      const recoveryBanner = $("recovery-banner");
+      const corruptBanner = $("corrupt-banner");
+      const corruptDetail = $("corrupt-detail");
+      const versionBanner = $("version-banner");
       const versionStatusEl = $("version-status-text");
       const versionDetailEl = $("version-detail-text");
       const versionUpdateBtn = $("version-update-btn");
       const versionReleaseLink = $("version-release-link");
       const versionDismissBtn = $("version-dismiss-btn");
+      const versionCheckBtn = $("version-check-btn");
+      const versionCheckDot = $("version-check-dot");
+      const versionCheckLabel = $("version-check-label");
 
-      const retryModeBtns = Array.from(document.querySelectorAll("[data-retry-mode]"));
-      const presetBtns = Array.from(document.querySelectorAll("[data-preset]"));
-      const tierBtns = Array.from(document.querySelectorAll("[data-tier]"));
-      const lightExecModeBtns = Array.from(document.querySelectorAll("[data-light-exec-mode]"));
-      const lightExecModelBtns = Array.from(document.querySelectorAll("[data-light-exec-model]"));
-      const externalReviewerBtns = Array.from(document.querySelectorAll("[data-external-reviewer]"));
-      const externalReviewEffortBtns = Array.from(document.querySelectorAll("[data-external-review-effort]"));
-      const scopeRadios = Array.from(document.querySelectorAll('input[name="retry-scope"]'));
+      const chkRepro = $("chk-repro");
+      const chkAntiBloat = $("chk-antibloat");
+      const chkConfirm = $("chk-confirm");
+      const chkExtReview = $("chk-ext-review");
+      const extReviewBox = $("ext-review-box");
+      const extEffortWrap = $("ext-effort-wrap");
+      const extCustomWrap = $("ext-custom-wrap");
+      const inpExtCustom = $("inp-ext-custom");
+      const btnSaveExtCustom = $("btn-save-ext-custom");
+      const chkLightExec = $("chk-light-exec");
+      const lightExecBox = $("light-exec-box");
+      const chkPlain = $("chk-plain");
+      const chkAutoCheck = $("chk-auto-check");
+      const chkAutoInstall = $("chk-auto-install");
+      const toastEl = $("toast");
 
-      function setElementHidden(el, isHidden) {
-        if (!el) return;
-        const hide = Boolean(isHidden);
-        el.hidden = hide;
-        if (el.classList) {
-          if (hide) el.classList.add("hidden");
-          else el.classList.remove("hidden");
-        }
-      }
+      const reviewerBtns = Array.from(document.querySelectorAll("[data-reviewer]"));
+      const effortBtns = Array.from(document.querySelectorAll("[data-effort]"));
+      const lightModelBtns = Array.from(document.querySelectorAll("[data-light-model]"));
+      const updateSourceBtns = Array.from(document.querySelectorAll("[data-update-source]"));
+
+      let toastTimer = null;
+      let lastData = null;
+      let currentVersion = "";
+      let customDraftMode = false;
+      let customInputDirty = false;
+      let customInputVersion = 0;
+      let mutSeq = 0;
+      let versionSeq = 0;
+      let pendingMutations = 0;
+      let autoInstallPending = 0;
+      let mutationQueue = Promise.resolve();
+
+      const versionState = {
+        checking: false,
+        updating: false,
+        updated: false,
+        manual: false,
+        available: null,
+        lastCheck: null,
+        lastUpdate: null,
+        autoNotice: null,
+        dismissedVersion: "",
+        dismissedAutoVersion: ""
+      };
 
       function showToast(msg) {
         clearTimeout(toastTimer);
         toastEl.textContent = msg;
         toastEl.hidden = false;
-        toastTimer = setTimeout(() => { toastEl.hidden = true; }, 1800);
+        toastTimer = setTimeout(() => { toastEl.hidden = true; }, 2000);
       }
 
-      let lastRenderedStateSig = "";
-      let unchangedPollStreak = 0;
-      let pollSkipRemaining = 0;
-      const POLL_BACKOFF_SKIPS = [0, 1, 3, 4];
-
-      function resetPollBackoff({ invalidateSnapshot = false } = {}) {
-        unchangedPollStreak = 0;
-        pollSkipRemaining = 0;
-        if (invalidateSnapshot) lastRenderedStateSig = "";
-      }
-
-      async function postJson(pathname, bodyObj, { keepalive = false } = {}) {
-        const headers = { "Content-Type": "application/json" };
-        if (!window.sidecar?.fetch && CSRF_TOKEN) headers["X-Agy-Cmd-Csrf"] = CSRF_TOKEN;
-        const fetchFn = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window);
-        const opts = { method: "POST", headers, body: JSON.stringify(bodyObj) };
-        if (keepalive) opts.keepalive = true;
-        return fetchFn(pathname, opts);
-      }
-
-      async function callApi(pathname, payload = {}, options = {}) {
-        if (pathname !== "/api/state") resetPollBackoff({ invalidateSnapshot: true });
-        const convId = options.includeConvId !== false ? (window.sidecar?.conversationId || "") : "";
-        const res = await postJson(pathname, convId ? { conversationId: convId, ...payload } : payload, { keepalive: true });
-        const data = await res.json().catch(() => ({}));
-        if (!res.ok || data.ok === false) throw new Error(data.error || `HTTP ${res.status}`);
-        return data;
-      }
-
-      async function callVersionApi(pathname, payload = {}) {
-        const res = await postJson(pathname, payload);
-        const data = await res.json().catch(() => null);
-        return { ok: Boolean(res?.ok), status: res?.status || 0, data };
-      }
-
-      function resolveUiUpdateLang() {
-        const navLang = typeof navigator !== "undefined" && typeof navigator.language === "string" ? navigator.language : "";
-        const docLang = typeof document !== "undefined" && document.documentElement?.lang ? document.documentElement.lang : "";
-        const raw = (navLang || docLang || "").trim();
-        return raw ? raw.slice(0, 16) : "";
+      async function postApi(pathname, bodyObj = {}) {
+        try {
+          const fetchFn = window.sidecar?.fetch ? window.sidecar.fetch.bind(window.sidecar) : window.fetch.bind(window);
+          const res = await fetchFn(pathname, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(bodyObj)
+          });
+          let data;
+          try {
+            data = await res.json();
+          } catch {
+            return {
+              ok: false,
+              status: res?.status || 0,
+              data: { ok: false, status: "error", reason: "invalidResponse", error: "服务返回了损坏或不完整的响应数据" }
+            };
+          }
+          if (!data || typeof data !== "object" || Array.isArray(data)) {
+            return {
+              ok: false,
+              status: res?.status || 0,
+              data: { ok: false, status: "error", reason: "invalidResponse", error: "服务返回了损坏或不完整的响应数据" }
+            };
+          }
+          return { ok: Boolean(res?.ok), status: res?.status || 0, data };
+        } catch {
+          return { ok: false, status: 0, data: { ok: false, status: "error", reason: "network" } };
+        }
       }
 
       function isSafeReleaseUrl(url) {
         return typeof url === "string" && url.startsWith(`${GITHUB_RELEASES_URL}/`);
       }
 
-      function setVersionPillText(ver) {
-        if (!ver) return;
-        currentPluginVersion = String(ver).replace(/^v/, "");
-        const pills = document.querySelectorAll ? document.querySelectorAll(".ver-pill") : [];
-        if (pills && pills.length > 0) {
-          pills[0].textContent = `v${currentPluginVersion}`;
-        }
-      }
-
-      function formatRateLimitError(retryAt) {
-        if (typeof retryAt !== "number" || !Number.isFinite(retryAt) || retryAt <= Date.now()) {
-          return "已触发 GitHub API 频率限制，请稍后重试。";
-        }
-        try {
-          const time = new Intl.DateTimeFormat(undefined, {
-            hour: "2-digit",
-            minute: "2-digit",
-            second: "2-digit",
-            hourCycle: "h23"
-          }).format(retryAt);
-          return `已触发 GitHub API 频率限制，请在 ${time} 后重试。`;
-        } catch {
-          return "已触发 GitHub API 频率限制，请稍后重试。";
-        }
-      }
-
-      function formatVersionError(payload, isUpdate) {
+      function formatError(payload, isUpdate) {
         const reason = payload?.reason || "";
-        if (reason === "rateLimit") return formatRateLimitError(payload?.retryAt);
-        if (reason === "http") return `GitHub 返回 HTTP ${payload?.httpStatus || "--"}。`;
-        const messages = {
+        const map = {
           timeout: "连接 GitHub 超时。",
-          noRelease: "未找到已发布的 GitHub Release。",
-          invalidRelease: "GitHub Release 版本元数据无效。",
+          noRelease: "未找到已发布的 Release。",
+          invalidRelease: "版本清单无效或未通过签名校验。",
+          invalidResponse: "服务返回了损坏或不完整的响应数据，请重试。",
+          settingsCorrupt: "配置文件 settings.v5.json 已损坏，请先修复或移走该文件后重试。",
           network: "连接 GitHub 时发生网络错误。",
-          localVersion: "无法读取本地插件版本号。",
+          rateLimit: "已触发 GitHub API 频率限制，请稍后重试。",
           busy: "正在执行另一次更新，请稍候。",
-          releaseChanged: "目标版本或发行资产已变化，请重新检查更新。",
-          noVerifiedAsset: "当前发布缺少带 SHA-256 摘要的正式资产。请查看 GitHub Release，或使用本机安装脚本更新。",
-          unverifiedSignature: "当前更新信息缺少有效的 Ed25519 签名验证，已拦截自动静默安装。",
-          releaseCheck: "连接 GitHub 检查版本时失败。",
-          download: "从 GitHub 下载更新压缩包失败。",
-          redirect: "下载更新包时拦截到未授权的重定向域名。",
-          size: "更新压缩包体积超出安全上限。",
-          integrity: "更新压缩包 SHA-256 完整性校验失败。",
-          archive: "更新压缩包完整性或路径安全校验失败。",
-          version: "更新包内版本号与目标 Release 不一致。",
-          incomplete: "更新包缺少必需运行文件或权限校验未通过。",
+          releaseChanged: "线上版本或资产已变化，请重新检查。",
+          noVerifiedAsset: "该发布缺少带 SHA-256 校验的正式包，请前往 Releases 页面手动下载。",
+          unverifiedSignature: "该发布缺少有效的 Ed25519 签名，已阻止安装（请检查最新签名发布或手动安装）。",
+          download: "下载更新压缩包失败。",
+          redirect: "拦截到未授权的重定向域名。",
+          size: "更新包体积超出安全上限。",
+          integrity: "更新包 SHA-256 校验失败。",
+          archive: "更新包完整性或路径安全校验失败。",
+          version: "更新包内版本号与目标发布不一致。",
+          incomplete: "更新包缺少必需文件。",
           notInstalled: "仅支持对已安装的 agy-cmd 插件目录执行在线自更新。",
-          managedByHost: "当前插件由 Antigravity 插件管理器（Marketplace / agy plugin）托管，请直接通过 Customizations 或 agy plugin 更新。",
-          gitCheckout: "检测到当前运行在 Git 源码目录中，请使用 git pull 或重新运行安装脚本升级。",
-          permission: "替换插件文件时权限不足。",
-          locked: "部分插件文件被运行中进程占用，请关闭 Antigravity 或改用命令行脚本更新。",
-          pathConflict: "替换目标存在文件/目录或符号链接冲突。",
-          recovery: "更新与回滚均失败，已保留备份目录以便手动恢复。"
+          managedByHost: "当前插件由插件管理器托管，请通过插件管理器更新。",
+          gitCheckout: "当前为 Git 源码目录，请使用 git pull 更新。",
+          permission: "替换文件权限不足。",
+          locked: "部分文件被占用，请重启后再试。",
+          pathConflict: "存在文件或符号链接冲突。",
+          recovery: "更新与回滚均失败，已保留备份以便手动恢复。"
         };
-        const base = messages[reason] || (isUpdate ? "替换已安装插件文件时出错。" : "连接 GitHub 时发生网络错误。");
-        const restored = isUpdate && payload?.diagnostics?.restored === true ? " 已自动回滚恢复原版本文件。" : "";
-        return base + restored;
+        const base = map[reason] || (isUpdate ? "更新失败。" : "检查更新失败。");
+        return base + (isUpdate && payload?.diagnostics?.restored ? " 已自动回滚原版本。" : "");
       }
 
-      function renderVersionUpdateUi() {
-        const avail = versionCheckState.available;
+      function renderVersionBanner() {
+        const avail = versionState.available;
         const hasUpdate = Boolean(avail && avail.latestVersion);
-        const isDismissed =
-          hasUpdate &&
-          !versionCheckState.updating &&
-          !versionCheckState.updated &&
-          versionCheckState.dismissedVersion === avail.latestVersion &&
-          !versionCheckState.manual &&
-          versionCheckState.lastUpdate?.status !== "error";
-
+        const dismissed = hasUpdate && !versionState.manual && versionState.dismissedVersion === avail.latestVersion;
         const autoNotice =
-          versionCheckState.autoUpdatedNotice &&
-          versionCheckState.autoUpdatedNotice.version &&
-          versionCheckState.dismissedAutoNoticeVersion !== versionCheckState.autoUpdatedNotice.version
-            ? versionCheckState.autoUpdatedNotice
+          versionState.autoNotice &&
+          versionState.autoNotice.status === "updated" &&
+          versionState.dismissedAutoVersion !== versionState.autoNotice.version
+            ? versionState.autoNotice
             : null;
 
-        let state = "";
-        if (versionCheckState.updating) state = "updating";
-        else if (versionCheckState.updated) state = "updated";
-        else if (versionCheckState.checking && versionCheckState.manual) state = "checking";
-        else if (versionCheckState.lastUpdate?.status === "error") state = "error";
-        else if (versionCheckState.manual && versionCheckState.lastCheck?.status === "error") state = "check-error";
-        else if (hasUpdate && !isDismissed) state = "available";
-        else if (versionCheckState.manual && versionCheckState.lastCheck?.status === "current") state = "current";
-        else if (autoNotice) state = "auto-updated";
+        let mode = "";
+        if (versionState.updating) mode = "updating";
+        else if (versionState.updated) mode = "updated";
+        else if (versionState.checking && versionState.manual) mode = "checking";
+        else if (versionState.lastUpdate?.status === "error") mode = "error";
+        else if (versionState.manual && versionState.lastCheck?.status === "error") mode = "check-error";
+        else if (hasUpdate && !dismissed) mode = "available";
+        else if (versionState.manual && versionState.lastCheck?.status === "current") mode = "current";
+        else if (autoNotice) mode = "auto-updated";
 
-        if (versionCheckBtn) {
-          versionCheckBtn.disabled = versionCheckState.checking || versionCheckState.updating;
-          versionCheckBtn.classList.toggle("has-update", hasUpdate && !versionCheckState.updated);
-        }
-        setElementHidden(versionCheckDot, !(hasUpdate && !versionCheckState.updated));
-        if (versionCheckLabel) {
-          if (versionCheckState.checking) versionCheckLabel.textContent = "检查中...";
-          else if (versionCheckState.updating) versionCheckLabel.textContent = "正在更新...";
-          else versionCheckLabel.textContent = "检查更新";
-        }
+        versionCheckBtn.disabled = versionState.checking || versionState.updating;
+        versionCheckDot.hidden = !(hasUpdate && !versionState.updated);
+        versionCheckLabel.textContent = versionState.checking
+          ? "检查中..."
+          : versionState.updating
+            ? "更新中..."
+            : "检查更新";
 
-        if (!versionBannerEl) return;
-        versionBannerEl.dataset.state = state;
-        setElementHidden(versionBannerEl, !state);
-        if (!state) return;
+        versionBanner.hidden = !mode;
+        versionBanner.className = "banner";
+        if (!mode) return;
 
-        let titleText = "";
-        let detailText = "";
-        let showUpdateBtn = false;
-        let updateBtnText = "立即更新";
-        let releaseHref = "";
-        let releaseLabel = "查看更新说明";
+        let title = "";
+        let detail = "";
+        let showUpdate = false;
+        let updateLabel = "立即更新";
+        let linkHref = "";
+        let showDismiss = true;
 
-        if (state === "checking") {
-          titleText = "正在向 GitHub Releases 检查更新…";
-        } else if (state === "current") {
-          const ver = versionCheckState.lastCheck?.currentVersion || currentPluginVersion || "--";
-          titleText = `当前已是最新版本（v${ver}）。`;
-        } else if (state === "available") {
-          titleText = `发现新版本：v${avail.currentVersion || currentPluginVersion || "--"} → v${avail.latestVersion}`;
-          showUpdateBtn = true;
-          if (avail.assetUrl && avail.assetSha256) {
-            if (versionCheckState.refreshedNoticeVersion === avail.latestVersion) {
-              detailText = versionCheckState.refreshedAssetOnly
-                ? `线上 v${avail.latestVersion} 发行资产摘要已更新（SHA-256 ${avail.assetSha256}），请再次点击「立即更新」确认安装。`
-                : `线上已发布更新版本 v${avail.latestVersion}（SHA-256 ${avail.assetSha256}），请再次点击「立即更新」确认安装。`;
-            } else {
-              detailText = `待校验资产：${avail.assetName || "正式发行包"} · SHA-256 ${avail.assetSha256}`;
-            }
+        if (mode === "checking") {
+          title = "正在检查新版本…";
+          showDismiss = false;
+        } else if (mode === "current") {
+          versionBanner.classList.add("banner-ok");
+          title = `当前已是最新版本（v${versionState.lastCheck?.currentVersion || currentVersion || "--"}）`;
+        } else if (mode === "available") {
+          title = `发现新版本：v${avail.currentVersion || currentVersion || "--"} → v${avail.latestVersion}`;
+          if (avail.manifestVerified && avail.assetUrl && avail.assetSha256) {
+            detail = `已通过 Ed25519 签名 · ${avail.assetName} · SHA-256 ${avail.assetSha256.slice(0, 16)}…`;
+            showUpdate = true;
           } else {
-            detailText = formatVersionError({ reason: "noVerifiedAsset" }, true);
-            updateBtnText = "重新检查";
+            detail = "该版本来自未签名清单，仅作展示，请点击下方链接前往 Releases 手动安装。";
           }
-          releaseHref = isSafeReleaseUrl(avail.releaseUrl) ? avail.releaseUrl : GITHUB_RELEASES_URL;
-        } else if (state === "updating") {
-          titleText = "正在下载并校验更新包…";
-          const assetPart = avail?.assetName ? ` · ${avail.assetName}` : "";
-          detailText = `v${avail?.currentVersion || currentPluginVersion || "--"} → v${avail?.latestVersion || "--"}${assetPart}`;
-        } else if (state === "updated") {
-          const targetVer = versionCheckState.lastUpdate?.version || avail?.latestVersion || "--";
-          const verifiedAsset = versionCheckState.lastUpdate?.verifiedAssetName || avail?.assetName || "";
-          const verifiedSha = versionCheckState.lastUpdate?.verifiedSha256 || "";
-          const verifyPart = verifiedSha
-            ? `已通过 SHA-256 校验（${verifiedAsset || "正式发行包"} · ${verifiedSha}）。`
-            : "";
-          titleText = `已更新至 v${targetVer}`;
-          detailText =
-            verifyPart +
-            (versionCheckState.reloadPending
-              ? "正在重载面板… 重启或重载 Antigravity 后 Hooks 与规则将生效。"
-              : "插件文件已更新完成，请重新加载窗口或重启 Antigravity 生效。");
-        } else if (state === "auto-updated") {
-          const prevPart = autoNotice.previousVersion ? `（原 v${autoNotice.previousVersion}）` : "";
-          const verifyPart = autoNotice.verifiedSha256
-            ? `已通过 SHA-256 校验（${autoNotice.assetName || "正式发行包"} · ${autoNotice.verifiedSha256}）。`
-            : "";
-          titleText = `已自动更新至 v${autoNotice.version}${prevPart}`;
-          detailText = `${verifyPart}面板已自动重载；重载窗口或重启 Antigravity 后规则与配置将完整生效。`;
-          releaseHref = isSafeReleaseUrl(autoNotice.releaseUrl) ? autoNotice.releaseUrl : GITHUB_RELEASES_URL;
-        } else if (state === "check-error") {
-          titleText = "检查更新失败。";
-          detailText = formatVersionError(versionCheckState.lastCheck, false);
-          showUpdateBtn = true;
-          updateBtnText = "重试";
-          if (versionCheckState.lastCheck?.reason === "rateLimit") {
-            releaseHref = GITHUB_RELEASES_URL;
-            releaseLabel = "手动下载";
-          }
-        } else if (state === "error") {
-          titleText = "更新失败。";
-          detailText = formatVersionError(versionCheckState.lastUpdate, true);
-          showUpdateBtn = true;
-          updateBtnText = "重试";
-          releaseHref = isSafeReleaseUrl(avail?.releaseUrl) ? avail.releaseUrl : GITHUB_RELEASES_URL;
-          releaseLabel = "手动下载";
+          linkHref = isSafeReleaseUrl(avail.releaseUrl) ? avail.releaseUrl : GITHUB_RELEASES_URL;
+        } else if (mode === "updating") {
+          title = `正在下载、验签并安装 v${avail?.latestVersion || "--"}…`;
+          showDismiss = false;
+        } else if (mode === "updated") {
+          versionBanner.classList.add("banner-ok");
+          const ver = versionState.lastUpdate?.version || "--";
+          title = `已安全更新至 v${ver}`;
+          detail = "面板将自动重启生效；重新加载或重启 Antigravity 后 Hook 与规则即生效。";
+          showDismiss = false;
+        } else if (mode === "auto-updated") {
+          versionBanner.classList.add("banner-ok");
+          title = `后台已静默更新至 v${autoNotice.version}`;
+          detail = "已通过 Ed25519 签名与 SHA-256 校验，重启 Antigravity 后新规则完整生效。";
+          linkHref = isSafeReleaseUrl(autoNotice.releaseUrl) ? autoNotice.releaseUrl : "";
+        } else if (mode === "check-error") {
+          versionBanner.classList.add("banner-danger");
+          title = "检查更新失败";
+          detail = formatError(versionState.lastCheck, false);
+          showUpdate = true;
+          updateLabel = "重试";
+        } else if (mode === "error") {
+          versionBanner.classList.add("banner-danger");
+          title = "更新失败";
+          detail = formatError(versionState.lastUpdate, true);
+          showUpdate = true;
+          updateLabel = "重试";
+          linkHref = isSafeReleaseUrl(avail?.releaseUrl) ? avail.releaseUrl : GITHUB_RELEASES_URL;
         }
 
-        if (versionStatusEl) versionStatusEl.textContent = titleText;
-        if (versionDetailEl) {
-          versionDetailEl.textContent = detailText;
-          setElementHidden(versionDetailEl, !detailText);
-        }
-        if (versionUpdateBtn) {
-          versionUpdateBtn.textContent = updateBtnText;
-          versionUpdateBtn.disabled = versionCheckState.updating || versionCheckState.checking;
-          setElementHidden(versionUpdateBtn, !showUpdateBtn);
-        }
-        if (versionReleaseLink) {
-          if (releaseHref) {
-            versionReleaseLink.href = releaseHref;
-            versionReleaseLink.textContent = releaseLabel;
-          }
-          setElementHidden(versionReleaseLink, !releaseHref);
-        }
-        if (versionDismissBtn) {
-          versionDismissBtn.disabled = versionCheckState.updating;
-          versionDismissBtn.textContent = state === "auto-updated" ? "知道了" : "关闭";
-          setElementHidden(versionDismissBtn, versionCheckState.updating);
-        }
+        versionStatusEl.textContent = title;
+        versionDetailEl.textContent = detail;
+        versionDetailEl.hidden = !detail;
+        versionUpdateBtn.hidden = !showUpdate;
+        versionUpdateBtn.textContent = updateLabel;
+        versionReleaseLink.hidden = !linkHref;
+        if (linkHref) versionReleaseLink.href = linkHref;
+        versionDismissBtn.hidden = !showDismiss;
       }
 
-      async function checkForUpdates(manual = false, { fresh = false, supersede = false } = {}) {
-        if (versionCheckState.updating || (versionCheckState.checking && !supersede)) return null;
-        const mySeq = ++versionCheckSeq;
-        versionCheckState.checking = true;
-        versionCheckState.manual = Boolean(manual);
-        if (manual) {
-          versionCheckState.updated = false;
-          versionCheckState.lastCheck = null;
-          versionCheckState.lastUpdate = null;
-          versionCheckState.refreshedNoticeVersion = "";
-          versionCheckState.refreshedAssetOnly = false;
-          versionCheckState.dismissedVersion = "";
-        }
-        renderVersionUpdateUi();
-        try {
-          const payload = { mode: manual ? "manual" : "auto" };
-          if (fresh) payload.fresh = true;
-          const uiLang = resolveUiUpdateLang();
-          if (uiLang && !uiLang.toLowerCase().startsWith("zh")) payload.lang = uiLang;
-          const res = await callVersionApi("/api/version", payload);
-          if (mySeq !== versionCheckSeq) return null;
-          const data = res?.data;
-          if (!data || typeof data.status !== "string" || !["update", "current", "idle", "error"].includes(data.status)) {
-            if (manual) {
-              versionCheckState.available = null;
-              versionCheckState.lastCheck = {
-                status: "error",
-                reason: !res.ok && res.status > 0 ? "http" : "network",
-                ...(!res.ok && res.status > 0 ? { httpStatus: res.status } : {})
-              };
-            }
-            return null;
-          }
-          versionCheckState.lastCheck = data;
-          if (data.status === "update" && typeof data.latestVersion === "string" && data.latestVersion) {
-            versionCheckState.available = data;
-            versionCheckState.updated = false;
-          } else if (data.status === "current" || (manual && data.status === "error")) {
-            versionCheckState.available = null;
-          }
-          return data;
-        } catch {
-          if (mySeq !== versionCheckSeq) return null;
-          if (manual) {
-            versionCheckState.available = null;
-            versionCheckState.lastCheck = { status: "error", reason: "network" };
-          }
-          return null;
-        } finally {
-          if (mySeq === versionCheckSeq) {
-            versionCheckState.checking = false;
-            renderVersionUpdateUi();
-          }
-        }
+      function renderReviewerControls(settings) {
+        const activeReviewer = customDraftMode ? "custom" : (settings.externalReviewer || "auto");
+        reviewerBtns.forEach((b) => b.classList.toggle("active", b.dataset.reviewer === activeReviewer));
+        effortBtns.forEach((b) => b.classList.toggle("active", b.dataset.effort === (settings.externalReviewEffort || "max")));
+        const isCustom = activeReviewer === "custom";
+        extEffortWrap.hidden = isCustom;
+        extCustomWrap.hidden = !isCustom;
       }
 
-      function handleVersionButtonClick() {
-        return checkForUpdates(true, { fresh: true });
+      function renderSettingsControls(data) {
+        const s = data.settings || {};
+        chkRepro.checked = s.reproBeforeFixEnabled === true;
+        chkAntiBloat.checked = s.antiBloatGuardEnabled === true;
+        chkConfirm.checked = s.confirmRequirementsEnabled === true;
+        chkExtReview.checked = s.externalReviewEnabled === true;
+        chkLightExec.checked = s.lightExecutorEnabled === true;
+        chkPlain.checked = s.plainExplainReminderEnabled === true;
+
+        extReviewBox.hidden = !chkExtReview.checked;
+        renderReviewerControls(s);
+        if (!customInputDirty && document.activeElement !== inpExtCustom) {
+          inpExtCustom.value = s.externalReviewerCustom || "";
+        }
+
+        lightExecBox.hidden = !chkLightExec.checked;
+        lightModelBtns.forEach((b) => b.classList.toggle("active", b.dataset.lightModel === (s.lightExecutorModel || "flash")));
+
+        const checkEnvLock = data.autoUpdateCheckOverrideReason === "env_disabled" || data.autoUpdateCheckOverrideReason === "env_enabled";
+        const installEnvLock = data.autoUpdateInstallOverrideReason === "env_disabled" || data.autoUpdateInstallOverrideReason === "env_enabled";
+        chkAutoCheck.checked = data.autoUpdateCheckEffective !== false;
+        chkAutoCheck.disabled = checkEnvLock;
+        chkAutoInstall.checked = data.autoUpdateInstallEffective === true;
+        chkAutoInstall.disabled = installEnvLock || autoInstallPending > 0;
+
+        const srcVal = s.updateSource || "auto";
+        updateSourceBtns.forEach((b) => b.classList.toggle("active", b.dataset.updateSource === srcVal));
       }
 
-      function pollForUpdatedRestart(targetVersion, attempt = 0, prevInstanceId = currentServerInstanceId) {
-        if (versionReloadTimer !== null) {
-          clearTimeout(versionReloadTimer);
-          versionReloadTimer = null;
+      function renderState(data, { syncVersion = true } = {}) {
+        lastData = data;
+        corruptBanner.hidden = true;
+        recoveryBanner.hidden = !data.updateRecoveryNeeded;
+        if (data.version) {
+          currentVersion = data.version;
+          const pill = document.querySelector(".ver-pill");
+          if (pill) pill.textContent = `v${data.version}`;
         }
-        if (attempt >= 16) {
-          versionCheckState.reloadPending = false;
-          renderVersionUpdateUi();
-          return;
-        }
-        versionReloadTimer = setTimeout(async () => {
-          versionReloadTimer = null;
-          try {
-            const st = await callApi("/api/state", {});
-            const runningVer =
-              typeof st?.runningVersion === "string" && st.runningVersion
-                ? st.runningVersion.replace(/^v/, "")
-                : typeof st?.version === "string"
-                  ? st.version.replace(/^v/, "")
-                  : "";
-            const nextInstanceId = typeof st?.serverInstanceId === "string" ? st.serverInstanceId : "";
-            const restarted =
-              prevInstanceId && nextInstanceId
-                ? nextInstanceId !== prevInstanceId && runningVer === targetVersion
-                : runningVer === targetVersion;
-            if (restarted) {
-              if (typeof window?.location?.reload === "function") {
-                window.location.reload();
-                return;
-              }
-            }
-          } catch {}
-          pollForUpdatedRestart(targetVersion, attempt + 1, prevInstanceId);
-        }, 750);
-      }
 
-      async function runPluginUpdate() {
-        const available = versionCheckState.available;
-        const targetVersion = available?.latestVersion;
-        if (!targetVersion || versionCheckState.updating || versionCheckState.checking) return null;
-        versionCheckState.updating = true;
-        versionCheckState.updated = false;
-        versionCheckState.lastUpdate = null;
-        versionCheckState.refreshedNoticeVersion = "";
-        versionCheckState.refreshedAssetOnly = false;
-        versionCheckState.manual = true;
-        renderVersionUpdateUi();
-        try {
-          const updatePayload = {
-            version: targetVersion,
-            assetName: available.assetName,
-            assetUrl: available.assetUrl,
-            assetSha256: available.assetSha256
-          };
-          const uiLang = resolveUiUpdateLang();
-          if (uiLang) updatePayload.lang = uiLang;
-          const res = await callVersionApi("/api/update", updatePayload);
-          const data = res?.data;
-          if (!data || (data.status !== "updated" && data.status !== "error")) {
-            versionCheckState.lastUpdate = { status: "error", reason: "install" };
-            return versionCheckState.lastUpdate;
-          }
-          versionCheckState.lastUpdate = data;
-          if (data.status === "updated") {
-            const nextVer = data.version || targetVersion;
-            versionCheckState.updated = true;
-            versionCheckState.available = null;
-            versionCheckState.reloadPending = Boolean(window?.sidecar);
-            setVersionPillText(nextVer);
-            if (versionCheckState.reloadPending) {
-              pollForUpdatedRestart(nextVer, 0, currentServerInstanceId);
-            }
-          } else if (data.status === "error" && data.reason === "releaseChanged") {
-            const freshRel =
-              data.latestRelease &&
-              typeof data.latestRelease === "object" &&
-              typeof data.latestRelease.latestVersion === "string" &&
-              data.latestRelease.latestVersion
-                ? data.latestRelease
-                : null;
-            if (freshRel) {
-              versionCheckState.available = { status: "update", ...freshRel };
-              versionCheckState.refreshedNoticeVersion = freshRel.latestVersion;
-              versionCheckState.refreshedAssetOnly = freshRel.latestVersion === targetVersion;
-              versionCheckState.lastUpdate = null;
-              versionCheckState.dismissedVersion = "";
-            } else if (data.alreadyCurrent === true) {
-              const resolvedCur =
-                (typeof data.currentVersion === "string" && data.currentVersion) ||
-                currentPluginVersion ||
-                "";
-              if (typeof data.currentVersion === "string" && data.currentVersion) {
-                setVersionPillText(data.currentVersion);
-              }
-              versionCheckState.available = null;
-              versionCheckState.lastUpdate = null;
-              versionCheckState.lastCheck = {
-                ok: true,
-                status: "current",
-                currentVersion: resolvedCur
-              };
-            } else {
-              versionCheckState.available = null;
+        renderSettingsControls(data);
+
+        if (syncVersion && !versionState.checking && !versionState.updating && !versionState.updated) {
+          if (data.autoCheckRelease?.status === "update") {
+            versionState.available = data.autoCheckRelease;
+          } else if (data.autoCheckRelease === null) {
+            versionState.available = null;
+            if (versionState.lastCheck?.status === "update") {
+              versionState.lastCheck = null;
             }
           }
-          return data;
-        } catch {
-          versionCheckState.lastUpdate = { status: "error", reason: "network" };
-          return versionCheckState.lastUpdate;
-        } finally {
-          versionCheckState.updating = false;
-          renderVersionUpdateUi();
         }
-      }
-
-      function handleVersionUpdateClick() {
-        const available = versionCheckState.available;
-        if (
-          (available && (!available.assetUrl || !available.assetSha256)) ||
-          ["releaseChanged", "noVerifiedAsset"].includes(versionCheckState.lastUpdate?.reason) ||
-          (versionCheckState.lastUpdate?.status === "error" && !available) ||
-          (!versionCheckState.lastUpdate && versionCheckState.manual && versionCheckState.lastCheck?.status === "error")
-        ) {
-          versionCheckState.available = null;
-          return checkForUpdates(true, { fresh: true });
+        if (data.lastAutoUpdateResult?.status === "updated") {
+          versionState.autoNotice = data.lastAutoUpdateResult;
         }
-        return runPluginUpdate();
-      }
-
-      function dismissVersionBanner() {
-        if (versionCheckState.updating) return;
-        if (versionCheckState.checking) {
-          versionCheckSeq += 1;
-          versionCheckState.checking = false;
-        }
-        const activeNoticeVer = versionCheckState.autoUpdatedNotice?.version || "";
-        if (versionCheckState.available?.latestVersion) {
-          versionCheckState.dismissedVersion = versionCheckState.available.latestVersion;
-        }
-        if (activeNoticeVer) {
-          versionCheckState.dismissedAutoNoticeVersion = activeNoticeVer;
-          versionCheckState.autoUpdatedNotice = null;
-          void callVersionApi("/api/auto-update-ack", { dismissNotice: true }).catch(() => {});
-        }
-        versionCheckState.manual = false;
-        versionCheckState.updated = false;
-        versionCheckState.lastCheck = null;
-        versionCheckState.lastUpdate = null;
-        versionCheckState.refreshedNoticeVersion = "";
-        versionCheckState.refreshedAssetOnly = false;
-        renderVersionUpdateUi();
-      }
-
-      function renderStarMilestoneBanner(sp) {
-        if (!starBannerEl) return;
-        if (!sp || typeof sp !== "object") {
-          if (starCopyHideTimer === null) setElementHidden(starBannerEl, true);
-          return;
-        }
-        cachedStarPrompt = sp;
-        if (sp.state && sp.state !== "pending") {
-          starPromptResolvedLocally = true;
-          starPromptPersisted = true;
-          pendingStarResolution = sp.state;
-        }
-        if (starPromptResolvedLocally || !sp.shouldShow || sp.state !== "pending") {
-          if (starCopyHideTimer === null) setElementHidden(starBannerEl, true);
-          if (
-            sp.state === "pending" &&
-            pendingStarResolution &&
-            !starPromptPersisted &&
-            !starPromptInFlight
-          ) {
-            persistStarPromptState(pendingStarResolution);
-          }
-          return;
-        }
-        if (starBannerMsgEl) {
-          const rawCount = Number(sp.totalAutoRetries ?? sp.milestoneAutoRetries ?? 3);
-          const retryCount =
-            Number.isFinite(rawCount) && rawCount >= 3 ? Math.floor(rawCount) : 3;
-          starBannerMsgEl.textContent =
-            `已为你累计自动拦截续跑 ${retryCount} 次。Antigravity 更新频繁，去 GitHub 点个 Star / Watch 防下次升级失效找不到修复版。`;
-        }
-        setElementHidden(starBannerEl, false);
-      }
-
-      async function persistStarPromptState(state) {
-        if (!pendingStarResolution) {
-          pendingStarResolution = state;
-        }
-        if (starPromptPersisted || starPromptInFlight) return;
-        const targetState = pendingStarResolution;
-        starPromptInFlight = true;
-        try {
-          const data = await callApi("/api/star-prompt", { state: targetState }, { includeConvId: false });
-          starPromptPersisted = true;
-          if (data?.starPrompt) {
-            cachedStarPrompt = data.starPrompt;
-          }
-        } catch {
-          starPromptPersisted = false;
-        } finally {
-          starPromptInFlight = false;
-        }
-      }
-
-      function hideStarBannerNow() {
-        setElementHidden(starBannerEl, true);
-      }
-
-      function resolveStarBanner(state) {
-        starPromptResolvedLocally = true;
-        if (starCopyHideTimer !== null) {
-          clearTimeout(starCopyHideTimer);
-          starCopyHideTimer = null;
-        }
-        hideStarBannerNow();
-        persistStarPromptState(state);
-      }
-
-      function handleHeaderStarClick() {
-        if (!starPromptPersisted && (!cachedStarPrompt || cachedStarPrompt.state === "pending")) {
-          resolveStarBanner(pendingStarResolution || "clicked");
-        }
-      }
-
-      function handleStarBannerOpen() { resolveStarBanner("clicked"); }
-      function handleStarBannerDismiss() { resolveStarBanner("dismissed"); }
-
-      async function handleStarBannerCopyCli() {
-        starPromptResolvedLocally = true;
-        let copied = false;
-        if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
-          try {
-            await navigator.clipboard.writeText(GH_STAR_CLI_CMD);
-            copied = true;
-          } catch {}
-        }
-        if (!copied && typeof document.createElement === "function" && document.body) {
-          const ta = document.createElement("textarea");
-          ta.value = GH_STAR_CLI_CMD;
-          ta.setAttribute("readonly", "");
-          ta.style.position = "fixed";
-          ta.style.top = "-9999px";
-          ta.style.left = "-9999px";
-          document.body.appendChild(ta);
-          if (typeof ta.focus === "function") ta.focus();
-          if (typeof ta.select === "function") ta.select();
-          try {
-            copied = Boolean(document.execCommand && document.execCommand("copy"));
-          } catch {
-            copied = false;
-          } finally {
-            document.body.removeChild(ta);
-          }
-        }
-        persistStarPromptState("copied_cli");
-        if (starBannerFeedbackEl) {
-          starBannerFeedbackEl.textContent = copied
-            ? "已复制，需自行在终端运行"
-            : `复制失败，可手动执行：${GH_STAR_CLI_CMD}`;
-          setElementHidden(starBannerFeedbackEl, false);
-        }
-        if (starCopyHideTimer !== null) clearTimeout(starCopyHideTimer);
-        starCopyHideTimer = setTimeout(() => {
-          starCopyHideTimer = null;
-          setElementHidden(starBannerFeedbackEl, true);
-          hideStarBannerNow();
-        }, 2500);
-      }
-
-      const DIAGNOSTIC_REASON_ZH = {
-        unknown_transcript_receipt: "未知工具回执",
-        pending_receipt_out_of_window: "待决回执超窗",
-        transcript_parse_unknown: "轨迹解析异常",
-        transcript_rolled_over_unknown: "轨迹滚窗缺输入",
-        optional_role_unavailable: "可选角色不可用",
-        worker_identity_unknown: "Worker 身份未知"
-      };
-
-      function formatHostDiagnosticsSummary(diag) {
-        const totals = diag && typeof diag === "object" && diag.totals && typeof diag.totals === "object"
-          ? diag.totals
-          : null;
-        if (!totals) return "";
-        const parts = [];
-        for (const [reason, rawCount] of Object.entries(totals)) {
-          const n = Number(rawCount);
-          if (Number.isFinite(n) && n > 0) {
-            parts.push(`${DIAGNOSTIC_REASON_ZH[reason] || reason} ${Math.floor(n)}`);
-          }
-        }
-        return parts.length > 0 ? `本地诊断：${parts.join(" · ")}` : "";
-      }
-
-      function render(data) {
-        if (!data?.settings) return;
-        lastRenderedData = data;
-        const s = data.settings;
-        if (typeof data.serverInstanceId === "string" && data.serverInstanceId) {
-          currentServerInstanceId = data.serverInstanceId;
-        }
-        if (typeof data.version === "string" && data.version) {
-          setVersionPillText(data.version);
-        }
-
-        const needsRecovery = data.updateRecoveryNeeded === true;
-        setElementHidden(recoveryBannerEl, !needsRecovery);
-        if (needsRecovery) {
-          const recoveryDescEl = $("recovery-desc-text");
-          if (recoveryDescEl) {
-            if (data.updateRecoveryHasJournal === true && !data.recoveryCliCommand && data.recoveryPluginDir) {
-              const configHint = data.recoveryConfigDir ? `，并用 --config-dir 指定「${data.recoveryConfigDir}」` : "";
-              recoveryDescEl.textContent = `原生程序缺失。请退出所有 Antigravity 窗口，备份「${data.recoveryPluginDir}」及相邻的更新目录，保留原路径和事务日志。从新解压的同平台完整包运行安装脚本${configHint}。`;
-            } else if (data.updateRecoveryHasJournal === false) {
-              const source = data.recoveryPluginDir ? `「${data.recoveryPluginDir}」` : "当前 agy-cmd 插件目录";
-              const configHint = data.recoveryConfigDir ? `，并用 --config-dir 指定「${data.recoveryConfigDir}」` : "";
-              recoveryDescEl.textContent = `事务日志缺失或无法读取。请先记下路径并退出所有 Antigravity 窗口，将${source}整个移到 plugins 目录外备份，再用原安装方式重新安装。使用发行包时，请从新解压的发行包运行安装脚本${configHint}。`;
-            } else {
-              recoveryDescEl.textContent = "请重启 Antigravity 恢复上次更新，也可以在终端运行以下命令。";
-            }
-          }
-          if (recoveryCmdTextEl) {
-            const command = data.updateRecoveryHasJournal !== false ? data.recoveryCliCommand : "";
-            recoveryCmdTextEl.textContent = command || "";
-            setElementHidden(recoveryCmdTextEl, !command);
-          }
-        }
-
-        onboardCard.hidden = Boolean(s.configuredByUser);
-
-        retryModeBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.retryMode === s.autoRetryMode);
-        });
-        segCountSub.textContent = `最多 ${s.autoRetryMax} 次`;
-        inpMax.value = String(s.autoRetryMax);
-        countBox.classList.toggle("dimmed", s.autoRetryMode !== "count");
-
-        presetBtns.forEach((btn) => {
-          btn.classList.toggle("active", s.autoRetryMode === "count" && Number(btn.dataset.preset) === s.autoRetryMax);
-        });
-
-        scopeRadios.forEach((r) => { r.checked = r.value === s.autoRetryScope; });
-        scopeSmart.classList.toggle("active", s.autoRetryScope === "smart");
-        scopeGoal.classList.toggle("active", s.autoRetryScope === "goal_only");
-        scopeAll.classList.toggle("active", s.autoRetryScope === "all_failures");
-
-        tierBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.tier === s.planTier);
-        });
-        const isFree = s.planTier === "free";
-        freeNote.hidden = !isFree;
-        $("row-boost").hidden = isFree;
-        $("row-plan-boost").hidden = isFree;
-        const explicitOnly = s.requireExplicitSubagents === true;
-        chkExplicitSubagents.checked = explicitOnly;
-        setElementHidden($("row-explicit-subagents-status"), !explicitOnly);
-        if (chkPrePlanReview) chkPrePlanReview.checked = s.prePlanReviewEnabled === true;
-        chkFreePlanReview.checked = s.freePlanReviewEnabled === true;
-        chkBoost.checked = !isFree && Boolean(s.boostEnabled);
-        chkBoost.disabled = isFree;
-        chkPlanBoost.checked = s.boostAfterPlanApproval === true;
-
-        chkFreeFb.checked = Boolean(s.freeFallbackEnabled);
-        chkPlanFb.checked = Boolean(s.planFallbackEnabled);
-        const lightMode = typeof s.lightExecutorMode === "string" ? s.lightExecutorMode : "off";
-        const lightModel = ["flash_lite", "same_low"].includes(s.lightExecutorModel) ? s.lightExecutorModel : "flash";
-        lightExecModeBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.lightExecMode === lightMode);
-        });
-        lightExecModelBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.lightExecModel === lightModel);
-        });
-        setElementHidden(lightExecBox, lightMode === "off");
-        const paidBoostPlanConflict =
-          !explicitOnly && !isFree && Boolean(s.boostEnabled) && s.boostAfterPlanApproval === true && lightMode !== "off";
-        setElementHidden(lightExecBoostWarn, !paidBoostPlanConflict);
-        const checkEffective =
-          typeof data.autoUpdateCheckEffective === "boolean"
-            ? data.autoUpdateCheckEffective
-            : s.autoUpdateCheck !== false;
-        const checkOverrideReason =
-          typeof data.autoUpdateCheckOverrideReason === "string" ? data.autoUpdateCheckOverrideReason : "";
-        const overrideReason =
-          typeof data.autoUpdateInstallOverrideReason === "string"
-            ? data.autoUpdateInstallOverrideReason
-            : s.autoUpdateCheck === false
-              ? "check_disabled"
-              : "";
-        const installEffective =
-          typeof data.autoUpdateInstallEffective === "boolean"
-            ? data.autoUpdateInstallEffective
-            : checkEffective && s.autoUpdateInstall === true;
-        autoUpdateInstallPreference = s.autoUpdateInstall === true;
-        autoUpdateInstallOverrideReason = overrideReason;
-        autoUpdateInstallEnabled = installEffective;
-        if (chkAutoUpdateCheck) {
-          chkAutoUpdateCheck.checked = checkEffective;
-          chkAutoUpdateCheck.disabled =
-            checkOverrideReason === "env_disabled" || checkOverrideReason === "env_enabled";
-        }
-        const updateSourceVal = ["auto", "official", "cn"].includes(s.updateSource) ? s.updateSource : "auto";
-        const updateSourceLabels = { auto: "自动", official: "官方直连", cn: "国内镜像" };
-        const lblUpdateSource = $("lbl-update-source-current");
-        if (lblUpdateSource) lblUpdateSource.textContent = updateSourceLabels[updateSourceVal] || "自动";
-        document.querySelectorAll("[data-update-source]").forEach((btn) => {
-          const active = btn.getAttribute("data-update-source") === updateSourceVal;
-          btn.classList.toggle("is-active", active);
-          btn.setAttribute("aria-pressed", active ? "true" : "false");
-        });
-        if (autoUpdateInstallBtn) {
-          autoUpdateInstallBtn.textContent = installEffective ? "自动更新：开" : "自动更新：关";
-          autoUpdateInstallBtn.classList.toggle("is-on", installEffective);
-          autoUpdateInstallBtn.setAttribute("aria-pressed", installEffective ? "true" : "false");
-          const envLocked = overrideReason === "env_disabled" || overrideReason === "env_enabled";
-          autoUpdateInstallBtn.disabled = envLocked;
-          if (overrideReason === "env_disabled") {
-            autoUpdateInstallBtn.title = "当前已被环境变量禁用自动静默更新（已保留你的偏好设置）";
-          } else if (overrideReason === "env_enabled") {
-            autoUpdateInstallBtn.title = "当前已被环境变量强制开启自动静默更新";
-          } else if (overrideReason === "check_disabled") {
-            autoUpdateInstallBtn.title = autoUpdateInstallPreference
-              ? "自动检查更新已关闭，静默更新暂不生效（已保留你的开启偏好；点击将同步开启自动检查并恢复生效）"
-              : "自动检查更新已关闭，点击开启静默更新将同步开启自动检查更新";
-          } else {
-            autoUpdateInstallBtn.title = "开启后仅自动安装同主版本且通过 SHA-256 校验的正式版";
-          }
-        }
-        if (data.autoUpdateNotice && data.autoUpdateNotice.version) {
-          if (versionCheckState.dismissedAutoNoticeVersion !== data.autoUpdateNotice.version) {
-            versionCheckState.autoUpdatedNotice = data.autoUpdateNotice;
-            renderVersionUpdateUi();
-          }
-        } else if (versionCheckState.autoUpdatedNotice) {
-          versionCheckState.autoUpdatedNotice = null;
-          renderVersionUpdateUi();
-        }
-
-        const integrityOn = s.integrityGuardEnabled !== false;
-        const strictOn = s.strictDeliveryMode === true;
-        if (chkIntegrityGuard) chkIntegrityGuard.checked = integrityOn;
-        if (chkStrictDelivery) chkStrictDelivery.checked = strictOn;
-
-        const gateOn = s.deliveryTestGateEnabled === true;
-        const effectiveGateOn = gateOn || strictOn;
-        if (chkDeliveryGate) chkDeliveryGate.checked = gateOn;
-        if (chkReproBeforeFix) chkReproBeforeFix.checked = s.reproBeforeFixEnabled === true;
-        if (chkAntiBloatGuard) chkAntiBloatGuard.checked = s.antiBloatGuardEnabled === true;
-        if (chkPlainExplainReminder) chkPlainExplainReminder.checked = s.plainExplainReminderEnabled === true;
-        if (chkConfirmRequirements) chkConfirmRequirements.checked = s.confirmRequirementsEnabled === true;
-        const extReviewOn = s.externalReviewEnabled === true;
-        const extReviewer = ["codex", "claude", "orca"].includes(s.externalReviewer) ? s.externalReviewer : "auto";
-        const extEffort = ["default", "codex_63_ultra"].includes(s.externalReviewEffort) ? s.externalReviewEffort : "max";
-        if (chkExternalReview) chkExternalReview.checked = extReviewOn;
-        externalReviewerBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.externalReviewer === extReviewer);
-        });
-        externalReviewEffortBtns.forEach((btn) => {
-          btn.classList.toggle("active", btn.dataset.externalReviewEffort === extEffort);
-        });
-        setElementHidden(externalReviewBox, !extReviewOn);
-        setElementHidden(externalReviewExplicitWarn, !(extReviewOn && explicitOnly));
-        const hasBuiltinReview = s.prePlanReviewEnabled === true || s.freePlanReviewEnabled === true || strictOn;
-        setElementHidden(externalReviewOverlapWarn, !(extReviewOn && !explicitOnly && hasBuiltinReview));
-        setElementHidden(deliveryGateBox, !effectiveGateOn);
-        const savedCmd = typeof s.deliveryTestCommand === "string" ? s.deliveryTestCommand : "";
-        lastSavedDeliveryCmd = savedCmd;
-        if (inpDeliveryCmd && !deliveryCmdDirty && document.activeElement !== inpDeliveryCmd) {
-          inpDeliveryCmd.value = savedCmd;
-        }
-        const curCmdVal = inpDeliveryCmd ? inpDeliveryCmd.value.trim() : savedCmd;
-        setElementHidden(btnClearDeliveryCmd, !savedCmd && !curCmdVal);
-        const cmdErr = typeof data.deliveryCommandError === "string" ? data.deliveryCommandError : "";
-        if (deliveryCmdError) {
-          deliveryCmdError.textContent = cmdErr
-            ? `已保存的自定义命令无效，未回退自动探测，请修正：${cmdErr}`
-            : "";
-          setElementHidden(deliveryCmdError, !cmdErr);
-        }
-        setElementHidden(deliveryOffWarn, !(effectiveGateOn && s.autoRetryMode === "off"));
-        const activeSwarm = Boolean(data.activeSession && data.activeSession.swarmActive === true);
-        const activeGoal = Boolean(data.activeSession && data.activeSession.goalActive === true);
-        if (lblActiveModeExempt) {
-          lblActiveModeExempt.textContent = activeSwarm
-            ? "当前会话处于 Swarm 协调器豁免模式"
-            : "当前会话处于 /goal 长程治理豁免模式";
-        }
-        setElementHidden(rowSwarmResume, !(activeSwarm || activeGoal));
-        const stopOut = data.activeSession?.lastStopOutcome;
-        if (rowStopOutcome && lblStopOutcome) {
-          if (stopOut && stopOut.verificationStatusZh) {
-            lblStopOutcome.textContent = `最近停机：${stopOut.verificationStatusZh} · 原因：${stopOut.exitReasonZh || stopOut.exitReason || "—"}`;
-            setElementHidden(rowStopOutcome, false);
-          } else {
-            setElementHidden(rowStopOutcome, true);
-          }
-        }
-        const diagText = formatHostDiagnosticsSummary(data.hostDiagnostics);
-        if (rowHostDiagnostics && lblHostDiagnostics) {
-          if (diagText) {
-            lblHostDiagnostics.textContent = diagText;
-            setElementHidden(rowHostDiagnostics, false);
-          } else {
-            setElementHidden(rowHostDiagnostics, true);
-          }
-        }
-
-        lblSummary.textContent = data.summaryZh || "";
-        lblBoostStatus.textContent = data.boostStatusZh || "";
-        if (lblGateStatus) lblGateStatus.textContent = data.deliveryGateStatusZh || "";
-        if (lblIntegrityGuardStatus) lblIntegrityGuardStatus.textContent = data.integrityGuardStatusZh || "";
-        if (lblStrictDeliveryStatus) lblStrictDeliveryStatus.textContent = data.strictDeliveryStatusZh || "";
-        if (lblLightExecStatus) lblLightExecStatus.textContent = data.lightExecutorStatusZh || "";
-        if (lblPrePlanReviewStatus) lblPrePlanReviewStatus.textContent = data.prePlanReviewStatusZh || "";
-        if (lblPlanReviewStatus) lblPlanReviewStatus.textContent = data.planReviewStatusZh || "";
-        lblTotalRetries.textContent = String(s.stats?.totalAutoRetries ?? 0);
-        renderStarMilestoneBanner(data.starPrompt || s.starPrompt);
+        renderVersionBanner();
       }
 
       function enqueueMutation(taskFn) {
@@ -2761,464 +1014,256 @@
         return nextPromise;
       }
 
-      function savePatch(patchOrFactory, toastText = "设置已实时生效") {
-        const mutSeq = ++apiMutationSeq;
+      function savePatch(patch, toastText = "设置已保存（下次新主会话生效）", { lockEl = null } = {}) {
+        const seq = ++mutSeq;
+        const customVerAtSubmit = customInputVersion;
+        if (lockEl === chkAutoInstall) {
+          autoInstallPending += 1;
+          chkAutoInstall.disabled = true;
+        } else if (lockEl) {
+          lockEl.disabled = true;
+        }
         return enqueueMutation(async () => {
+          const verSeqAtReq = versionSeq;
           try {
-            const patch = typeof patchOrFactory === "function" ? patchOrFactory() : patchOrFactory;
-            if (!patch || typeof patch !== "object") return false;
-            const data = await callApi("/api/settings", patch);
-            if (mutSeq < latestAppliedMutationSeq) return false;
-            latestAppliedMutationSeq = mutSeq;
-            render(data);
-            const resolvedToast = typeof toastText === "function" ? toastText(data) : toastText;
-            showToast(resolvedToast);
+            const res = await postApi("/api/settings", patch);
+            if (!res.ok || res.data?.ok === false || !res.data?.settings || typeof res.data.settings !== "object") {
+              if (res.status === 409 || res.data?.code === "SETTINGS_CORRUPT") {
+                corruptDetail.textContent = res.data?.error || "请修复或移走损坏的 settings.v5.json 后刷新面板。";
+                corruptBanner.hidden = false;
+              }
+              showToast(`保存失败：${res.data?.error || `HTTP ${res.status}`}`);
+              if (seq === mutSeq && lastData) renderSettingsControls(lastData);
+              return false;
+            }
+            const syncVersion = verSeqAtReq === versionSeq;
+            const nextData = syncVersion
+              ? res.data
+              : { ...res.data, autoCheckRelease: lastData?.autoCheckRelease ?? null };
+            lastData = nextData;
+            if (Object.hasOwn(patch, "externalReviewer")) {
+              customDraftMode = false;
+            }
+            if (Object.hasOwn(patch, "externalReviewerCustom") && customVerAtSubmit === customInputVersion) {
+              customInputDirty = false;
+            }
+            if (seq === mutSeq) {
+              renderState(nextData, { syncVersion });
+              showToast(toastText);
+            }
             return true;
-          } catch (err) {
-            showToast(`保存失败：${err.message}`);
-            if (mutSeq === apiMutationSeq && lastRenderedData) {
-              render(lastRenderedData);
+          } finally {
+            if (lockEl === chkAutoInstall) {
+              autoInstallPending = Math.max(0, autoInstallPending - 1);
+              const lockInstall =
+                lastData?.autoUpdateInstallOverrideReason === "env_disabled" ||
+                lastData?.autoUpdateInstallOverrideReason === "env_enabled";
+              chkAutoInstall.disabled = lockInstall || autoInstallPending > 0;
+            } else if (lockEl && seq === mutSeq) {
+              lockEl.disabled = false;
             }
-            return false;
           }
         });
       }
 
-      retryModeBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          return savePatch({ autoRetryMode: btn.dataset.retryMode });
-        });
-      });
-
-      presetBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          return savePatch({ autoRetryMode: "count", autoRetryMax: Number(btn.dataset.preset) });
-        });
-      });
-
-      btnDec.addEventListener("click", () => {
-        return savePatch(() => {
-          const cur = Number(lastRenderedData?.settings?.autoRetryMax ?? inpMax.value) || 3;
-          return { autoRetryMode: "count", autoRetryMax: Math.max(1, cur - 1) };
-        });
-      });
-
-      btnInc.addEventListener("click", () => {
-        return savePatch(() => {
-          const cur = Number(lastRenderedData?.settings?.autoRetryMax ?? inpMax.value) || 3;
-          return { autoRetryMode: "count", autoRetryMax: Math.min(50, cur + 1) };
-        });
-      });
-
-      inpMax.addEventListener("change", () => {
-        const raw = Number(inpMax.value);
-        const clamped = Number.isFinite(raw) ? Math.min(50, Math.max(1, Math.floor(raw))) : 3;
-        inpMax.value = String(clamped);
-        return savePatch({ autoRetryMode: "count", autoRetryMax: clamped });
-      });
-
-      scopeRadios.forEach((r) => {
-        r.addEventListener("change", () => {
-          if (r.checked) return savePatch({ autoRetryScope: r.value });
-        });
-      });
-
-      tierBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const tier = btn.dataset.tier;
-          const msg = (data) =>
-            tier === "paid"
-              ? data?.settings?.boostEnabled
-                ? "已切换至会员模式并开启 Boost 接入"
-                : "已保持会员模式（Boost 自动接入保持关闭）"
-              : "已切回免费安全模式（关闭 Boost 防报错）";
-          return savePatch({ planTier: tier }, msg);
-        });
-      });
-
-      chkExplicitSubagents.addEventListener("change", () => {
-        const on = chkExplicitSubagents.checked;
-        return savePatch({ requireExplicitSubagents: on }, on ? "已禁止自动调用子智能体" : "已恢复原有派工设置");
-      });
-
-      chkBoost.addEventListener("change", () => {
-        return savePatch({ boostEnabled: chkBoost.checked });
-      });
-
-      chkPlanBoost.addEventListener("change", () => {
-        return savePatch({ boostAfterPlanApproval: chkPlanBoost.checked });
-      });
-
-      if (chkPrePlanReview) {
-        chkPrePlanReview.addEventListener("change", () => {
-          const on = chkPrePlanReview.checked;
-          return savePatch(
-            { prePlanReviewEnabled: on },
-            on ? "已开启写码前计划冷审" : "已关闭写码前计划冷审"
-          );
-        });
-      }
-
-      chkFreePlanReview.addEventListener("change", () => {
-        return savePatch({ freePlanReviewEnabled: chkFreePlanReview.checked });
-      });
-
-      chkFreeFb.addEventListener("change", () => {
-        return savePatch({ freeFallbackEnabled: chkFreeFb.checked });
-      });
-
-      chkPlanFb.addEventListener("change", () => {
-        return savePatch({ planFallbackEnabled: chkPlanFb.checked });
-      });
-
-      lightExecModeBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const mode = btn.dataset.lightExecMode;
-          const msg =
-            mode === "auto"
-              ? "已开启全自动「强规划·轻执行」"
-              : mode === "plan_approved"
-                ? "已设为计划获批后派轻量助手执行"
-                : "已关闭强规划·轻执行";
-          return savePatch({ lightExecutorMode: mode }, msg);
-        });
-      });
-
-      lightExecModelBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const model = btn.dataset.lightExecModel;
-          return savePatch(
-            { lightExecutorModel: model },
-            `已切换轻执行模型：${model === "same_low" ? "本模型低思考 same_low" : model}`
-          );
-        });
-      });
-
-      if (chkAutoUpdateCheck) {
-        chkAutoUpdateCheck.addEventListener("change", () => {
-          const on = chkAutoUpdateCheck.checked;
-          return savePatch({ autoUpdateCheck: on }, (data) => {
-            if (on) return "已开启后台自动检查更新";
-            return data?.settings?.autoUpdateInstall === true
-              ? "已关闭自动检查更新（自动静默更新同步暂停，仍保留偏好）"
-              : "已关闭自动检查更新（仍可手动检查）";
-          });
-        });
-      }
-
-      if (autoUpdateInstallBtn) {
-        autoUpdateInstallBtn.addEventListener("click", () => {
-          return savePatch(
-            () => ({ autoUpdateInstall: !autoUpdateInstallEnabled }),
-            (data) => {
-              const eff =
-                typeof data?.autoUpdateInstallEffective === "boolean"
-                  ? data.autoUpdateInstallEffective
-                  : data?.settings?.autoUpdateCheck !== false && data?.settings?.autoUpdateInstall === true;
-              if (data?.autoUpdateInstallOverrideReason === "env_disabled") {
-                return "偏好已保存，但当前环境变量禁用了自动静默更新";
-              }
-              if (data?.autoUpdateInstallOverrideReason === "env_enabled") {
-                return "偏好已保存，但当前环境变量强制开启了自动静默更新";
-              }
-              return eff
-                ? "已开启自动静默更新（仅同主版本 + SHA-256）"
-                : "已关闭自动静默更新（改回手动点击更新）";
-            }
-          );
-        });
-      }
-
-      if (chkIntegrityGuard) {
-        chkIntegrityGuard.addEventListener("change", () => {
-          const on = chkIntegrityGuard.checked;
-          return savePatch(
-            { integrityGuardEnabled: on },
-            on ? "已开启防偷懒硬护栏（0 额度）" : "已关闭防偷懒硬护栏"
-          );
-        });
-      }
-
-      if (chkStrictDelivery) {
-        chkStrictDelivery.addEventListener("change", () => {
-          const on = chkStrictDelivery.checked;
-          return savePatch(
-            { strictDeliveryMode: on },
-            on ? "已开启严格交付模式（首次盲审 1 次，最多复审 2 次）" : "已关闭严格交付模式（已恢复原测试门禁设置）"
-          );
-        });
-      }
-
-      if (chkDeliveryGate) {
-        chkDeliveryGate.addEventListener("change", () => {
-          const on = chkDeliveryGate.checked;
-          return savePatch(
-            { deliveryTestGateEnabled: on },
-            on ? "已开启交付前必跑测试" : "已关闭交付前必跑测试"
-          );
-        });
-      }
-
-      if (chkReproBeforeFix) {
-        chkReproBeforeFix.addEventListener("change", () => {
-          const on = chkReproBeforeFix.checked;
-          return savePatch(
-            { reproBeforeFixEnabled: on },
-            on
-              ? "已保存，下次新主会话生效（缺陷先复现已开启）"
-              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
-          );
-        });
-      }
-
-      if (chkAntiBloatGuard) {
-        chkAntiBloatGuard.addEventListener("change", () => {
-          const on = chkAntiBloatGuard.checked;
-          return savePatch(
-            { antiBloatGuardEnabled: on },
-            on
-              ? "已保存，下次新主会话生效（反过度设计已开启）"
-              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
-          );
-        });
-      }
-
-      if (chkPlainExplainReminder) {
-        chkPlainExplainReminder.addEventListener("change", () => {
-          const on = chkPlainExplainReminder.checked;
-          return savePatch(
-            { plainExplainReminderEnabled: on },
-            on ? "已开启回复前白话提醒（下轮回复前生效）" : "已关闭回复前白话提醒"
-          );
-        });
-      }
-
-      if (chkConfirmRequirements) {
-        chkConfirmRequirements.addEventListener("change", () => {
-          const on = chkConfirmRequirements.checked;
-          return savePatch(
-            { confirmRequirementsEnabled: on },
-            on
-              ? "已保存，下次新主会话生效（动工前先复述需求已开启）"
-              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
-          );
-        });
-      }
-
-      if (chkExternalReview) {
-        chkExternalReview.addEventListener("change", () => {
-          const on = chkExternalReview.checked;
-          return savePatch(
-            { externalReviewEnabled: on },
-            on
-              ? "已保存，下次新主会话生效（外部跨模型复核已开启）"
-              : "已保存，下次新主会话生效（关闭后不撤回当前会话已注入内容）"
-          );
-        });
-      }
-
-      externalReviewerBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const reviewer = btn.dataset.externalReviewer;
-          const labels = { auto: "自动", codex: "Codex", claude: "Claude", orca: "Orca 编排" };
-          return savePatch(
-            { externalReviewer: reviewer },
-            `已切换外部复核方式：${labels[reviewer] || reviewer}（下次新主会话生效）`
-          );
-        });
-      });
-
-      externalReviewEffortBtns.forEach((btn) => {
-        btn.addEventListener("click", () => {
-          const effort = btn.dataset.externalReviewEffort;
-          const labels = { max: "尽量最高思考", default: "跟随外部设置", codex_63_ultra: "Codex 6.3 Ultra" };
-          return savePatch(
-            { externalReviewEffort: effort },
-            `已切换外部复核思考强度：${labels[effort] || effort}（下次新主会话生效）`
-          );
-        });
-      });
-
-      let updateSourceSwitchSeq = 0;
-      document.querySelectorAll("[data-update-source]").forEach((btn) => {
-        btn.addEventListener("click", async () => {
-          const src = btn.getAttribute("data-update-source");
-          if (!src) return;
-          const switchSeq = ++updateSourceSwitchSeq;
-          const fold = $("update-source-fold");
-          if (fold) fold.open = false;
-          const labels = { auto: "自动（按语言）", official: "官方直连", cn: "国内镜像" };
-          const saved = await savePatch({ updateSource: src }, `更新源已切换为：${labels[src] || src}`);
-          if (!saved || switchSeq !== updateSourceSwitchSeq) return;
-          const avail = versionCheckState.available;
-          const availVisible = Boolean(
-            avail?.latestVersion &&
-              !(versionCheckState.dismissedVersion === avail.latestVersion && !versionCheckState.manual)
-          );
-          const bannerActive =
-            !versionCheckState.updating &&
-            !versionCheckState.updated &&
-            Boolean(
-              (versionCheckState.checking && versionCheckState.manual) ||
-                availVisible ||
-                versionCheckState.lastUpdate?.status === "error" ||
-                (versionCheckState.manual &&
-                  (versionCheckState.lastCheck?.status === "error" || versionCheckState.lastCheck?.status === "current"))
-            );
-          if (bannerActive) {
-            return checkForUpdates(true, { fresh: true, supersede: true });
-          }
-        });
-      });
-
-      function saveDeliveryCmd(rawVal, toastText) {
-        const mutSeq = ++apiMutationSeq;
-        const editSeqAtStart = deliveryCmdEditSeq;
-        return enqueueMutation(async () => {
-          try {
-            const data = await callApi("/api/settings", { deliveryTestCommand: rawVal });
-            if (mutSeq < latestAppliedMutationSeq) return;
-            latestAppliedMutationSeq = mutSeq;
-            if (editSeqAtStart === deliveryCmdEditSeq) {
-              deliveryCmdDirty = false;
-              if (inpDeliveryCmd) {
-                inpDeliveryCmd.value = typeof data.settings?.deliveryTestCommand === "string"
-                  ? data.settings.deliveryTestCommand
-                  : "";
-              }
-            }
-            render(data);
-            showToast(toastText);
-          } catch (err) {
-            showToast(`保存失败：${err.message}`);
-          }
-        });
-      }
-
-      if (inpDeliveryCmd) {
-        inpDeliveryCmd.addEventListener("input", () => {
-          resetPollBackoff();
-          deliveryCmdEditSeq += 1;
-          const curVal = inpDeliveryCmd.value.trim();
-          deliveryCmdDirty = curVal !== lastSavedDeliveryCmd;
-          setElementHidden(btnClearDeliveryCmd, !lastSavedDeliveryCmd && !curVal);
-        });
-        inpDeliveryCmd.addEventListener("blur", () => {
-          if (!deliveryCmdDirty && inpDeliveryCmd.value !== lastSavedDeliveryCmd) {
-            inpDeliveryCmd.value = lastSavedDeliveryCmd;
-            setElementHidden(btnClearDeliveryCmd, !lastSavedDeliveryCmd);
-          }
-        });
-        inpDeliveryCmd.addEventListener("keydown", (ev) => {
-          if (ev.isComposing || ev.keyCode === 229) return;
-          if (ev.key === "Enter") {
-            ev.preventDefault();
-            const val = inpDeliveryCmd.value.trim();
-            return saveDeliveryCmd(val, val ? "自定义验证命令已保存" : "已清空自定义命令（回退自动探测）");
-          }
-        });
-      }
-
-      if (btnSaveDeliveryCmd) {
-        btnSaveDeliveryCmd.addEventListener("click", () => {
-          const val = inpDeliveryCmd ? inpDeliveryCmd.value.trim() : "";
-          return saveDeliveryCmd(val, val ? "自定义验证命令已保存" : "已清空自定义命令（回退自动探测）");
-        });
-      }
-
-      if (btnClearDeliveryCmd) {
-        btnClearDeliveryCmd.addEventListener("click", () => {
-          deliveryCmdEditSeq += 1;
-          return saveDeliveryCmd("", "已清空自定义命令（回退自动探测）");
-        });
-      }
-
-      function runAction(pathname, okToast) {
-        const mutSeq = ++apiMutationSeq;
-        return enqueueMutation(async () => {
-          try {
-            const data = await callApi(pathname, {});
-            if (mutSeq < latestAppliedMutationSeq) return;
-            latestAppliedMutationSeq = mutSeq;
-            render(data);
-            showToast(okToast);
-          } catch (err) {
-            showToast(`操作失败：${err.message}`);
-          }
-        });
-      }
-
-      btnAckOnboard.addEventListener("click", () => runAction("/api/dismiss-onboarding", "已确认当前设置"));
-      btnResetStats.addEventListener("click", () => savePatch({ resetStats: true }, "统计已清零"));
-      if (btnResumeNormal) btnResumeNormal.addEventListener("click", () => runAction("/api/resume-normal-session", "已恢复普通会话护栏"));
-      if (btnResetDiagnostics) btnResetDiagnostics.addEventListener("click", () => runAction("/api/reset-diagnostics", "本地诊断计数已清零"));
-
-      if (githubStarLink) {
-        githubStarLink.addEventListener("click", handleHeaderStarClick);
-      }
-      if (starBannerOpenBtn) {
-        starBannerOpenBtn.addEventListener("click", handleStarBannerOpen);
-      }
-      if (starBannerDismissBtn) {
-        starBannerDismissBtn.addEventListener("click", handleStarBannerDismiss);
-      }
-      if (starBannerCopyCliBtn) {
-        starBannerCopyCliBtn.addEventListener("click", handleStarBannerCopyCli);
-      }
-      if (versionCheckBtn) {
-        versionCheckBtn.addEventListener("click", handleVersionButtonClick);
-      }
-      if (versionUpdateBtn) {
-        versionUpdateBtn.addEventListener("click", handleVersionUpdateClick);
-      }
-      if (versionDismissBtn) {
-        versionDismissBtn.addEventListener("click", dismissVersionBanner);
-      }
-
-      async function refresh() {
-        if (pendingMutations > 0) return;
-        const mutAtStart = apiMutationSeq;
+      async function runVersionCheck() {
+        if (versionState.checking || versionState.updating) return;
+        versionSeq += 1;
+        versionState.checking = true;
+        versionState.manual = true;
+        versionState.updated = false;
+        versionState.lastUpdate = null;
+        renderVersionBanner();
         try {
-          const data = await callApi("/api/state", {});
-          if (mutAtStart !== apiMutationSeq || pendingMutations > 0) return;
-          const sig = JSON.stringify(data);
-          const needsStarFlush = Boolean(pendingStarResolution && !starPromptPersisted);
-          if (sig && sig === lastRenderedStateSig && !needsStarFlush) {
-            unchangedPollStreak = Math.min(unchangedPollStreak + 1, POLL_BACKOFF_SKIPS.length - 1);
-            pollSkipRemaining = POLL_BACKOFF_SKIPS[unchangedPollStreak];
+          const lang = (navigator.language || document.documentElement.lang || "zh").slice(0, 16);
+          const res = await postApi("/api/version", { mode: "manual", fresh: true, lang });
+          if (!res.ok || !res.data || res.data.ok === false) {
+            if (res.status === 409 || res.data?.code === "SETTINGS_CORRUPT") {
+              corruptDetail.textContent = res.data?.error || "请修复或移走损坏的 settings.v5.json 后刷新面板。";
+              corruptBanner.hidden = false;
+              versionState.lastCheck = { status: "error", reason: "settingsCorrupt" };
+            } else {
+              versionState.lastCheck = res.data?.reason
+                ? { ...res.data, status: "error" }
+                : { status: "error", reason: "network" };
+            }
+          } else if (res.data.status === "update") {
+            corruptBanner.hidden = true;
+            versionState.lastCheck = res.data;
+            versionState.available = res.data;
+            versionState.dismissedVersion = "";
+            if (lastData) lastData = { ...lastData, autoCheckRelease: res.data };
+          } else if (res.data.status === "current") {
+            corruptBanner.hidden = true;
+            versionState.lastCheck = res.data;
+            versionState.available = null;
+            if (lastData) lastData = { ...lastData, autoCheckRelease: null };
+          } else {
+            versionState.lastCheck = { status: "error", reason: res.data.reason || "invalidResponse" };
+          }
+        } finally {
+          versionState.checking = false;
+          renderVersionBanner();
+        }
+      }
+
+      async function runPluginUpdate() {
+        const avail = versionState.available;
+        if (!avail?.latestVersion || !avail.assetUrl || !avail.assetSha256) {
+          return runVersionCheck();
+        }
+        if (versionState.updating) return;
+        versionSeq += 1;
+        versionState.updating = true;
+        versionState.lastUpdate = null;
+        renderVersionBanner();
+        try {
+          const lang = (navigator.language || document.documentElement.lang || "zh").slice(0, 16);
+          const res = await postApi("/api/update", {
+            version: avail.latestVersion,
+            assetName: avail.assetName,
+            assetUrl: avail.assetUrl,
+            assetSha256: avail.assetSha256,
+            lang
+          });
+          if (res.ok && res.data?.status === "updated") {
+            corruptBanner.hidden = true;
+            versionState.updated = true;
+            versionState.lastUpdate = res.data;
+            if (res.data.version) currentVersion = res.data.version;
+            if (lastData) lastData = { ...lastData, autoCheckRelease: null };
+          } else if (res.status === 409 || res.data?.code === "SETTINGS_CORRUPT") {
+            corruptDetail.textContent = res.data?.error || "请修复或移走损坏的 settings.v5.json 后刷新面板。";
+            corruptBanner.hidden = false;
+            versionState.lastUpdate = { status: "error", reason: "settingsCorrupt" };
+          } else {
+            versionState.lastUpdate = res.data?.reason
+              ? { ...res.data, status: "error" }
+              : { status: "error", reason: "invalidResponse" };
+          }
+        } finally {
+          versionState.updating = false;
+          renderVersionBanner();
+        }
+      }
+
+      chkRepro.addEventListener("change", () => savePatch({ reproBeforeFixEnabled: chkRepro.checked }));
+      chkAntiBloat.addEventListener("change", () => savePatch({ antiBloatGuardEnabled: chkAntiBloat.checked }));
+      chkConfirm.addEventListener("change", () => savePatch({ confirmRequirementsEnabled: chkConfirm.checked }));
+      chkExtReview.addEventListener("change", () => savePatch({ externalReviewEnabled: chkExtReview.checked }));
+      chkLightExec.addEventListener("change", () => savePatch({ lightExecutorEnabled: chkLightExec.checked }));
+      chkPlain.addEventListener("change", () => savePatch({ plainExplainReminderEnabled: chkPlain.checked }));
+
+      chkAutoCheck.addEventListener("change", () =>
+        savePatch({ autoUpdateCheck: chkAutoCheck.checked }, chkAutoCheck.checked ? "已开启后台检查更新" : "已关闭后台检查更新")
+      );
+      chkAutoInstall.addEventListener("change", () =>
+        savePatch(
+          { autoUpdateInstall: chkAutoInstall.checked },
+          chkAutoInstall.checked ? "已开启同主版静默自动安装" : "已关闭静默自动安装",
+          { lockEl: chkAutoInstall }
+        )
+      );
+
+      reviewerBtns.forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const val = btn.dataset.reviewer;
+          if (val === "custom") {
+            const saved = (lastData?.settings?.externalReviewerCustom || "").trim();
+            if (saved) {
+              savePatch({ externalReviewer: "custom" });
+            } else {
+              customDraftMode = true;
+              renderReviewerControls(lastData?.settings || {});
+              inpExtCustom.focus();
+              showToast("请输入自定义只读偏好后点击保存");
+            }
             return;
           }
-          lastRenderedStateSig = sig;
-          resetPollBackoff();
-          render(data);
-        } catch {}
-      }
+          customDraftMode = false;
+          savePatch({ externalReviewer: val });
+        });
+      });
 
-      refresh();
-      if (typeof document.addEventListener === "function") {
-        document.addEventListener("visibilitychange", () => {
-          if (!document.hidden && document.activeElement !== inpMax) {
-            resetPollBackoff();
-            refresh();
-          }
-        });
-      }
-      if (typeof window.addEventListener === "function") {
-        window.addEventListener("focus", () => {
-          if (!document.hidden && document.activeElement !== inpMax) {
-            resetPollBackoff();
-          }
-        });
-      }
-      setInterval(() => {
-        if (document.hidden || document.activeElement === inpMax) return;
-        const needsStarFlush = Boolean(pendingStarResolution && !starPromptPersisted);
-        if (!needsStarFlush && pollSkipRemaining > 0) {
-          pollSkipRemaining -= 1;
+      effortBtns.forEach((btn) => {
+        btn.addEventListener("click", () => savePatch({ externalReviewEffort: btn.dataset.effort }));
+      });
+
+      inpExtCustom.addEventListener("input", () => {
+        customInputDirty = true;
+        customInputVersion += 1;
+      });
+
+      const saveCustomReviewer = () => {
+        const val = inpExtCustom.value.trim();
+        if (!val) {
+          showToast("自定义偏好不能为空");
+          inpExtCustom.focus();
           return;
         }
-        refresh();
-      }, 3000);
+        savePatch({ externalReviewer: "custom", externalReviewerCustom: val }, "自定义外审偏好已保存");
+      };
+      btnSaveExtCustom.addEventListener("click", saveCustomReviewer);
+      inpExtCustom.addEventListener("keydown", (ev) => {
+        if (ev.isComposing || ev.keyCode === 229) return;
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          saveCustomReviewer();
+        }
+      });
+
+      lightModelBtns.forEach((btn) => {
+        btn.addEventListener("click", () => savePatch({ lightExecutorModel: btn.dataset.lightModel }));
+      });
+
+      updateSourceBtns.forEach((btn) => {
+        btn.addEventListener("click", () =>
+          savePatch({ updateSource: btn.dataset.updateSource }, "更新源已切换")
+        );
+      });
+
+      versionCheckBtn.addEventListener("click", () => runVersionCheck());
+      versionUpdateBtn.addEventListener("click", () => {
+        if (versionState.lastCheck?.status === "error" || versionState.lastUpdate?.reason === "releaseChanged") {
+          return runVersionCheck();
+        }
+        return runPluginUpdate();
+      });
+      versionDismissBtn.addEventListener("click", () => {
+        if (versionState.available?.latestVersion) {
+          versionState.dismissedVersion = versionState.available.latestVersion;
+        }
+        if (versionState.autoNotice?.version) {
+          versionState.dismissedAutoVersion = versionState.autoNotice.version;
+        }
+        versionState.manual = false;
+        versionState.lastCheck = null;
+        versionState.lastUpdate = null;
+        renderVersionBanner();
+      });
+
+      async function loadState() {
+        if (pendingMutations > 0) return;
+        const seqAtStart = mutSeq;
+        const verSeqAtStart = versionSeq;
+        const res = await postApi("/api/state", {});
+        if (seqAtStart !== mutSeq || pendingMutations > 0 || verSeqAtStart !== versionSeq) return;
+        if (!res.ok || res.data?.ok === false || !res.data?.settings || typeof res.data.settings !== "object") {
+          if (res.status === 409 || res.data?.code === "SETTINGS_CORRUPT") {
+            corruptDetail.textContent = res.data?.error || "请修复或移走损坏的 settings.v5.json 后刷新面板。";
+            corruptBanner.hidden = false;
+          }
+          return;
+        }
+        renderState(res.data);
+      }
+
+      loadState();
+      setInterval(() => {
+        if (!document.hidden && document.activeElement !== inpExtCustom) {
+          loadState();
+        }
+      }, 15000);
     })();
   </script>
 </body>

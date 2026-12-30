@@ -5,15 +5,10 @@ import path from "node:path";
 
 const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 const activeReentrantLocks = new Set();
-const activeOwnedTokens = new Set();
 
 export const UPDATE_MARKER_NAME = ".update-in-progress";
 export const DEFAULT_MAX_LOCK_AGE_MS = 10 * 60_000;
 const RECLAIM_GUARD_STALE_MS = 5000;
-
-export function isActiveLockToken(token) {
-  return typeof token === "string" && token.length > 0 && activeOwnedTokens.has(token);
-}
 
 function probeUpdateOwner(pid) {
   try {
@@ -56,29 +51,6 @@ export function getUpdateMarkerStatus(markerPath, {
     return Number.isFinite(st.mtimeMs) && now() - st.mtimeMs > staleMs ? "stale" : "active";
   } catch {
     return "recovery";
-  }
-}
-
-export function hasActiveUpdateMarker(markerPath, options = {}) {
-  const state = getUpdateMarkerStatus(markerPath, { ...options, requireConfirmedExit: true });
-  return state === "active" || state === "recovery" || state === "interrupted";
-}
-
-export async function loadHookAfterUpdate(root, loadHook) {
-  const markerPath = path.join(root, UPDATE_MARKER_NAME);
-  if (hasActiveUpdateMarker(markerPath)) return false;
-  const lockPath = path.join(path.dirname(root), `.${path.basename(root)}-update.lock`);
-  try {
-    // The updater must hold this same lock to begin a new transaction. Recheck
-    // its marker after acquiring the lock and keep it until ESM linking finishes.
-    return await withFileLock(lockPath, async () => {
-      if (hasActiveUpdateMarker(markerPath)) return false;
-      await loadHook();
-      return true;
-    }, { maxWaitMs: 200, deadPidGraceMs: 200 });
-  } catch (err) {
-    if (err?.code === "FILE_LOCK_TIMEOUT") return false;
-    throw err;
   }
 }
 
@@ -340,7 +312,6 @@ export function withFileLock(
         }
       }
       acquired = true;
-      activeOwnedTokens.add(token);
       break;
     } catch (err) {
       if (err?.code === "ENOENT" && !dirEnsured) {
@@ -379,7 +350,6 @@ export function withFileLock(
   if (reentrant) activeReentrantLocks.add(lockKey);
   function releaseLock() {
     if (reentrant) activeReentrantLocks.delete(lockKey);
-    activeOwnedTokens.delete(token);
     if (acquired) {
       try {
         const current = readLockInfo(lockPath);
@@ -574,7 +544,6 @@ export async function withFileLockAsync(
       const payload = JSON.stringify({ pid: process.pid, token, ts: nowFn(), op }) + "\n";
       await fsp.writeFile(lockPath, payload, { flag: "wx", encoding: "utf8" });
       acquired = true;
-      activeOwnedTokens.add(token);
       break;
     } catch (err) {
       const isTransientWinOpen =
@@ -615,7 +584,6 @@ export async function withFileLockAsync(
   try {
     return await fn();
   } finally {
-    activeOwnedTokens.delete(token);
     if (acquired) {
       const current = await readLockInfoAsync(lockPath);
       if (current && current.token === token) {

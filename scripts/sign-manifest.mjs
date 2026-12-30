@@ -14,7 +14,7 @@ import { createPrivateKey, createPublicKey, generateKeyPairSync } from "node:cry
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { isDirectRun } from "../hooks/lib/common.mjs";
+import { isDirectRun } from "../hooks/lib/paths.mjs";
 import {
   DEFAULT_SIGNING_KEY_ID,
   getDefaultSigningKeyPath,

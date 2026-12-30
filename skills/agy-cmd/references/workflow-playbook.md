@@ -1,6 +1,6 @@
 # Workflow 批量编排与顺序分批模板
 
-执行 ≥5 项同质对象检查、未知规模全库猎错或免费/IDE 顺序分批时读取本卡。拆并行机械判据、选模与 Swarm 模板见 [swarm-playbook.md](swarm-playbook.md)，`/goal`·`/teamwork`·Subagent/Boost 模板见 [goal-teamwork-playbook.md](goal-teamwork-playbook.md)，完整指令速查见 [desktop-commands-matrix.md](desktop-commands-matrix.md)。
+执行 ≥5 项同质对象检查、未知规模全库猎错或免费/IDE 顺序分批时读取本卡。拆并行机械判据、选模与 Swarm 模板见 [swarm-playbook.md](swarm-playbook.md)，外部复核细则见 [external-review.md](external-review.md)，完整指令速查见 [commands.md](commands.md)。
 
 > **模板使用说明**：把示例中的路径、复现命令和指标换成当前项目真实值。生成付费或并发命令前先过技能准入判断；用户主动查看用法时直接展示适用条件与示例。
 

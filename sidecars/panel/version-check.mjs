@@ -14,7 +14,8 @@ export const CN_MIRROR_PREFIXES = Object.freeze([
 ]);
 export const VALID_UPDATE_SOURCES = new Set(["auto", "official", "cn"]);
 export const VERSION_ROUTE = "/api/version";
-const RELEASE_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+export const RELEASE_DOWNLOAD_PREFIX = `https://github.com/${REPO}/releases/download/`;
+
 const MANIFEST_ALLOWED_HOSTS = new Set([
   "cdn.jsdelivr.net",
   "raw.githubusercontent.com",
@@ -26,6 +27,30 @@ const MANIFEST_ALLOWED_HOSTS = new Set([
 const MANIFEST_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_MANIFEST_REDIRECTS = 4;
+const MAX_UNSPECIFIED_RATE_LIMITS = 4;
+const MANUAL_DEDUPE_MS = 5000;
+const DEFAULT_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+
+const digits = /^\d+$/;
+const order = (a, b) => (a === b ? 0 : a > b ? 1 : -1);
+const numericOrder = (a, b) => order(a.length, b.length) || order(a, b);
+
+/**
+ * Single canonical v5 Node release package filename (`agy-cmd-node-v<VER>.zip`).
+ */
+export function releaseAssetNameForVersion(version) {
+  const clean = String(version || "").trim().replace(/^v/i, "");
+  return clean ? `agy-cmd-node-v${clean}.zip` : "";
+}
+
+export function isAllowedReleaseAssetName(assetName, version) {
+  const expected = releaseAssetNameForVersion(version);
+  return Boolean(expected && typeof assetName === "string" && assetName.trim() === expected);
+}
+
+export function releaseAssetUrlForTag(releaseTag, assetName) {
+  return `${RELEASE_DOWNLOAD_PREFIX}${releaseTag}/${assetName}`;
+}
 
 export function normalizeUpdateSource(source) {
   return typeof source === "string" && VALID_UPDATE_SOURCES.has(source.trim())
@@ -75,10 +100,9 @@ export function parseStaticReleaseManifest(data, { publicKeys = MANIFEST_SIGNING
   const assetUrl = typeof data.assetUrl === "string" ? data.assetUrl.trim() : "";
   const assetSha256 = typeof data.assetSha256 === "string" ? data.assetSha256.trim().toLowerCase() : "";
   const assetFormat = typeof data.assetFormat === "string" ? data.assetFormat.trim().toLowerCase() : "";
-  const allowedNames = new Set([`agy-cmd-v${parsed.version}.zip`, `agy-cmd-${parsed.version}.zip`]);
-  const expectedAssetUrl = `${RELEASE_DOWNLOAD_PREFIX}${releaseTag}/${assetName}`;
+  const expectedAssetUrl = releaseAssetUrlForTag(releaseTag, assetName);
   const hasValidAsset =
-    allowedNames.has(assetName) &&
+    isAllowedReleaseAssetName(assetName, parsed.version) &&
     assetFormat === "zip" &&
     assetUrl === expectedAssetUrl &&
     /^[0-9a-f]{64}$/.test(assetSha256);
@@ -103,14 +127,6 @@ export function parseStaticReleaseManifest(data, { publicKeys = MANIFEST_SIGNING
     manifestVerified: true
   };
 }
-
-const MAX_UNSPECIFIED_RATE_LIMITS = 4;
-const MANUAL_DEDUPE_MS = 5000;
-const DEFAULT_PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-
-const digits = /^\d+$/;
-const order = (a, b) => (a === b ? 0 : a > b ? 1 : -1);
-const numericOrder = (a, b) => order(a.length, b.length) || order(a, b);
 
 /**
  * Parse a SemVer 2.0 version string (with optional leading `v`).
@@ -167,9 +183,7 @@ export function readLocalVersion(pluginRoot = DEFAULT_PLUGIN_ROOT) {
       const parsed = JSON.parse(raw);
       const normalized = parseVersion(parsed?.version)?.version;
       if (normalized) return normalized;
-    } catch {
-      // Try next manifest file
-    }
+    } catch {}
   }
   return "";
 }
@@ -268,10 +282,7 @@ async function fetchManifestJson(startUrl, { fetchImpl, signal, maxBytes = MAX_M
 
   for (let hop = 0; hop <= MAX_MANIFEST_REDIRECTS; hop++) {
     const res = await fetchImpl(url, {
-      headers: {
-        Accept: "application/json",
-        "User-Agent": "agy-cmd"
-      },
+      headers: { Accept: "application/json", "User-Agent": "agy-cmd" },
       redirect: "manual",
       signal
     });
@@ -296,39 +307,33 @@ async function fetchManifestJson(startUrl, { fetchImpl, signal, maxBytes = MAX_M
 }
 
 /**
- * Select a published ZIP release archive asset when GitHub provides a valid SHA-256 digest.
- * Prefers `agy-cmd-v<version>.zip` to match the release workflow, while also supporting
- * `agy-cmd-<version>.zip`.
+ * Select the published `agy-cmd-node-v<version>.zip` asset from GitHub Releases API (display-only;
+ * unsigned GitHub API responses are never eligible for installation).
  */
 export function selectReleasePackageAsset(assets, version, releaseTag = "") {
   if (!Array.isArray(assets) || !version) return null;
   const expectedTags = releaseTag ? [releaseTag] : [`v${version}`, version];
-  const candidates = [
-    { name: `agy-cmd-v${version}.zip`, format: "zip" },
-    { name: `agy-cmd-${version}.zip`, format: "zip" }
-  ];
-  for (const candidate of candidates) {
-    const allowedUrls = new Set(expectedTags.map((t) => `${RELEASE_DOWNLOAD_PREFIX}${t}/${candidate.name}`));
-    for (const asset of assets) {
-      if (!asset || asset.name !== candidate.name) continue;
-      const url = typeof asset.browser_download_url === "string" ? asset.browser_download_url.trim() : "";
-      if (!allowedUrls.has(url)) continue;
-      const digest = typeof asset.digest === "string" ? asset.digest.trim() : "";
-      const match = /^sha256:([0-9a-f]{64})$/i.exec(digest);
-      if (!match) continue;
-      return {
-        assetName: candidate.name,
-        assetUrl: url,
-        assetSha256: match[1].toLowerCase(),
-        assetFormat: candidate.format
-      };
-    }
+  const expectedName = releaseAssetNameForVersion(version);
+  const allowedUrls = new Set(expectedTags.map((t) => releaseAssetUrlForTag(t, expectedName)));
+  for (const asset of assets) {
+    if (!asset || asset.name !== expectedName) continue;
+    const url = typeof asset.browser_download_url === "string" ? asset.browser_download_url.trim() : "";
+    if (!allowedUrls.has(url)) continue;
+    const digest = typeof asset.digest === "string" ? asset.digest.trim() : "";
+    const match = /^sha256:([0-9a-f]{64})$/i.exec(digest);
+    if (!match) continue;
+    return {
+      assetName: expectedName,
+      assetUrl: url,
+      assetSha256: match[1].toLowerCase(),
+      assetFormat: "zip"
+    };
   }
   return null;
 }
 
 /**
- * Create a rate-limit-aware, single-flight GitHub Releases version checker.
+ * Create a rate-limit-aware, single-flight release version checker with mirror fallback.
  */
 export function createVersionChecker({
   getCurrentVersion = () => readLocalVersion(),
@@ -403,11 +408,9 @@ export function createVersionChecker({
           });
         }
 
+        // GitHub Releases API fallback: display-only (`manifestVerified: false`), never auto- or manually installed.
         const res = await fetchImpl(candidate.url, {
-          headers: {
-            Accept: "application/vnd.github+json",
-            "User-Agent": "agy-cmd"
-          },
+          headers: { Accept: "application/vnd.github+json", "User-Agent": "agy-cmd" },
           redirect: "error",
           signal
         });

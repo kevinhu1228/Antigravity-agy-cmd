@@ -23,8 +23,15 @@ import {
   UPDATE_MARKER_NAME,
   withFileLockAsync
 } from "../../hooks/lib/fs-atomic.mjs";
+import { isPathInsideOrEqual, resolveConfigDir, resolveStateDir } from "../../hooks/lib/paths.mjs";
 import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifest-signature.mjs";
-import { compareVersions, parseVersion, REPO } from "./version-check.mjs";
+import {
+  compareVersions,
+  isAllowedReleaseAssetName,
+  parseVersion,
+  RELEASE_DOWNLOAD_PREFIX,
+  releaseAssetUrlForTag
+} from "./version-check.mjs";
 import { downloadArchive, downloadArchiveWithFallback, readReleaseArchive, UpdateError } from "./update-archive.mjs";
 
 export const UPDATE_ROUTE = "/api/update";
@@ -273,15 +280,6 @@ export function getUpdateMarkerStatus(
   { now = Date.now, staleMs = STALE_MARKER_MS, isPidAlive = defaultIsPidAlive } = {}
 ) {
   return getUpdateMarkerStatusShared(markerPath, { now, staleMs, isPidAlive, requireConfirmedExit: false });
-}
-
-/**
- * Synchronous check used by the sidecar auto-reload poller so an active, interrupted, or recovery
- * update marker suppresses reloads while dead-process staging locks do not permanently disable reload.
- */
-export function hasActiveUpdateMarker(markerPath, options = {}) {
-  const state = getUpdateMarkerStatus(markerPath, options);
-  return state === "active" || state === "recovery" || state === "interrupted";
 }
 
 async function resolveSiblingWorkDir(root, workDirName) {
@@ -610,8 +608,7 @@ export function shouldPreserveExecutableMode(relPath, bytes) {
   return false;
 }
 
-const HOOK_TRAILING_TARGET_RE =
-  /\s+(SessionStart|PreToolUse|PostToolUse|PreInvocation|Stop)\s+([A-Za-z0-9_.-]+\.mjs)\s*$/;
+const HOOK_TRAILING_TARGET_RE = /\s+(SessionStart)\s+(session-start\.mjs)\s*$/;
 
 function quoteBootstrapScriptArg(installedRoot, platform = process.platform) {
   if (typeof installedRoot !== "string" || !installedRoot) return null;
@@ -661,49 +658,11 @@ export function renderPinnedHooksManifest(hooksBuf, installedRoot, { platform = 
   }
   try {
     const hooks = JSON.parse(hooksBuf.toString("utf8").replace(/^\uFEFF/, ""));
-    const spec = hooks?.["agy-cmd-router"];
-    if (!spec || typeof spec !== "object" || Array.isArray(spec)) {
+    if (!isValidHooksManifest(hooks)) {
       return hooksBuf;
     }
-
-    const rewriteHandler = (handler, expectedEvent) => {
-      if (!handler || typeof handler !== "object" || typeof handler.command !== "string") {
-        return false;
-      }
-      const match = handler.command.match(HOOK_TRAILING_TARGET_RE);
-      if (!match) return false;
-      const [, eventName, scriptFile] = match;
-      if (eventName !== expectedEvent || scriptFile.toLowerCase() === "bootstrap.mjs" || scriptFile.includes("..")) {
-        return false;
-      }
-      handler.command = `node ${quotedBootstrap} ${eventName} ${scriptFile}`;
-      return true;
-    };
-
-    let rewritten = 0;
-    for (const flatEvent of ["SessionStart", "PreInvocation", "Stop"]) {
-      const handlers = spec[flatEvent];
-      if (!Array.isArray(handlers) || handlers.length === 0) return hooksBuf;
-      for (const handler of handlers) {
-        if (!rewriteHandler(handler, flatEvent)) return hooksBuf;
-        rewritten += 1;
-      }
-    }
-    for (const groupedEvent of ["PreToolUse", "PostToolUse"]) {
-      const groups = spec[groupedEvent];
-      if (groups === undefined && groupedEvent === "PreToolUse") continue;
-      if (!Array.isArray(groups) || groups.length === 0) return hooksBuf;
-      for (const grp of groups) {
-        if (!grp || typeof grp !== "object" || !Array.isArray(grp.hooks) || grp.hooks.length === 0) {
-          return hooksBuf;
-        }
-        for (const handler of grp.hooks) {
-          if (!rewriteHandler(handler, groupedEvent)) return hooksBuf;
-          rewritten += 1;
-        }
-      }
-    }
-    if (rewritten === 0) return hooksBuf;
+    const handler = hooks["agy-cmd-router"].SessionStart[0];
+    handler.command = `node ${quotedBootstrap} SessionStart session-start.mjs`;
     return Buffer.from(JSON.stringify(hooks, null, 2) + "\n", "utf8");
   } catch {
     return hooksBuf;
@@ -740,90 +699,26 @@ export function preservePinnedNodeCommand(sidecarBuf, installedSidecar) {
   return sidecarBuf;
 }
 
-const ALLOWED_VERIFIER_KEYS = new Set([
-  "name",
-  "description",
-  "mainAgent",
-  "subagent",
-  "model",
-  "inheritMcp",
-  "inheritCustomizations",
-  "tools",
-  "commandExecutionPolicy"
-]);
-const ALLOWED_VERIFIER_MODELS = new Set(["inherit", "flash", "flash_lite", "pro"]);
-const ALLOWED_VERIFIER_READONLY_TOOLS = new Set([
-  "read_file",
-  "view_file",
-  "grep_search",
-  "find_by_name",
-  "list_dir",
-  "send_message"
-]);
-
-/**
- * Validate bundled `agents/cmd-verifier.md` read-only security invariants (mirrors setup_auto_router.py).
- * Allows safe read-only tool subsets and optional `commandExecutionPolicy: off` while blocking
- * write, shell, MCP, or unknown frontmatter fields.
- */
-export function isValidVerifierRole(raw) {
-  const text = String(raw || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-  if (!text.startsWith("---\n")) return false;
-  const rest = text.slice(4);
-  const dividerIdx = rest.indexOf("\n---\n");
-  if (dividerIdx < 0) return false;
-  const header = rest.slice(0, dividerIdx);
-  const lines = header.split("\n");
-  const fields = {};
-  for (const line of lines) {
-    const idx = line.indexOf(": ");
-    if (idx <= 0) return false;
-    const key = line.slice(0, idx);
-    if (!ALLOWED_VERIFIER_KEYS.has(key) || Object.prototype.hasOwnProperty.call(fields, key)) {
-      return false;
-    }
-    fields[key] = line.slice(idx + 2).trim();
-  }
-  if (!fields.description) return false;
-  if (fields.name !== "cmd-verifier") return false;
-  if (fields.mainAgent !== "false") return false;
-  if (fields.subagent !== "true") return false;
-  if (fields.inheritMcp !== "false") return false;
-  if (fields.inheritCustomizations !== "true" && fields.inheritCustomizations !== "false") return false;
-  if (!ALLOWED_VERIFIER_MODELS.has(fields.model)) return false;
-  if (
-    Object.prototype.hasOwnProperty.call(fields, "commandExecutionPolicy") &&
-    fields.commandExecutionPolicy !== "off"
-  ) {
-    return false;
-  }
-  let tools;
-  try {
-    tools = JSON.parse(fields.tools || "");
-  } catch {
-    return false;
-  }
-  if (
-    !Array.isArray(tools) ||
-    tools.length === 0 ||
-    !tools.every((t) => typeof t === "string" && ALLOWED_VERIFIER_READONLY_TOOLS.has(t))
-  ) {
-    return false;
-  }
-  return true;
-}
-
-function isValidHooksManifest(hooks) {
+export function isValidHooksManifest(hooks) {
   if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) return false;
+  const groupKeys = Object.keys(hooks);
+  if (groupKeys.length !== 1 || groupKeys[0] !== "agy-cmd-router") return false;
   const spec = hooks["agy-cmd-router"];
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) return false;
-  for (const ev of ["SessionStart", "PostToolUse", "PreInvocation", "Stop"]) {
-    if (!Array.isArray(spec[ev]) || spec[ev].length === 0) return false;
-  }
-  if (spec.PreToolUse !== undefined && (!Array.isArray(spec.PreToolUse) || spec.PreToolUse.length === 0)) {
-    return false;
-  }
-  return true;
+  const eventKeys = Object.keys(spec);
+  if (eventKeys.length !== 1 || eventKeys[0] !== "SessionStart") return false;
+  const sessionStart = spec.SessionStart;
+  if (!Array.isArray(sessionStart) || sessionStart.length !== 1) return false;
+  const h = sessionStart[0];
+  return Boolean(
+    h &&
+      typeof h === "object" &&
+      !Array.isArray(h) &&
+      !("matcher" in h) &&
+      h.type === "command" &&
+      typeof h.command === "string" &&
+      HOOK_TRAILING_TARGET_RE.test(h.command)
+  );
 }
 
 /**
@@ -977,13 +872,6 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
     throw new UpdateError("incomplete");
   }
 
-  const verifierBytes = archiveFiles.get("agents/cmd-verifier.md");
-  if (verifierBytes !== undefined) {
-    if (!verifierBytes?.length || !isValidVerifierRole(verifierBytes.toString("utf8"))) {
-      throw new UpdateError("incomplete");
-    }
-  }
-
   const selectedFiles = selectBundleFiles(archiveFiles, {
     bundleRootFiles: effectiveRootFiles,
     bundleDirs: effectiveBundleDirs
@@ -998,64 +886,17 @@ export function prepareReleaseFiles(archiveFiles, expectedVersion, context = {})
   }
 
   // Enforce irreducible runtime JS boot closure:
-  // 1) sidecar entrypoint + dynamically imported server-runtime.mjs (server.mjs:522,542)
-  // 2) every event in hooks.json must have non-empty valid handlers targeting real scripts
-  //    in selectedFiles (reject empty {} handlers or missing command strings).
+  // 1) sidecar entrypoint + dynamically imported server-runtime.mjs
+  // 2) single SessionStart hook targeting hooks/session-start.mjs
   const sidecarEntryRel = posix.normalize(posix.join(SIDECAR_REL_DIR, sidecar.args[0]));
   const irreducibleJsBootFiles = [
     sidecarEntryRel,
     `${SIDECAR_REL_DIR}/server-runtime.mjs`,
-    "hooks/bootstrap.mjs"
+    "hooks/bootstrap.mjs",
+    "hooks/session-start.mjs"
   ];
   for (const rel of irreducibleJsBootFiles) {
     if (!isSafeRelPosixPath(rel) || !selectedFiles.get(rel)?.length) {
-      throw new UpdateError("incomplete");
-    }
-  }
-  const hookSpec = hooks["agy-cmd-router"];
-  const requiredEvents = ["SessionStart", "PostToolUse", "PreInvocation", "Stop"];
-  const allHookEvents = hookSpec.PreToolUse !== undefined ? [...requiredEvents, "PreToolUse"] : requiredEvents;
-  for (const ev of allHookEvents) {
-    const entries = hookSpec?.[ev];
-    if (!Array.isArray(entries) || entries.length === 0) {
-      throw new UpdateError("incomplete");
-    }
-    let eventTargets = 0;
-    for (const entry of entries) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-        throw new UpdateError("incomplete");
-      }
-      const hooksList = Array.isArray(entry.hooks) ? entry.hooks : [entry];
-      if (hooksList.length === 0) {
-        throw new UpdateError("incomplete");
-      }
-      for (const h of hooksList) {
-        if (!h || typeof h !== "object" || typeof h.command !== "string" || !h.command.trim()) {
-          throw new UpdateError("incomplete");
-        }
-        const cmd = h.command;
-        const m = HOOK_TRAILING_TARGET_RE.exec(cmd);
-        if (!m || m[1] !== ev || !m[2]) {
-          throw new UpdateError("incomplete");
-        }
-        const targetScript = m[2];
-        // Mirror hooks/bootstrap.mjs:148-155 runtime rejection rules so an update
-        // bundle cannot pass preflight with a hook entrypoint bootstrap.mjs rejects.
-        if (
-          !/^[A-Za-z0-9_.-]+\.mjs$/.test(targetScript) ||
-          targetScript.toLowerCase() === "bootstrap.mjs" ||
-          targetScript.includes("..")
-        ) {
-          throw new UpdateError("incomplete");
-        }
-        const targetRel = `hooks/${targetScript}`;
-        if (!isSafeRelPosixPath(targetRel) || !selectedFiles.get(targetRel)?.length) {
-          throw new UpdateError("incomplete");
-        }
-        eventTargets += 1;
-      }
-    }
-    if (eventTargets === 0) {
       throw new UpdateError("incomplete");
     }
   }
@@ -1271,19 +1112,25 @@ async function replaceInstalledFiles(
     await writeMarkerAtomic(markerPath, { ...baseMarker, phase: "committed" });
     committed = true;
     activePath = UPDATE_MARKER_NAME;
-    if (typeof markerOptions.beforeCommitCleanup === "function") {
-      await markerOptions.beforeCommitCleanup({ root, markerPath, token });
-    }
-    await withUpdateLock(
-      root,
-      () => unlinkMarkerIfOwned(markerPath, token),
-      {
-        op: "cleanup",
-        lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
-        isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
-        now: markerNow
+    let cleanupWarning = "";
+    try {
+      if (typeof markerOptions.beforeCommitCleanup === "function") {
+        await markerOptions.beforeCommitCleanup({ root, markerPath, token });
       }
-    );
+      await withUpdateLock(
+        root,
+        () => unlinkMarkerIfOwned(markerPath, token),
+        {
+          op: "cleanup",
+          lockWaitMs: markerOptions.lockWaitMs ?? UPDATE_LOCK_DEFAULT_WAIT_MS,
+          isPidAlive: markerOptions.isPidAlive || defaultIsPidAlive,
+          now: markerNow
+        }
+      );
+    } catch (cleanupErr) {
+      cleanupWarning = `更新已提交，但更新标记清理失败（重启恢复时将自动清理）：${cleanupErr?.code || cleanupErr?.message || cleanupErr}`;
+    }
+    return { cleanupWarning };
   } catch (err) {
     if (committed) {
       throw new InstallError(err, activePath);
@@ -1323,16 +1170,15 @@ async function replaceInstalledFiles(
   }
 }
 
-const RELEASE_ASSET_PREFIX = `https://github.com/${REPO}/releases/download/`;
 const ASSET_FILENAME = /^[a-z0-9][a-z0-9._+-]*\.zip$/i;
 
 export function verifiedAssetIdentity({ assetName, assetUrl, assetSha256 }, { strictNameMatch = false } = {}) {
-  if (typeof assetUrl !== "string" || !assetUrl.startsWith(RELEASE_ASSET_PREFIX)) return null;
+  if (typeof assetUrl !== "string" || !assetUrl.startsWith(RELEASE_DOWNLOAD_PREFIX)) return null;
   if (typeof assetSha256 !== "string" || !/^[0-9a-f]{64}$/i.test(assetSha256)) return null;
   if (assetName !== undefined && (typeof assetName !== "string" || !ASSET_FILENAME.test(assetName))) return null;
 
   // GitHub may encode the plus sign of SemVer build metadata in the download URL.
-  const parts = assetUrl.slice(RELEASE_ASSET_PREFIX.length).replace(/%2b/gi, "+").split("/");
+  const parts = assetUrl.slice(RELEASE_DOWNLOAD_PREFIX.length).replace(/%2b/gi, "+").split("/");
   if (parts.length !== 2 || !/^[a-z0-9][a-z0-9.+-]*$/i.test(parts[0]) || !ASSET_FILENAME.test(parts[1])) {
     return null;
   }
@@ -1362,9 +1208,8 @@ export function verifySignedReleaseManifest(release, { publicKeys = MANIFEST_SIG
     return { ok: false, reason: "noVerifiedAsset" };
   }
   const releaseTag = release.releaseTag.trim();
-  const allowedNames = new Set([`agy-cmd-v${latest.version}.zip`, `agy-cmd-${latest.version}.zip`]);
-  const expectedUrl = `${RELEASE_ASSET_PREFIX}${releaseTag}/${asset.assetName}`;
-  if (!allowedNames.has(asset.assetName) || asset.assetUrl !== expectedUrl) {
+  const expectedUrl = releaseAssetUrlForTag(releaseTag, asset.assetName);
+  if (!isAllowedReleaseAssetName(asset.assetName, latest.version) || asset.assetUrl !== expectedUrl) {
     return { ok: false, reason: "noVerifiedAsset" };
   }
   const assetFormat =
@@ -1457,6 +1302,9 @@ export function createPluginUpdater({
   checkVersion,
   pluginsDirectory = process.env.AGY_CMD_PLUGINS_DIR || "",
   allowCustomRoot = false,
+  stateDir = "",
+  configDir = "",
+  env = null,
   downloadOptions,
   move = rename,
   caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin",
@@ -1471,7 +1319,10 @@ export function createPluginUpdater({
     diagnostics: { step, ...details }
   });
 
-  return async function update(expectedVersion, { expectedAsset, source, lang, requireManifestSignature = false } = {}) {
+  return async function update(
+    expectedVersion,
+    { expectedAsset, source, lang, stateDir: callStateDir, configDir: callConfigDir, env: callEnv } = {}
+  ) {
     if (busy) return failure("busy", "start");
     busy = true;
     let workDir;
@@ -1488,6 +1339,21 @@ export function createPluginUpdater({
 
       step = "inspect";
       const root = await resolveInstalledRoot(sidecarDirectory, { pluginsDirectory, allowCustomRoot });
+      const effectiveEnv = callEnv || env || process.env;
+      const effectiveStateDir =
+        (typeof callStateDir === "string" && callStateDir.trim() ? resolve(callStateDir.trim()) : "") ||
+        (typeof stateDir === "string" && stateDir.trim() ? resolve(stateDir.trim()) : "") ||
+        resolveStateDir(effectiveEnv);
+      const effectiveConfigDir =
+        (typeof callConfigDir === "string" && callConfigDir.trim() ? resolve(callConfigDir.trim()) : "") ||
+        (typeof configDir === "string" && configDir.trim() ? resolve(configDir.trim()) : "") ||
+        resolveConfigDir(effectiveEnv);
+      if (
+        (effectiveStateDir && isPathInsideOrEqual(root, effectiveStateDir)) ||
+        (effectiveConfigDir && isPathInsideOrEqual(root, effectiveConfigDir))
+      ) {
+        throw new UpdateError("pathConflict");
+      }
       await checkUpdateMarker(join(root, UPDATE_MARKER_NAME), markerOptions, false, move);
       const localManifest = await readDiskJson(root, "plugin.json");
       const currentVersion = parseVersion(localManifest?.version)?.version;
@@ -1520,10 +1386,7 @@ export function createPluginUpdater({
         ) {
           return null;
         }
-        if (
-          requireManifestSignature &&
-          !verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys }).ok
-        ) {
+        if (!verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys }).ok) {
           return null;
         }
         const strictAsset = verifiedAssetIdentity(release, { strictNameMatch: true });
@@ -1565,10 +1428,9 @@ export function createPluginUpdater({
 
       const asset = verifiedAssetIdentity(release);
       if (!asset) throw new UpdateError("noVerifiedAsset");
-      if (requireManifestSignature) {
-        const sigCheck = verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys });
-        if (!sigCheck.ok) throw new UpdateError("unverifiedSignature");
-      }
+      // Unconditionally enforce Ed25519 signature verification for both manual and automatic updates.
+      const sigCheck = verifySignedReleaseManifest(release, { publicKeys: manifestPublicKeys });
+      if (!sigCheck.ok) throw new UpdateError("unverifiedSignature");
       if (pinned && (
         pinned.assetUrl !== asset.assetUrl ||
         pinned.assetSha256 !== asset.assetSha256 ||
@@ -1618,7 +1480,7 @@ export function createPluginUpdater({
       }
 
       step = "replace";
-      await replaceInstalledFiles(
+      const replaceRes = await replaceInstalledFiles(
         root,
         stageDir,
         join(workDir, "backup"),
@@ -1641,7 +1503,8 @@ export function createPluginUpdater({
         releaseTag: release.releaseTag,
         releaseUrl: release.releaseUrl,
         verifiedAssetName: asset.assetName || "",
-        verifiedSha256: asset.assetSha256
+        verifiedSha256: asset.assetSha256,
+        ...(replaceRes?.cleanupWarning ? { cleanupWarning: replaceRes.cleanupWarning } : {})
       };
     } catch (error) {
       const failureError =

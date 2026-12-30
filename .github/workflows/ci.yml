@@ -34,43 +34,11 @@ jobs:
       - name: Run full test suite (zero npm dependencies)
         run: npm test
 
-      - name: Verify prefix & injection byte budgets
+      - name: Verify UTF-8 prefix & SessionStart byte budgets
         run: npm run prefix:budget
 
       - name: Verify version synchronization across all targets
         run: npm run version:check
 
       - name: Verify deterministic release packaging & SHA-256 round-trip
-        run: npm run pack:release
-
-      - name: Set up Go for native verification
-        if: matrix.node-version == '24'
-        uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-
-      - name: Verify native packages, CLI and frozen reference
-        if: matrix.node-version == '24'
-        # Keep pinned CLI fixture paths under the 2 KiB hooks.json budget.
-        env:
-          TEMP: ${{ runner.temp }}
-          TMP: ${{ runner.temp }}
-          TMPDIR: ${{ runner.temp }}
-        run: node scripts/native/verify-all.mjs
-
-  race:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-      - uses: actions/setup-go@v6
-        with:
-          go-version-file: go.mod
-          cache: false
-      - name: Test with the Go race detector
-        run: HOME="$(mktemp -d)" CGO_ENABLED=1 go test -race -count=1 ./...
+        run: node scripts/pack-release.mjs --out-dir "${{ runner.temp }}/agy-cmd-release"

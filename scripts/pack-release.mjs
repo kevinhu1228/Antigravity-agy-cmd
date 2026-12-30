@@ -1,14 +1,8 @@
 #!/usr/bin/env node
 /**
- * Deterministic, zero-dependency release packager & self-verifier for agy-cmd.
+ * Deterministic, zero-dependency release packager & self-verifier for agy-cmd v5.
  *
- * Guarantees every published ZIP satisfies all release invariants:
- *   1. Includes strictly BUNDLE_ROOT_FILES + BUNDLE_DIRS (no scripts/, docs/, __pycache__, .git).
- *   2. Verifies `install.sh` is pure LF and `install.ps1` uses CRLF.
- *   3. Sets POSIX `0o100755` executable mode on `.sh` and `#!` scripts (`0o100644` otherwise).
- *   4. Writes `agy-cmd-v<version>.zip` and `SHA256SUMS.txt` (LF).
- *   5. Immediately round-trip verifies the ZIP with `verifyArchiveSha256` & `readReleaseArchive`.
- *
+ * Produces single universal package `agy-cmd-node-v<version>.zip` + `SHA256SUMS.txt`.
  * Usage:
  *   node scripts/pack-release.mjs [--out-dir <path>]
  */
@@ -17,8 +11,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
-import { isDirectRun } from "../hooks/lib/common.mjs";
+import { isDirectRun } from "../hooks/lib/paths.mjs";
 import { computeCrc32, readReleaseArchive, verifyArchiveSha256 } from "../sidecars/panel/update-archive.mjs";
+import { releaseAssetNameForVersion } from "../sidecars/panel/version-check.mjs";
 import {
   BUNDLE_MANIFEST,
   prepareReleaseFiles,
@@ -29,50 +24,19 @@ import {
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
 
-const BUNDLE_ROOT_FILES = [...BUNDLE_MANIFEST.bundleRootFiles];
-const BUNDLE_DIRS = [...BUNDLE_MANIFEST.bundleDirs];
+const EXPLICIT_RELEASE_FILES = Object.freeze(
+  Array.from(new Set([...BUNDLE_MANIFEST.bundleRootFiles, ...BUNDLE_MANIFEST.requiredFiles])).sort()
+);
 
 function collectBundleEntries(repoRoot) {
   const entries = [];
-  for (const name of BUNDLE_ROOT_FILES) {
-    const abs = path.join(repoRoot, name);
+  for (const rel of EXPLICIT_RELEASE_FILES) {
+    const abs = path.join(repoRoot, rel);
     if (!fs.existsSync(abs)) continue;
     const st = fs.lstatSync(abs);
-    if (st.isSymbolicLink()) {
-      throw new Error(`Refusing to package symlink: ${name}`);
-    }
-    if (st.isFile()) {
-      entries.push({ rel: name, bytes: fs.readFileSync(abs) });
-    }
+    if (st.isSymbolicLink()) throw new Error(`Refusing to package symlink: ${rel}`);
+    if (st.isFile()) entries.push({ rel, bytes: fs.readFileSync(abs) });
   }
-  const walk = (dirRel) => {
-    const absDir = path.join(repoRoot, dirRel);
-    if (!fs.existsSync(absDir)) return;
-    const dirStat = fs.lstatSync(absDir);
-    if (dirStat.isSymbolicLink()) {
-      throw new Error(`Refusing to package symlink directory: ${dirRel}`);
-    }
-    if (!dirStat.isDirectory()) return;
-    const names = fs.readdirSync(absDir).sort();
-    for (const name of names) {
-      if (name === "__pycache__" || name.endsWith(".pyc") || name.endsWith(".pyo")) continue;
-      const rel = `${dirRel}/${name}`;
-      const abs = path.join(repoRoot, rel);
-      const st = fs.lstatSync(abs);
-      if (st.isSymbolicLink()) {
-        throw new Error(`Refusing to package symlink: ${rel}`);
-      }
-      if (st.isDirectory()) {
-        walk(rel);
-      } else if (st.isFile()) {
-        entries.push({ rel, bytes: fs.readFileSync(abs) });
-      }
-    }
-  };
-  for (const dir of BUNDLE_DIRS) {
-    walk(dir);
-  }
-  entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
   return entries;
 }
 
@@ -81,7 +45,6 @@ function buildDeterministicZip(topDir, fileEntries) {
   const cdParts = [];
   let offset = 0;
 
-  // Fixed DOS timestamp: 2026-01-01 00:00:00 for deterministic builds
   const dosTime = 0;
   const dosDate = ((2026 - 1980) << 9) | (1 << 5) | 1;
 
@@ -102,8 +65,8 @@ function buildDeterministicZip(topDir, fileEntries) {
     const method = useDeflate ? 8 : 0;
     const compData = useDeflate ? deflateRawSync(rawData, { level: 9 }) : rawData;
     const crc = computeCrc32(rawData);
-    const flags = 0x0800; // UTF-8 filename flag
-    const versionMadeBy = 0x0314; // Unix (3) + ZIP 2.0 (20)
+    const flags = 0x0800;
+    const versionMadeBy = 0x0314;
     const unixMode = entry.isDir ? 0o040755 : entry.exec ? 0o100755 : 0o100644;
     const extAttr = (unixMode << 16) >>> 0;
 
@@ -188,12 +151,11 @@ export async function packRelease({ repoRoot = REPO_ROOT, outDir = null } = {}) 
     throw new Error("install.ps1 must exist and use CRLF line endings.");
   }
 
-  const topDir = `agy-cmd-${tag}`;
-  const assetName = `${topDir}.zip`;
+  const assetName = releaseAssetNameForVersion(version);
+  const topDir = assetName.replace(/\.zip$/i, "");
   const zipBuf = buildDeterministicZip(topDir, entries);
   const sha256 = createHash("sha256").update(zipBuf).digest("hex");
 
-  // Self-verify round-trip extraction, SHA-256 integrity, and full updater release validation before writing output
   verifyArchiveSha256(zipBuf, sha256);
   const extracted = await readReleaseArchive(zipBuf);
   if (extracted.size !== entries.length) {
@@ -219,6 +181,7 @@ export async function packRelease({ repoRoot = REPO_ROOT, outDir = null } = {}) 
     sumsPath,
     bytes: zipBuf.length,
     entries: entries.length,
+    files: entries.map((e) => e.rel),
     sha256
   };
 }

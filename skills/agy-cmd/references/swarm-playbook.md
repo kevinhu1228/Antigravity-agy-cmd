@@ -1,6 +1,6 @@
 # Swarm 拆并行判据、Gemini 4 选模与实战模板
 
-拆并行分流、Gemini 4 选模、Swarm 协议/模板/自检与 Team Harness 读本卡。其余见 [workflow-playbook.md](workflow-playbook.md)、[goal-teamwork-playbook.md](goal-teamwork-playbook.md)、[desktop-commands-matrix.md](desktop-commands-matrix.md)。
+拆并行分流、Gemini 4 选模、Swarm 协议/模板/自检与 Team Harness 读本卡。其余见 [workflow-playbook.md](workflow-playbook.md)、[external-review.md](external-review.md)、[commands.md](commands.md)。
 
 ---
 
@@ -18,7 +18,7 @@
 3. **是否需要互相对话 / 互看 Diff**：Worker 须在留言板协商接口、跨模型审 Diff 或做 Best-of-N / 匿名评议，选 `/swarm`；同质检查各自交 JSON 结果由脚本汇总（或把跑顺的 Swarm 固化复用），选 `/run-workflow`。
 4. **单次交付 vs 跨天里程碑**：一次交付可验收走 `/swarm`；跨天分里程碑审计与上下文交接选 `/teamwork`。[官方场景对照](https://antigravity.google/docs/teamwork)
 
-> **`/plan` 衔接提示**：`/plan` 产出多模块或 ≥5 项批量实施计划时，直接标出**可并行任务组**、**串行依赖**与**获批执行轨**（`获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`），付费 App 下获批即可依 `agy-cmd` 技能授权直接启动，也支持手动发 `/swarm execute our plan`。
+> **`/plan` 衔接提示**：`/plan` 产出多模块或 ≥5 项批量实施计划时，直接标出**可并行任务组**与**串行依赖**，获批后若当前客户端开放 `/swarm` 或 `/run-workflow` 且确有收益再启动，也可手动发 `/swarm execute our plan`。
 
 ---
 
@@ -78,7 +78,7 @@
 /swarm 排查我们的 CLI 启动耗时 4 秒的原因。派三位只读调查员分别检查模块导入、配置加载和插件发现，各写清互斥假设与证伪止损条件，严禁修改文件；假设证伪时在板面标 [dead_end] + 证据并仅停当前分支。有效结论附仓库相对路径、1-based 行号与实测输出，交 @verifier [done] 交叉核验，最后由 Coordinator 输出按收益排序的修复清单。
 ```
 
-**Swarm 5 · 同题多解择优（Best of N，须有确定性测试 / 基准；可叠破局句见 [goal-teamwork-playbook.md](goal-teamwork-playbook.md)）**
+**Swarm 5 · 同题多解择优（Best of N，须有确定性测试 / 基准）**
 
 ```text
 /swarm 创建 @try-1 到 @try-4 四名 Worker，各占互斥方向在独立 working copy 中优化 @src/search/rank.ts（禁改公共 API；可配破局目标如 make this 100x faster）；证伪方向在板面标 [dead_end] + 实测数据后仅停当前分支。达标者跑 npm run bench 与 npm test，附复现清单（候选 worktree/路径、基线 commit、命令、参数、指标与容差）发给 @verifier [done]。@verifier 复跑确认无删改断言且全绿，Coordinator 仅保留最快且通过的版本。

@@ -1,48 +1,46 @@
 ---
 name: agy-cmd
-description: Antigravity 自动路由与斜杠指令参谋：调自动重试/门禁/Boost，查 /grill-me、/plan、/goal、/boost、/swarm、/run-workflow、/compact（禁混 CLI 命令）。
+description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程规则开关，查 /grill-me、/plan、/swarm、/run-workflow、/compact、外部跨模型复核与桌面端指令差异。
 ---
 
-# agy-cmd：高阶能力自动路由与指令参谋（v4.1.0）
+# agy-cmd：高阶能力路由与指令参谋（v5.0.0）
 
-组成：常驻规则（`rules/AGENTS.md`）、零稳态钩子（`hooks.json`）、Sidecar 面板（`sidecar://agy-cmd/panel/`）与按需参谋。
+组成：常驻规则（`rules/AGENTS.md`）、单钩子（`SessionStart`）、6 开关面板（`sidecar://agy-cmd/panel/`）与按需参考卡。
 
-## 关键不变量
+## 关键不变量与边界
 
-1. **免费安全默认**：`planTier="free"`、`boostEnabled=false`。`/boost`、`/teamwork` 仅付费；`/swarm`、`/run-workflow` 全套餐开放但耗额高，免费不主动推。卡壳派内置只读 `research`（1×，避开自定义 Agent 4×），不可用留主会话。
-2. **首次引导**：未确认时提醒开 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 设 **① 自动重试次数** 与 **② 会员 Boost 自动接入**。
-3. **审批与轻量边界**：只读 Plan Mode 拒写正文交方案等待，禁 `exit_plan_mode` 绕过；1～2 文件低风险直改，不亮徽标、不建计划、不推指令。
-4. **严禁 CLI 专属指令**：禁推 `/undo`、`/rewind`、`/branch`、`/fork`、`/clear`、`/new`、`/resume`、`/switch`、`/effort`、`/codesearch`、`/diff`、`/statusline`、`/title`、`/voice`、`/exit`。
+1. **纯 Node 20+ 单钩子**：仅主会话启动时按开关注入短规则，无逐次工具拦截、无 `Stop` 续跑状态机、无日志扫描；子智能体与 Worker 跳过且禁递归派工。
+2. **审批边界**：1～2 文件低风险直改；≥3 文件/公共接口/高风险先 `/plan`；只读 Plan Mode 拒写则正文交方案等待，禁调 `exit_plan_mode` 绕过。
+3. **禁推 CLI 专属指令**：桌面端无 `/undo` `/rewind` `/branch` `/fork` `/clear` `/new` `/resume` `/switch` `/effort` `/codesearch` `/diff` `/statusline` `/title` `/voice` `/exit`（替代见 [commands.md](references/commands.md)）。
+4. **面板链接**：仅引导调参或要求开面板时附 `[agy-cmd 自动路由](sidecar://agy-cmd/panel/)`，纯查指令勿附。
 
-## 工作流程
+## 一、6 个核心开关（默认全关，新主会话生效）
 
-### 模式 A：面板调参、门禁与自检
+在右侧 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 或 `node skills/agy-cmd/scripts/setup-auto-router.mjs --status` 调节（保存于 `plugin_data/agy-cmd/settings.v5.json`）：
 
-App（含 SSH 转发）在 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 调节；IDE/CLI 用纯 Node CLI [scripts/setup-auto-router.mjs](scripts/setup-auto-router.mjs)（外目录传绝对路径，旧 `setup_auto_router.py` 转发壳兼容）：`--tier --json`（查档与 `configRev`）、`--status`、`--install`，完整参数与门禁见 [cli-config.md](references/cli-config.md)。
+1. **缺陷先复现**：修运行时问题前先授权内实测复现留证，高危实测受阻凭源码因果链立项标待验收。
+2. **反过度设计**：复用现有测试，不给低频低危场景堆特例，交付前逐块复核全量改动并说明删减点。
+3. **动工前先复述需求**：纯问答直答；改文件或派工/外审前先大白话确认目标与改/不改范围。
+4. **外部跨模型复核**：方案成稿前与改后验证完成时请异模型只读复核（`auto`/`codex`/`claude`/`orca`/`custom`），细则见 [external-review.md](references/external-review.md)。
+5. **强规划 · 轻执行**：方案确认后派内置 1× `self` 轻量模型（`flash`/`flash_lite`/`same_low`）写码跑测，主会话核对验收。
+6. **最终回复用大白话**：专业排查写码，仅最终回复用通俗大白话讲清。
 
-> **面板链接边界**：仅引导、调参或要求开面板时附 `[agy-cmd 自动路由](sidecar://agy-cmd/panel/)`（App `v2.35.1+` 自动弹开）；**纯查指令对比勿附**。
+## 二、日常开发路由速览
 
-### 模式 B：日常开发自动调度
-
-**重型准入三步（读/写分轨 + 审批并轨）**：
-1. **读/写分轨**：纯只读多代理免写审批直进准入；写 ≥3 文件的多模块/批量任务在 `/plan` 同步准入、拆车道并标 `获批执行轨：[agy-cmd → /swarm]` 或 `[agy-cmd → /run-workflow]`，获批直启。点名运行单次执行（查用法不算），原生命令直接跟随。
-2. **宿主检查**：须 Antigravity App 且公开工具含 `run_workflow`/`swarm`；IDE、未知或未开放留主会话（勿以磁盘技能作证）。
-3. **查档缓存**：`planTier` 未知**必先**跑 `node scripts/setup-auto-router.mjs --tier --json`（按 `configRev` 会话缓存）。仅 `paid` 进主动重型轨，`free`/失败/未知顺序分批且不亮重型徽标。
-
-| 任务特征 | 调度徽标 / 轨道 | 执行动作 |
+| 任务特征 | 调度轨道 | 执行动作 |
 | --- | --- | --- |
-| 需求模糊、边界未定 | `[agy-cmd → /grill-me 追问]` | **两类未知二分法**：代码/配置可查事实**先只读查完、禁问用户**；仅不可推导产品取舍合进 `ask_question`（推荐置顶 `(Recommended)`） |
-| 改 ≥3 文件、公共接口或高风险 | `[agy-cmd → /plan 审批]` | 只读定界（`apply_edits` 按文件计），交 `RequestFeedback: true` 的 `decision-complete` 计划；只读拒写正文交方案等待。多模块/批量写同步准入标 `获批执行轨`（亦支持 `/swarm execute our plan`）；开获批自动 Boost 按钩子单次派工 |
-| 单项独立旁支调查 | Subagents | 主线程有余量时 `invoke_subagent` 派 1 个内置角色，写清范围与证据，主线程核对 |
-| ≥5 同质对象同规则检查 | 默认顺序分批；准入后 `[agy-cmd → /run-workflow]` | 纯匹配用本地命令；只读准入直启、写获批直启。先读 `run-workflow`，按菱形骨架 + 首轮 `CAP` + Fan-in 核对 + 分层汇聚执行（见 [workflow-playbook.md](references/workflow-playbook.md)）。编码选内置 `self`，只读选内置 `research`（1×）；高精度用 `model="inherit"`（可省略则省略） |
-| 独立 Lane（多模块写码、多视角评审/排障、Best-of-N） | 默认单写手；准入后 `[agy-cmd → /swarm]` | 过假边与隐式资源边否决门（强依赖/紧耦合禁强并行），完成 Pre-flight（接口、`OWNS`/`MUST NOT TOUCH`/`DONE MEANS`、验令）。**显式工具调用授权**：满足 ① `planTier=paid`、② App 且 `swarm` 可用、③ 过否决门与 Pre-flight、④ 只读或写获 `/plan` 批准时，**直调 `swarm`（`title`+`add`，多写手 `workspace:"share"`）启动**（含 `swarm_pane` 先读；默认省略 `model`，含 `swarm_monitor` 同轮以 `monitor` 启动；返回 `open_board` 末行原样输出；免费/IDE/未读禁私调）。见 [swarm-playbook.md](references/swarm-playbook.md) |
-| 长程 `/goal` 治理或重构 | 跟随原生 `/goal` | `/grill-me`、`/plan` 及产品决策/破坏性迁移/改外部合同禁擅落，记待确认清单并跳过续推独立项（主路受阻、无独立项或只读 Plan Mode 停）。单仓独立 worktree 每批 commit + 硬停条件，见 [goal-teamwork-playbook.md](references/goal-teamwork-playbook.md)「Goal · 长程治理闭环」 |
+| 需求模糊、边界未定 | `[agy-cmd → /grill-me 追问]` | 可查事实先只读查完；仅产品取舍合进 `ask_question`（推荐标 `(Recommended)`） |
+| 改 ≥3 文件、公共接口或高风险 | `[agy-cmd → /plan 审批]` | 只读定界交 `RequestFeedback: true` 计划；只读拒写正文交方案等待 |
+| 单项独立旁支调查 | Subagents | 用内置只读 `research`（1×）独立查证，主会话核对证据 |
+| ≥5 项同质批量检查 | 顺序分批 / `[agy-cmd → /run-workflow]` | 先读 `run-workflow`，按菱形骨架 + 首轮 `CAP` + Fan-in 核对，见 [workflow-playbook.md](references/workflow-playbook.md) |
+| 独立无冲突 Lane / 多视角评审 | 单写手 / `[agy-cmd → /swarm]` | 过假边与隐式资源边否决门（紧耦合禁强并行），多写手用 `workspace:"share"`，见 [swarm-playbook.md](references/swarm-playbook.md) |
 | 动态网页 / 交互图表 | `[agy-cmd → /browser]` / `[agy-cmd → /generative_ui]` | 委派 `browser`；App 支持时读 `generative_ui` |
-| 长对话需压缩释上下文 | `[agy-cmd → 建议 /compact]` | 全套餐开放，仅 App（`v2.21.0+`）/ CLI（`v1.2.15+`）句首发送。引导复制 `/compact` 或 `/compact <保留重点与后续任务>`，勿手写长总结；IDE/未开放给精简交接摘要与新会话 `@` 引用 |
-| 疑难或卡壳（免费 ≥2 / 付费 ≥3 震荡，连败 ≥3 或跨 ≥2 轮） | 套餐感知自动派工 | 按钩子：会员 `[agy-cmd → 自动 Boost]` 派 `DeepInvestigator`（只读/待审）或 `DeepCoder`（已授权）；免费 `[agy-cmd → 自动换视角排查]` 派内置只读 `research`（1×）。活跃 Swarm 及 Worker 豁免 |
-| 改码/修错后测试未绿 | Stop 自动续跑监工 | 验证未绿自动续跑；问原因、只读探测或等确认放行。获批计划漏测提醒补验 1 次；开交付门禁全套餐改后必测 |
+| 长对话释放上下文 | 建议 `/compact` | App/CLI 引导句首发送 `/compact`；IDE 改给精简交接摘要或 `@` 引用 |
 
-### 模式 C：指令选型参谋（按需直达单卡）
+## 三、按需参考卡
 
-- **口诀**：日常主会话（Orchestrator：Neon 规划、Hydrogen 执行）；旁支 Subagent；单点疑难 `/boost`；独立 Lane/跨模审 Diff `/swarm`；同质批处理 `/run-workflow`；跨天里程碑 `/teamwork`；模糊 `/grill-me`，多文件 `/plan`；长对话 `/compact`（App/CLI）。套模板须换真实路径/命令/指标；生成付费或并发命令前过准入，查用法直给条件与示例。
-- **直达单卡**：[cli-config.md](references/cli-config.md)（完整 CLI 参数）· [desktop-commands-matrix.md](references/desktop-commands-matrix.md)（指令对比/SSH/CLI 边界）· [swarm-playbook.md](references/swarm-playbook.md)（假边/选模/协议/Swarm 6 模板/Team Harness/自检）· [workflow-playbook.md](references/workflow-playbook.md)（菱形/猎错 Workflow 与顺序分批）· [goal-teamwork-playbook.md](references/goal-teamwork-playbook.md)（Goal 治理/Teamwork/Subagent/Boost/`@` 连招）。
+- [commands.md](references/commands.md)（指令对照与 v5 CLI）
+- [external-review.md](references/external-review.md)（外部跨模型只读复核细则）
+- [swarm-playbook.md](references/swarm-playbook.md)（Swarm 拆并行判据、选模与模板）
+- [workflow-playbook.md](references/workflow-playbook.md)（Workflow 菱形/猎错模板与顺序分批）
+- [multi-agent-playbooks.md](references/multi-agent-playbooks.md)（多智能体索引）

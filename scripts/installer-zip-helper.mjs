@@ -2,16 +2,10 @@
 /**
  * Single-source pure-Node ZIP SHA-256 verifier & safe extractor shared by
  * `install.ps1` and `install.sh` (embedded verbatim so piped installs stay standalone).
- *
- * Security invariants (parity with legacy installer):
- *   - Unique SHA-256 lookup in SHA256SUMS.txt or explicit 64-hex --sha256 with timingSafeEqual
- *   - <= 2,000 archive entries, <= 64 MiB declared AND actual uncompressed size
- *   - Stored (0) + Deflate (8) with EOCD / Central Directory / Local Header + CRC-32 checks
- *   - Rejects path traversal, absolute/drive paths, encrypted entries, ZIP64 sentinels,
- *     and Unix symlinks / FIFOs / device nodes / sockets
- *   - Supports both flat and single top-level directory archives
- *   - Resolves `setup-auto-router.mjs` first, falling back to `setup_auto_router.py` for legacy ZIPs
  */
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 export const INSTALLER_ZIP_MARKER_START = "// AGY_CMD_INSTALLER_ZIP_START";
 export const INSTALLER_ZIP_MARKER_END = "// AGY_CMD_INSTALLER_ZIP_END";
@@ -176,8 +170,6 @@ for (const e of entries) {
 const findSetup = (root) => {
   const mjs = path.join(root, "skills", "agy-cmd", "scripts", "setup-auto-router.mjs");
   if (fs.existsSync(mjs) && fs.statSync(mjs).isFile()) return "mjs\\t" + actualHex + "\\t" + mjs;
-  const py = path.join(root, "skills", "agy-cmd", "scripts", "setup_auto_router.py");
-  if (fs.existsSync(py) && fs.statSync(py).isFile()) return "py\\t" + actualHex + "\\t" + py;
   return "";
 };
 let found = findSetup(outDir);
@@ -185,7 +177,7 @@ if (!found) {
   const subs = fs.readdirSync(outDir, { withFileTypes: true }).filter((d) => d.isDirectory());
   if (subs.length === 1) found = findSetup(path.join(outDir, subs[0].name));
 }
-if (!found) fail("Error: Verified archive did not contain skills/agy-cmd/scripts/setup-auto-router.mjs or setup_auto_router.py.");
+if (!found) fail("Error: Verified archive did not contain skills/agy-cmd/scripts/setup-auto-router.mjs.");
 process.stdout.write(found + "\\n");
 ${INSTALLER_ZIP_MARKER_END}`;
 
@@ -212,10 +204,6 @@ export function syncInstallers(repoRoot) {
     fs.writeFileSync(fp, eol === "\r\n" ? next.replace(/\n/g, "\r\n") : next, "utf8");
   }
 }
-
-import fs from "node:fs";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
 
 if (process.argv.includes("--sync")) {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");

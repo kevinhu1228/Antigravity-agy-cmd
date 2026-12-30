@@ -1,8 +1,8 @@
-# 多智能体模板索引（已按主题拆卡）
+# 多智能体与高阶参谋索引
 
-请从 [SKILL.md](../SKILL.md) 或下列入口按需读取单卡，避免整本加载无关模板：
+请按当前任务需要只读取对应的单张参考卡，避免整本加载无关说明：
 
-- **Swarm 拆并行判据、Gemini 4 选模、新版协议、6 套模板、Team Harness 与启动自检** → [swarm-playbook.md](swarm-playbook.md)
-- **Workflow 菱形/猎错模板与免费/IDE 顺序分批** → [workflow-playbook.md](workflow-playbook.md)
-- **Goal 长程治理、Teamwork、Subagents/Boost 与 `@` 连招** → [goal-teamwork-playbook.md](goal-teamwork-playbook.md)
-- **桌面端与 IDE 指令速查矩阵、远程模式与 CLI 边界** → [desktop-commands-matrix.md](desktop-commands-matrix.md)
+- **Swarm 拆并行判据、选模、协议与实战模板** → [swarm-playbook.md](swarm-playbook.md)
+- **Workflow 菱形/猎错模板与顺序分批** → [workflow-playbook.md](workflow-playbook.md)
+- **外部跨模型只读复核通道、深度与安全红线** → [external-review.md](external-review.md)
+- **桌面端 / IDE 指令速查矩阵与 v5 CLI 管理** → [commands.md](commands.md)

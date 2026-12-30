@@ -3,7 +3,7 @@
  * agy-cmd Sidecar Zero-Local-Dependency Bootstrap Entrypoint:
  *
  * Intentionally imports ONLY Node built-in modules so an interrupted update that
- * moved any local module (e.g. `version-check.mjs`, `api-handler.mjs`, `common.mjs`)
+ * moved any local module (e.g. `version-check.mjs`, `api-handler.mjs`, `paths.mjs`)
  * into a transaction backup can still boot, run deterministic cross-process-locked
  * rollback recovery, and then dynamically import `./server-runtime.mjs`.
  *
@@ -30,7 +30,6 @@ const activeBootstrapLockTokens = new Set();
 const TAIL_FILES = new Set([
   "hooks/bootstrap.mjs",
   "skills/agy-cmd/scripts/setup-auto-router.mjs",
-  "skills/agy-cmd/scripts/setup_auto_router.py",
   "sidecars/panel/server.mjs",
   "plugin.json"
 ]);
@@ -539,26 +538,26 @@ export async function recoverInterruptedUpdateBootstrap(root, options = {}) {
 }
 
 export let renderPanelHtml;
-export let buildStandaloneCspHeader;
-export let createStandaloneServer;
 export let registerSidecarRoutes;
 export let createCleanShutdown;
 export let maybeStartHostLivenessGuard;
 export let createAutoUpdateScheduler;
-export let createStandaloneRuntime;
+export let installSafeSidecarAgentRoutes;
+export let createSafeSidecarAgentHandlers;
+export let runSidecarAgentApi;
 
 const directRun = isDirectRun(import.meta.url);
 if (!directRun) {
   const runtime = await import("./server-runtime.mjs");
   ({
     renderPanelHtml,
-    buildStandaloneCspHeader,
-    createStandaloneServer,
     registerSidecarRoutes,
     createCleanShutdown,
     maybeStartHostLivenessGuard,
     createAutoUpdateScheduler,
-    createStandaloneRuntime
+    installSafeSidecarAgentRoutes,
+    createSafeSidecarAgentHandlers,
+    runSidecarAgentApi
   } = runtime);
 } else {
   const pluginRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
@@ -572,13 +571,13 @@ if (!directRun) {
     const runtime = await import("./server-runtime.mjs");
     ({
       renderPanelHtml,
-      buildStandaloneCspHeader,
-      createStandaloneServer,
       registerSidecarRoutes,
       createCleanShutdown,
       maybeStartHostLivenessGuard,
       createAutoUpdateScheduler,
-      createStandaloneRuntime
+      installSafeSidecarAgentRoutes,
+      createSafeSidecarAgentHandlers,
+      runSidecarAgentApi
     } = runtime);
     await runtime.start({ bootRecovery });
   } catch (err) {

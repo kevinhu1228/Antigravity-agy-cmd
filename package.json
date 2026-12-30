@@ -1,10 +1,10 @@
 {
   "name": "agy-cmd",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Google Antigravity Desktop/IDE plugin: task-based command and multi-agent routing, opt-in delivery test gate with custom verification commands, auto Boost for hard debugging, read-only stuck recovery, anti-bypass plan guard, Stop-hook auto-retry, and right-hand panel with one-click self-update.",
+  "description": "Pure Node 20+ Google Antigravity Desktop/IDE plugin: concise routing rules, single SessionStart hook with 6 opt-in engineering rule switches, right-hand panel, and Ed25519 + SHA-256 verified self-update.",
   "homepage": "https://github.com/zou172866/Antigravity-agy-cmd#readme",
   "repository": {
     "type": "git",
@@ -14,8 +14,7 @@
     "url": "https://github.com/zou172866/Antigravity-agy-cmd/issues"
   },
   "scripts": {
-    "test": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs test/glama-mcp.test.mjs",
-    "test:js": "node --test test/hooks.test.mjs test/sidecar.test.mjs test/star-prompt.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs test/glama-mcp.test.mjs",
+    "test": "node --test test/session-start.test.mjs test/sidecar.test.mjs test/self-update.test.mjs test/setup-cli.test.mjs",
     "version:check": "node scripts/sync-version.mjs --check",
     "version:sync": "node scripts/sync-version.mjs",
     "prefix:budget": "node scripts/check-prefix-budget.mjs",

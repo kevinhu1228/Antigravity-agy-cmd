@@ -1,12 +1,9 @@
 #!/usr/bin/env node
 /**
- * agy-cmd hook bootstrapper:
- * Standalone zero-dependency entrypoint for all lifecycle hooks.
- *
- * Keeps zero static relative imports so Node never links a half-updated ESM
- * module graph while `.update-in-progress` is active. Supports both:
- *   - Mode A (installed pinned path): `node "<plugin>/hooks/bootstrap.mjs" <HookEvent> <script.mjs>`
- *   - Mode B (compact static loader): `import(bootstrapUrl).then(m => m.runBootstrap(HookEvent, scriptFile))`
+ * agy-cmd hook bootstrapper (v5):
+ * Zero static local dependencies so Node never links a half-updated ESM graph
+ * while `.update-in-progress` is present. Only allows `SessionStart` -> `session-start.mjs`
+ * and fails open immediately with `{}` when an update marker is present.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -15,13 +12,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 const PLUGIN_NAME = "agy-cmd";
 const HOOK_DIR_NAME = "hooks";
-const VALID_HOOK_EVENTS = new Set(["SessionStart", "PreToolUse", "PostToolUse", "PreInvocation", "Stop"]);
-const ALLOW_FALLBACK_EVENTS = new Set(["PreToolUse", "Stop"]);
-const SAFE_SCRIPT_FILE_RE = /^[A-Za-z0-9_.-]+\.mjs$/;
-
-export function neutralOutputForHook(hookEvent) {
-  return ALLOW_FALLBACK_EVENTS.has(hookEvent) ? { decision: "allow" } : {};
-}
+const VALID_HOOK_EVENT = "SessionStart";
+const VALID_SCRIPT_FILE = "session-start.mjs";
 
 export function isStrictAbsolutePath(value, platform = process.platform) {
   if (typeof value !== "string" || !value) return false;
@@ -89,8 +81,8 @@ function logBootstrapFailure(hookEvent, reason, env, systemHome) {
   } catch {}
 }
 
-function emitNeutral(hookEvent) {
-  console.log(JSON.stringify(neutralOutputForHook(hookEvent)));
+function emitNeutral() {
+  console.log("{}");
 }
 
 function buildRootCandidates(env, systemHome, { allowSelfRoot = false, ownRoot = "" } = {}) {
@@ -133,7 +125,7 @@ export async function runBootstrap(
   scriptFile,
   { allowSelfRoot = false, env = process.env } = {}
 ) {
-  const safeEvent = VALID_HOOK_EVENTS.has(hookEvent) ? hookEvent : "Unknown";
+  const safeEvent = hookEvent === VALID_HOOK_EVENT ? VALID_HOOK_EVENT : "Unknown";
   let systemHome = "";
   try {
     systemHome = os.homedir();
@@ -141,17 +133,11 @@ export async function runBootstrap(
 
   const fail = (reason) => {
     logBootstrapFailure(safeEvent, reason, env, systemHome);
-    emitNeutral(safeEvent);
+    emitNeutral();
     return false;
   };
 
-  if (
-    !VALID_HOOK_EVENTS.has(hookEvent) ||
-    typeof scriptFile !== "string" ||
-    !SAFE_SCRIPT_FILE_RE.test(scriptFile) ||
-    scriptFile.toLowerCase() === "bootstrap.mjs" ||
-    scriptFile.includes("..")
-  ) {
+  if (hookEvent !== VALID_HOOK_EVENT || scriptFile !== VALID_SCRIPT_FILE) {
     return fail("invalid_hook_args");
   }
 
@@ -160,7 +146,6 @@ export async function runBootstrap(
 
   let target = "";
   let updating = false;
-  let guard = null;
 
   for (const [candidateRoot, slotBase] of candidates) {
     try {
@@ -173,67 +158,38 @@ export async function runBootstrap(
       try {
         fs.lstatSync(path.join(root, ".update-in-progress"));
         updating = true;
+        break;
       } catch (err) {
         if (err?.code !== "ENOENT") {
           updating = true;
+          break;
         }
       }
       const manifest = fs.realpathSync(path.join(root, "plugin.json"));
       const entry = fs.realpathSync(path.join(root, HOOK_DIR_NAME, scriptFile));
-      if (!isInsideDir(root, manifest)) {
-        if (updating) break;
-        continue;
-      }
-      if (!isInsideDir(path.join(root, HOOK_DIR_NAME), entry)) {
-        if (updating) break;
+      if (!isInsideDir(root, manifest) || !isInsideDir(path.join(root, HOOK_DIR_NAME), entry)) {
         continue;
       }
       if (!fs.statSync(manifest).isFile() || !fs.statSync(entry).isFile()) {
-        if (updating) break;
         continue;
       }
       const parsedManifest = JSON.parse(fs.readFileSync(manifest, "utf8").replace(/^\uFEFF/, "").trim());
       if (parsedManifest?.name !== PLUGIN_NAME) {
-        if (updating) break;
         continue;
-      }
-      if (updating) {
-        const libDir = path.join(root, HOOK_DIR_NAME, "lib");
-        const helper = fs.realpathSync(path.join(libDir, "fs-atomic.mjs"));
-        if (!isInsideDir(libDir, helper)) break;
-        guard = [root, helper];
       }
       target = entry;
       break;
-    } catch {
-      if (updating) break;
-    }
+    } catch {}
   }
 
-  const load = () => {
-    process.argv[1] = target;
-    return import(pathToFileURL(target).href);
-  };
-
   if (updating) {
-    if (!guard) {
-      return fail("update_in_progress");
-    }
-    try {
-      const mod = await import(pathToFileURL(guard[1]).href);
-      const loaded = await mod.loadHookAfterUpdate(guard[0], load);
-      if (loaded === false) {
-        return fail("update_in_progress");
-      }
-      return true;
-    } catch {
-      return fail("update_in_progress");
-    }
+    return fail("update_in_progress");
   }
 
   if (target) {
     try {
-      await load();
+      process.argv[1] = target;
+      await import(pathToFileURL(target).href);
       return true;
     } catch {
       return fail("hook_load_failed");
@@ -261,6 +217,6 @@ if (isSelfDirectRun()) {
   const hookEvent = process.argv[2] || "";
   const scriptFile = process.argv[3] || "";
   runBootstrap(hookEvent, scriptFile, { allowSelfRoot: true }).catch(() => {
-    emitNeutral(hookEvent);
+    emitNeutral();
   });
 }

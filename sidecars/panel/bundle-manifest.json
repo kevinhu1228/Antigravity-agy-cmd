@@ -16,8 +16,7 @@
     "rules",
     "hooks",
     "sidecars",
-    "skills",
-    "test"
+    "skills"
   ],
   "preservedHiddenFiles": [
     ".update-in-progress",
@@ -26,20 +25,8 @@
   "replaceTailFiles": [
     "hooks/bootstrap.mjs",
     "skills/agy-cmd/scripts/setup-auto-router.mjs",
-    "skills/agy-cmd/scripts/setup_auto_router.py",
     "sidecars/panel/server.mjs",
     "plugin.json"
-  ],
-  "standaloneSkillFiles": [
-    "SKILL.md",
-    "references/cli-config.md",
-    "references/desktop-commands-matrix.md",
-    "references/multi-agent-playbooks.md",
-    "references/swarm-playbook.md",
-    "references/workflow-playbook.md",
-    "references/goal-teamwork-playbook.md",
-    "scripts/setup-auto-router.mjs",
-    "scripts/setup_auto_router.py"
   ],
   "requiredFiles": [
     "plugin.json",
@@ -60,31 +47,16 @@
     "sidecars/panel/version-update.mjs",
     "hooks/bootstrap.mjs",
     "hooks/session-start.mjs",
-    "hooks/pre-tool-use.mjs",
-    "hooks/post-tool-use.mjs",
-    "hooks/pre-invocation.mjs",
-    "hooks/stop.mjs",
-    "hooks/lib/common.mjs",
-    "hooks/lib/command-intent.mjs",
+    "hooks/lib/paths.mjs",
     "hooks/lib/fs-atomic.mjs",
-    "hooks/lib/detector.mjs",
-    "hooks/lib/detector-facts.mjs",
-    "hooks/lib/detector-ledger.mjs",
-    "hooks/lib/diagnostics.mjs",
-    "hooks/lib/integrity-guard.mjs",
-    "hooks/lib/plan-verification.mjs",
-    "hooks/lib/test-audit.mjs",
     "hooks/lib/settings.mjs",
-    "hooks/lib/state.mjs",
-    "hooks/lib/transcript.mjs",
+    "hooks/lib/rules.mjs",
     "skills/agy-cmd/SKILL.md",
-    "skills/agy-cmd/references/cli-config.md",
-    "skills/agy-cmd/references/desktop-commands-matrix.md",
+    "skills/agy-cmd/references/commands.md",
+    "skills/agy-cmd/references/external-review.md",
     "skills/agy-cmd/references/multi-agent-playbooks.md",
     "skills/agy-cmd/references/swarm-playbook.md",
     "skills/agy-cmd/references/workflow-playbook.md",
-    "skills/agy-cmd/references/goal-teamwork-playbook.md",
-    "skills/agy-cmd/scripts/setup-auto-router.mjs",
-    "skills/agy-cmd/scripts/setup_auto_router.py"
+    "skills/agy-cmd/scripts/setup-auto-router.mjs"
   ]
 }
