@@ -27,8 +27,12 @@ func TestExamplesAndQuestionsDoNotAuthorizeWorkers(t *testing.T) {
 		"请帮忙检查。如何使用 Flash",
 		"解释一下什么是 Boost 并且如何使用 Flash",
 		"请解释为什么禁止调用子智能体并且允许调用子智能体",
+		"请解释下面两段：\n“禁止调用子代理”\n“允许调用子代理”",
 		"请解释这段文本：“修复。允许调用子智能体。”",
 		"请解释“设置”允许调用子智能体的原因。",
+		"请解释这个示例：“设置”允许调用子代理",
+		"请解释‘例子。允许调用子代理。’后为什么禁止使用子代理",
+		"请解释这句话：“执行。”是如何允许调用子智能体",
 		"为什么“执行。编译。”禁止调用子代理",
 		`Please explain this text: "Fix it. Allow subagents."`,
 		"请解释 `config.go` 中的“修复。允许调用子智能体。”",
@@ -61,6 +65,9 @@ func TestActualDirectivesOutsideQuotesStillApply(t *testing.T) {
 	for _, msg := range []string{
 		"示例：“禁止调用子智能体”。现在允许调用子智能体。",
 		"先看日志。请解释这句话：“修复。禁止调用子智能体。”现在允许调用子智能体。",
+		"请解释下面两段：\n“允许调用子代理”\n“禁止调用子代理”\n现在允许调用子代理。",
+		"请解释这段话：“权限。”允许调用子代理。",
+		"请解释‘启动。’是如何失败的然后允许调用子代理。",
 		"用户说「禁止调用子智能体」现在允许调用子智能体",
 		"原文『允许调用子智能体』只是一句引述，但现在我允许调用子智能体。",
 		"刚才禁止委派，引用“禁止调用子智能体”。" + strings.Repeat("请看实现细节。", 100) + "现在允许调用子智能体。",
@@ -82,8 +89,12 @@ func TestActualDirectivesOutsideQuotesStillApply(t *testing.T) {
 		"禁止调用子智能体。原文『允许调用子智能体』只是一句引述。",
 		"我说的是真实要求，禁止调用子智能体",
 		"禁止调用子智能体。现在允许调用子智能体吗？",
+		"请解释下面两段：\n“允许调用子代理”\n“禁止调用子代理”是本轮要求。",
+		"请说明这个选择：\n“设置。允许调用子代理。”\n\n“禁止调用子代理”",
 		"请解释“默认配置”\n我的真实要求是“请先检查，禁止调用子智能体。”",
 		"请解释“默认配置”\n“禁止调用子智能体，保持当前模型”是本轮必须执行的要求。",
+		"请解释‘日志。’后禁止调用子代理并告诉我如何允许调用子代理",
+		"请解释“报错”无论如何禁止调用子代理。",
 		"禁止调用子智能体，为什么还在派？",
 		"禁止调用子智能体检查 https://example.test/search?q=1",
 		"请解释失败原因并且不要用子代理",
@@ -91,6 +102,9 @@ func TestActualDirectivesOutsideQuotesStillApply(t *testing.T) {
 	} {
 		if delta := ResolveSubagentPolicyDelta(msg); delta != "forbid" {
 			t.Errorf("ban lost in %q: %q", msg, delta)
+		}
+		if sig := DeriveTurnSignals(msg, nil); sig["subagentPolicyDelta"] != "forbid" {
+			t.Errorf("ban lost after normalization: %q", msg)
 		}
 	}
 }

@@ -52,9 +52,11 @@ func ExtractProseForIntent(text string, full ...bool) string {
 	var b strings.Builder
 	b.Grow(len(src))
 	gap := rune(0)
+	paragraph := false
 	for _, r := range src {
 		if unicode.IsSpace(r) || r == '\ufeff' {
 			if r == '\n' {
+				paragraph = gap == '\n'
 				gap = '\n'
 			} else if gap == 0 {
 				gap = ' '
@@ -63,6 +65,11 @@ func ExtractProseForIntent(text string, full ...bool) string {
 		}
 		if gap != 0 && b.Len() > 0 {
 			b.WriteRune(gap)
+			// A separately quoted instruction starts a new paragraph.
+			if paragraph && strings.ContainsRune(quoteMarks, r) {
+				b.WriteByte('\n')
+			}
+			paragraph = false
 		}
 		gap = 0
 		b.WriteRune(r)

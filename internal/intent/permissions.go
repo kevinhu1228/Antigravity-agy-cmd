@@ -23,6 +23,7 @@ const (
 	agentAllowZH   = `(?i)(?:允许|恢复|放开|放行|解除(?:禁止|限制)?|可以|重新(?:允许|开启|启用|使用|调用)|开启|启用)\s*(?:再|继续)?(?:调用|使用|启用|派发|派生|起|派|用)?\s*` + agentZH + `|取消\s*(?:禁止|禁用)\s*(?:调用|使用)?\s*` + agentZH
 	agentAllowEN   = `(?i)\b(?:allow|re-?enable|enable|resume|permit|unblock|lift\s+(?:the\s+)?ban\s+on)\s+(?:(?:using|calling|invoking|spawning)\s+)?(?:sub[- ]?agents?|invoke_subagent|delegation)\b`
 	policyQuestion = `(?i)^(?:请问|(?:现在)?是否|为什么|为何|怎么|如何|什么是|啥是|(?:请|帮我)?(?:解释|介绍|讨论|说明|聊聊|讲讲|告诉我)|(?:please\s+)?(?:why|how|what\s+(?:is|are|does)|explain|describe|discuss)\b)|(?:后(?:还是|仍然|依然)(?:会)?(?:执行|调用|触发|生效)|是什么意思|什么意思|怎么生效|如何生效|有什么用|的作用)[？?]*$`
+	quoteMarks     = "「『“‘\"'\x60"
 	policyQuote    = `「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|‘[^’\r\n]+’|"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60`
 	quoteIntro     = `(?i)(?:(?:比如|例如|譬如|像|假设|当)\s*(?:用户)?(?:说|输入|发|写|提到)?|(?:用户)?(?:说|输入|发|提到)|讨论|解释|测试|检查|验证|示例|例句|例子|引文|引述|引用|转述|原文|原话|\b(?:for example|example|sample|quote|quoted text|user said))(?:中|里|是|为)?\s*[:：]?\s*$`
 	quoteOutro     = `(?i)^\s*(?:只(?:是|作)|仅(?:是|为)|是)?(?:一句|一段|一个)?(?:引述|引用|示例|例子|例句|原话|原文)|^\s*(?:is\s+)?(?:just\s+)?(?:a[n]?\s+)?(?:quote|quotation|example)\b`
@@ -55,7 +56,7 @@ func markQuestions(s string) string {
 }
 
 func unquoted(s string) string {
-	if !strings.ContainsAny(s, "「『“‘\"'\x60") {
+	if !strings.ContainsAny(s, quoteMarks) {
 		return s
 	}
 	return textutil.RE(policyQuote).ReplaceAllString(s, " ")
@@ -106,12 +107,12 @@ func DirectiveText(s string) string {
 // a quote must not create a fresh grant; a real directive after it must still
 // take effect. Keep the original request intact for every non-policy consumer.
 func stripPolicyExamples(s string) string {
-	if !strings.ContainsAny(s, "「『“‘\"'\x60") {
+	if !strings.ContainsAny(s, quoteMarks) {
 		return s
 	}
 	var b strings.Builder
 	last, left := 0, 0
-	question := false
+	question, list := false, false
 	for _, span := range textutil.RE(policyQuote).FindAllStringIndex(s, -1) {
 		start, end := span[0], span[1]
 		// A question can discuss several quoted phrases in one clause.
@@ -121,15 +122,23 @@ func stripPolicyExamples(s string) string {
 		sameClause := len(parts) == 1 && !strings.Contains(lead, "\n")
 		clause := strings.TrimSpace(parts[len(parts)-1])
 		question = question && sameClause || textutil.Match(policyQuestion, clause)
+		colon := strings.HasSuffix(clause, ":") || strings.HasSuffix(clause, "：")
+		// A colon can introduce a list of quoted lines. A new paragraph
+		// or text outside the quotes ends that list.
+		intro := textutil.Match(quoteIntro, lead)
+		next := list && strings.TrimSpace(lead) == "" && strings.Count(lead, "\n") == 1
+		tail := strings.TrimLeft(s[end:], " \t\r")
+		list = (colon && (question || intro) || next) && (tail == "" || tail[0] == '\n')
 		splitsQuestion := question && len(questionClauses(s[start:end])) > 1
-		if !splitsQuestion && !textutil.Match(quoteIntro, lead) && !textutil.Match(quoteOutro, s[end:]) {
+		if !list && !splitsQuestion && !intro && !textutil.Match(quoteOutro, s[end:]) {
 			continue
 		}
 		b.WriteString(s[last:start])
-		// Keep a quoted subject in its question. A colon introduces an
-		// example after which a separate instruction may still follow.
-		inline := question && !strings.HasSuffix(clause, ":") && !strings.HasSuffix(clause, "：")
-		if inline && (textutil.Match(questionTopic, clause) || textutil.Match(policyStart, strings.TrimLeftFunc(s[end:], unicode.IsSpace))) {
+		// A label and its predicate still belong to the question. A full
+		// quoted example after a colon can precede a separate directive.
+		inline := question && !colon && (textutil.Match(questionTopic, clause) ||
+			textutil.Match(policyStart, strings.TrimLeftFunc(s[end:], unicode.IsSpace)))
+		if inline || question && policyQuestionTail(tail, !splitsQuestion) {
 			b.WriteByte(' ')
 		} else {
 			b.WriteByte('\n')
@@ -141,6 +150,20 @@ func stripPolicyExamples(s string) string {
 	}
 	b.WriteString(s[last:])
 	return b.String()
+}
+
+func policyQuestionTail(s string, label bool) bool {
+	if label && s != "" && textutil.RE(policyStart).FindString(s) == strings.TrimRight(s, "。.") {
+		return true
+	}
+	// Allow one linking character between the quote and the question word.
+	// A later question word may be part of a separate instruction.
+	if i := strings.IndexAny(s, quoteMarks+"\n，。；！？,;!?."); i >= 0 {
+		s = s[:i]
+	}
+	word := textutil.RE(questionTopic).FindStringIndex(s)
+	return word != nil && textutil.Len(s[:word[0]]) <= 1 &&
+		textutil.Match(policyStart, strings.TrimSpace(s[word[1]:]))
 }
 
 const lightVeto = `(?i)` + vetoZH + actionZH + `(?:flash(?:_lite)?|same_low|self|轻(?:量)?模型|轻执行)|` +
