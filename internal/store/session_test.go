@@ -69,7 +69,7 @@ func TestWindowKeepsObligations(t *testing.T) {
 
 func TestBanAcknowledgementCoversOnlyObservedMarkers(t *testing.T) {
 	s := New(t.TempDir(), "abc")
-	if err := s.PreserveBan("do not delegate"); err != nil {
+	if err := s.PreserveBan("do not delegate", ""); err != nil {
 		t.Fatal(err)
 	}
 	entries, err := os.ReadDir(s.path(".pending"))
@@ -97,7 +97,7 @@ func TestBanAcknowledgementCoversOnlyObservedMarkers(t *testing.T) {
 		if d["sessionForbidsSubagents"] == true {
 			t.Fatal("fast path replayed old marker")
 		}
-		if err := s.PreserveBan("do not delegate"); err != nil {
+		if err := s.PreserveBan("do not delegate", ""); err != nil {
 			t.Fatal(err)
 		}
 		return d

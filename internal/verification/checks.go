@@ -20,7 +20,6 @@ const (
 	planTest       = `(?i)^(?:go test \./\.\.\.|cargo test|(?:python3?|py) -m (?:pytest|unittest discover)|pytest|node --test)$`
 	scriptName     = `(?:(?:typecheck|lint|build|check|verify)(?:[:_-][A-Za-z0-9_-]+)?|test[:_-][A-Za-z0-9_-]+)`
 	staticScript   = `(?i)^(?:(?:npm|pnpm|yarn|bun)(?:\.cmd|\.exe)?\s+run|(?:pnpm|yarn|bun)(?:\.cmd|\.exe)?)\s+(` + scriptName + `)$`
-	pythonTest     = `(?i)^(?:(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest)|(?:uv\s+run\s+pytest)|pytest(?:\.exe)?)(?:\s+(?:-q|--quiet|-v|-vv|--verbose|--tb=(?:short|line|no)|-r[a-zA-Z]+))*$`
 	pythonUnittest = `(?i)^(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest(?:\s+discover)?(?:\s+(?:-q|--quiet|-v|-vv|--verbose|-b|--buffer|-c|--catch|-f|--failfast))*$`
 	goTestFlag     = `(?:\s+(?:-v|-race|-count=1|-short))*`
 	goTest         = `(?i)^go(?:\.exe)?\s+test` + goTestFlag + `\s+\./\.\.\.` + goTestFlag + `$`
@@ -130,10 +129,11 @@ func RequestedProjectCheck(text string, roots any) Object {
 }
 
 func NormalizeRunChecksLabel(label string) string {
-	label = textutil.RE(`(?i)\s+\(\d+(?:\.\d+)?m?s\)\s*$`).ReplaceAllString(label, "")
+	label = textutil.RE(`(?i)(?:\s+\(\d+(?:\.\d+)?m?s\))+\s*$`).ReplaceAllString(label, "")
 	label = textutil.RE(`(?i)\s+(?:\(|\[)?exit(?:\s+code)?\s*=?\s*\d+(?:\)|\])?\s*$`).ReplaceAllString(label, "")
 	label = textutil.RE(`(?i)\s*[—–-]\s*(?:exit\s+\d+|ok|passed|failed)\s*$`).ReplaceAllString(label, "")
-	return strings.ToLower(textutil.Cut(strings.Join(strings.Fields(label), " "), 64))
+	// Use the same redacted, ellipsized form as the check metadata.
+	return strings.ToLower(textutil.Snippet(label, 64))
 }
 
 // AutoCheckCanonicalKey is intentionally narrower than ResolveVerifyFamily:
@@ -146,7 +146,7 @@ func AutoCheckCanonicalKey(s string) string {
 	switch {
 	case textutil.Match(nodeTest, cmd):
 		return "node:test"
-	case textutil.Match(pythonTest, cmd):
+	case command.PytestSuite(cmd):
 		return "python:pytest"
 	case textutil.Match(pythonUnittest, cmd):
 		return "python:unittest"
@@ -197,8 +197,13 @@ func ResolveVerifyFamily(s, hint string) string {
 		return NormalizeCanonicalToFamily(key)
 	}
 	_, cmd, _, _ = command.Peel(cmd, "")
-	cmd = textutil.RE(`^(?:(?:[A-Za-z_]\w*=\S+)\s+)+`).ReplaceAllString(cmd, "")
-	cmd = textutil.RE(`(?i)^(?:npx|pnpx|bunx|uv\s+run|pnpm\s+exec|yarn\s+exec)(?:\.cmd|\.exe)?\s+`).ReplaceAllString(cmd, "")
+	if mode, ok := command.ParsePytest(cmd); ok {
+		if mode.Info {
+			return ""
+		}
+		return "python:pytest"
+	}
+	cmd = command.RunnerBase(cmd)
 	const npmScript = `(?i)^` + npmBin + `(?:\s+` + dirOption + `(?:"[^"]+"|'[^']+'|[^\s"']+))*\s+(?:run\s+)?([A-Za-z0-9:_-]+)(?:\s|$)`
 	if m := textutil.RE(npmScript).FindStringSubmatch(cmd); m != nil {
 		name := strings.ToLower(m[1])
@@ -209,7 +214,6 @@ func ResolveVerifyFamily(s, hint string) string {
 	for _, f := range []struct{ pat, key string }{
 		{`node(?:\.exe)?\s+(?:.*\s)?--test`, "node:test"},
 		{`(?:vitest|jest|mocha|ava|tap|tsx\s+--test)(?:\.cmd|\.exe)?`, "node:test"},
-		{`(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest|pytest(?:\.exe)?)`, "python:pytest"},
 		{`(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+unittest`, "python:unittest"},
 		{`go(?:\.exe)?\s+test`, "go:test"}, {`go(?:\.exe)?\s+vet`, "static:go vet"},
 		{`cargo(?:\.exe)?\s+test`, "rust:test"}, {`cargo(?:\.exe)?\s+check`, "static:cargo check"},

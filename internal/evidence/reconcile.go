@@ -50,7 +50,14 @@ func Reconcile(events []Object, tail, previous Object) Resolved {
 		nonempty(d, "plannerStepKey", planner)
 		var next Object
 		switch {
-		case d["kind"] == "cmd" && d["tool"] != "apply_edits:verify":
+		case d["tool"] == "apply_edits:verify":
+			// Classify already emitted this event immediately after its edit.
+			// Update it in place without losing scope, timestamps or ordering.
+			if v := p.Obj(p.At(r.Cache, key, "verifyResult")); strongerVerify(v, d) {
+				delete(d, "noTestsRun")
+				verifyOutcome(v).write(d)
+			}
+		case d["kind"] == "cmd":
 			var running bool
 			next, running = r.resolveCommand(d, cached, step, task, key != "")
 			if running {
@@ -68,6 +75,9 @@ func Reconcile(events []Object, tail, previous Object) Resolved {
 					continue
 				}
 				next = editReceipt(d, readResult(nil, step, false))
+				if prior := p.Obj(cached["verifyResult"]); strongerVerify(prior, p.Obj(next["verifyResult"])) {
+					next["verifyResult"] = prior
+				}
 			} else if cached["kind"] == "edit" {
 				next = maps.Clone(cached)
 			}
@@ -119,7 +129,7 @@ func (r *Resolved) resolveCommand(d, cached, step, task Object, indexed bool) (n
 	}
 	if next != nil {
 		next = preserveFailure(next, d, cached)
-		if next["terminal"] != true && next["failed"] != true && (task != nil || d["backgroundRunning"] == true || next["evidenceUnknown"] == true) {
+		if next["terminal"] != true && next["failed"] != true && next["noTestsRun"] != true && (task != nil || d["backgroundRunning"] == true || next["evidenceUnknown"] == true) {
 			next["evidenceUnknown"] = true
 			r.Unknown++
 		}
@@ -152,6 +162,9 @@ func hostCommandReceipt(event, cached, step, task Object) Object {
 		if direct.explicit || observed["failed"] == true {
 			return observed
 		}
+		if observed["noTestsRun"] == true || observed["emptyChecks"] != nil || observed["emptyFamilies"] != nil {
+			cached = observed
+		}
 	}
 	completion := readResult(Object{"toolResponse": task["text"]}, nil, false)
 	return commandReceipt(event, cached, completion, true)
@@ -165,7 +178,7 @@ func preserveFailure(next, event, cached Object) Object {
 			continue
 		}
 		next = Object{"kind": "cmd", "failed": true, "terminal": prior["terminal"] == true, "errSig": p.Str(prior["errSig"])}
-		for _, key := range []string{"isVerify", "failurePhase", "missingTargetError", "failedLabels", "passedLabels"} {
+		for _, key := range []string{"isVerify", "failurePhase", "missingTargetError", "failedLabels", "passedLabels", "emptyChecks", "emptyFamilies"} {
 			if value, ok := prior[key]; ok {
 				next[key] = value
 			}
@@ -175,9 +188,20 @@ func preserveFailure(next, event, cached Object) Object {
 }
 
 func commandReceipt(event, cached Object, r result, task bool) Object {
-	verify := event["isVerify"] == true
-	out := r.command(p.Str(event["tool"]), p.Str(event["cmd"]), event["isBenignSearchCmd"] == true, verify, p.Objects(event["checkMeta"]))
-	if !out.terminal && !out.failed && !r.explicit && !task {
+	meta := p.Objects(event["checkMeta"])
+	out := r.command(p.Str(event["tool"]), p.Str(event["cmd"]), event["isBenignSearchCmd"] == true, event["isVerify"] == true, meta)
+	for _, prior := range []Object{event, cached} {
+		out.emptyChecks |= p.Int(prior["emptyChecks"])
+		for family, rows := range p.Obj(prior["emptyFamilies"]) {
+			out.excludeFamily(family, p.Int(rows))
+		}
+	}
+	out.excludeEmpty(meta)
+	// A less detailed observation of the same dispatch cannot turn a
+	// known empty suite into a successful run. A real failure still wins.
+	if !out.failed && (out.empty || event["noTestMode"] == true || event["noTestsRun"] == true || cached["noTestsRun"] == true) {
+		out.empty, out.terminal = true, false
+	} else if !out.terminal && !out.failed && !r.explicit && !task {
 		out.terminal = event["terminal"] == true || cached["terminal"] == true
 	}
 	if out.failed {
@@ -196,8 +220,28 @@ func commandReceipt(event, cached Object, r result, task bool) Object {
 	return d
 }
 
+// A short PASS or a missing summary cannot supersede a failure or an
+// empty test run on the same edit. A later dispatch has its own step.
+func strongerVerify(candidate, other Object) bool {
+	switch {
+	case candidate == nil || other["failed"] == true:
+		return false
+	case other == nil || candidate["failed"] == true:
+		return true
+	case other["noTestsRun"] == true:
+		return false
+	default:
+		return candidate["noTestsRun"] == true || candidate["emptyFamilies"] != nil && other["emptyFamilies"] == nil
+	}
+}
+
+func verifyOutcome(v Object) commandResult {
+	empty := v["noTestsRun"] == true
+	return commandResult{terminal: !empty, empty: empty, emptyFamilies: p.Obj(v["emptyFamilies"]), isVerify: true, failed: v["failed"] == true, signature: p.Str(v["errSig"]), phase: p.Str(v["failurePhase"])}
+}
+
 func editReceipt(ev Object, r result) Object {
-	out := r.edit(p.Str(ev["tool"]), ev["hasArtifactMeta"] == true || ev["looksLikePlanPath"] == true)
+	out := r.edit(p.Str(ev["tool"]), ev["hasArtifactMeta"] == true || ev["looksLikePlanPath"] == true, p.Str(ev["verifyCmd"]))
 	partial := out.partial
 	if partial["isPartial"] != true && !out.failed && !out.applied {
 		partial = p.Obj(ev["partialReceipt"])
@@ -212,6 +256,10 @@ func editReceipt(ev Object, r result) Object {
 	}
 	if result := out.verify; result != nil {
 		entry := Object{"failed": result.failed, "errSig": result.signature}
+		flag(entry, "noTestsRun", result.empty || !result.failed && ev["noTestMode"] == true)
+		if result.emptyFamilies != nil {
+			entry["emptyFamilies"] = result.emptyFamilies
+		}
 		nonempty(entry, "failurePhase", result.phase)
 		d["verifyResult"] = entry
 	}
@@ -261,7 +309,7 @@ func (r *Resolved) resolveEdit(ev, receipt Object) {
 	}
 	r.Events = append(r.Events, d)
 	if verify := p.Obj(receipt["verifyResult"]); verify != nil && ev["hasVerify"] == true && ev["verifyEmitted"] != true {
-		inline := inlineVerify(ev, commandResult{terminal: true, isVerify: true, failed: verify["failed"] == true, signature: p.Str(verify["errSig"]), phase: p.Str(verify["failurePhase"])})
+		inline := inlineVerify(ev, verifyOutcome(verify))
 		inline["cmd"] = p.First(ev["verifyCmd"], "verify")
 		nonempty(inline, "plannerStepKey", p.Str(ev["plannerStepKey"]))
 		r.Events = append(r.Events, inline)

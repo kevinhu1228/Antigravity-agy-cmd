@@ -102,7 +102,7 @@ func PlanToolEvidence(plan Object, tool string, args, payload Object, cmd string
 	}
 	segments := []Object{}
 	seen := map[string]bool{}
-	for _, e := range entries {
+	for i, e := range entries {
 		segs := executedSegments(e.cmd, e.dir)
 		chain := len(entries) > 1 || len(segs) > 1
 		for _, s := range segs {
@@ -113,12 +113,18 @@ func PlanToolEvidence(plan Object, tool string, args, payload Object, cmd string
 			if key == "" || !c.planTarget(s.dir, requested) {
 				continue
 			}
-			id := audit.PathKey(s.dir) + "\x00" + key
+			id := audit.PathKey(s.dir) + "\x00" + key + "\x00" + e.label
 			if seen[id] {
 				continue
 			}
 			seen[id] = true
 			seg := Object{"scope": s.dir, "command": key}
+			if len(entries) > 1 && e.label != "" {
+				seg["checkLabel"] = e.label
+				if i != len(segments) {
+					seg["checkIndex"] = i
+				}
+			}
 			if chain {
 				seg["isChain"] = true
 			}
@@ -245,11 +251,14 @@ func DeliveryGateToolEvidence(gate Object, tool string, args, payload Object, cm
 	out := c.writes(gate, tool, args, true, !check.Empty)
 	entries := toolEntries(tool, args, cmd, c.cwd)
 	checked := []Object{}
-	for _, e := range entries {
+	for i, e := range entries {
 		segs := executedSegments(e.cmd, e.dir)
 		chain := len(segs) > 1 || tool != "run_checks" && len(entries) > 1
 		for _, g := range c.groups(segs) {
 			if item := c.groupEvidence(g, trackCustom, chain, e.label); item != nil {
+				if tool == "run_checks" && i != len(checked) {
+					item["checkIndex"] = i
+				}
 				checked = append(checked, item)
 			}
 		}

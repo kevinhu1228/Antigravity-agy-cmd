@@ -45,7 +45,7 @@ func partialReceipt(body string) Object {
 	}
 	return receipt
 }
-func (r result) edit(tool string, artifact bool) editResult {
+func (r result) edit(tool string, artifact bool, verifyCmd string) editResult {
 	batch := tool == "apply_edits"
 	write := p.OneOf(tool, "write_file", "write_to_file")
 	v := editResult{}
@@ -61,10 +61,12 @@ func (r result) edit(tool string, artifact bool) editResult {
 		v.planBlocked = textutil.Match(planBlock, msg) || artifact && textutil.Match(artifactRefusal, msg)
 	}
 	if batch && !v.aborted {
-		if m := textutil.RE(`(?i)Verify \[(PASS|FAIL|TIMEOUT)[^\]]*\]`).FindStringSubmatch(r.body); m != nil {
-			v.verify = &commandResult{isVerify: true, terminal: true, failed: !strings.EqualFold(m[1], "PASS")}
+		if m := textutil.RE(`(?i)Verify \[(PASS|FAIL|TIMEOUT)[^\]]*\]`).FindStringSubmatchIndex(r.body); m != nil {
+			v.verify = &commandResult{isVerify: true, terminal: true, failed: !strings.EqualFold(r.body[m[2]:m[3]], "PASS")}
 			if v.verify.failed {
 				v.verify.phase, v.verify.signature = r.phase(""), r.signature()
+			} else if _, output, _ := strings.Cut(r.body[m[1]:], "\n"); v.verify.emptyRun(verifyCmd, output, 0) {
+				v.verify.empty, v.verify.terminal = true, false
 			}
 		}
 	}

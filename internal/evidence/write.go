@@ -162,7 +162,8 @@ func (o observation) edits() []Object {
 	artifact, planPath := audit.ArtifactFlags(t)
 	batch := t.Name == "apply_edits"
 	verify := batch && args["verify"] != nil && args["verify"] != "" && args["verify"] != false
-	result := o.result.edit(t.Name, artifact || planPath)
+	cmd := VerifyCommand(args)
+	result := o.result.edit(t.Name, artifact || planPath, cmd)
 	pending := o.result.pending && (batch || !o.result.explicit)
 	emit := verify && result.verify != nil
 	d := o.event("edit")
@@ -194,7 +195,6 @@ func (o observation) edits() []Object {
 	d["files"] = fileLabels(paths, partial)
 	out := []Object{d}
 	if verify {
-		cmd := VerifyCommand(args)
 		d["hasVerify"], d["verifyCmd"] = true, commandSnippet(d, "verifyFingerprint", cmd, 64)
 		flag(d, "verifyFakeGreen", command.FakeGreen(cmd))
 		flag(d, "verifySubset", command.Filtered(cmd))

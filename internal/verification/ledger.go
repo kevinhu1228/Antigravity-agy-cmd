@@ -116,6 +116,25 @@ func labelSet(v any) map[string]bool {
 	return out
 }
 
+// Two packages may use the same label and command. Keep their rows distinct.
+func emptyCheck(ev, item Object, index int) bool {
+	return p.Int(ev["emptyChecks"])&(1<<uint(p.Int(item["checkIndex"], index))) != 0
+}
+
+// EmptyFamily reports whether this row ran another check successfully
+// but no tests in the specified family. A chain can span several scopes.
+func EmptyFamily(ev, item Object, index int, family string) bool {
+	if ev["emptyFamilies"] == nil {
+		return false
+	}
+	if ev["tool"] != "run_checks" || len(p.List(ev["checkMeta"])) <= 1 {
+		index = 0
+	} else {
+		index = p.Int(item["checkIndex"], index)
+	}
+	return p.Int(p.At(ev, "emptyFamilies", family))&(1<<uint(index)) != 0
+}
+
 type runResult struct {
 	failed, checks             bool
 	passedLabels, failedLabels map[string]bool
@@ -176,9 +195,9 @@ func (g *gateLedger) progressAt(order Object) {
 
 func (g *gateLedger) recordChecks(data, ev, order Object) {
 	result := classifyRun(ev)
-	for _, item := range p.Objects(data["checked"]) {
+	for i, item := range p.Objects(data["checked"]) {
 		dir := raw(item["runDir"])
-		if dir == "" {
+		if dir == "" || emptyCheck(ev, item, i) {
 			continue
 		}
 		key := audit.PathKey(dir)
@@ -187,14 +206,14 @@ func (g *gateLedger) recordChecks(data, ev, order Object) {
 		if len(autoKeys) == 0 && raw(item["autoKey"]) != "" {
 			autoKeys = []string{raw(item["autoKey"])}
 		}
-		segments := stringsOf(item["segments"])
-		if pass {
-			if derived := stringsOf(item["coveredAutoKeys"]); len(derived) > 0 {
-				autoKeys = slices.Concat(autoKeys, derived)
-			}
-			if derived := stringsOf(item["coveredSegments"]); len(derived) > 0 {
-				segments = slices.Concat(segments, derived)
-			}
+		if derived := stringsOf(item["coveredAutoKeys"]); pass && len(derived) > 0 {
+			autoKeys = slices.Concat(autoKeys, derived)
+		}
+		filterEmpty := pass && ev["emptyFamilies"] != nil
+		if filterEmpty {
+			autoKeys = slices.DeleteFunc(slices.Clone(autoKeys), func(key string) bool {
+				return EmptyFamily(ev, item, i, NormalizeCanonicalToFamily(key))
+			})
 		}
 		if len(autoKeys) > 0 {
 			g.progressAt(order)
@@ -214,8 +233,12 @@ func (g *gateLedger) recordChecks(data, ev, order Object) {
 		if len(g.active) == 0 {
 			continue
 		}
+		segments := stringsOf(item["segments"])
+		if derived := stringsOf(item["coveredSegments"]); pass && len(derived) > 0 {
+			segments = slices.Concat(segments, derived)
+		}
 		for _, segment := range segments {
-			if segment == "" {
+			if segment == "" || filterEmpty && EmptyFamily(ev, item, i, ResolveVerifyFamily(segment, "")) {
 				continue
 			}
 			if g.active[segment] {

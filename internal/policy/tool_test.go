@@ -53,6 +53,65 @@ func TestBlockedAndPlanMode(t *testing.T) {
 		}
 	}
 }
+func TestIntegrityWaiverRequiresAnInstruction(t *testing.T) {
+	cfg := Object{"settings": Object{"planTier": "paid", "deliveryTestGateEnabled": true}}
+	for _, tc := range []struct {
+		input       string
+		waive, skip bool
+	}{
+		{"修好接口。为什么要跳过测试？", false, false},
+		{"可以删除旧测试吗", false, false},
+		{"如果跳过测试，foo.go 还会被检查吗？", false, false},
+		{"示例：‘跳过测试，跳过审查’", false, false},
+		{"Why? Do not\nskip tests.", false, false},
+		{"为什么？不要\n跳过测试", false, false},
+		{"Can I skip independent review?", false, false},
+		{"为什么要跳过审查？这次跳过测试。", true, true},
+		{"允许删除旧测试，为什么还要审批？", true, false},
+	} {
+		begin := New(Object{"lastUserInput": tc.input, "invocationNum": 0, "initialNumSteps": 1}, nil, nil, cfg).BeforeInvocation()
+		state := obj(begin, "nextState")
+		signals := obj(state, "lastTurnSignals")
+		if signals["allowTestWeakening"] != tc.waive || signals["skipCheck"] != tc.skip || on(signals, "skipReview") ||
+			on(signals, "skipPrePlanReview") || p.At(state, "deliveryGate", "skipCheck") != tc.skip {
+			t.Errorf("unexpected saved permissions for %q", tc.input)
+		}
+		for _, saved := range []bool{false, true} {
+			text, prior := tc.input, Object(nil)
+			if saved {
+				text, prior = "", state
+			}
+			tool := toolPayload("run_checks", Object{"commands": []string{"npm test", "rm example.test.mjs"}}, text)
+			got := New(tool, nil, prior, cfg).BeforeTool()
+			if (got["decision"] == "allow") != tc.waive || !tc.waive && got["reasonCode"] != "shell_test_tamper_guard" {
+				t.Errorf("saved=%v %q: %v", saved, tc.input, got)
+			}
+		}
+	}
+}
+
+func TestIntegrityWaiverBelongsToConfirmedRequest(t *testing.T) {
+	const grant = "这轮允许删除旧测试"
+	start := New(Object{"lastUserInput": grant, "invocationNum": 0, "initialNumSteps": 1}, nil, nil, nil).BeforeInvocation()
+	state := obj(start, "nextState")
+	tail := Object{"transcriptTail": Object{"latestUserInput": grant, "latestUserInputKey": "step:1"}}
+	command := func(text string, prev, opts Object) Object {
+		d := toolPayload("run_command", Object{"CommandLine": "rm example.test.mjs"}, text)
+		return New(d, nil, prev, opts).BeforeTool()
+	}
+	if command("", nil, tail)["decision"] != "force_ask" || command("", state, tail)["decision"] != "allow" {
+		t.Fatal("transcript and confirmed grant were not distinguished")
+	}
+	revoke := command("算了，不要删除旧测试了", state, nil)
+	if revoke["decision"] != "force_ask" || revoke["stateChanged"] != true || command("", obj(revoke, "nextState"), nil)["decision"] != "force_ask" {
+		t.Fatal("old waiver still active after withdrawal")
+	}
+	cancel := New(Object{"terminationReason": "USER_CANCELED"}, nil, state, nil).Stop()
+	if command(grant, obj(cancel, "nextState"), nil)["decision"] != "force_ask" {
+		t.Fatal("canceled grant revived")
+	}
+}
+
 func TestResearchCarriesRealEvidence(t *testing.T) {
 	d := toolPayload("invoke_subagent", Object{"TypeName": "research", "Prompt": "review"}, "OK")
 	p.Obj(d["toolCall"])["id"] = "research1"

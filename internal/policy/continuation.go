@@ -9,7 +9,6 @@ import (
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/store"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/textutil"
-	"github.com/zou172866/Antigravity-agy-cmd/internal/transcript"
 	v "github.com/zou172866/Antigravity-agy-cmd/internal/verification"
 )
 
@@ -140,8 +139,7 @@ func (a *invocation) newGate(prior Object, carry, compact bool) Object {
 	} else if compact {
 		d["progressOrders"] = []Object{}
 	}
-	prefs := v.PlanPreferences(transcript.NoFences(a.user))
-	d["skipCheck"] = on(prefs, "skipCheck") || !compact && on(a.inherited, "skipCheck")
+	d["skipCheck"] = on(a.current, "skipCheck") || !compact && on(a.inherited, "skipCheck")
 	if on(a.current, "allowTestWeakening") || !compact && on(a.inherited, "allowTestWeakening") {
 		d["allowTestWeakening"] = true
 	}

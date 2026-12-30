@@ -7,14 +7,28 @@ import (
 )
 
 func TestCommandKinds(t *testing.T) {
-	for _, s := range []string{"git status", "rg 'npm test' src", "Get-Content a | Where-Object { $_.Name -match 'a' } | Select-Object Name", `Push-Location "a b"; git status; Pop-Location`, "git remote -v", "npm --version"} {
+	for _, s := range []string{"git status", "rg 'npm test' src", "Get-Content a | Where-Object { $_.Name -match 'a' } | Select-Object Name", `Push-Location "a b"; git status; Pop-Location`, "git remote -v", "npm --version", "pytest -V", "pytest --version"} {
 		if !ReadOnly(s) || Verify(s) {
 			t.Error(s)
 		}
 	}
-	for _, s := range []string{"node --test", "npm.cmd t", "go test ./...", "cmd /c \"npm test\"", "npm run typecheck", "powershell -Command 'go vet ./...'", "python3 -B -m pytest -q", "python test_this.py", "./run_tests.sh", "echo (npm test)"} {
+	for _, s := range []string{"node --test", "npm.cmd t", "go test ./...", "cmd /c \"npm test\"", "npm run typecheck", "powershell -Command 'go vet ./...'", "python3 -B -m pytest -q", "python test_this.py", "./run_tests.sh", "echo (npm test)",
+		"pytest -v", "pytest -V && pytest -v", "pytest -v --collect-only . && pytest -q", "pytest -q && pytest --collect-only .",
+		"pytest -v && git --version", `pytest -v -k "test_value or --collect-only or ignored"`,
+		"pytest -v -Vq", "pytest -vq", "pytest -v --setup-show", "python -u -m pytest -v"} {
 		if !Verify(s) || ReadOnly(s) {
 			t.Error(s)
+		}
+	}
+	for _, s := range []string{"python -m pytest -V", "pytest -q --version", "pytest -h", "pytest --help", "pytest --collect-only",
+		"pytest -v --collect-only .", "pytest test_value.py --collect-only", "pytest -v --collect-only 2>&1",
+		"pytest -v --collect-only && git status", `cmd /c "python -m pytest -V"`, "uv run python -m pytest --version",
+		"pytest --co .", `pytest -v "--collect-only" .`, "PYTEST_ADDOPTS=-q pytest --version",
+		"pytest -v --collectonly", "pytest -v --markers", "pytest --fixtures", "pytest -v --setup-plan",
+		"pytest -v --funcargs", "pytest -v --fixtures-per-test", "pytest --setup-only", "pytest --setuponly",
+		"pytest --setupplan", "pytest -VV", "python -u -m pytest -V"} {
+		if Verify(s) {
+			t.Errorf("information-only command counted as tests: %s", s)
 		}
 	}
 	for _, s := range []string{"echo hi > a", "git add x", "rg foo | Where-Object { Remove-Item x }", "Get-Content x | ForEach-Object { npm test }", "Pop-Location"} {
@@ -85,12 +99,18 @@ func TestPowerShellChecks(t *testing.T) {
 	}
 }
 func TestSubset(t *testing.T) {
-	for _, s := range []string{"pytest -k login", "go test ./pkg", "npm test -- auth", "node --test auth.test.mjs", "cargo test foo", "python -m unittest test.abc"} {
+	for _, s := range []string{"pytest -k login", "go test ./pkg", "npm test -- auth", "node --test auth.test.mjs", "cargo test foo", "python -m unittest test.abc",
+		"pytest -v -m smoke", "python -m pytest -m=smoke", "pytest -v -msmoke", "pytest -v -ksmoke",
+		"pytest -v tests/unit", "pytest -v tests", "pytest -v tests/unit/test_smoke.py", "pytest -v --lf", "pytest --last-failed",
+		"pytest --ignore=test_value.py", "pytest --ignore-glob=*value.py", "pytest --deselect=test_value.py::test_value"} {
 		if !Filtered(s) {
 			t.Error(s)
 		}
 	}
-	for _, s := range []string{"pytest", "go test ./...", "cargo test --workspace", "python -m unittest discover", "npm test", "npm test && pytest -k one"} {
+	for _, s := range []string{"pytest", "go test ./...", "cargo test --workspace", "python -m unittest discover", "npm test", "npm test && pytest -k one",
+		"pytest -v .", "pytest -v ./", "python -m pytest -v", "python -u -m pytest -v", "pytest -v --setup-show", "pytest --ff",
+		"pytest -v --tb=short", "pytest --tb short --color no -r A", "pytest --durations 1 --maxfail 1 --capture no", "pytest -p no:cacheprovider",
+		"pytest --lfnf none", "pytest --show-capture no --junitxml report.xml"} {
 		if Filtered(s) {
 			t.Error(s)
 		}

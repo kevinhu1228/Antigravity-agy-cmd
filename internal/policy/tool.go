@@ -11,6 +11,7 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/evidence"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/intent"
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
+	"github.com/zou172866/Antigravity-agy-cmd/internal/store"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/textutil"
 )
 
@@ -35,23 +36,30 @@ func (c *Context) BeforeTool() Object {
 	if t.Name == "" {
 		return allow("non_target_tool")
 	}
-	envelope := c.envelope(t.Name == "exit_plan_mode")
-	if t.Name == "exit_plan_mode" {
-		return c.planExit(envelope)
-	}
-	user := p.UserText(envelope)
 	if t.Delegation() {
-		return c.delegation(t, user)
+		return c.delegation(t, p.UserText(c.envelope(false)))
+	}
+	verdict := c.checkTool(t)
+	if !t.Relevant() || c.input() == "" && str(c.tail, "latestUserInput") == "" {
+		return verdict
+	}
+	update := turn{Context: c, next: obj(verdict, "nextState")}
+	update.applyRestrictions("", "")
+	return withState(verdict, update.next, update.changed)
+}
+
+func (c *Context) checkTool(t p.Tool) Object {
+	if t.Name == "exit_plan_mode" {
+		return c.planExit(c.envelope(true))
 	}
 	if !c.settings.IntegrityGuardEnabled {
 		return allow("integrity_guard_disabled")
 	}
-	waived := audit.AllowsTestWeakening(user) || on(c.previous, "turnAllowTestWeakening") || p.At(c.previous, "freePlan", "allowTestWeakening") == true || p.At(c.previous, "deliveryGate", "allowTestWeakening") == true
 	if t.Command() {
-		return checkShell(t, waived)
+		return c.checkShell(t)
 	}
 	if t.Edit() {
-		return c.checkWrite(t, waived)
+		return c.checkWrite(t, c.waivesTestGuard())
 	}
 	return allow("non_target_tool")
 }
@@ -80,6 +88,11 @@ func donePost(t p.Tool) bool {
 
 func cleanup(t p.Tool) bool {
 	return donePost(t) || t.Name == "swarm" && p.OneOf(strings.ToLower(p.Unquote(p.Pick(t.Args, "action", "Action"))), "kill", "status")
+}
+
+// Counted dispatches require a committed debit before the worker starts.
+func CountedDispatch(t p.Tool) bool {
+	return t.Delegation() && !p.OneOf(t.Name, "post_message", "post_board") && !cleanup(t)
 }
 
 func explicitOnly() Object {
@@ -137,13 +150,13 @@ func delegatedBySlash(slash string, t p.Tool, req delegation.Request) bool {
 
 func (c *Context) delegation(t p.Tool, user string) Object {
 	state := maps.Clone(c.previous)
-	workers, changed := mergeWorkers(state, c.tail)
-	if changed {
+	workers, merged := mergeWorkers(state, c.tail)
+	if merged {
 		state["lightExecWorkerIds"] = workers
 	}
 	prose := intent.ExtractProseForIntent(user, true)
-	delta, updated := c.applyRestrictions(state, user, prose)
-	changed = updated || changed
+	update := turn{Context: c, next: state, changed: merged}
+	delta := update.applyRestrictions(user, intent.DirectiveText(prose))
 	signals := obj(state, "lastTurnSignals")
 	if str(state, "guardInputHash") != "" {
 		signals = Object{"declinesModelSwitch": on(signals, "declinesModelSwitch")}
@@ -157,7 +170,7 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 	if t.Name == "invoke_subagent" {
 		req = delegation.Parse(t.Args)
 	}
-	finish := func(d Object) Object { return withState(d, state, changed) }
+	finish := func(d Object) Object { return withState(d, state, update.changed) }
 	unavailable := on(c.options, "stateUnavailable")
 	if (forbidden || unavailable || c.settings.RequireExplicitSubagents) && cleanup(t) {
 		if t.Name == "swarm" {
@@ -165,11 +178,9 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 		}
 		return finish(allow("swarm_done_post_allowed"))
 	}
-	if forbidden {
-		if !delegatedBySlash(slash, t, req) {
-			changed = syncBan(state, "forbid") || changed
-			return finish(deny("subagent_forbidden_denied", "[agy-cmd 禁止子智能体拦截] 当前会话已禁止调用子智能体或多代理派工，已硬拒绝此次调用。请直接在主会话完成全部操作，不要尝试绕过或改用其他代理/板面派工工具；如需解除，请等待用户明确说「允许调用子智能体」。"))
-		}
+	if forbidden && !delegatedBySlash(slash, t, req) {
+		update.changed = syncBan(state, "forbid") || update.changed
+		return finish(deny("subagent_forbidden_denied", "[agy-cmd 禁止子智能体拦截] 当前会话已禁止调用子智能体或多代理派工，已硬拒绝此次调用。请直接在主会话完成全部操作，不要尝试绕过或改用其他代理/板面派工工具；如需解除，请等待用户明确说「允许调用子智能体」。"))
 	}
 	var dispatch Object
 	if c.settings.RequireExplicitSubagents {
@@ -179,19 +190,26 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 		} else if c.input() != "" || str(c.tail, "latestUserInput") != "" {
 			grant = nil // A stale transcript or empty approval cannot revive an old grant.
 		}
-		if !explicitTarget(str(grant, "scope"), t, req) || hash == "" {
+		if hash == "" || on(state, "turnCanceled") && hash == str(state, "lastUserInputHash") ||
+			!explicitTarget(str(grant, "scope"), t, req) {
 			return finish(explicitOnly())
 		}
-		if !p.OneOf(t.Name, "post_message", "post_board") {
+		if CountedDispatch(t) {
 			used, limit := 0, p.Int(grant["limit"], 1)
-			if prior := obj(state, "explicitDispatch"); str(prior, "hash") == hash {
+			// Before PreInvocation, an actual dispatch belongs to the next turn.
+			// Seeing its text on an ordinary command is not a debit.
+			turn := num(state, "userTurnCount")
+			if hash != str(state, "lastUserInputHash") || str(state, "guardInputHash") != "" {
+				turn++
+			}
+			if prior := obj(state, "explicitDispatch"); str(prior, "hash") == hash && p.Int(prior["turn"], turn) == turn {
 				used = num(prior, "used")
 			}
 			total := used + max(1, len(req.Items))
 			if limit == 0 && used > 0 || limit > 0 && total > limit {
 				return finish(explicitOnly())
 			}
-			dispatch = Object{"hash": hash, "used": total}
+			dispatch = Object{"hash": hash, "used": total, "turn": turn}
 		}
 	}
 	if block := c.lightGuard(t, req, workers, signals, user, prose, slash); block != nil {
@@ -201,7 +219,7 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 		return ask("subagent_state_unavailable", "[agy-cmd 派工确认] 无法读取既有会话限制，请确认用户已授权本次派工。未确认时请在主会话内继续。")
 	}
 	if dispatch != nil {
-		state["explicitDispatch"], changed = dispatch, true
+		state["explicitDispatch"], update.changed = dispatch, true
 	}
 	if t.Name != "invoke_subagent" {
 		return finish(allow("subagent_guard_allowed"))
@@ -209,7 +227,7 @@ func (c *Context) delegation(t p.Tool, user string) Object {
 	if !req.Has("research") {
 		return finish(allow("non_research_subagent"))
 	}
-	return c.reviewTool(t, user, state, changed)
+	return c.reviewTool(t, user, state, update.changed)
 }
 
 // A user restriction also applies when the panel permits automatic light
@@ -263,7 +281,24 @@ func testMutation(cmd string) string {
 	}
 	return "Shell 命令直接修改或删除测试文件（" + strings.Join(files, "、") + "）"
 }
-func checkShell(t p.Tool, waived bool) Object {
+func (c *Context) waivesTestGuard() bool {
+	user := c.RestrictionInput()
+	if user == "" || intent.HashUserInput(user) == str(c.previous, "lastUserInputHash") {
+		if on(c.previous, "turnCanceled") || str(c.previous, "guardInputHash") != "" {
+			return false
+		}
+		if store.HasTestWaiver(c.previous) {
+			return true
+		}
+		if p.At(c.previous, "lastTurnSignals", "allowTestWeakening") == false {
+			return false
+		}
+	}
+	// Transcript-only input can retire a waiver but cannot grant a new one.
+	return c.input() != "" && audit.AllowsTestWeakening(intent.DirectiveText(intent.ExtractProseForIntent(user, true)))
+}
+
+func (c *Context) checkShell(t p.Tool) Object {
 	commands := []string{}
 	if t.Name == "run_command" {
 		commands = append(commands, evidence.Command(t).Executed)
@@ -277,11 +312,12 @@ func checkShell(t p.Tool, waived bool) Object {
 			return deny("fake_green_command_denied", "[agy-cmd 防伪绿拦截] "+hit.Reason+"。禁止用掩盖退出码的写法制造假通过，请去掉伪绿后缀按真实退出码运行测试。")
 		}
 	}
-	if !waived {
-		for _, s := range commands {
-			if reason := testMutation(s); reason != "" {
-				return ask("shell_test_tamper_guard", "[agy-cmd 测试完整性保护] 检测到 "+reason+"。请确认是否允许通过 Shell 修改测试文件。")
+	for _, s := range commands {
+		if reason := testMutation(s); reason != "" {
+			if c.waivesTestGuard() {
+				break
 			}
+			return ask("shell_test_tamper_guard", "[agy-cmd 测试完整性保护] 检测到 "+reason+"。请确认是否允许通过 Shell 修改测试文件。")
 		}
 	}
 	return allow("cmd_integrity_ok")

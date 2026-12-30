@@ -2,6 +2,7 @@ package intent
 
 import (
 	"cmp"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -98,6 +99,16 @@ func parsePosition(key string) position {
 		return position{}
 	}
 	return position{prefix, n}
+}
+
+// GuardPosition strips timestamps and keeps the numeric position sortable
+// when several restrictions were queued while the session was busy.
+func GuardPosition(key string) string {
+	pos := parsePosition(key)
+	if pos.kind == "" {
+		return ""
+	}
+	return fmt.Sprintf("%s:%019d", pos.kind, pos.value)
 }
 
 // ComparePositions reports order only within a shared transcript coordinate

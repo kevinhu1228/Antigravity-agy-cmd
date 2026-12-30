@@ -49,11 +49,15 @@ func TestWriteFlowTamperAndConsent(t *testing.T) {
 	writeFixture(t, filepath.Join(root, "package.json"), `{"scripts":{"test": "node --test"}}`)
 	drop := p.Object{"Path": file, "Target": assertion, "Replacement": "  // TODO"}
 	s := writeScenario{root: root}
-	for _, input := range []string{"禁止删除旧测试", "删除测试缓存"} {
+	for _, input := range []string{
+		"禁止删除旧测试", "删除测试缓存", "为什么要删除旧测试？", "解释“跳过测试”的含义。",
+		"请告诉我删除旧测试的风险。", "如果删除这些测试，会有什么风险？", "Can I delete obsolete tests?",
+	} {
 		s.check(t, input, "edit_file", drop, "force_ask", "test_weakening_guard")
 	}
 	const waiver = "允许删除旧测试"
 	s.check(t, waiver, "edit_file", drop, "allow", "edit_exempt")
+	s.check(t, "为什么？这次允许删除旧测试。", "edit_file", drop, "allow", "edit_exempt")
 	s.check(t, waiver, "run_command", p.Object{"CommandLine": "npm test || true"}, "deny", "fake_green_command_denied")
 	for _, tc := range []struct{ file, old, next string }{
 		{"package.json", `"test": "node --test"`, `"test": "echo ok"`},

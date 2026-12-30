@@ -74,6 +74,135 @@ func TestRepeatedNegatedPermissionNeverLiftsBan(t *testing.T) {
 	}
 }
 
+func TestProtectedTargetsRequireSeparateWork(t *testing.T) {
+	for _, input := range []string{
+		"修好 a.go，b.go 先不要改",
+		"请修复 src/file.go，别改变对外 API，测试能过吗？",
+		"修复 a.go，配置先不要改",
+		"请修复 a.go，不用先等我批准",
+		"先修改配置，别动数据库结构",
+		"修复 src/a.go，tests/a.go 先不要改",
+	} {
+		if HasExplicitNoEditIntent(input) || !HasDirectFixOrChangeIntent(input) {
+			t.Errorf("missed independent task %q", input)
+		}
+	}
+	for _, input := range []string{
+		"修复 a.go，不要修改 a.go",
+		"修好 src/a.go，a.go 先不要改，b.go 修好了吗？",
+		"修好 src/a.go，src/tmp/../a.go 不要改",
+		"修复 src/a.go，禁止修改 ./",
+		"修复 src/a.go，别改变 src/",
+		"修好 a.go，b.go 和其他源码不要改",
+		"修复 a.go，b.go 先不要改，先别写代码",
+		"修改对外 API，别改变对外 API",
+		"修改 a.go 里的测试，测试不要改",
+		"修复 a.go，先等我同意",
+		"修复 a.go\n等我批准",
+		"先给方案再改代码",
+	} {
+		if !HasExplicitNoEditIntent(input) || HasDirectFixOrChangeIntent(input) || HasSubstantiveExecutionIntent(input) {
+			t.Errorf("lost veto %q", input)
+		}
+	}
+}
+
+func TestExecutorCostExcludesProtectedFiles(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		files int
+	}{
+		{"重构 src/a.go 并补测试，src/b.go 先不要改", 1},
+		{"重构 src/a.go 和 src/b.go 并补测试，b.go 先不要改", 1},
+		{"重构 src/a.go 和 src/b.go 并补测试，src/c.go 先不要改", 2},
+		{"Refactor src/a.go and src/b.go. Do not edit src/b.go.", 1},
+		{"请分别重构 src/a.go 和 src/b.go", 2},
+		{"分别重构 src/a.go 和 src/b.go，src/b.go 先不要改", 1},
+		{"不用问我直接重构 src/a.go 和 src/b.go", 2},
+	} {
+		gate := EvaluateLightExecutorGate(Object{"mode": "auto", "activeModel": "Neon (High)", "rawText": tc.input})
+		if gate["distinctFileCount"] != tc.files || gate["eligible"] != (tc.files > 1) {
+			t.Errorf("%q: %v", tc.input, gate)
+		}
+	}
+}
+
+func TestRepairRequestsAndQuestions(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  bool
+	}{
+		{"登录 bug 修好了吗", false},
+		{"未经确认，不得修正测试断言", false},
+		{"不要对 app.go 做任何修正", false},
+		{"不用问我，也不要对 app.go 做任何修正", false},
+		{"别用子代理也别对 app.go 做修正", false},
+		{"Do not attempt to fix this bug.", false},
+		{"先加载 config.json，告诉我当前配置", false},
+		{"请对 app.go 做必要修正", true},
+		{"先加载配置，再修复解析错误", true},
+		{"请分别修复这两个 bug", true},
+		{"先加一个配置项", true},
+		{"不要修改配置，能否优化 app.go？", false},
+		{"不要重构 src/app.go", false},
+		{"Do not change the public API. Can you explain how to fix this bug?", false},
+		{"Never fix this bug", false},
+		{"请修正测试断言", true},
+		{"实现只读模式", true},
+		{"修复只读模式下的死锁", true},
+		{"修复\n只读模式。", false},
+		{"修复死锁，开启只读模式", false},
+		{"修复死锁，等我确认后再修复", false},
+		{"修复死锁，等我批准后再发布", true},
+		{"修复死锁，等我批准后再做检查", true},
+		{"修复死锁，不必等我确认后再改", true},
+		{"不用问我直接修复这个问题", true},
+		{"能不能修复这个 bug？", false},
+		{"这个问题要怎么修复", false},
+		{"解释一下如何排查并修复失败的测试", false},
+		{"翻译这句话：修复竞态", false},
+		{"可以先改一下计划吗？", false},
+		{"别动配置，先说修复计划", false},
+		{"只要修复方案", false},
+		{"给出并发模块的重构方案", false},
+		{"请给出修改方案", false},
+		{"修复计划任务的启动错误", true},
+		{"执行我给出的修复方案", true},
+		{"请给我实现已批准的方案", true},
+		{"先写测试再执行我给出的修复方案", true},
+		{"先给出修复方案，然后修复 api.go", true},
+		{"Create an implementation plan.", false},
+		{"Create a plan editor to fix the bug in src/app.go.", true},
+		{"Draft a plan to diagnose and fix the error.", false},
+		{"Write a plan to fix it then implement it.", true},
+		{"实现文件上传时，怎么处理空文件？", false},
+		{"这个 bug 修复后，是否会影响登录？", false},
+		{"如果修复 src/a.go，会影响测试吗？", false},
+		{"用户说“修复这个 bug”，代表什么意思？", false},
+		{"Did you fix the failing test", false},
+		{"Please explain how to diagnose and fix this issue.", false},
+		{"Please explain why we should diagnose and fix this bug", false},
+		{"登录修好了吗？还没好的话请修复", true},
+		{"请修复前端崩溃，能说说原因吗？", true},
+		{"修复后端登录。如何验证？", true},
+		{"修复上传超时，原因是什么？", true},
+		{"分析一下为什么挂了，顺便修好", true},
+		{"解释原因并修好", true},
+		{"先分析再修复", true},
+		{"Review the fix and fix the failing tests", true},
+		{"修复「点不开？」按钮的 bug", true},
+		{"If the test is broken fix the bug.", true},
+		{"Explain the error and fix the code.", true},
+	} {
+		if HasDirectFixOrChangeIntent(tc.input) != tc.want || HasSubstantiveExecutionIntent(tc.input) != tc.want {
+			t.Errorf("expected repair request=%v for %q", tc.want, tc.input)
+		}
+	}
+	if !HasSubstantiveExecutionIntent("Write a plan to fix it then update src/a.go.") {
+		t.Fatal("lost the action after the plan")
+	}
+}
+
 func TestIntentScopeAndDecisionPriority(t *testing.T) {
 	for _, tc := range []struct {
 		text string

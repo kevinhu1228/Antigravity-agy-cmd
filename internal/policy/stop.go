@@ -14,7 +14,7 @@ import (
 // single reduction supplies the failure, delivery and review decisions.
 type stopTurn struct {
 	turn
-	user, full, prose                                              string
+	user, full, directives                                         string
 	saved, override                                                Object
 	forbid, goal                                                   bool
 	events                                                         []Object
@@ -26,7 +26,7 @@ type stopTurn struct {
 	skipTests, skipReview, skipGate, skipPlan, compact, skipChecks bool
 	checks, pending                                                []Object
 	failure                                                        Object
-	unresolved, pass, direct, noEdit, delegated                    bool
+	unresolved, pass, noEdit, delegated                            bool
 	reviewKind                                                     string
 	active                                                         reviewState
 	reviewOpen                                                     bool
@@ -38,6 +38,9 @@ func (c *Context) Stop() Object {
 		return s.result("subagent_or_empty", "", "")
 	}
 	term := c.term()
+	if term == "USER_CANCELED" && !c.UserCanceled() {
+		return s.result("term_user_canceled", "user_exempt", "")
+	}
 	if strings.TrimPrefix(term, "EXECUTOR_TERMINATION_REASON_") == "TERMINAL_CUSTOM_HOOK" {
 		receipt := obj(c.options, "idleStopEvidence")
 		if receipt == nil {
@@ -47,21 +50,39 @@ func (c *Context) Stop() Object {
 			return s.result("term_terminal_custom_hook", "not_run", "")
 		}
 	}
-	if !p.OneOf(term, "NO_TOOL_CALL", "MODEL_STOP") || on(c.tail, "hostRateLimitStop") {
+	normal := p.OneOf(term, "NO_TOOL_CALL", "MODEL_STOP")
+	interrupted := !normal || on(c.tail, "hostRateLimitStop")
+	busy := c.payload["fullyIdle"] == false || c.payload["fully_idle"] == false
+	if interrupted || busy {
+		// A cancellation may be the only callback carrying a withdrawal.
+		s.applyRestrictions("", "")
+	}
+	if interrupted {
 		if on(s.next, "goalActive") || readable(c.tail) && intent.HasFreshTranscriptGoalActivity(c.tail, s.next) {
 			s.clearGoal()
 		}
-		if p.OneOf(term, "NO_TOOL_CALL", "MODEL_STOP") {
+		if normal {
 			return s.allow("host_rate_limit_or_runaway", "insufficient_evidence")
 		}
 		status := "not_run"
 		if term == "USER_CANCELED" {
+			s.put("turnCanceled", true)
 			status = "user_exempt"
 		}
 		return s.allow("term_"+strings.ToLower(term), status)
 	}
-	if c.payload["fullyIdle"] == false || c.payload["fully_idle"] == false {
+	if busy {
 		return s.allow("not_fully_idle", "insufficient_evidence")
+	}
+	if on(s.next, "turnCanceled") {
+		// A native command may reach Stop before the next invocation.
+		user, prior := p.UserText(c.input()), str(s.next, "lastUserInputHash")
+		if prior == "" || intent.NativeTaskCommand(user) == "" || intent.HashUserInput(user) == prior {
+			s.applyRestrictions("", "")
+			return s.allow("term_user_canceled", "user_exempt")
+		}
+		delete(s.next, "turnCanceled")
+		s.changed = true
 	}
 	s.readTurn()
 	if code := s.nativeMode(); code != "" {
@@ -110,18 +131,19 @@ func (s *stopTurn) readTurn() {
 	delete(s.next, "lastUserInput")
 	s.events = s.reconcile()
 	s.unknown = s.incompleteReceipts()
-	latest := str(s.tail, "latestUserInput")
 	s.user = p.UserText(s.envelope(false))
-	if k := str(s.tail, "latestUserInputKey"); str(s.next, "lastTurnUserInputKey") == "" && k != "" && s.user != "" && (p.UserText(latest) == "" || p.UserText(latest) == s.user) {
-		s.put("lastTurnUserInputKey", k)
+	if k := str(s.tail, "latestUserInputKey"); k != "" && s.user != "" && str(s.next, "lastTurnUserInputKey") == "" {
+		if latest := p.UserText(str(s.tail, "latestUserInput")); latest == "" || latest == s.user {
+			s.put("lastTurnUserInputKey", k)
+		}
 	}
 	s.saved = obj(s.next, "lastTurnSignals")
 	if s.saved == nil && str(s.previous, "lastUserInput") != "" {
 		s.saved = intent.DeriveTurnSignals(str(s.previous, "lastUserInput"), s.roots)
 	}
 	s.full = intent.ExtractProseForIntent(s.user, true)
-	delta, changed := s.applyRestrictions(s.next, s.user, s.full)
-	s.changed = s.changed || changed
+	s.directives = intent.DirectiveText(s.full)
+	delta := s.applyRestrictions(s.user, s.directives)
 	s.forbid = delta != "allow" && (delta == "forbid" || on(s.next, "sessionForbidsSubagents") || on(s.saved, "forbidsSubagents"))
 }
 func (s *stopTurn) signal(key string, detect func(string) bool, text string) bool {
@@ -188,14 +210,19 @@ func (s *stopTurn) goalStatus(manual, resume bool) string {
 }
 
 func (s *stopTurn) measure() {
-	if s.user != "" {
-		s.prose = intent.ExtractProseForIntent(s.user)
-	}
 	s.override = obj(s.next, "turnRetryOverride")
-	if s.override == nil {
-		s.override = settings.ParseRetryOverride(s.prose)
+	// When the host skipped PreInvocation, a direct first request can
+	// still opt in. Later callbacks can only restrict an existing turn.
+	if s.override == nil && s.input() != "" && str(s.previous, "lastUserInputHash") == "" {
+		s.override = settings.ParseRetryOverride(s.directives)
+		if s.override["mode"] == "count" {
+			s.put("turnRetryOverride", s.override)
+			if num(s.next, "turnRetryLimit") == num(s.override, "max") {
+				delete(s.next, "turnRetryLimit")
+			}
+		}
 	}
-	s.goal = on(s.next, "turnUnattendedGoal") || intent.RequestsUnattendedGoal(s.full) || s.override != nil && s.override["mode"] != "off"
+	s.goal = on(s.next, "turnUnattendedGoal") || intent.RequestsUnattendedGoal(s.directives) || s.override != nil && s.override["mode"] != "off"
 	s.floor = max(0, i64(s.next["lastTurnStartTs"])-1000)
 	s.step = p.Int(s.next["turnAuditFloorStep"], -1)
 	s.metrics = evidence.AnalyzeTurn(s.events, s.floor, s.step, obj(s.next, "verificationCarry"))

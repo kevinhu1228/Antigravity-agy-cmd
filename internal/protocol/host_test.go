@@ -55,6 +55,16 @@ func TestCapabilities(t *testing.T) {
 		t.Error("surface")
 	}
 }
+func TestUserText(t *testing.T) {
+	wrapped := "metadata <user_request> \n先解释\n<code>plan</code> </USER_REQUEST><USER_REQUEST>修改</USER_REQUEST>"
+	if got := UserText(wrapped); got != "先解释\n<code>plan</code>" {
+		t.Errorf("first request = %q", got)
+	}
+	if got := UserText("  <USER_REQUEST>未结束\n"); got != "<USER_REQUEST>未结束" {
+		t.Errorf("incomplete request = %q", got)
+	}
+}
+
 func TestIntent(t *testing.T) {
 	if Compact("/compact 怎么用？").Requested || !Compact("/compact 然后修好").Continue {
 		t.Fatal("compact intent")

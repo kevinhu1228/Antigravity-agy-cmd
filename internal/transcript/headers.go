@@ -22,16 +22,27 @@ func Headers(text string) string {
 	if text == "" {
 		return ""
 	}
-	s := strings.TrimSpace(textutil.RE(`(?i)^(?:(?:Created At|Completed At):[^\n]*\r?\n|A pre-tool hook changed[^\n]*\r?\n|\r?\n)+`).ReplaceAllString(text, ""))
+	const (
+		metadata  = `(?i)^(?:(?:Created At|Completed At):[^\n]*\r?\n|A pre-tool hook changed[^\n]*\r?\n|\r?\n)+`
+		truncated = `(?i)^The tool's output was truncated due to being too long\.[^\r\n]*\r?\n(?:[ \t]*\r?\n)*Here is a preview with [^\r\n]{1,80} truncated:\r?\n(?:\r?\n)*`
+		duration  = `(?i)^Duration:[ \t]*(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|s|m(?:\s*\d+(?:\.\d+)?s)?|h(?:\s*\d+m(?:\s*\d+(?:\.\d+)?s)?)?)\r?\n(The tool's output was truncated due to being too long\.|Command exited with code \d+|Checks:\s*\d+/\d+\s+passed)`
+	)
+	// All three patterns are anchored. Slice off the matched headers
+	// without rebuilding large tool outputs on each pass.
+	prefix := textutil.RE(metadata).FindString(text)
+	s := strings.TrimSpace(text[len(prefix):])
 	for i := 0; i < 3; i++ {
-		prior := s
-		if strings.HasPrefix(strings.ToLower(s[:min(8, len(s))]), "the tool") {
-			s = textutil.RE(`(?i)^The tool's output was truncated due to being too long\.[^\r\n]*\r?\n(?:[ \t]*\r?\n)*Here is a preview with [^\r\n]{1,80} truncated:\r?\n(?:\r?\n)*`).ReplaceAllString(s, "")
+		before := len(s)
+		if len(s) >= 8 && strings.EqualFold(s[:8], "The tool") {
+			preview := textutil.RE(truncated).FindString(s)
+			s = s[len(preview):]
 		}
 		if len(s) > 9 && strings.EqualFold(s[:9], "Duration:") {
-			s = textutil.RE(`(?i)^Duration:[ \t]*(?:<\s*)?\d+(?:\.\d+)?\s*(?:ms|s|m(?:\s*\d+(?:\.\d+)?s)?|h(?:\s*\d+m(?:\s*\d+(?:\.\d+)?s)?)?)\r?\n(The tool's output was truncated due to being too long\.|Command exited with code \d+|Checks:\s*\d+/\d+\s+passed)`).ReplaceAllString(s, "$1")
+			if m := textutil.RE(duration).FindStringSubmatchIndex(s); m != nil {
+				s = s[m[2]:] // Keep the result line following Duration.
+			}
 		}
-		if prior == s {
+		if len(s) == before {
 			break
 		}
 		s = strings.TrimSpace(s)

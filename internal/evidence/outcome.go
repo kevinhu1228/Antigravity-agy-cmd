@@ -3,6 +3,8 @@
 package evidence
 
 import (
+	"encoding/json"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -137,13 +139,138 @@ func (r result) searchMiss() bool {
 	return !textutil.Match(realError, text) && !textutil.Match(`(?i)\berror\s+TS\d{3,5}\s*:`, text) && textutil.Match(`(?i)exit(?:ed)?(?:\s+with)?\s*(?:status|code)\s*:?\s*1\b`, text)
 }
 
+func uncolored(output string) string {
+	if !strings.ContainsRune(output, '\x1b') {
+		return output
+	}
+	return textutil.RE(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))`).ReplaceAllString(output, "")
+}
+
+func summaryText(s string) string {
+	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+	for _, footer := range []string{`(?i)^[ \t]*</SYSTEM_MESSAGE>$`, `(?i)^[ \t]*Log:[ \t]+file:///.+$`} {
+		if i := strings.LastIndexByte(s, '\n'); i >= 0 && textutil.Match(footer, s[i+1:]) {
+			s = strings.TrimSpace(s[:i])
+		}
+	}
+	return s
+}
+
+// Match option names, keeping ordinary -count and -cover runs on the fast path.
+const goModeFlag = `-(?:c|(?:test\.)?list)\b`
+
+// Go accepts both -flag and --flag, and the last value takes effect.
+// After -args only flags for the test binary are meaningful.
+func goCompileOrList(part string) bool {
+	if strings.HasSuffix(part, "…") || !textutil.Match(goModeFlag, part) {
+		return false
+	}
+	args := command.RunnerWords(command.RunnerBase(command.Clean(part)))
+	compileOnly, list, binary := false, false, false
+	for i := 2; i < len(args) && args[i] != "--"; i++ {
+		name, value, set := strings.Cut(args[i], "=")
+		if strings.HasPrefix(name, "--") {
+			name = name[1:]
+		}
+		switch {
+		case name == "-args":
+			binary = true
+		case !binary && name == "-c":
+			compileOnly, _ = strconv.ParseBool(value)
+			compileOnly = !set || compileOnly
+		case name == "-test.list" || !binary && name == "-list":
+			if !set && i+1 < len(args) {
+				i++
+				value = args[i]
+			}
+			list = strings.Trim(value, "'\"") != ""
+		}
+	}
+	return compileOnly || list
+}
+
+func noTestsRun(cmd, family, s string) bool {
+	switch family {
+	case "go:test":
+		return goCompileOrList(cmd) || emptyGoTest(s)
+	case "node:test":
+		// A successful run also reports "skipped 0". Avoid scanning its full log with the summary pattern.
+		return strings.Contains(s, " pass 0") && textutil.Match(`(?:^|\n)[ℹ#] tests \d+\n[ℹ#] suites \d+\n[ℹ#] pass 0\n[ℹ#] fail 0\n[ℹ#] cancelled 0\n[ℹ#] skipped \d+\n[ℹ#] todo \d+\n[ℹ#] duration_ms [\d.]+$`, s)
+	case "python:unittest":
+		m := textutil.RE(`(?:^|\n)Ran (\d+) tests? in [\d.]+s\n\s*OK(?: \(skipped=(\d+)\))?$`).FindStringSubmatch(s)
+		return m != nil && num(m[1]) == num(m[2])
+	case "python:pytest":
+		return emptyPytest(s)
+	}
+	return false
+}
+
+// Go reports one result per package. A package without tests must not
+// disqualify a sibling that ran successfully, including a cached result.
+func emptyGoTest(s string) bool {
+	empty, warning := false, false
+	for line := range strings.SplitSeq(s, "\n") {
+		if strings.HasPrefix(line, "{") {
+			var event struct{ Action, Output, Test string }
+			if json.Unmarshal([]byte(line), &event) != nil {
+				continue
+			}
+			if event.Test != "" && event.Action == "pass" {
+				return false
+			}
+			if event.Action != "output" || event.Test != "" {
+				continue
+			}
+			line = strings.TrimRight(event.Output, "\r\n")
+		}
+		switch {
+		case strings.HasPrefix(line, "--- PASS: "):
+			return false
+		case line == "testing: warning: no tests to run":
+			// Local directory mode omits the suffix on the following ok line.
+			warning = true
+		case strings.HasPrefix(line, "ok  \t"):
+			if !warning && !strings.HasSuffix(line, " [no tests to run]") {
+				return false
+			}
+			empty, warning = true, false
+		case strings.HasPrefix(line, "?   \t") && strings.HasSuffix(line, "\t[no test files]"):
+			empty = true
+		}
+	}
+	return empty
+}
+
+// Collection or setup can be enabled through project settings, leaving no
+// visible flag in the command. Only the final pytest report is conclusive.
+func emptyPytest(s string) bool {
+	const stats = `(?:no tests ran|(?:\d+/)?\d+ tests? collected(?: \(\d+ deselected\))?|\d+ (?:skipped|deselected|warnings?)(?:, \d+ (?:deselected|warnings?))*)`
+	if textutil.Match(`(?:^|\n)[= ]*`+stats+` in [\d.]+s[= ]*$`, s) {
+		return true
+	}
+	// With two quiet flags pytest omits the summary. Require an entire
+	// inventory or fixture trace without a single test outcome marker.
+	if !strings.Contains(s, ".py:") {
+		return false
+	}
+	if list, tail, ok := strings.Cut(s, "\n==="); ok && strings.HasPrefix(strings.TrimLeft(tail, "= "), "warnings summary ") {
+		if _, docs, ok := strings.Cut(tail, "\n-- Docs: "); ok && !strings.Contains(docs, "\n") {
+			s = strings.TrimSpace(list)
+		}
+	}
+	if strings.HasPrefix(s, "SETUP ") && strings.Contains(s, "(fixtures used: ") {
+		return textutil.Match(`^(?: *(?:(?:SETUP|TEARDOWN) [^\n]+|[^\n]+\.py::\S+(?: \(fixtures used: [^)]+\))?)(?:\n|$))+$`, s)
+	}
+	return textutil.Match(`^(?:[^\n]+\.py: [1-9]\d*(?:\n|$))+$`, s)
+}
+
 // Legacy Windows PowerShell may promote native stderr progress to exit 1.
 // Require the platform marker and a complete, internally consistent summary.
 func nativeProgress(output, err string) bool {
 	if !strings.Contains(strings.ToLower(output), "nativecommanderror") {
 		return false
 	}
-	s := textutil.RE(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07]*(?:\x07|\x1b\\))`).ReplaceAllString(output, "")
+	s := uncolored(output)
 	if !textutil.Match(`(?im)^[ \t]*\+[ \t]+FullyQualifiedErrorId[ \t]*:[ \t]*NativeCommandError[ \t]*\r?$`, s) {
 		return false
 	}
@@ -154,9 +281,7 @@ func nativeProgress(output, err string) bool {
 	if textutil.Match(realError, s) || textutil.Match(failures, s) {
 		return false
 	}
-	s = strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
-	s = textutil.RE(`(?i)\n[ \t]*</SYSTEM_MESSAGE>$`).ReplaceAllString(s, "")
-	s = strings.TrimSpace(textutil.RE(`(?i)\n[ \t]*Log:[ \t]+file:///[^\n]+$`).ReplaceAllString(strings.TrimSpace(s), ""))
+	s = summaryText(s)
 	if textutil.Match(`(?:^|\n)Ran [1-9]\d* tests? in \d+(?:\.\d+)?s\n(?:[ \t]*\n)*OK(?: \((?:skipped|expected failures)=\d+(?:, (?:skipped|expected failures)=\d+)*\))?$`, s) {
 		return true
 	}
@@ -180,10 +305,56 @@ func nativeProgress(output, err string) bool {
 }
 
 type commandResult struct {
-	qualified                                            bool
+	qualified, empty                                     bool
 	running, denied, terminal, failed, isVerify, missing bool
 	passed, failures                                     []string
+	emptyFamilies                                        Object
+	emptyChecks                                          int // One bit per requested row (run_checks accepts up to 12).
 	phase, signature                                     string
+}
+
+// A successful static check can share an exit code with an empty suite.
+// Exclude only the affected test family, scoped to this batch row.
+func (v *commandResult) excludeFamily(family string, rows int) {
+	if v.emptyFamilies == nil {
+		v.emptyFamilies = Object{}
+	}
+	v.emptyFamilies[family] = p.Int(v.emptyFamilies[family]) | rows
+}
+
+// Successful processes may only compile or enumerate tests. Trust a
+// host that omits stdout unless the command itself precludes execution.
+func (v *commandResult) emptyRun(cmd, output string, index int) bool {
+	if !textutil.Match(goModeFlag, cmd) &&
+		!strings.Contains(output, "skipped") && !strings.Contains(output, "Ran 0 tests") &&
+		!strings.Contains(output, " collected") && !strings.Contains(output, "no test") && !strings.Contains(output, ".py:") {
+		return false
+	}
+	s := summaryText(uncolored(output))
+	parts := []string{cmd}
+	if strings.Contains(cmd, "&&") && !strings.HasSuffix(cmd, "…") {
+		parts = command.Segments(cmd)
+	}
+	ran := map[string]bool{}
+	anyRun := false
+	for _, part := range parts {
+		if len(parts) > 1 && !command.Verify(part) {
+			continue
+		}
+		family := verification.ResolveVerifyFamily(part, "")
+		pass := !noTestsRun(part, family, s)
+		ran[family] = ran[family] || pass
+		anyRun = anyRun || pass
+	}
+	if !anyRun {
+		return len(ran) > 0
+	}
+	for family, pass := range ran {
+		if !pass {
+			v.excludeFamily(family, 1<<index)
+		}
+	}
+	return false
 }
 
 func (r result) command(tool, cmd string, search, verify bool, meta []Object) commandResult {
@@ -197,6 +368,7 @@ func (r result) command(tool, cmd string, search, verify bool, meta []Object) co
 		return v
 	case tool == "run_checks":
 		r.checks(&v, meta)
+		v.excludeEmpty(meta)
 	default:
 		exit := textutil.RE(commandExit).FindStringSubmatch(r.body)
 		switch {
@@ -209,6 +381,9 @@ func (r result) command(tool, cmd string, search, verify bool, meta []Object) co
 			}
 			if code == 1 && verify && nativeProgress(r.body[len(exit[0]):], r.err) {
 				v.failed = false
+			}
+			if verify && !v.failed && v.emptyRun(cmd, r.body[len(exit[0]):], 0) {
+				v.empty, v.terminal = true, false
 			}
 		case r.explicit:
 			v.failed = !search || !r.searchMiss()
@@ -230,14 +405,102 @@ func (r result) command(tool, cmd string, search, verify bool, meta []Object) co
 	}
 	return v
 }
-func label(s string) string { return verification.NormalizeRunChecksLabel(textutil.Snippet(s, 80)) }
+
+func (v *commandResult) emptyRow(item Object, i int, output string) bool {
+	if p.Int(item["v"]) != 1 || item["noTestMode"] != true && !v.emptyRun(p.Str(item["c"]), output, i) {
+		return false
+	}
+	v.emptyChecks |= 1 << i
+	return true
+}
+
+// The host preserves request order. Its compact format mixes bullet passes
+// with heading failures, and a short output budget can omit a heading's name.
+func (v *commandResult) checkLabels(body string, meta []Object, passed, failed int) bool {
+	const status = `(?im)^(?:##[ \t]+|-[ \t]*)\[(PASS|FAIL|ERROR|TIMEOUT|SKIPPED)[^\]\r\n]*\](?:[ \t]+([^\r\n]+))?\r?$`
+	rows := textutil.RE(status).FindAllStringSubmatchIndex(body, -1)
+	if len(rows) == 0 {
+		// Summary-only hosts still supply the original commands.
+		if v.terminal && !v.failed {
+			for i, item := range meta {
+				v.emptyRow(item, i, "")
+			}
+		}
+		return true
+	}
+	if len(rows) > len(meta) {
+		// agy-dart separates command blocks with a blank line. Older
+		// transcripts can put the result lines directly after each other.
+		if blocks := textutil.RE(`(?:\r?\n){2}`+status).FindAllStringSubmatchIndex(body, -1); len(blocks) >= len(meta) {
+			rows = blocks
+		}
+	}
+	// Validate headings before splitting stdout. Tests can print lines
+	// that resemble a host heading, followed by their real final result.
+	type check struct {
+		label          string
+		header, output int
+		pass           bool
+	}
+	checks := make([]check, 0, min(len(rows), len(meta)))
+	seen := map[string]bool{}
+	for _, row := range rows {
+		i, start := len(checks), row[1]
+		var rawName string
+		if row[4] >= 0 {
+			label, inline, _ := strings.Cut(body[row[4]:row[5]], " (\x60")
+			rawName = label
+			// Compact mode puts the first output line after the command.
+			if _, first, ok := strings.Cut(inline, "\x60): "); ok {
+				start = row[5] - len(first)
+			}
+		}
+		name := verification.NormalizeRunChecksLabel(rawName)
+		var want string
+		if i < len(meta) {
+			want = verification.NormalizeRunChecksLabel(p.Str(meta[i]["l"]))
+		}
+		// A default check-N belongs only to its own row. An explicitly
+		// named sibling can have the same label.
+		isDefault := i < len(meta) && name == "check-"+strconv.Itoa(i+1) && p.Str(meta[i]["l"]) == textutil.Snippet(p.Str(meta[i]["c"]), 64)
+		if i == len(meta) || name != "" && name != want && !isDefault {
+			// Extra stdout cannot replace or contradict an accepted row.
+			if len(rows) > len(meta) && name != "" && !seen[name] {
+				continue
+			}
+			return false
+		}
+		seen[name], seen[want] = true, true
+		checks = append(checks, check{want, row[0], start, strings.EqualFold(body[row[2]:row[3]], "PASS")})
+	}
+	for i, c := range checks {
+		if !c.pass {
+			v.failures = append(v.failures, c.label)
+			continue
+		}
+		end := len(body)
+		if i+1 < len(checks) {
+			end = checks[i+1].header
+		}
+		output := strings.TrimSpace(body[c.output:end])
+		if strings.HasPrefix(output, "$ ") { // full mode echoes the command
+			_, output, _ = strings.Cut(output, "\n")
+		}
+		if !v.emptyRow(meta[i], i, output) {
+			v.passed = append(v.passed, c.label)
+		}
+	}
+	// The host also counts an empty run as a successful process.
+	return len(checks) == len(meta) && (passed < 0 || failed == len(v.failures) && passed == len(checks)-failed)
+}
+
 func (r result) checks(v *commandResult, meta []Object) {
 	m := textutil.RE(`(?m)^Checks:\s*(\d+)/(\d+)\s+passed(?:,\s*(\d+)\s+failed)?`).FindStringSubmatch(r.body)
-	passed, failed := -1, -1
+	passed, failed, total := -1, -1, -1
 	if m == nil {
 		v.failed = r.explicit || textutil.Match(`(?i)## \[(?:FAIL|ERROR|TIMEOUT)`, r.body)
 	} else {
-		total := num(m[2])
+		total = num(m[2])
 		passed = num(m[1])
 		failed = max(0, total-passed)
 		if m[3] != "" {
@@ -249,57 +512,57 @@ func (r result) checks(v *commandResult, meta []Object) {
 	if r.explicit || len(meta) == 0 {
 		return
 	}
-	const status = `\[(PASS|FAIL|ERROR|TIMEOUT)[^\]]*\]\s+(.+?)\s*$`
-	matches := textutil.RE(`(?im)^## `+status).FindAllStringSubmatch(r.body, -1)
-	if len(matches) == 0 {
-		matches = textutil.RE(`(?im)^-\s*`+status).FindAllStringSubmatch(r.body, -1)
-	}
-	for _, m := range matches {
-		name := label(m[2])
-		if name == "" {
-			continue
-		}
-		if strings.EqualFold(m[1], "PASS") {
-			v.passed = append(v.passed, name)
-		} else {
-			v.failures = append(v.failures, name)
-		}
-	}
-	if passed >= 0 && passed != len(v.passed) {
+	// A partial or contradictory receipt cannot prove any requested pass.
+	matched := v.checkLabels(r.body, meta, passed, failed) && (total < 0 || total == len(meta))
+	if !matched {
+		v.terminal = v.terminal && v.failed
 		v.passed = nil
+		if !v.failed || failed != len(v.failures) {
+			v.failures = nil
+		}
 	}
-	if !v.failed || failed >= 0 && failed != len(v.failures) {
-		v.failures = nil
-		return
-	}
-	if len(v.failures) == 0 {
+	if !v.failed || len(v.failures) == 0 {
 		return
 	}
 	allReadOnly, verify := true, false
-	for _, name := range v.failures {
-		found := false
-		for _, item := range meta {
-			if label(p.Str(item["l"])) != name {
-				continue
-			}
-			found = true
+	for _, item := range meta {
+		if slices.Contains(v.failures, verification.NormalizeRunChecksLabel(p.Str(item["l"]))) {
 			allReadOnly = allReadOnly && p.Int(item["ro"]) == 1
 			verify = verify || p.Int(item["v"]) == 1
 		}
-		if !found {
-			return
-		}
 	}
 	if allReadOnly {
-		v.failed = false
+		// Only a complete batch can prove every failed row was read-only.
+		v.failed = !matched
 	} else {
 		v.isVerify, v.qualified = verify, true
 	}
 }
 
+// A successful process with no tests does not cover a failed suite.
+// Keep unrelated checks in the same batch usable.
+func (v *commandResult) excludeEmpty(meta []Object) {
+	if v.emptyChecks == 0 || v.failed {
+		return
+	}
+	for i, item := range meta {
+		if p.Int(item["v"]) == 1 && v.emptyChecks&(1<<i) == 0 {
+			return
+		}
+	}
+	v.empty, v.terminal = true, false
+}
+
 func (v commandResult) write(d Object) {
 	d["terminal"], d["failed"], d["isVerify"], d["errSig"] = v.terminal, v.failed, v.isVerify, v.signature
 	nonempty(d, "failurePhase", v.phase)
+	flag(d, "noTestsRun", v.empty)
+	if len(v.emptyFamilies) != 0 {
+		d["emptyFamilies"] = v.emptyFamilies
+	}
+	if v.emptyChecks != 0 {
+		d["emptyChecks"] = v.emptyChecks
+	}
 	flag(d, "missingTargetError", v.missing)
 	if len(v.passed) > 0 {
 		d["passedLabels"] = v.passed

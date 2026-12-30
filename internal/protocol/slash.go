@@ -9,9 +9,13 @@ import (
 )
 
 func UserText(s string) string {
-	if strings.Contains(s, "<") {
-		if m := textutil.RE(`(?is)<USER_REQUEST>(.*?)</USER_REQUEST>`).FindStringSubmatch(s); m != nil {
-			return strings.TrimSpace(m[1])
+	if !strings.Contains(s, "<") {
+		return strings.TrimSpace(s)
+	}
+	if open := textutil.RE(`(?i)<USER_REQUEST>`).FindStringIndex(s); open != nil {
+		body := s[open[1]:]
+		if close := textutil.RE(`(?i)</USER_REQUEST>`).FindStringIndex(body); close != nil {
+			return strings.TrimSpace(body[:close[0]])
 		}
 	}
 	return strings.TrimSpace(s)

@@ -153,6 +153,9 @@ func subset(s string) bool {
 	if textutil.Match(`(?i)^go(?:\.exe)?\s+test\b`, s) {
 		return !textutil.Match(`(?:^|\s)\./\.\.\.(?:$|[\s;&|)])`, s)
 	}
+	if mode, ok := ParsePytest(s); ok {
+		return mode.Filtered
+	}
 	if textutil.Match(`(?i)^cargo(?:\.exe)?\s+test\b`, s) {
 		fields := strings.Fields(s)
 		for i := 2; i < len(fields); i++ {

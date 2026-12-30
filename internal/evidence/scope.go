@@ -66,11 +66,13 @@ func (x position) afterEdit(edit position) bool {
 	return x.after(edit) || edit.late && edit.step < 0 && x.step >= edit.minVerifyStep && !x.late && x.row > edit.row && x.ts > edit.ts
 }
 
-func cmdKey(raw, dir string) string {
-	words := []string{}
-	tokens := textutil.RE(`"([^"]*)"|'([^']*)'|(\S+)`).FindAllStringSubmatch(command.Clean(raw), -1)
-	for _, m := range tokens {
-		word := p.First(m[1], m[2], m[3])
+func commandArgs(cmd string) []string {
+	return command.RunnerWords(command.Clean(cmd))
+}
+
+func cmdKey(args []string, dir string) string {
+	words := make([]string, 0, len(args))
+	for _, word := range args {
 		if word == "" {
 			continue
 		}
@@ -109,7 +111,8 @@ func newScope(dir, cmd, hint string, subset, fake bool, covered []string) scope 
 	if hint == "" && !subset {
 		hint = v.AutoCheckCanonicalKey(cmd)
 	}
-	return scope{dir, dirKey(dir), cmd, cmdKey(cmd, dir), cmdKey(cmd, ""), hint, v.ResolveVerifyFamily(cmd, hint), !subset, fake, covered}
+	args := commandArgs(cmd)
+	return scope{dir, dirKey(dir), cmd, cmdKey(args, dir), cmdKey(args, ""), hint, v.ResolveVerifyFamily(cmd, hint), !subset, fake, covered}
 }
 
 // Human-readable command snippets are deliberately short. Distinguish
@@ -118,6 +121,11 @@ func commandSnippet(d Object, key, raw string, limit int) string {
 	snippet := textutil.Snippet(raw, limit)
 	if strings.HasSuffix(snippet, "…") {
 		d[key] = p.Digest(command.CollapseWhitespace(raw), 24)
+		// A batch displays labels. Only its rows hold commands.
+		if d["tool"] != "run_checks" {
+			var mode commandResult
+			flag(d, "noTestMode", mode.emptyRun(raw, "", 0))
+		}
 	}
 	return snippet
 }
@@ -125,7 +133,7 @@ func commandID(d Object) string {
 	if key := p.Str(d["cmdFingerprint"]); key != "" {
 		return "#" + key
 	}
-	return cmdKey(p.Str(d["cmd"]), "")
+	return cmdKey(commandArgs(p.Str(d["cmd"])), "")
 }
 func fingerprint(sc scope, d Object) scope {
 	// A complete parsed segment is more specific than the wrapper display.
@@ -139,31 +147,59 @@ func fingerprint(sc scope, d Object) scope {
 }
 func scopes(ev Object, only []string) []scope {
 	base, dir := p.Str(ev["cmd"]), p.Str(ev["runDir"])
-	subset := ev["isFilteredSubset"] == true || command.Filtered(base)
 	fake := ev["isFakeGreen"] == true || ev["wrapperConflict"] == true
 	failed := ev["failed"] == true
 	var result []scope
+	success := !failed || only != nil
+	add := func(s scope, item Object, i int) {
+		// A canonical key already identifies a single check. Its display
+		// can include flags belonging to a different command in the chain.
+		if success && (v.EmptyFamily(ev, item, i, s.family) || s.canonical == "" && s.family == "go:test" && goCompileOrList(s.cmd)) {
+			return
+		}
+		result = append(result, fingerprint(s, item))
+	}
+	// Batch rows and inline checks can be chains themselves. Resolve cd
+	// from the original working directory, never from its final package.
+	addCommand := func(item Object, i int, cwd, cmd string, subset, fake bool) {
+		if success && strings.Contains(cmd, "&&") && !strings.HasSuffix(cmd, "…") {
+			if parts := v.ResolveExecutedSegments(cmd, p.First(item["chainDir"], dir)); len(parts) > 1 {
+				for _, part := range parts {
+					raw := p.Str(part["raw"])
+					if command.Verify(raw) {
+						add(newScope(p.Str(part["runDir"]), raw, "", command.Filtered(raw), fake, nil), item, i)
+					}
+				}
+				return
+			}
+		}
+		add(newScope(cwd, cmd, "", subset, fake, nil), item, i)
+	}
 	if checks := p.Objects(ev["checkMeta"]); ev["tool"] == "run_checks" && len(checks) > 0 {
-		if only == nil && failed {
+		empty := p.Int(ev["emptyChecks"])
+		if !success {
+			empty = 0 // A reported failure is still authoritative.
 			only = p.TrimmedStrings(ev["failedLabels"])
 		}
 		labels := map[string]bool{}
 		for _, x := range only {
 			labels[v.NormalizeRunChecksLabel(x)] = true
 		}
-		for _, d := range checks {
-			if p.Int(d["ro"]) == 1 || p.Int(d["v"]) == 0 || len(labels) > 0 && !labels[v.NormalizeRunChecksLabel(p.Str(d["l"]))] {
+		for i, d := range checks {
+			if empty&(1<<i) != 0 || p.Int(d["ro"]) == 1 || p.Int(d["v"]) == 0 ||
+				len(labels) > 0 && !labels[v.NormalizeRunChecksLabel(p.Str(d["l"]))] {
 				continue
 			}
 			cmd := p.First(d["c"], d["l"], base)
-			result = append(result, fingerprint(newScope(p.First(d["d"], dir), cmd, "", p.Int(d["sub"]) != 0, p.Int(d["fg"]) == 1 || fake, nil), d))
+			addCommand(d, i, p.First(d["d"], dir), cmd, p.Int(d["sub"]) != 0, p.Int(d["fg"]) == 1 || fake)
 		}
-		if len(result) > 0 || len(labels) > 0 {
+		if len(result) > 0 || len(labels) > 0 || empty != 0 {
 			return result
 		}
 	}
+	subset := ev["isFilteredSubset"] == true || command.Filtered(base)
 	if checked := p.Objects(p.At(ev, "deliveryEvidence", "checked")); len(checked) > 0 {
-		for _, d := range checked {
+		for i, d := range checked {
 			if failed && d["isChain"] == true {
 				continue
 			}
@@ -176,7 +212,7 @@ func scopes(ev Object, only []string) []scope {
 				covered = p.TrimmedStrings(d["coveredFamilies"])
 			}
 			for _, key := range keys {
-				result = append(result, fingerprint(newScope(p.First(d["runDir"], dir), p.First(base, key), key, subset, fake, covered), ev))
+				add(newScope(p.First(d["runDir"], dir), p.First(base, key), key, subset, fake, covered), ev, i)
 			}
 		}
 		return result
@@ -191,11 +227,12 @@ func scopes(ev Object, only []string) []scope {
 			if !failed {
 				covered = p.TrimmedStrings(d["cov"])
 			}
-			result = append(result, fingerprint(newScope(p.First(d["d"], dir), cmd, "", d["sub"] == true || p.Int(d["sub"]) == 1 || command.Filtered(cmd), d["fg"] == true || p.Int(d["fg"]) == 1 || fake, covered), ev))
+			add(newScope(p.First(d["d"], dir), cmd, "", d["sub"] == true || p.Int(d["sub"]) == 1 || command.Filtered(cmd), d["fg"] == true || p.Int(d["fg"]) == 1 || fake, covered), ev, 0)
 		}
 		return result
 	}
-	return []scope{fingerprint(newScope(dir, base, "", subset, fake, nil), ev)}
+	addCommand(ev, 0, dir, base, subset, fake)
+	return result
 }
 
 type failure struct {

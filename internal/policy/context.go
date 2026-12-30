@@ -69,7 +69,12 @@ func (c *Context) envelope(allowNew bool) string {
 	if text == "" {
 		return ""
 	}
-	prior, key := str(c.previous, "lastTurnUserInputKey"), str(c.tail, "latestUserInputKey")
+	// A guard observed before PreInvocation can veto a dispatch, but it
+	// cannot turn an unconfirmed transcript into a source of permission.
+	if !allowNew && str(c.previous, "guardInputHash") != "" {
+		return ""
+	}
+	prior, key := p.First(c.previous["guardInputKey"], c.previous["lastTurnUserInputKey"]), str(c.tail, "latestUserInputKey")
 	order := intent.ComparePositions(key, prior)
 	if order < 0 {
 		return ""
@@ -140,36 +145,59 @@ func stepKey(key string) int {
 }
 func lastN[T any](items []T, n int) []T { return items[max(0, len(items)-n):] }
 
-// A tool or Stop can see a restriction before PreInvocation. Until the
-// next turn starts, an unmatched transcript can only revoke consent.
-// Remember the instruction's digest without replacing turn counters.
-func (c *Context) applyRestrictions(state Object, user, prose string) (string, bool) {
+// RestrictionInput lets an early callback veto a dispatch using a newer
+// transcript. Only a confirmed turn or direct input can grant permission.
+func (c *Context) RestrictionInput() string { return p.UserText(c.envelope(true)) }
+
+func (t *turn) applyRestrictions(user, directives string) string {
 	direct := user != ""
 	if !direct {
-		user = p.UserText(c.envelope(true))
-		prose = intent.ExtractProseForIntent(user, true)
+		user = t.RestrictionInput()
+		if user == "" || intent.HashUserInput(user) == p.First(t.previous["guardInputHash"], t.previous["lastUserInputHash"]) {
+			return ""
+		}
+		directives = intent.DirectiveText(intent.ExtractProseForIntent(user, true))
 	}
-	if user == "" {
-		return "", false
-	}
-	delta := intent.ResolveSubagentPolicyDelta(prose)
+	delta, lock := intent.DelegationRestrictions(directives)
 	if !direct && delta == "allow" {
 		delta = ""
 	}
-	changed := syncBan(state, delta)
-	lock := intent.DeclinesModelSwitch(prose)
-	if !lock && delta == "" {
-		return "", false
+	// Commands normally carry a user message already recorded at turn start.
+	// Clone only for a new restriction and retain any pending edit evidence.
+	if t.next == nil {
+		t.next = maps.Clone(t.previous)
+	}
+	state := t.next
+	t.changed = syncBan(state, delta) || t.changed
+	if limit := settings.ParseRetryOverride(directives); limit != nil {
+		t.changed = store.RestrictRetry(state, p.Int(limit["max"], -1)) || t.changed
+	}
+	// A newer message may retire a turn's grants before PreInvocation.
+	hasGrant := store.HasTestWaiver(state) || t.settings.RequireExplicitSubagents && p.At(state, "lastTurnSignals", "explicitDelegation") != nil
+	if !lock && delta == "" && !hasGrant {
+		return ""
 	}
 	if lock {
-		changed = store.LockModel(state) || changed
+		t.changed = store.LockModel(state) || t.changed
 	}
 	hash := intent.HashUserInput(user)
 	if hash != p.First(state["guardInputHash"], state["lastUserInputHash"]) {
 		state["guardInputHash"] = hash
-		changed = true
+		key := str(t.tail, "latestUserInputKey")
+		prior := p.First(state["guardInputKey"], state["lastTurnUserInputKey"])
+		if key != "" && p.UserText(str(t.tail, "latestUserInput")) == user && (prior == "" || intent.ComparePositions(key, prior) > 0) {
+			state["guardInputKey"] = intent.GuardPosition(key)
+		}
+		t.changed = true
 	}
-	return delta, changed
+	return delta
+}
+
+// A stop with no transcript is still authoritative. Ignore only a
+// cancellation shown to be older than an already confirmed turn.
+func (c *Context) UserCanceled() bool {
+	return c.term() == "USER_CANCELED" && (c.input() != "" ||
+		intent.ComparePositions(str(c.tail, "latestUserInputKey"), str(c.previous, "lastTurnUserInputKey")) >= 0)
 }
 
 func syncBan(state Object, delta string) bool {

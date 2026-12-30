@@ -126,13 +126,22 @@ func AdvancePlan(plan Object, events any) Object {
 				}
 			}
 		}
-		if terminal(ev) {
-			if receipt := p.Obj(data["checked"]); receipt != nil {
-				recordPlanCheck(scopes, receipt, step, ev["failed"] == true)
+		if !terminal(ev) {
+			continue
+		}
+		if receipt := p.Obj(data["checked"]); receipt != nil && ev["emptyFamilies"] == nil {
+			recordPlanCheck(scopes, receipt, step, ev["failed"] == true)
+		}
+		result := classifyRun(ev)
+		for i, item := range p.Objects(data["checkedSegments"]) {
+			pass, known := result.result(item)
+			if !known || emptyCheck(ev, item, i) {
+				continue
 			}
-			for _, item := range p.Objects(data["checkedSegments"]) {
-				recordPlanCheck(scopes, item, step, ev["failed"] == true)
+			if pass && ev["emptyFamilies"] != nil && EmptyFamily(ev, item, i, ResolveVerifyFamily(raw(item["command"]), "")) {
+				continue
 			}
+			recordPlanCheck(scopes, item, step, !pass)
 		}
 	}
 	return out

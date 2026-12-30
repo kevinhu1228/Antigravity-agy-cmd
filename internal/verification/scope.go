@@ -96,12 +96,7 @@ func runnerArgs(cmd string) []string {
 	if !textutil.Match(runner, cmd) {
 		return nil
 	}
-	tokens := []string{}
-	for _, m := range textutil.RE(`"([^"]*)"|'([^']*)'|(\S+)`).FindAllStringSubmatch(cmd, -1) {
-		if tok := p.First(m[1], m[2], m[3]); tok != "" {
-			tokens = append(tokens, tok)
-		}
-	}
+	tokens := command.RunnerWords(cmd)
 	if len(tokens) < 2 {
 		return nil
 	}

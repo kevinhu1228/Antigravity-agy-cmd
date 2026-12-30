@@ -14,32 +14,51 @@ import (
 
 // A failed state write cannot revoke a direct restriction. Grants must go
 // through a successful transaction and must never be replayed out of order.
-func preserveBan(session store.Session, payload Object, event string) {
-	user := p.UserText(p.Str(p.Pick(payload, "lastUserInput", "last_user_input")))
+func preserveBan(session store.Session, payload, options Object, event string) {
+	state, readErr := session.Read()
+	ctx := policy.New(payload, nil, state, options)
+	user := ctx.RestrictionInput()
+	if readErr != nil {
+		user = p.UserText(p.Str(p.Pick(payload, "lastUserInput", "last_user_input")))
+		record("guard_state_unavailable", event)
+	}
+	directives := intent.DirectiveText(intent.ExtractProseForIntent(user, true))
+	if readErr == nil {
+		limit := settings.ParseRetryOverride(directives)
+		if err := session.PreserveRetry(state, p.Int(limit["max"], -1), event == "Stop" && ctx.UserCanceled()); err != nil {
+			record("guard_state_unavailable", event)
+		}
+	}
 	if user == "" {
 		return
 	}
-	prose := intent.ExtractProseForIntent(user, true)
-	if intent.ResolveSubagentPolicyDelta(prose) == "forbid" {
-		if err := session.PreserveBan(user); err != nil {
-			record("ban_write_unavailable", event)
-		}
+	var pos string
+	if p.UserText(p.Str(p.At(options, "transcriptTail", "latestUserInput"))) == user {
+		pos = intent.GuardPosition(p.Str(p.At(options, "transcriptTail", "latestUserInputKey")))
 	}
-	if intent.DeclinesModelSwitch(prose) {
-		if err := session.PreserveModelLimit(user); err != nil {
-			record("model_limit_write_unavailable", event)
+	delta, locked := intent.DelegationRestrictions(directives)
+	if delta == "forbid" && session.PreserveBan(user, pos) != nil {
+		record("ban_write_unavailable", event)
+	}
+	if locked && session.PreserveModelLimit(user, pos) != nil {
+		record("model_limit_write_unavailable", event)
+	}
+	if readErr == nil && !locked && delta != "forbid" {
+		if err := session.PreserveGrantChange(state, user, pos); err != nil {
+			record("guard_state_unavailable", event)
 		}
 	}
 }
 
-// Command-only guards need no event replay and never update state. A deny
-// or confirmation decision always survives a later persistence failure.
+// Command guards need no event replay. A denial or confirmation decision
+// must survive a later persistence failure.
 func beforeTool(payload Object, source transcript.Source, dir, id string, now int64) Object {
 	session := store.New(dir, id)
 	cfg := settings.Read(dir)
 	tool := p.ToolOf(payload)
-	options := Object{"nowMs": now, "settings": cfg, "transcriptPath": transcript.Path(payload)}
-	if transcript.Path(payload) != "" {
+	path := transcript.Path(payload)
+	options := Object{"nowMs": now, "settings": cfg, "transcriptPath": path}
+	if path != "" {
 		options["transcriptTail"] = source.Inspect("")
 	}
 	var verdict Object
@@ -51,6 +70,7 @@ func beforeTool(payload Object, source transcript.Source, dir, id string, now in
 		}
 		return nil
 	}
+	evaluateState := func(state Object) Object { return evaluate(state, nil, false) }
 	// Only a blind review can inject journal evidence into a delegation.
 	// Plan exits and edits always need their own receipt history.
 	var err error
@@ -60,9 +80,14 @@ func beforeTool(payload Object, source transcript.Source, dir, id string, now in
 		if readErr != nil {
 			record("guard_state_unavailable", "PreToolUse")
 		}
-		evaluate(state, nil, false)
+		// A saved waiver may have been withdrawn while another hook held
+		// the lock. Check pending restrictions before using that waiver.
+		checkPending := id != "" && cfg.IntegrityGuardEnabled && store.HasTestWaiver(state)
+		if checkPending || evaluateState(state) != nil && id != "" {
+			err = session.UpdateState(evaluateState)
+		}
 	case tool.Delegation() && (tool.Name != "invoke_subagent" || !cfg.FreePlanReviewEnabled && !cfg.StrictDeliveryMode):
-		err = session.UpdateState(func(state Object) Object { return evaluate(state, nil, false) })
+		err = session.UpdateState(evaluateState)
 	default:
 		err = session.Transaction(func(tx *store.Tx) error {
 			if next := evaluate(tx.State, tx.Events, tx.Gap); next != nil {
@@ -72,7 +97,7 @@ func beforeTool(payload Object, source transcript.Source, dir, id string, now in
 		})
 	}
 	if err != nil {
-		preserveBan(session, payload, "PreToolUse")
+		preserveBan(session, payload, options, "PreToolUse")
 		if verdict == nil {
 			tx := session.Snapshot()
 			options["stateUnavailable"] = tx.StateUnavailable()
@@ -80,6 +105,9 @@ func beforeTool(payload Object, source transcript.Source, dir, id string, now in
 		}
 		if verdict["stateChanged"] == true || options["stateUnavailable"] == true {
 			record("guard_state_unavailable", "PreToolUse")
+		}
+		if cfg.RequireExplicitSubagents && verdict["decision"] == "allow" && policy.CountedDispatch(tool) {
+			return Object{"decision": "deny", "reason": "[agy-cmd 派工保护] 暂时无法记录本轮派工次数，本次未派出。请稍后重试或在主会话继续。"}
 		}
 	}
 	out := Object{"decision": p.First(verdict["decision"], "allow")}

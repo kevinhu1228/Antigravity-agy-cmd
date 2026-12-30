@@ -120,6 +120,9 @@ func (e *execution) checks(commands any, custom, base, root string, roots any) {
 		item := Object{"l": name}
 		nonempty(item, "c", commandSnippet(item, "cmdFingerprint", cmd, 240))
 		nonempty(item, "d", cwd)
+		if arg != "" && arg != base && strings.Contains(cmd, "&&") {
+			item["chainDir"] = v.ResolveCommandPackageDir("", arg, base, roots)
+		}
 		if verify {
 			item["v"] = 1
 		}

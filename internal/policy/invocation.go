@@ -18,7 +18,7 @@ type invocation struct {
 	turn
 	initial, number, prevStreak                                  int
 	reset, ui, newTurn, bg, sameTurn, matches, directNotice      bool
-	envelope, latest, user, inputHash, prose, full               string
+	envelope, latest, user, inputHash, prose, full, directives   string
 	userKey, promptKey, planRequest                              string
 	prior, saved, current, approval, inherited                   Object
 	slash                                                        map[string]bool
@@ -46,6 +46,10 @@ func (c *Context) BeforeInvocation() Object {
 	a.load()
 	a.models()
 	a.identify()
+	// A wakeup or a tool notification cannot restart a canceled turn.
+	if on(a.previous, "turnCanceled") && (!a.newTurn || a.user == "") {
+		return a.result("steady_state", "")
+	}
 	previousCourtesy := on(a.next, "postCompactCourtesyPending")
 	if a.newTurn {
 		a.begin()
@@ -105,7 +109,6 @@ func (a *invocation) load() {
 	a.userKey = str(a.tail, "latestUserInputKey")
 	a.promptKey = str(a.tail, "latestPlanPromptKey")
 	a.inputHash = intent.HashUserInput(a.user)
-	a.prose, a.full = intent.ExtractProseForIntent(a.user), intent.ExtractProseForIntent(a.user, true)
 	a.prior = obj(a.previous, "lastTurnSignals")
 	legacy := str(a.previous, "lastUserInput")
 	if a.prior == nil && legacy != "" {
@@ -119,7 +122,7 @@ func (a *invocation) load() {
 			reset[k] = a.previous[k]
 		}
 		if a.input() == "" {
-			a.envelope, a.user, a.prose, a.full, a.inputHash = "", "", "", "", ""
+			a.envelope, a.user, a.inputHash = "", "", ""
 			a.latest, a.userKey = "", ""
 		}
 		delete(reset, "verificationCarry")
@@ -214,7 +217,7 @@ func (a *invocation) identify() {
 		}
 	}
 	if a.user != "" {
-		a.current = intent.DeriveTurnSignals(a.user, a.roots)
+		a.current, a.full, a.prose, a.directives = intent.AnalyzeTurn(a.user, a.roots)
 		a.delta = str(a.current, "subagentPolicyDelta")
 	} else {
 		a.current = a.saved
@@ -232,11 +235,15 @@ func (a *invocation) begin() {
 		}
 	}
 	d["userTurnCount"] = a.count() + 1
-	delete(d, "guardInputHash")
 	// A tool callback can precede the first invocation of the same turn.
-	if a.inputHash == str(d, "lastUserInputHash") || a.inputHash != str(obj(d, "explicitDispatch"), "hash") {
+	prior := obj(d, "explicitDispatch")
+	if a.inputHash != str(prior, "hash") || (a.inputHash == str(d, "lastUserInputHash") && num(prior, "turn") != num(d, "userTurnCount")) {
 		delete(d, "explicitDispatch")
 	}
+	delete(d, "guardInputHash")
+	delete(d, "guardInputKey")
+	delete(d, "turnCanceled")
+	delete(d, "turnRetryLimit")
 	if a.settings.RequireExplicitSubagents {
 		if grant := intent.ExplicitDelegation(a.user); grant != nil {
 			a.current = copyWith(a.current, Object{"explicitDelegation": grant})
@@ -263,9 +270,9 @@ func (a *invocation) begin() {
 	d["turnAllowStubPlaceholder"] = audit.AllowsStubPlaceholder(a.user) || a.planRequest != "" && audit.AllowsStubPlaceholder(a.planRequest)
 	defaults := store.Default()
 	restore(d, defaults, "turnStubBaselines turnAutoRetries lastDanglingAskRetryStepKey lastDanglingAskRetryAskCount lastDanglingAskRetryUserKey turnBaseExecutionNum lastContinueEventSig testAuditNoticedSig todoAuditNoticedSig stubNudgeCount zeroEditNudged preToolInjectedCallIds")
-	override := settings.ParseRetryOverride(a.prose)
+	override := settings.ParseRetryOverride(a.directives)
 	d["turnRetryOverride"] = override
-	d["turnUnattendedGoal"] = intent.RequestsUnattendedGoal(a.full) || override != nil && override["mode"] != "off"
+	d["turnUnattendedGoal"] = intent.RequestsUnattendedGoal(a.directives) || override != nil && override["mode"] != "off"
 	a.changed = true
 }
 func restore(d, defaults Object, names string) {

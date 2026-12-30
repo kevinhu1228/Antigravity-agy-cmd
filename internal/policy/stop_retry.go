@@ -25,20 +25,30 @@ const (
 )
 
 func (s *stopTurn) stubs() []Object {
-	if !s.settings.IntegrityGuardEnabled || !s.fullyIdle() || s.noEdit || s.skipChecks || num(s.next, "stubNudgeCount") >= 2 || len(list(s.facts, "execStubEntries")) == 0 {
-		return nil
-	}
-	if on(s.next, "turnAllowStubPlaceholder") || audit.AllowsStubPlaceholder(s.user) {
+	if num(s.next, "stubNudgeCount") >= 2 || len(list(s.facts, "execStubEntries")) == 0 ||
+		on(s.next, "turnAllowStubPlaceholder") || audit.AllowsStubPlaceholder(s.user) {
 		return nil
 	}
 	return audit.VerifyActiveExecStubsOnDisk(s.facts["execStubEntries"], str(s.payload, "cwd"), s.roots, obj(s.next, "turnStubBaselines"))
 }
+
+// Most stops need neither a repair reminder nor smart failure retries.
+func (s *stopTurn) directFix() bool {
+	if s.user == "" {
+		return on(s.saved, "directFixIntent") && !on(s.saved, "explicitNoEdit")
+	}
+	return intent.HasDirectFixOrChangeIntent(s.full)
+}
+
+func (s *stopTurn) hasEdit() bool {
+	return on(s.metrics, "hasTurnEdit") || on(s.plan, "wroteSource") || on(s.gate, "wroteSource")
+}
+
 func (s *stopTurn) falseCompletion() bool {
-	if !s.settings.IntegrityGuardEnabled || !s.direct || !s.fullyIdle() || s.noEdit || s.unresolved || s.delegated || s.skipTests || s.compact || s.skipChecks ||
-		on(s.next, "zeroEditNudged") || on(s.next, "postCompactCourtesyPending") || on(s.metrics, "hasTurnEdit") || on(s.plan, "wroteSource") || on(s.gate, "wroteSource") {
+	if s.delegated || s.skipTests || s.compact || s.hasEdit() || on(s.next, "zeroEditNudged") || on(s.next, "postCompactCourtesyPending") {
 		return false
 	}
-	if !audit.DetectZeroEditFalseCompletion(str(s.tail, "latestPlannerText")) || s.signal("debugDiscussion", intent.DebugDiscussion, s.prose) {
+	if !audit.DetectZeroEditFalseCompletion(str(s.tail, "latestPlannerText")) || !s.directFix() || s.signal("debugDiscussion", intent.DebugDiscussion, intent.SampleProse(s.full)) {
 		return false
 	}
 	return str(s.plan, "key") != "" && !on(s.plan, "reviewOnly") || obj(s.plan, "requested") != nil || len(obj(s.plan, "scopes")) > 0 ||
@@ -102,12 +112,13 @@ func (s *stopTurn) choose() (action, []Object) {
 		return retryGate, nil
 	case !s.settings.GateEnabled() && !on(s.plan, "reminded") && len(s.checks) > 0 && s.fullyIdle():
 		return retryPlan, nil
-	}
-	if stubs := s.stubs(); len(stubs) > 0 {
-		return retryStub, stubs
-	}
-	if s.falseCompletion() {
-		return retryZeroEdits, nil
+	case s.settings.IntegrityGuardEnabled && s.fullyIdle() && !s.noEdit && !s.skipChecks:
+		if stubs := s.stubs(); len(stubs) > 0 {
+			return retryStub, stubs
+		}
+		if s.falseCompletion() {
+			return retryZeroEdits, nil
+		}
 	}
 	if s.reviewOpen {
 		if num(s.active.ledger, "reviewReminderResets") <= reviewRetries && !on(s.active.ledger, "reviewReminded") && p.OneOf(s.active.state, "requested", "stale_after_edit") {
@@ -120,7 +131,7 @@ func (s *stopTurn) choose() (action, []Object) {
 	return done, nil
 }
 func (s *stopTurn) budget(a action) retry {
-	smart := !s.noEdit && (on(s.metrics, "hasTurnEdit") || on(s.plan, "wroteSource") || on(s.gate, "wroteSource") || on(s.strict, "wroteSource") || on(s.metrics, "lastFailureIsVerify") && s.direct)
+	smart := !s.noEdit && (s.hasEdit() || on(s.strict, "wroteSource") || on(s.metrics, "lastFailureIsVerify") && s.directFix())
 	budget := retryPolicy(s.settings, s.override, s.goal, smart)
 	if budget.active || s.override["mode"] == "off" {
 		return budget
@@ -130,10 +141,10 @@ func (s *stopTurn) budget(a action) retry {
 			return retryPolicy(s.settings, nil, true, false)
 		}
 		if !s.unresolved && len(s.pending) > 0 {
-			return retry{"count", 1, true, false}
+			return retry{"count", 1, true}
 		}
 	} else if a >= retryStub && len(s.checks) == 0 && !s.noEdit {
-		return retry{"count", reviewRetries + 1, true, false}
+		return retry{"count", reviewRetries + 1, true}
 	}
 	return budget
 }
@@ -192,6 +203,9 @@ func (s *stopTurn) decide() Object {
 	budget := s.budget(a)
 	if !budget.active {
 		return s.allow(s.reviewCode("retry_inactive"), s.verification())
+	}
+	if limit := num(s.next, "turnRetryLimit"); limit > 0 && (budget.mode == "infinite" || limit < budget.limit) {
+		budget.mode, budget.limit = "count", limit
 	}
 	if a == done || a >= retryReview && !s.fullyIdle() {
 		if s.plan == nil && s.gate == nil && s.strict == nil {

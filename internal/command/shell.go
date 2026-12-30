@@ -1,6 +1,7 @@
 package command
 
 import (
+	"cmp"
 	"strings"
 
 	"github.com/zou172866/Antigravity-agy-cmd/internal/textutil"
@@ -10,7 +11,7 @@ import (
 // Only the static vocabulary is shared, parsing and failure propagation use
 // one token stream for quoting, pipeline boundaries and nested blocks.
 const (
-	readHead     = `(?i)^\s*(?:git(?:\.exe)?\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:(?:status|diff|log|show|branch|rev-parse|ls-files|grep)\b|remote(?:\s+-v)?$|tag\s+(?:-l|--list|--points-at)\b|config\s+(?:--get|--list|-l)\b)|ls\b|dir\b|pwd\b|echo\b|rg\b|ripgrep\b|grep\b|egrep\b|fgrep\b|findstr\b|select-string\b|sls\b|which\b|where(?:\.exe)?\b|command\s+-v\b|Get-ChildItem\b|gci\b|Get-Location\b|gl\b|Test-Path\b|Get-Item\b|gi\b|Get-ItemProperty\b|gp\b|Get-Content\b|gc\b|Get-Date\b|Resolve-Path\b|Measure-Object\b|cat\b|head\b|tail\b|wc\b|stat\b|file\b|sort\b|uniq\b|(?:node|python3?|py|npm|pnpm|yarn|bun|git|go|cargo|rustc|java|dotnet|gh|agy|uv|docker|pytest|vitest|jest|tsc|eslint|ruff|mypy)(?:\.exe|\.cmd)?\s+(?:-v|-V|--version)(?:$|\s))`
+	readHead     = `(?i)^\s*(?:git(?:\.exe)?\s+(?:-C\s+(?:"[^"]+"|'[^']+'|\S+)\s+)?(?:(?:status|diff|log|show|branch|rev-parse|ls-files|grep)\b|remote(?:\s+-v)?$|tag\s+(?:-l|--list|--points-at)\b|config\s+(?:--get|--list|-l)\b)|ls\b|dir\b|pwd\b|echo\b|rg\b|ripgrep\b|grep\b|egrep\b|fgrep\b|findstr\b|select-string\b|sls\b|which\b|where(?:\.exe)?\b|command\s+-v\b|Get-ChildItem\b|gci\b|Get-Location\b|gl\b|Test-Path\b|Get-Item\b|gi\b|Get-ItemProperty\b|gp\b|Get-Content\b|gc\b|Get-Date\b|Resolve-Path\b|Measure-Object\b|cat\b|head\b|tail\b|wc\b|stat\b|file\b|sort\b|uniq\b|pytest(?:\.exe|\.cmd)?\s+(?-i:-V|--version)(?:$|\s)|(?:node|python3?|py|npm|pnpm|yarn|bun|git|go|cargo|rustc|java|dotnet|gh|agy|uv|docker|vitest|jest|tsc|eslint|ruff|mypy)(?:\.exe|\.cmd)?\s+(?:-v|-V|--version)(?:$|\s))`
 	readPipe     = `(?i)^\s*(?:Select-Object|select|Sort-Object|sort|Format-Table|ft|Format-List|fl|Format-Wide|Measure-Object|measure|Group-Object|group|Select-String|sls|Out-String|head|tail|wc|uniq|cut|tr|grep|egrep|fgrep|rg|ripgrep|findstr|cat|nl)(?:\.exe)?(?:$|\s)`
 	readWhere    = `(?i)^\s*(?:Where-Object|where|\?)(?:\s|$)`
 	readEach     = `(?i)^\s*(?:ForEach-Object|foreach|%)\s+(?:(?:-MemberName\s+)?[A-Za-z_][\w.]*|\{\s*\$_\.[A-Za-z_][\w.]*\s*\})\s*$`
@@ -225,11 +226,104 @@ func TrailingSearch(s string) bool {
 func verifiedToken(s string) bool {
 	return textutil.Match(verifyScript, s) || textutil.Match(verifyToken, unquoteMask(s))
 }
+
+// Only the launcher is case-insensitive. pytest -v runs tests, -V prints a version.
+const pytestRunner = `(?i:(?:(?:python3?|py)(?:\.exe)?\s+(?:-B\s+)?-m\s+pytest|uv\s+run\s+pytest|pytest(?:\.exe)?))`
+const pytestFlags = `(?:\s+(?:-q|--quiet|-v|-vv|--verbose|--tb=(?:short|line|no)|-r[a-zA-Z]+))*`
+
+func PytestSuite(s string) bool {
+	return textutil.Match(`^`+pytestRunner+pytestFlags+`$`, s)
+}
+
+// RunnerBase strips the simple environment assignments and launchers understood
+// by verification family matching. It does not expand shell expressions.
+func RunnerBase(cmd string) string {
+	cmd = textutil.RE(`^(?:(?:[A-Za-z_]\w*=\S+)\s+)+`).ReplaceAllString(cmd, "")
+	return textutil.RE(`(?i)^(?:npx|pnpx|bunx|uv\s+run|pnpm\s+exec|yarn\s+exec)(?:\.cmd|\.exe)?\s+`).ReplaceAllString(cmd, "")
+}
+
+// RunnerWords keeps a quoted argument together for static test-runner checks.
+func RunnerWords(cmd string) []string {
+	var words []string
+	for _, m := range textutil.RE(`"([^"]*)"|'([^']*)'|(\S+)`).FindAllStringSubmatch(cmd, -1) {
+		// Empty quoted values occupy a position too, e.g. go test -list '' ./...
+		words = append(words, strings.TrimSpace(cmp.Or(m[1], m[2], m[3])))
+	}
+	return words
+}
+
+// PytestMode distinguishes queries from test selection. Neither a selected
+// run nor an unknown option extends the stricter PytestSuite allowlist.
+type PytestMode struct {
+	Info, Filtered bool
+}
+
+func ParsePytest(cmd string) (PytestMode, bool) {
+	var mode PytestMode
+	if !textutil.Match(`(?i)\bpytest\b`, cmd) {
+		return mode, false
+	}
+	cmd = RunnerBase(trimErr(strings.TrimSpace(UnwrapShell(cmd))))
+	// Consume the launcher's -m before interpreting pytest's marker selector.
+	head := textutil.RE(`(?i)^(?:(?:python3?|py)(?:\.exe)?\s+(?:-[Bu]\s+)*-m\s+pytest|pytest(?:\.exe)?)(?:\s+|$)`).FindString(cmd)
+	if head == "" || strings.ContainsAny(unquoteMask(cmd), "&|;\r\n") {
+		return mode, false
+	}
+	args := RunnerWords(cmd[len(head):])
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch arg {
+		case "-V", "-VV", "--version", "-h", "--help", "--collect-only", "--collectonly", "--co",
+			"--markers", "--fixtures", "--funcargs", "--fixtures-per-test", "--setup-only", "--setuponly", "--setup-plan", "--setupplan":
+			return PytestMode{Info: true}, true
+		case "-r", "-p", "-c", "-o", "-n", "--config-file", "--rootdir", "--tb", "--color", "--durations",
+			"--maxfail", "--capture", "--show-capture", "--junitxml", "--lfnf", "--last-failed-no-failures":
+			i++ // A separate option value is not a positional test path.
+			continue
+		case ".", "./", `.\`:
+			continue
+		}
+		name, _, _ := strings.Cut(arg, "=")
+		switch name {
+		case "--lf", "--last-failed", "--ignore", "--ignore-glob", "--deselect":
+			mode.Filtered = true
+		default:
+			if !strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "-m") || strings.HasPrefix(arg, "-k") {
+				mode.Filtered = true
+			}
+		}
+	}
+	return mode, true
+}
+
+func pytestInfoOnly(s string) bool {
+	if !strings.Contains(s, "-") || !textutil.Match(`(?i)\bpytest\b`, s) {
+		return false
+	}
+	// A query in one statement must not hide an actual test in another.
+	stmts, ok := split(s, false)
+	if !ok {
+		return false
+	}
+	found := false
+	for _, stmt := range stmts {
+		if !verifiedToken(stmt.raw) {
+			continue
+		}
+		if mode, ok := ParsePytest(stmt.raw); !ok || !mode.Info {
+			return false
+		}
+		found = true
+	}
+	return found
+}
+
 func Verify(s string) bool {
 	if s == "" || ReadOnly(s) {
 		return false
 	}
-	return verifiedToken(UnwrapShell(s))
+	s = UnwrapShell(s)
+	return verifiedToken(s) && !pytestInfoOnly(s)
 }
 
 // TopLevel preserves top-level statements for callers that only need the

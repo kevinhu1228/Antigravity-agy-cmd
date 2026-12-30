@@ -133,26 +133,26 @@ func (c *Context) reviewEnabled() bool {
 }
 
 type retry struct {
-	mode               string
-	limit              int
-	active, overridden bool
+	mode   string
+	limit  int
+	active bool
 }
 
 func retryPolicy(config settings.Settings, override Object, goal, smart bool) retry {
 	switch str(override, "mode") {
 	case "off":
-		return retry{"off", 0, false, true}
+		return retry{"off", 0, false}
 	case "infinite":
-		return retry{"infinite", 0, true, true}
+		return retry{"infinite", 0, true}
 	case "count":
 		limit := num(override, "max")
 		if limit == 0 {
 			limit = config.AutoRetryMax
 		}
-		return retry{"count", limit, true, true}
+		return retry{"count", limit, true}
 	}
 	active := config.AutoRetryMode != "off" && (config.AutoRetryScope == "all_failures" || goal || config.AutoRetryScope == "smart" && smart)
-	return retry{config.AutoRetryMode, config.AutoRetryMax, active, false}
+	return retry{config.AutoRetryMode, config.AutoRetryMax, active}
 }
 func (r retry) description() string {
 	if r.mode == "infinite" {

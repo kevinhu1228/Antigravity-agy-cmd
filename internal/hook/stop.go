@@ -50,7 +50,7 @@ func stop(payload Object, source transcript.Source, dir, id string, clock time.T
 		return nil
 	})
 	if err != nil {
-		preserveBan(session, payload, "Stop")
+		preserveBan(session, payload, opts, "Stop")
 		record("stop_state_unavailable", "Stop")
 		return neutral("Stop")
 	}

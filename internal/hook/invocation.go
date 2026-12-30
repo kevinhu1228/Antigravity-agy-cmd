@@ -101,7 +101,7 @@ func beforeInvocation(payload Object, source transcript.Source, dir, id, root st
 		return nil
 	})
 	if err != nil {
-		preserveBan(session, payload, "PreInvocation")
+		preserveBan(session, payload, opts, "PreInvocation")
 		record("invocation_state_unavailable", "PreInvocation")
 		return Object{}
 	}

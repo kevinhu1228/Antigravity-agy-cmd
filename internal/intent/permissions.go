@@ -3,9 +3,11 @@
 package intent
 
 import (
+	"cmp"
 	"strings"
 	"unicode"
 
+	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/textutil"
 )
 
@@ -20,10 +22,11 @@ const (
 	executorVeto   = `(?i)` + vetoZH + actionZH + `(?:/?boost|轻(?:量)?模型|轻执行)|` + vetoEN + `(?:/?boost|light(?:weight)?\s+models?)\b`
 	agentAllowZH   = `(?i)(?:允许|恢复|放开|放行|解除(?:禁止|限制)?|可以|重新(?:允许|开启|启用|使用|调用)|开启|启用)\s*(?:再|继续)?(?:调用|使用|启用|派发|派生|起|派|用)?\s*` + agentZH + `|取消\s*(?:禁止|禁用)\s*(?:调用|使用)?\s*` + agentZH
 	agentAllowEN   = `(?i)\b(?:allow|re-?enable|enable|resume|permit|unblock|lift\s+(?:the\s+)?ban\s+on)\s+(?:(?:using|calling|invoking|spawning)\s+)?(?:sub[- ]?agents?|invoke_subagent|delegation)\b`
-	policyQuestion = `(?i)^(?:请问|为什么|为何|怎么|如何|什么是|啥是|(?:请|帮我)?(?:解释|介绍|讨论|说明|聊聊|讲讲)|(?:please\s+)?(?:why|how|what\s+(?:is|are|does)|explain|describe|discuss)\b)|(?:后(?:还是|仍然|依然)(?:会)?(?:执行|调用|触发|生效)|是什么意思|什么意思|怎么生效|如何生效|有什么用|的作用)[？?]*$`
+	policyQuestion = `(?i)^(?:请问|(?:现在)?是否|为什么|为何|怎么|如何|什么是|啥是|(?:请|帮我)?(?:解释|介绍|讨论|说明|聊聊|讲讲|告诉我)|(?:please\s+)?(?:why|how|what\s+(?:is|are|does)|explain|describe|discuss)\b)|(?:后(?:还是|仍然|依然)(?:会)?(?:执行|调用|触发|生效)|是什么意思|什么意思|怎么生效|如何生效|有什么用|的作用)[？?]*$`
 	policyQuote    = `「[^」\r\n]+」|『[^』\r\n]+』|“[^”\r\n]+”|‘[^’\r\n]+’|"[^"\r\n]+"|'[^'\r\n]+'|\x60[^\x60\r\n]+\x60`
 	quoteIntro     = `(?i)(?:(?:比如|例如|譬如|像|假设|当)\s*(?:用户)?(?:说|输入|发|写|提到)?|(?:用户)?(?:说|输入|发|提到)|讨论|解释|测试|检查|验证|示例|例句|例子|引文|引述|引用|转述|原文|原话|\b(?:for example|example|sample|quote|quoted text|user said))(?:中|里|是|为)?\s*[:：]?\s*$`
 	quoteOutro     = `(?i)^\s*(?:只(?:是|作)|仅(?:是|为)|是)?(?:一句|一段|一个)?(?:引述|引用|示例|例子|例句|原话|原文)|^\s*(?:is\s+)?(?:just\s+)?(?:a[n]?\s+)?(?:quote|quotation|example)\b`
+	policyStart    = `^(?:` + agentAllowZH + `|` + agentAllowEN + `|` + agentVeto + `)`
 	policySubject  = `(?i)委派|派工|智能体|子代理|子模型|主线程|主会话|agent|delegat`
 	lightRequested = `(?i)(?:(?:用|使用|调用|派|派遣|派发|启动|开一个?|开启|启用|切到|交给|让|通过)\s*(?:一个?|个)?\s*(?:flash(?:_lite)?|same_low|轻(?:量)?模型|轻执行|本模型低思考|self\s*(?:子智能体|子代理|模型)|子智能体|子代理|invoke_subagent)|` +
 		`\b(?:use|call|invoke|spawn|dispatch|delegate\s+to)\s+(?:an?\s+)?(?:flash(?:_lite)?|same_low|light(?:weight)?|self)\s*(?:sub[- ]?agent|worker|model)?\b)`
@@ -32,37 +35,105 @@ const (
 		`(?:绝不|决不|不要|不得|严禁|禁止|不许|别|勿)\s*(?:使用|用|切到?|换到?|降级(?:到|成|为)?)\s*(?:低等|低配|更低|较弱|弱|便宜|轻量?)\s*(?:模型|model)|(?:严禁|禁止|不要|不得|不允许|别|勿)\s*(?:模型|model)\s*降级|` +
 		`\b(?:inherit\s+(?:the\s+)?current\s+model|do\s+not\s+(?:switch|downgrade)\s+models?|no\s+model\s+(?:switch|downgrade)|lock(?:ed)?\s+(?:to|on)\s+(?:this|the\s+current)\s+model)\b`
 	usageQuestion = `(?i)^(?:(?:命令|指令)\s*)?(?:有什么(?:用|作用|区别|效果|影响)|是什么(?:意思|作用|功能)?|什么意思|怎么(?:用|使用|开启|触发)|如何(?:用|使用|开启|触发)|干什么(?:的|用)?|用来干(?:嘛|什么)|介绍|解释|说明|用法|文档|和\s*/?\w+|与\s*/?\w+|vs\.?\s*/?\w+|\b(?:what\s+(?:is|does)|how\s+(?:does|to)|explain|meaning|usage|help)\b)`
-	questionWord  = `(?i)(?:吗|呢|什么|怎么|如何|为何|为什么|是否|能否|可不可以|\b(?:what|why|how|does|can|is|are|should)\b)`
+	questionTopic = `(?i)(?:吗|呢|什么|怎么|如何|为何|为什么|是否|能否|可不可以|\b(?:what|why|how)\b)`
+	questionAux   = `(?i)\b(?:does|did|can|is|are|should)\b`
+	questionWord  = questionTopic + "|" + questionAux
 )
+
+func markQuestions(s string) string {
+	if !strings.ContainsAny(s, "?？") {
+		return s
+	}
+	// A question can be followed immediately by the next instruction.
+	// Leave query parameters in paths like /api?q=1 alone.
+	return textutil.RE(`\?[\pL\pN_.%-]+=|[?？]`).ReplaceAllStringFunc(s, func(mark string) string {
+		if strings.HasSuffix(mark, "=") {
+			return mark
+		}
+		return "？\n"
+	})
+}
+
+func unquoted(s string) string {
+	if !strings.ContainsAny(s, "「『“‘\"'\x60") {
+		return s
+	}
+	return textutil.RE(policyQuote).ReplaceAllString(s, " ")
+}
+
+func questionClauses(s string) []string {
+	s = markQuestions(s)
+	if strings.Contains(s, "？") {
+		// Keep a hypothetical or choice question together before splitting
+		// on commas. A conditional instruction without a question still applies.
+		// Split only sentence-final periods. File names and versions can
+		// appear inside the question.
+		s = strings.Join(clauses(s, "\n。；！;!"), "\n")
+		s = textutil.RE(`(?i)(?:如果|假如|如要|\bif\b|[，,]\s*(?:还是|or\b)).*？`).ReplaceAllString(s, "？")
+	}
+	return clauses(s, "\n，。；！,;!")
+}
+
+// DirectiveText excludes attributed examples and questions from permissions.
+// Always supply the complete, unfenced user prose.
+func DirectiveText(s string) string {
+	s = stripPolicyExamples(s)
+	parts := questionClauses(s)
+	changed := false
+	for i, part := range parts {
+		clause := strings.TrimSpace(part)
+		if strings.HasSuffix(clause, "吗") || strings.HasSuffix(clause, "？") {
+			parts[i], changed = "", true
+		} else if textutil.Match(policyQuestion, clause) {
+			// A separate veto can accompany an explanation. Never turn its
+			// subject into a grant just because it follows a conjunction.
+			_, tail, _ := strings.Cut(clause, "并且")
+			parts[i] = ""
+			if textutil.Match(`^\s*`+vetoZH, tail) {
+				parts[i] = tail
+			}
+			changed = true
+		}
+	}
+	if changed {
+		// Replacing line breaks with commas could split a multiline negation.
+		return strings.Join(parts, "\n")
+	}
+	return s
+}
 
 // Strip only attributed examples before splitting clauses. Punctuation inside
 // a quote must not create a fresh grant; a real directive after it must still
 // take effect. Keep the original request intact for every non-policy consumer.
-func permissionText(s string) string {
+func stripPolicyExamples(s string) string {
 	if !strings.ContainsAny(s, "「『“‘\"'\x60") {
 		return s
 	}
-	spans := textutil.RE(policyQuote).FindAllStringIndex(s, -1)
 	var b strings.Builder
-	last := 0
-	for i, span := range spans {
+	last, left := 0, 0
+	question := false
+	for _, span := range textutil.RE(policyQuote).FindAllStringIndex(s, -1) {
 		start, end := span[0], span[1]
-		quoted := s[start:end]
-		if !textutil.Match(policySubject, quoted) && !textutil.Match(`(?i)flash|same_low|light|self|boost|轻执行|模型`, quoted) {
-			continue
-		}
-		left, right := 0, len(s)
-		if i > 0 {
-			left = spans[i-1][1]
-		}
-		if i+1 < len(spans) {
-			right = spans[i+1][0]
-		}
-		if !textutil.Match(quoteIntro, s[left:start]) && !textutil.Match(quoteOutro, s[end:right]) {
+		// A question can discuss several quoted phrases in one clause.
+		lead := s[left:start]
+		left = end
+		parts := questionClauses(strings.TrimRightFunc(lead, unicode.IsSpace))
+		sameClause := len(parts) == 1 && !strings.Contains(lead, "\n")
+		clause := strings.TrimSpace(parts[len(parts)-1])
+		question = question && sameClause || textutil.Match(policyQuestion, clause)
+		splitsQuestion := question && len(questionClauses(s[start:end])) > 1
+		if !splitsQuestion && !textutil.Match(quoteIntro, lead) && !textutil.Match(quoteOutro, s[end:]) {
 			continue
 		}
 		b.WriteString(s[last:start])
-		b.WriteByte('\n')
+		// Keep a quoted subject in its question. A colon introduces an
+		// example after which a separate instruction may still follow.
+		inline := question && !strings.HasSuffix(clause, ":") && !strings.HasSuffix(clause, "：")
+		if inline && (textutil.Match(questionTopic, clause) || textutil.Match(policyStart, strings.TrimLeftFunc(s[end:], unicode.IsSpace))) {
+			b.WriteByte(' ')
+		} else {
+			b.WriteByte('\n')
+		}
 		last = end
 	}
 	if last == 0 {
@@ -75,16 +146,22 @@ func permissionText(s string) string {
 const lightVeto = `(?i)` + vetoZH + actionZH + `(?:flash(?:_lite)?|same_low|self|轻(?:量)?模型|轻执行)|` +
 	vetoEN + `(?:an?\s+)?(?:flash(?:_lite)?|same_low|self|light(?:weight)?)\b`
 
-func DeclinesModelSwitch(s string) bool { return noLight(permissionText(s)) }
+// DelegationRestrictions takes the already filtered instructions so a
+// callback can reuse the same text for retry limits and model restrictions.
+func DelegationRestrictions(directives string) (delta string, lock bool) {
+	return policyDelta(directives), noLight(directives)
+}
+
+func DeclinesModelSwitch(s string) bool { return noLight(DirectiveText(s)) }
 func noLight(s string) bool {
 	return textutil.Match(modelSwitchVeto, s) || textutil.Match(lightVeto, s)
 }
 func ExplicitlyRequestsLightSelf(s string) bool {
-	text := permissionText(s)
+	text := DirectiveText(s)
 	return textutil.Match(lightRequested, text) && !noLight(text)
 }
 
-func AllowsSubagents(s string) bool { return allowsSubagents(permissionText(s)) }
+func AllowsSubagents(s string) bool { return allowsSubagents(DirectiveText(s)) }
 func allowsSubagents(s string) bool {
 	// Only the immediately preceding word can negate the permission. Scan
 	// each whitespace run once instead of rescanning an ever-growing prefix.
@@ -106,16 +183,16 @@ func allowsSubagents(s string) bool {
 // ResolveSubagentPolicyDelta returns "forbid", "allow", or the empty
 // string (no change). The last explicit, non-exemplary clause wins.
 func ResolveSubagentPolicyDelta(prose string) string {
-	return policyDelta(permissionText(prose))
+	return policyDelta(DirectiveText(prose))
 }
 func policyDelta(prose string) string {
 	if !textutil.Match(policySubject, prose) {
 		return ""
 	}
 	result := ""
-	for _, part := range textutil.RE(`[。！？\n;；,，]+`).Split(prose, -1) {
+	for _, part := range editClauses(prose) {
 		clause := strings.TrimSpace(part)
-		if clause == "" || textutil.Match(policyQuestion, clause) {
+		if clause == "" {
 			continue
 		}
 		switch {
@@ -149,21 +226,26 @@ var agentCounts = map[string]int{"一": 1, "二": 2, "两": 2, "三": 3, "四": 
 // preference or permission to use agents in the future. Keep the scope
 // instead of retaining the user's text for callbacks without a transcript.
 func ExplicitDelegation(text string) Object {
+	var grant Object
 	if slash := ParseLeadingAuthorizedSlashCommand(text); slash != "" {
-		return Object{"scope": slash}
+		grant = Object{"scope": slash}
 	}
-	prose := textutil.RE(policyQuote).ReplaceAllString(ExtractProseForIntent(text, true), " ")
-	for _, sentence := range textutil.RE(`[。！\n;；]+`).Split(prose, -1) {
-		if textutil.Match(`[?？]|吗\s*$|怎么|如何|用法|什么意思`, sentence) || textutil.Match(policyQuestion, strings.TrimSpace(sentence)) {
-			continue
-		}
+	// A local withdrawal cancels the preceding request, without changing
+	// the session ban or treating e.g. "取消发布" as a delegation instruction.
+	const withdraw = `^(?:(?:还是|这次|本轮)?(?:算了|(?:不|` + vetoZH + `)派了?)|(?:取消|撤回)(?:刚才的)?(?:请求|派工)|never\s*mind|cancel\s+(?:that|the)\s+request)$`
+	prose := unquoted(ExtractProseForIntent(text, true))
+	for _, sentence := range clauses(markQuestions(prose), "\n。！;；!") {
+		question := textutil.Match(`？|吗\s*$|怎么|如何|用法|什么意思`, sentence) || textutil.Match(policyQuestion, strings.TrimSpace(sentence))
 		for _, part := range textutil.RE(`[,，]+`).Split(sentence, -1) {
-			if grant := agentClause(strings.ToLower(strings.TrimSpace(part))); grant != nil {
-				return grant
+			part = strings.ToLower(strings.TrimSpace(part))
+			if grant == nil && !question {
+				grant = agentClause(part)
+			} else if grant != nil && textutil.Match(withdraw, part) {
+				grant = nil
 			}
 		}
 	}
-	return nil
+	return grant
 }
 
 func agentClause(s string) Object {
@@ -198,30 +280,35 @@ func agentClause(s string) Object {
 			limit = n + 1
 		}
 	}
-	scope := m[3]
-	if scope == "" {
-		scope = "agent"
-	}
-	return Object{"scope": scope, "limit": limit}
+	return Object{"scope": cmp.Or(m[3], "agent"), "limit": limit}
 }
 
 func LeadingAutonomySlash(s string) bool {
 	name, _ := leadingSlash(s)
-	switch name {
-	case "swarm", "teamwork", "boost", "run-workflow":
-		return true
-	}
-	return false
+	return autonomySlash(name)
 }
-func ParseLeadingAuthorizedSlashCommand(s string) string {
-	if !LeadingAutonomySlash(s) {
-		return ""
-	}
+
+func autonomySlash(name string) bool {
+	return p.OneOf(name, "swarm", "teamwork", "boost", "run-workflow")
+}
+
+func slashQuestion(tail string) bool {
+	return textutil.Match(usageQuestion, tail) ||
+		(strings.HasSuffix(tail, "?") || strings.HasSuffix(tail, "？")) && textutil.Match(questionWord, tail)
+}
+
+// NativeTaskCommand distinguishes a new task from a question about a command.
+func NativeTaskCommand(s string) string {
 	name, tail := leadingSlash(s)
-	if textutil.Match(usageQuestion, tail) || (strings.HasSuffix(tail, "?") || strings.HasSuffix(tail, "？")) && textutil.Match(questionWord, tail) {
-		return ""
+	if (name == "goal" || autonomySlash(name)) && !slashQuestion(tail) {
+		return name
 	}
-	if ResolveSubagentPolicyDelta(ExtractProseForIntent(s, true)) == "forbid" {
+	return ""
+}
+
+func ParseLeadingAuthorizedSlashCommand(s string) string {
+	name := NativeTaskCommand(s)
+	if name == "" || name == "goal" || ResolveSubagentPolicyDelta(ExtractProseForIntent(s, true)) == "forbid" {
 		return ""
 	}
 	return name

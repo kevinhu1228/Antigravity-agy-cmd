@@ -78,6 +78,10 @@ func TestHostHeaders(t *testing.T) {
 	if Headers(body) != "Command exited with code 1.\nfailed" {
 		t.Error(Headers(body))
 	}
+	const preview = "The tool's output was truncated due to being too long.\r\nHere is a preview with 512 characters truncated:\r\n"
+	if got := Headers("Duration: 1m 2s\r\n" + preview + "Checks: 1/1 passed\r\nok"); got != "Checks: 1/1 passed\r\nok" {
+		t.Error(got)
+	}
 	if Headers("Duration: 1s\nfoo") != "Duration: 1s\nfoo" {
 		t.Error("removed user content")
 	}

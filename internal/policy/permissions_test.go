@@ -29,7 +29,24 @@ func TestExplicitSubagentScope(t *testing.T) {
 		check(msg, "invoke_subagent", self, "deny")
 	}
 	check("复用已有的子代理失败了", "send_message", nil, "deny")
-	for _, msg := range []string{"这次请派一个子智能体排查", "用子代理检查", "请派一个子智能体，跑完测试", "Please use a subagent to test"} {
+	for _, msg := range []string{
+		"请派一个子代理检查测试。算了，不派了。",
+		"请派一个子代理检查测试，还是不用派了。",
+		"请派一个子代理检查测试。取消刚才的请求。",
+		"请派一个子代理检查测试。撤回派工。", "请派一个子代理检查测试。取消派工，为什么还在派？",
+		"Please use a subagent to review the tests. Cancel that request.",
+		"Please use one subagent to review. Never mind.",
+		"请派一个子代理检查测试，这样说会开启派工吗？",
+	} {
+		check(msg, "invoke_subagent", self, "deny")
+	}
+	for _, msg := range []string{
+		"这次请派一个子智能体排查", "用子代理检查", "请派一个子智能体，跑完测试", "Please use a subagent to test",
+		"报错在哪？请派一个子代理检查测试。", "What failed? Please use one subagent to review.",
+		"The build failed. Please use one subagent to review.",
+		"请派一个子代理检查 https://example.test/status?job=42 的返回值。",
+		"请派一个子代理检查测试。取消发布。", "请派一个子代理检查测试。如何取消派工？", "请派一个子代理检查测试。用户说“取消派工”。",
+	} {
 		check(msg, "invoke_subagent", self, "allow")
 		check(msg, "swarm", Object{"action": "start"}, "deny")
 	}
@@ -42,11 +59,78 @@ func TestExplicitSubagentScope(t *testing.T) {
 	check("使用子代理后，为什么还在派？", "invoke_subagent", self, "deny")
 	check("请复用原子代理继续检查", "send_message", nil, "allow")
 	check("/boost 排查", "invoke_subagent", Object{"TypeName": "DeepCoder"}, "allow")
+	check("/boost 排查。取消派工。", "invoke_subagent", Object{"TypeName": "DeepCoder"}, "deny")
 	check("/boost 排查", "invoke_subagent", self, "deny")
 	check("/run-workflow 处理", "run_workflow", nil, "allow")
 	check("继续", "post_board", Object{"message": "[done] ok"}, "allow")
 	check("继续", "swarm", Object{"action": "kill"}, "allow")
 	check("继续", "call_mcp_tool", Object{"ToolName": "invoke_subagent", "Arguments": self}, "deny")
+}
+
+func TestNewMessageRetiresUnspentDispatch(t *testing.T) {
+	opts := Object{"settings": Object{"requireExplicitSubagents": true}}
+	request := Object{"lastUserInput": "请派一个子代理检查测试", "invocationNum": 0, "initialNumSteps": 1}
+	state := obj(New(request, nil, nil, opts).BeforeInvocation(), "nextState")
+	tool := func(msg string) Object { return toolPayload("invoke_subagent", Object{"TypeName": "self"}, msg) }
+	if New(tool(""), nil, state, opts).BeforeTool()["decision"] != "allow" {
+		t.Fatal("missing initial grant")
+	}
+	for _, origin := range []string{"tool", "stop", "cancel", "busy"} {
+		for _, msg := range []string{"算了，不派了。", "继续", "为什么要派子代理？"} {
+			var r Object
+			if origin == "tool" {
+				r = New(tool(msg), nil, state, opts).BeforeTool()
+			} else {
+				stop := Object{"lastUserInput": msg, "terminationReason": "NO_TOOL_CALL", "fullyIdle": origin != "busy"}
+				if origin == "cancel" {
+					stop["terminationReason"] = "USER_CANCELED"
+				}
+				r = New(stop, nil, state, opts).Stop()
+				if r["decision"] != "allow" || origin == "cancel" && r["reasonCode"] != "term_user_canceled" || origin == "busy" && r["reasonCode"] != "not_fully_idle" {
+					t.Errorf("%s changed exit: %v", origin, r["reasonCode"])
+				}
+			}
+			next := obj(r, "nextState")
+			if !on(r, "stateChanged") || on(next, "sessionForbidsSubagents") || New(tool(""), nil, next, opts).BeforeTool()["decision"] != "deny" {
+				t.Errorf("%s %q did not retire just the previous grant", origin, msg)
+			}
+			renewed := copyWith(request, Object{"initialNumSteps": 5, "lastUserInput": "请派一个子智能体审核接口"})
+			next = obj(New(renewed, nil, next, opts).BeforeInvocation(), "nextState")
+			if New(tool(""), nil, next, opts).BeforeTool()["decision"] != "allow" {
+				t.Errorf("%s %q blocked a new explicit grant", origin, msg)
+			}
+		}
+	}
+}
+
+func TestPendingRestrictionOrdersTranscript(t *testing.T) {
+	const request = "请派一个子代理检查测试"
+	tail := Object{"latestUserInputKey": "step:1", "latestUserInput": request}
+	opts := Object{"settings": Object{"requireExplicitSubagents": true}, "transcriptTail": tail}
+	begin := func(state Object, step int) Object {
+		return obj(New(Object{"invocationNum": 0, "initialNumSteps": step}, nil, state, opts).BeforeInvocation(), "nextState")
+	}
+	command := func(state Object) Object {
+		r := New(toolPayload("run_command", Object{"CommandLine": "git status"}, ""), nil, state, opts).BeforeTool()
+		if on(r, "stateChanged") {
+			return obj(r, "nextState")
+		}
+		return state
+	}
+	tool := toolPayload("invoke_subagent", Object{"TypeName": "self"}, "")
+	state := begin(nil, 1)
+	tail["latestUserInputKey"], tail["latestUserInput"] = "step:6", "禁止调用子智能体"
+	state = command(state)
+	for _, key := range []string{"step:4", "step:6", "step:8"} {
+		tail["latestUserInputKey"], tail["latestUserInput"] = key, "允许调用子智能体，请派一个子代理复核接口"
+		next := command(state)
+		if New(tool, nil, next, opts).BeforeTool()["decision"] != "deny" {
+			t.Errorf("command granted dispatch at %s", key)
+		}
+		if got := New(tool, nil, begin(next, 8), opts).BeforeTool()["decision"]; (got == "allow") != (key == "step:8") {
+			t.Errorf("after invocation %s: %s", key, got)
+		}
+	}
 }
 
 func TestPlanFeedbackFromFreshTranscript(t *testing.T) {
@@ -83,20 +167,23 @@ func TestEarlyRestrictionsSurviveDelayedInvocation(t *testing.T) {
 	tool := func(role, model, input string) Object {
 		return toolPayload("invoke_subagent", Object{"TypeName": role, "Model": model}, input)
 	}
-	for _, origin := range []string{"tool", "stop"} {
+	for _, origin := range []string{"tool", "stop", "command"} {
 		for _, direct := range []bool{true, false} {
 			for _, text := range []string{"禁止调用子智能体", "禁止模型降级", "现在允许调用子智能体，禁止模型降级"} {
 				state := Object{"lastTurnUserInputKey": "step:2", "lastUserInputHash": intent.HashUserInput("/boost 修复"), "lastTurnSignals": intent.DeriveTurnSignals("/boost 修复", nil)}
 				body := tool("self", "flash", text)
+				if origin == "command" {
+					body = toolPayload("run_command", Object{"CommandLine": "git status"}, text)
+				}
 				opts["transcriptTail"] = Object{"latestUserInputKey": "step:4", "latestUserInput": text, "latestModel": "Gemini Neon (XHigh)"}
 				if !direct {
 					delete(body, "lastUserInput")
 				}
 				ctx := New(body, nil, state, opts)
 				var result Object
-				if origin == "tool" {
+				if origin != "stop" {
 					result = ctx.BeforeTool()
-					if result["decision"] != "deny" {
+					if origin == "tool" && result["decision"] != "deny" {
 						t.Errorf("direct=%t ignored early directive %q", direct, text)
 					}
 				} else {
@@ -226,6 +313,10 @@ func TestToolBanInvalidatesGrantAndOneTurnSlash(t *testing.T) {
 		if r := New(req, nil, state, opts).BeforeTool(); r["decision"] != "allow" {
 			t.Errorf("ignored one-turn slash %v", r)
 		}
+		req["lastUserInput"] = "可以调用子智能体吗？"
+		if r := New(req, nil, state, opts).BeforeTool(); r["decision"] != "deny" {
+			t.Errorf("question lifted session ban: %v", r)
+		}
 		req["lastUserInput"] = "现在允许调用子智能体"
 		if r := New(req, nil, state, opts).BeforeTool(); r["decision"] != "allow" || on(obj(r, "nextState"), "sessionForbidsSubagents") {
 			t.Errorf("ignored explicit release %v", r)
@@ -235,7 +326,7 @@ func TestToolBanInvalidatesGrantAndOneTurnSlash(t *testing.T) {
 
 func TestNegatedLightExecutorGrant(t *testing.T) {
 	opts := Object{"settings": Object{"lightExecutorMode": "off"}}
-	for _, msg := range []string{"不要用轻量模型", "禁止使用轻模型", "不要用 flash", "不要派 self 子代理", "do not use flash", "don't use a light model", "用子代理，但禁止模型降级"} {
+	for _, msg := range []string{"不要用轻量模型", "禁止使用轻模型", "不要用 flash", "不要派 self 子代理", "do not use flash", "don't use a light model", "用子代理，但禁止模型降级", "可以使用 Flash 吗？"} {
 		state := Object{"lastTurnSignals": intent.DeriveTurnSignals(msg, nil), "lightExecWorkerIds": []string{"lightworker"}}
 		for _, input := range []string{msg, ""} {
 			for _, tc := range []struct {

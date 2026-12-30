@@ -5,6 +5,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { collapseUnquotedWhitespace } from "../../hooks/lib/command-intent.mjs";
+import { createDefaultState } from "../../hooks/lib/state.mjs";
 // Fixed by the v2.18.4 corpus. A disappearing delta can also mean that a
 // regression stopped exercising the original branch.
 const stubPaths = { "stub absolute path": 9 };
@@ -17,9 +18,15 @@ const expected = {
     "Windows evaluateStop scopes": 32
   } : {}),
   "paired unindexed receipt": 2,
+  "delegation question": 2,
+  "non-repair prompt": 4,
+  "retained no-edit veto": 2,
+  "retained retry veto": 1,
+  "retained cancellation": 6,
   "negated light model request": 18,
   "inherited model restriction": 9,
   "pending policy identity": 8,
+  "pending plan restriction": 1,
   "pending model restriction": 2,
   "truncated command identity": 55,
   "compact recovery": 12,
@@ -89,10 +96,30 @@ function pairedBatch(payload, baseline, got) {
   return isDeepStrictEqual(baseline, got);
 }
 
-function modelRestriction(name, [payload, , state, options], baseline, got) {
+const analysisOnly = "重构 src/auth.mjs 和 src/api.mjs 的鉴权状态机并补齐单测。" + "检查范围已列明。".repeat(55) +
+  "不要修改任何代码，只做分析。" + "验收结果要可核对。".repeat(26);
+
+function turnRestrictions(name, [payload, , state, options], baseline, got) {
   const direct = name === "deriveTurnSignals";
   const message = direct ? payload : payload.lastUserInput;
   const signals = direct ? baseline : baseline.nextState?.lastTurnSignals;
+  // Check the exact frozen prompts and both previously contradictory
+  // repair flags. The long request already carried an explicit no-edit veto.
+  const prompt = message || options?.transcriptTail?.latestUserInput;
+  const veto = message === analysisOnly;
+  if ((veto || prompt === "可以先改一下计划吗？" || prompt === "翻译这句话：修复竞态") &&
+      (direct || baseline.reasonCode === "steady_state") && signals?.allowFix === true &&
+      signals.directFixIntent === true && signals.explicitNoEdit === veto && signals.debugDiscussion === prompt.startsWith("翻译")) {
+    signals.allowFix = signals.directFixIntent = false;
+    if (isDeepStrictEqual(baseline, got)) return veto ? "retained no-edit veto" : "non-repair prompt";
+    return;
+  }
+  // The frozen question set the light-worker flag both directly and in the saved turn.
+  if (message === "为什么禁止调用子智能体后仍然执行？" && signals?.requestsLightSelf === true && signals.subagentPolicyDelta === null) {
+    signals.requestsLightSelf = false;
+    if (isDeepStrictEqual(baseline, got)) return "delegation question";
+    return;
+  }
   if (/不要(?:使用|调用)轻模型/.test(message) && signals?.declinesDelegation && signals.requestsLightSelf === true) {
     signals.requestsLightSelf = false;
     signals.declinesModelSwitch = true;
@@ -176,8 +203,25 @@ export function reviewedChange({ name, input, expected, actual }) {
     return "paired unindexed receipt";
   }
   if (name === "deriveTurnSignals" || name === "evaluatePreInvocation") {
-    const category = modelRestriction(name, input.args, baseline, got);
+    const category = turnRestrictions(name, input.args, baseline, got);
     if (category) return category;
+  }
+  // Preserve only the cancellation bit for a host-confirmed manual stop.
+  if (name === "evaluateStop" && payload.terminationReason === "USER_CANCELED" && payload.fullyIdle === true &&
+      baseline.decision === "allow" && baseline.reasonCode === "term_user_canceled" &&
+      baseline.verificationStatus === "user_exempt" && baseline.stateChanged === true &&
+      baseline.nextState?.lastStopOutcome?.reasonCode === baseline.reasonCode && !("turnCanceled" in baseline.nextState)) {
+    baseline.nextState.turnCanceled = true;
+    if (isDeepStrictEqual(baseline, got)) return "retained cancellation";
+    return;
+  }
+  // A later failure can arrive after this idle Stop without a copy of the user text.
+  if (name === "evaluateStop" && payload.lastUserInput === "这轮别重试" && !state && events?.length === 0 &&
+      baseline.decision === "allow" && baseline.reasonCode === "retry_inactive" &&
+      baseline.verificationStatus === "user_exempt" && baseline.nextState?.turnRetryOverride === null) {
+    baseline.nextState.turnRetryOverride = { mode: "off", max: 0 };
+    if (isDeepStrictEqual(baseline, got)) return "retained retry veto";
+    return;
   }
   if (name === "evaluateStop" && baseline.reasonCode === "strict_review_missing" &&
       baseline.nextState.lastTurnSignals === null && !baseline.nextState.guardInputHash &&
@@ -185,6 +229,16 @@ export function reviewedChange({ name, input, expected, actual }) {
     baseline.nextState.guardInputHash = createHash("sha256").update(payload.lastUserInput.trim()).digest("hex").slice(0, 24);
     baseline.nextState.lastTurnSignals = { declinesModelSwitch: true, requestsLightSelf: false };
     if (isDeepStrictEqual(baseline, got)) return "pending model restriction";
+    return;
+  }
+  // The approval and the ban arrive on the same callback before a session exists.
+  if (name === "evaluatePreToolUse" && payload.toolCall?.name === "exit_plan_mode" &&
+      payload.lastUserInput === "同意，不过仅在主会话做，不用子智能体" && state === null && events?.length === 0 &&
+      baseline.decision === "allow" && baseline.reasonCode === "no_plan_denial" && !baseline.nextState) {
+    const guardInputHash = createHash("sha256").update(payload.lastUserInput).digest("hex").slice(0, 24);
+    baseline.stateChanged = true;
+    baseline.nextState = { ...createDefaultState(), sessionForbidsSubagents: true, guardInputHash };
+    if (isDeepStrictEqual(baseline, got)) return "pending plan restriction";
     return;
   }
   // One case also increments the bounded reminder. Both fields must match.

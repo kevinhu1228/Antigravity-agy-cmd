@@ -8,7 +8,6 @@ import (
 	"github.com/zou172866/Antigravity-agy-cmd/internal/audit"
 	"github.com/zou172866/Antigravity-agy-cmd/internal/intent"
 	p "github.com/zou172866/Antigravity-agy-cmd/internal/protocol"
-	"github.com/zou172866/Antigravity-agy-cmd/internal/transcript"
 	v "github.com/zou172866/Antigravity-agy-cmd/internal/verification"
 )
 
@@ -36,7 +35,7 @@ func (s *stopTurn) delivery() {
 	}
 	prefs := s.saved
 	if s.user != "" {
-		prefs = v.PlanPreferences(transcript.NoFences(s.user))
+		prefs = v.PlanPreferences(s.directives)
 	}
 	s.skipTests = on(prefs, "skipCheck") || on(s.gate, "skipCheck")
 	s.skipReview = on(prefs, "skipReview") || on(s.plan, "skipReview") || on(strict, "skipReview")
@@ -147,7 +146,6 @@ func (s *stopTurn) failures() {
 	s.pass = s.inTurn("latestVerifyPass") && !editedAfterVerification(s.facts, s.metrics)
 	s.unknown = s.unknown || s.journal.Unordered && (!s.pass || len(s.pending) > 0 || len(s.checks) > 0)
 	s.noEdit = !s.goal && !on(s.metrics, "hasTurnEdit") && s.signal("explicitNoEdit", intent.HasExplicitNoEditIntent, s.full)
-	s.direct = s.signal("directFixIntent", intent.HasDirectFixOrChangeIntent, s.prose)
 	launched, known := s.tail["hasLaunchedExecutor"].(bool)
 	if !known {
 		launched = on(s.tail, "invokedSelfSubagentSinceUserInput") || on(s.tail, "invokedNonResearchSubagentSinceUserInput")

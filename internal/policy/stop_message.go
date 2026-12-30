@@ -20,7 +20,7 @@ func quoted(s string) string {
 }
 func checkLabel(d Object) string { return quoted(str(d, "dir")) + " → " + str(d, "command") }
 func (s *stopTurn) auditNote() string {
-	if s.signal("allowTestWeakening", audit.AllowsTestWeakening, s.user) || on(s.plan, "allowTestWeakening") || on(s.gate, "allowTestWeakening") || on(s.next, "turnAllowTestWeakening") {
+	if s.signal("allowTestWeakening", audit.AllowsTestWeakening, s.directives) || on(s.plan, "allowTestWeakening") || on(s.gate, "allowTestWeakening") || on(s.next, "turnAllowTestWeakening") {
 		return ""
 	}
 	ts, step := s.auditFloor()

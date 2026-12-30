@@ -50,6 +50,7 @@ func HashUserInput(s string) string {
 func ExtractProseForIntent(text string, full ...bool) string {
 	src := strings.TrimSpace(transcript.NoFences(text))
 	var b strings.Builder
+	b.Grow(len(src))
 	gap := rune(0)
 	for _, r := range src {
 		if unicode.IsSpace(r) || r == '\ufeff' {
@@ -70,10 +71,10 @@ func ExtractProseForIntent(text string, full ...bool) string {
 	if len(full) > 0 && full[0] {
 		return s
 	}
-	return sampleProse(s)
+	return SampleProse(s)
 }
 
-func sampleProse(s string) string {
+func SampleProse(s string) string {
 	if textutil.Len(s) <= 600 {
 		return s
 	}
@@ -113,38 +114,53 @@ func DebugInitial(s string) bool {
 }
 
 func DeriveTurnSignals(text string, roots any) Object {
+	signals, _, _, _ := AnalyzeTurn(text, roots)
+	return signals
+}
+
+// AnalyzeTurn returns all views of the same message for one callback.
+// Permission checks always use the full, unsampled user instructions.
+func AnalyzeTurn(text string, roots any) (signals Object, full, prose, permissions string) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return nil
+		return nil, "", "", ""
 	}
-	full := ExtractProseForIntent(text, true)
-	prose := sampleProse(full)
-	permissions := permissionText(full)
-	delta := policyDelta(permissions)
+	full = ExtractProseForIntent(text, true)
+	prose = SampleProse(full)
+	permissions = DirectiveText(full)
+	delta, locked := DelegationRestrictions(permissions)
 	forbidden := delta == "forbid"
-	locked := noLight(permissions)
-	declines := forbidden || delta != "allow" && (textutil.Match(agentVeto, permissions) || textutil.Match(executorVeto, permissions)) && !textutil.Match(policyQuestion, permissions)
-	preferences := verification.PlanPreferences(full)
-	direct := HasDirectFixOrChangeIntent(prose)
+	name, tail := leadingSlash(text)
+	autonomy := autonomySlash(name)
+	authorized := ""
+	if autonomy && !forbidden && !slashQuestion(tail) {
+		authorized = name
+	}
+	declines := forbidden || delta != "allow" && (textutil.Match(agentVeto, permissions) || textutil.Match(executorVeto, permissions))
+	preferences := verification.PlanPreferences(permissions)
+	// A clipped question can look like a repair order.
+	context := readOnlyContext(full)
+	noEdit := explicitNoEdit(full, context)
+	direct := !noEdit && executionTask(full, false)
 	suppressed := ClassifyPrePlanColdReviewSuppression(Object{"rawText": text, "intentProse": prose})
-	result := Object{
+	signals = Object{
 		"activeSlash":  p.SlashOrdered(text),
-		"leadingSwarm": LeadingSwarmSlash(text), "leadingGoal": LeadingGoalSlash(text), "leadingAutonomy": LeadingAutonomySlash(text),
-		"leadingAuthorizedSlash": ParseLeadingAuthorizedSlashCommand(text),
+		"leadingSwarm": name == "swarm", "leadingGoal": name == "goal", "leadingAutonomy": autonomy,
+		"leadingAuthorizedSlash": authorized,
 		"declinesDelegation":     declines, "declinesModelSwitch": locked,
 		"forbidsSubagents": forbidden, "subagentPolicyDelta": nil,
 		"requestsLightSelf": !forbidden && !locked && textutil.Match(lightRequested, permissions),
-		"debugDiscussion":   DebugDiscussion(prose), "allowFix": direct && !textutil.Match(`(?i)只读|\bread[- ]only\b`, prose),
-		"directFixIntent": direct, "hasCodeEditTaskSignal": HasCodeEditTaskSignal(text), "explicitNoEdit": HasExplicitNoEditIntent(full),
+		"debugDiscussion":   DebugDiscussion(prose), "allowFix": direct && !textutil.Match(`(?i)只读|\bread[- ]only\b`, context),
+		"directFixIntent": direct, "hasCodeEditTaskSignal": HasCodeEditTaskSignal(text), "explicitNoEdit": noEdit,
 		"matchesHardTask": DebugAction(prose) && HardDebugTask(SanitizeProseForDebugIntent(prose)),
-		"skipCheck":       preferences["skipCheck"], "skipReview": preferences["skipReview"], "skipPrePlanReview": verification.SkipsPrePlanReview(text),
-		"suppressPrePlanColdReview": suppressed["suppress"] == true, "allowTestWeakening": audit.AllowsTestWeakening(text), "requestedCheck": nil,
+		"skipCheck":       preferences["skipCheck"], "skipReview": preferences["skipReview"], "skipPrePlanReview": verification.SkipsPrePlanReview(permissions),
+		"suppressPrePlanColdReview": suppressed["suppress"] == true, "allowTestWeakening": audit.AllowsTestWeakening(permissions), "requestedCheck": nil,
 	}
 	if delta != "" {
-		result["subagentPolicyDelta"] = delta
+		signals["subagentPolicyDelta"] = delta
 	}
 	if req := verification.RequestedProjectCheck(text, roots); req != nil {
-		result["requestedCheck"] = req
+		signals["requestedCheck"] = req
 	}
-	return result
+	return signals, full, prose, permissions
 }
