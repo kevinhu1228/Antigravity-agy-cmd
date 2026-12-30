@@ -97,6 +97,9 @@ func TestBackendChangeAndShutdown(t *testing.T) {
 }
 
 func TestRuntimeLoopback(t *testing.T) {
+	if !unsafeBrowserPort(6679) || unsafeBrowserPort(6680) {
+		t.Fatal("fetch rejects 6679 but accepts 6680")
+	}
 	for _, app := range []bool{false, true} {
 		t.Run(fmt.Sprintf("app=%t", app), func(t *testing.T) {
 			root, _ := isolate(t)

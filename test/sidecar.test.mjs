@@ -3466,8 +3466,8 @@ test("listenOnSafeLoopbackPort skips WHATWG bad ephemeral ports when port === 0 
   assert.equal(WHATWG_BAD_EPHEMERAL_PORTS.has(6667), true);
   assert.equal(WHATWG_BAD_EPHEMERAL_PORTS.has(10080), true);
 
-  // 1. Ephemeral port === 0 skips 5060 & 5061 and settles on first safe port (7282)
-  const assigned = [5060, 5061, 7282];
+  // 1. Ephemeral port === 0 skips blocked ports and settles on the first safe one.
+  const assigned = [5060, 5061, 6679, 7282];
   let idx = 0;
   let currentPort = 0;
   let closeCalls = 0;
@@ -3489,7 +3489,7 @@ test("listenOnSafeLoopbackPort skips WHATWG bad ephemeral ports when port === 0 
   };
   const boundAuto = await listenOnSafeLoopbackPort(fakeAutoServer, 0);
   assert.equal(boundAuto, 7282);
-  assert.equal(closeCalls, 2, "must close and retry each WHATWG-blocked ephemeral port");
+  assert.equal(closeCalls, 3, "must close and retry each WHATWG-blocked ephemeral port");
 
   // 2. Explicit non-zero port (e.g. AGY_CMD_PANEL_PORT=5060) is respected without retrying
   let explicitCloseCalls = 0;

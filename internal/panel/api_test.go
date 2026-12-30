@@ -88,6 +88,22 @@ func seedSession(t *testing.T, state, id string) {
  }`)
 }
 
+func TestPanelStopReasons(t *testing.T) {
+	for reason, hint := range map[string]string{
+		"host_rate_limit_or_runaway":             "限流",
+		"user_denied_tool_permission":            "拒绝",
+		"native_goal_ended":                      "/goal 已结束",
+		"dangling_grill_me_missing_ask_question": "补发提问卡片",
+		"dangling_ask_already_retried":           "不再重试",
+		"future_host_reason":                     "future_host_reason",
+	} {
+		got := stopOutcome(object{"exitReason": reason}).(object)
+		if got["exitReason"] != reason || !strings.Contains(got["exitReasonZh"].(string), hint) {
+			t.Errorf("%s: %v", reason, got)
+		}
+	}
+}
+
 func TestNodeStateParity(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("differential tests require Node 20+")
