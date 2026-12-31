@@ -464,6 +464,7 @@
     .row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
     .row-text b { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
     .row-text small { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
+    .row-text small[data-rule] { white-space: pre-wrap; overflow-wrap: anywhere; }
 
     input[role="switch"] {
       appearance: none;
@@ -918,7 +919,7 @@
           <span id="version-check-dot" class="ver-dot" aria-hidden="true" hidden></span>
           <span id="version-check-label">检查更新</span>
         </button>
-        <span class="ver-pill">v5.0.2</span>
+        <span class="ver-pill">v5.0.3</span>
       </div>
     </header>
 
@@ -951,13 +952,13 @@
       <div class="card-head">
         <h2 class="card-title">1. 工程规则与协作开关</h2>
       </div>
-      <p class="card-sub">默认全关闭，按需开启，修改后在下次新主会话生效。</p>
+      <p class="card-sub">下方显示每条规则的原文。默认全部关闭，开启后在下次新主会话生效。</p>
 
       <div class="toggle-list">
         <label class="toggle-row">
           <div class="row-text">
             <b>缺陷先复现</b>
-            <small>修运行时问题前先实测复现留证，证据不足先核查不瞎改。</small>
+            <small data-rule="reproBeforeFixEnabled"></small>
           </div>
           <input id="chk-repro" type="checkbox" role="switch" aria-label="开关缺陷先复现">
         </label>
@@ -965,7 +966,7 @@
         <label class="toggle-row">
           <div class="row-text">
             <b>反过度设计</b>
-            <small>拒绝给低频低危边界堆特例，交付前逐块复核全量 diff 并说明删减点。</small>
+            <small data-rule="antiBloatGuardEnabled"></small>
           </div>
           <input id="chk-antibloat" type="checkbox" role="switch" aria-label="开关反过度设计">
         </label>
@@ -973,7 +974,7 @@
         <label class="toggle-row">
           <div class="row-text">
             <b>动工前先复述需求</b>
-            <small>改文件或发起派工/外审前先用大白话确认目标与改/不改范围；纯提问直答。</small>
+            <small data-rule="confirmRequirementsEnabled"></small>
           </div>
           <input id="chk-confirm" type="checkbox" role="switch" aria-label="开关动工前先复述需求">
         </label>
@@ -981,16 +982,16 @@
         <label class="toggle-row">
           <div class="row-text">
             <b>外部跨模型复核</b>
-            <small>方案成稿前与改后验证完成时，请异模型做只读复核，主会话拍板验收。</small>
+            <small data-rule="externalReviewEnabled"></small>
           </div>
           <input id="chk-ext-review" type="checkbox" role="switch" aria-label="开关外部跨模型复核">
         </label>
 
         <div id="ext-review-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">外部只读复核通道</div>
+          <div class="gate-cmd-label">外部复核通道</div>
           <div class="seg-grid-2" role="radiogroup" aria-label="外部复核通道">
             <button type="button" class="seg-btn" data-reviewer="auto">
-              <strong>自动（推荐）</strong>
+              <strong>自动探测（推荐）</strong>
               <span>优先 Orca，否则本机 CLI</span>
             </button>
             <button type="button" class="seg-btn" data-reviewer="codex">
@@ -1019,7 +1020,7 @@
                 <span>自动探测最高档</span>
               </button>
               <button type="button" class="seg-btn" data-effort="default">
-                <strong>跟随外部设置</strong>
+                <strong>跟随默认</strong>
                 <span>按默认更省额度</span>
               </button>
               <button type="button" class="seg-btn" data-effort="codex_63_ultra">
@@ -1041,10 +1042,10 @@
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>强规划 · 轻执行</b>
-            <small>方案确认后派内置轻量 self 模型写码跑测，主会话核对全量改动并验收。</small>
+            <b>强规划·轻执行</b>
+            <small data-rule="lightExecutorEnabled"></small>
           </div>
-          <input id="chk-light-exec" type="checkbox" role="switch" aria-label="开关强规划轻执行">
+          <input id="chk-light-exec" type="checkbox" role="switch" aria-label="开关强规划·轻执行">
         </label>
 
         <div id="light-exec-box" class="gate-box" hidden>
@@ -1059,18 +1060,18 @@
               <span>仅限简单机械活</span>
             </button>
             <button type="button" class="seg-btn" data-light-model="same_low">
-              <strong>本模型低思考</strong>
-              <span>same_low</span>
+              <strong>同系列 Low 档</strong>
+              <span>找不到时由主会话完成</span>
             </button>
           </div>
         </div>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>最终回复用大白话</b>
-            <small>思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清。</small>
+            <b>大白话回复</b>
+            <small data-rule="plainExplainReminderEnabled"></small>
           </div>
-          <input id="chk-plain" type="checkbox" role="switch" aria-label="开关最终回复用大白话">
+          <input id="chk-plain" type="checkbox" role="switch" aria-label="开关大白话回复">
         </label>
       </div>
     </section>
@@ -1242,6 +1243,7 @@
       const lblUpdateSourceCurrent = $("lbl-update-source-current");
       const toastEl = $("toast");
 
+      const ruleDescriptions = document.querySelectorAll("[data-rule]");
       const reviewerBtns = Array.from(document.querySelectorAll("[data-reviewer]"));
       const effortBtns = Array.from(document.querySelectorAll("[data-effort]"));
       const lightModelBtns = Array.from(document.querySelectorAll("[data-light-model]"));
@@ -1499,6 +1501,10 @@
 
       function renderSettingsControls(data) {
         const s = data.settings || {};
+        for (const el of ruleDescriptions) {
+          const prompt = data.rulePreviews?.[el.dataset.rule] || "";
+          el.textContent = prompt.replace(/^\[agy-cmd [^\]]+\] /, "");
+        }
         chkRepro.checked = s.reproBeforeFixEnabled === true;
         chkAntiBloat.checked = s.antiBloatGuardEnabled === true;
         chkConfirm.checked = s.confirmRequirementsEnabled === true;

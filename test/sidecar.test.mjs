@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import vm from "node:vm";
 
 import { getSettingsFilePath } from "../hooks/lib/settings.mjs";
+import { buildExternalReviewRule, buildSessionStartRules } from "../hooks/lib/rules.mjs";
 import { dispatchPanelApi, resetUpdateRuntimeFlags } from "../sidecars/panel/api-handler.mjs";
 import {
   createHostLivenessGuard,
@@ -75,17 +76,32 @@ test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409"
     assert.equal(initial.settings.version, 5);
     assert.equal(initial.settings.reproBeforeFixEnabled, false);
 
+    const rows = [...html.matchAll(/<b>([^<]+)<\/b>\s*<small data-rule="(\w+)">/g)];
+    assert.equal(rows.length, 6);
+    const allOn = Object.fromEntries(rows.map(([, , key]) => [key, true]));
+    function checkPreviews(state) {
+      const prompts = buildSessionStartRules({ ...state.settings, ...allOn });
+      assert.equal(prompts.length, rows.length);
+      rows.forEach(([, title, key], i) => {
+        assert.ok(prompts[i].startsWith(`[agy-cmd ${title}] `));
+        assert.equal(state.rulePreviews[key], prompts[i]);
+      });
+    }
+    checkPreviews(initial);
+
     const updated = apis.get("POST /api/settings")({
       reproBeforeFixEnabled: true,
       externalReviewEnabled: true,
       externalReviewer: "custom",
       externalReviewerCustom: "用本地异构模型只读审查",
+      lightExecutorModel: "same_low",
       autoUpdateInstall: true
     });
     assert.equal(updated.ok, true);
     assert.equal(updated.settings.reproBeforeFixEnabled, true);
     assert.equal(updated.settings.externalReviewer, "custom");
     assert.equal(updated.settings.externalReviewerCustom, "用本地异构模型只读审查");
+    checkPreviews(updated);
     assert.equal(autoTriggered, 1);
 
     // Invalid params -> 400
@@ -187,6 +203,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
     makeEl(id);
   }
   const verPill = makeEl("ver-pill");
+  const reviewPreview = makeEl("", { dataset: { rule: "externalReviewEnabled" } });
   const reviewerBtns = ["auto", "codex", "claude", "orca", "custom"].map((v) => makeEl("", { dataset: { reviewer: v } }));
   const effortBtns = ["max", "default", "codex_63_ultra"].map((v) => makeEl("", { dataset: { effort: v } }));
   const lightModelBtns = ["flash", "flash_lite", "same_low"].map((v) => makeEl("", { dataset: { lightModel: v } }));
@@ -224,6 +241,20 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   let updateResp = { ok: true, status: "updated", version: "5.0.1" };
   let firstSlowSettings = true;
 
+  const settingsResponse = (autoCheckRelease) => ({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      ok: true,
+      version: "5.0.0",
+      settings: { ...backendSettings },
+      rulePreviews: { externalReviewEnabled: buildExternalReviewRule(backendSettings) },
+      autoUpdateCheckEffective: backendSettings.autoUpdateCheck,
+      autoUpdateInstallEffective: backendSettings.autoUpdateInstall,
+      ...(autoCheckRelease !== undefined ? { autoCheckRelease } : {})
+    })
+  });
+
   const sidecarFetch = async (pathname, opts) => {
     const body = JSON.parse(opts?.body || "{}");
     if (mode === "throw" && pathname === "/api/version") {
@@ -242,18 +273,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
         delayNextStateMs = 0;
         await new Promise((r) => setTimeout(r, ms));
       }
-      return {
-        ok: true,
-        status: 200,
-        json: async () => ({
-          ok: true,
-          version: "5.0.0",
-          settings: { ...backendSettings },
-          autoUpdateCheckEffective: backendSettings.autoUpdateCheck,
-          autoUpdateInstallEffective: backendSettings.autoUpdateInstall,
-          ...(snapshotRelease !== undefined ? { autoCheckRelease: snapshotRelease } : {})
-        })
-      };
+      return settingsResponse(snapshotRelease);
     }
     if (pathname === "/api/settings") {
       if (firstSlowSettings && Object.hasOwn(body, "autoUpdateInstall")) {
@@ -274,7 +294,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
       }
       settingsOrder.push({ ...body });
       backendSettings = { ...backendSettings, ...body };
-      return { ok: true, status: 200, json: async () => ({ ok: true, version: "5.0.0", settings: { ...backendSettings }, autoUpdateCheckEffective: backendSettings.autoUpdateCheck, autoUpdateInstallEffective: backendSettings.autoUpdateInstall }) };
+      return settingsResponse();
     }
     if (pathname === "/api/version") {
       return { ok: true, status: 200, json: async () => versionResp };
@@ -304,6 +324,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
       getElementById: (id) => elements.get(id) || null,
       querySelector: (sel) => (sel === ".ver-pill" ? verPill : null),
       querySelectorAll: (sel) => {
+        if (sel === "[data-rule]") return [reviewPreview];
         if (sel === "[data-reviewer]") return reviewerBtns;
         if (sel === "[data-effort]") return effortBtns;
         if (sel === "[data-light-model]") return lightModelBtns;
@@ -324,6 +345,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   vm.runInNewContext(scriptCode, sandbox);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(colorScheme, "dark", "legacy --surface-bg dark host variable must activate dark theme");
+  assert.equal(`[agy-cmd 外部跨模型复核] ${reviewPreview.textContent}`, buildExternalReviewRule(backendSettings));
 
   // 1. Rapid ON -> OFF on autoUpdateInstall: serialized queue ensures backend ends FALSE
   const chkInstall = elements.get("chk-auto-install");
@@ -372,6 +394,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   chkRepro.checked = true;
   await chkRepro.trigger("change");
   assert.equal(inpCustom.value, "提交期间继续输入的新草稿");
+  assert.match(reviewPreview.textContent, /正在提交的旧草稿/);
 
   // 2b. Rapid B -> Codex -> Custom switch MUST NOT overwrite newly saved B with stale A
   backendSettings.externalReviewer = "custom";

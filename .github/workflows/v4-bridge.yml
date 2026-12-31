@@ -1,0 +1,70 @@
+name: v4 panel compatibility
+
+on:
+  push:
+    branches: [main]
+    paths: [latest.json]
+
+permissions:
+  contents: write
+
+jobs:
+  bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 24
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.27.1'
+          cache: false
+      - name: Build legacy packages from the signed stable release
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/sign-manifest.mjs --verify
+          tag=$(node -p "require('./latest.json').tag")
+          [[ "$tag" =~ ^v5\.[0-9]+\.[0-9]+$ ]]
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          zip="agy-cmd-node-$tag.zip"
+          curl -fLsS --retry 3 "https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$zip" -o "$RUNNER_TEMP/$zip"
+          mkdir "$RUNNER_TEMP/bridge"
+          git archive 3b4343a825bc57963ff78199321757b63b603f9e | tar -x -C "$RUNNER_TEMP/bridge"
+          cd "$RUNNER_TEMP/bridge"
+          node scripts/native/prepare-bridge.mjs "$GITHUB_WORKSPACE/latest.json" "$RUNNER_TEMP/$zip"
+          node --test scripts/native/bridge.test.mjs
+          node scripts/native/bundle.mjs --out-dir "$RUNNER_TEMP/native"
+          node scripts/pack-release.mjs --out-dir "$RUNNER_TEMP/portable"
+          cp "$RUNNER_TEMP/portable/agy-cmd-$tag.zip" "$RUNNER_TEMP/native/"
+      - name: Supply missing legacy assets without replacing published files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/native"
+          export GH_REPO="$GITHUB_REPOSITORY"
+          files=("agy-cmd-$TAG.zip" "agy-cmd-$TAG-"{windows,darwin,linux}-{amd64,arm64}.zip)
+          gh release view "$TAG" --json assets --jq '.assets[].name' > published
+          missing=()
+          for file in "${files[@]}"; do
+            test -s "$file"
+            grep -Fxq "$file" published || missing+=("$file")
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$TAG" "${missing[@]}"
+          fi
+          # Read the actual digests, including builds already uploaded by the release tool.
+          gh api "repos/$GH_REPO/releases/tags/$TAG" > release.json
+          for file in "${files[@]}"; do
+            jq -er --arg file "$file" '.assets[] | select(.name == $file and .state == "uploaded") |
+              .digest | capture("^sha256:(?<hash>[a-f0-9]{64})$") | .hash + "  " + $file' release.json
+          done > SHA256SUMS-bridge.txt
+          if ! grep -Fxq SHA256SUMS-bridge.txt published; then
+            gh release upload "$TAG" SHA256SUMS-bridge.txt
+          fi

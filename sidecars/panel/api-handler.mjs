@@ -1,6 +1,14 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getUpdateMarkerStatus, UPDATE_MARKER_NAME } from "../../hooks/lib/fs-atomic.mjs";
+import {
+  ANTI_BLOAT_GUARD_RULE,
+  CONFIRM_REQUIREMENTS_RULE,
+  PLAIN_EXPLAIN_RULE,
+  REPRO_BEFORE_FIX_RULE,
+  buildExternalReviewRule,
+  buildLightExecutorRule
+} from "../../hooks/lib/rules.mjs";
 import { readSettings, updateSettings } from "../../hooks/lib/settings.mjs";
 import { compareVersions, createVersionChecker, parseVersion, readLocalVersion } from "./version-check.mjs";
 
@@ -203,6 +211,15 @@ export function buildPanelStatePayload(
     autoCheckRelease,
     lastAutoUpdateResult,
     updateRecoveryNeeded,
+    // Preview the same prompts as SessionStart, including switches that are currently off.
+    rulePreviews: {
+      reproBeforeFixEnabled: REPRO_BEFORE_FIX_RULE,
+      antiBloatGuardEnabled: ANTI_BLOAT_GUARD_RULE,
+      confirmRequirementsEnabled: CONFIRM_REQUIREMENTS_RULE,
+      externalReviewEnabled: buildExternalReviewRule(settings),
+      lightExecutorEnabled: buildLightExecutorRule(settings),
+      plainExplainReminderEnabled: PLAIN_EXPLAIN_RULE
+    },
     settings
   };
 }

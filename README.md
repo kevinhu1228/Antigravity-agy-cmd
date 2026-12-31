@@ -18,7 +18,7 @@
 
 ## Highlights in v5.0.0
 
-- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.2.zip`).
+- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.3.zip`).
 - **Single `SessionStart` hook**: zero per-tool or per-turn hot-path hooks, zero session state machines or transcript scans, zero token overhead when all switches are off.
 - **6 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
 - **Mandatory Ed25519 + SHA-256 verified self-update**: both manual and scheduled background same-major updates enforce manifest signature and archive digest verification with atomic rollback.
@@ -31,29 +31,29 @@ Requires **Node.js 20+**. Restart Antigravity after installation.
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.2/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.3/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.2/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.3/install.sh | sh
 ```
 
-- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.2.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.2.zip --checksums .\SHA256SUMS.txt`
-  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.2.zip --checksums ./SHA256SUMS.txt`
-- **Upgrading from v4**: re-run the installer above. Your existing `enabled` state is preserved, legacy `settings.json` is never modified or deleted, and the 6 matching switches are inherited read-only until your first v5 save.
+- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.3.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
+  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.3.zip --checksums .\SHA256SUMS.txt`
+  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.3.zip --checksums ./SHA256SUMS.txt`
+- **Upgrading from v4.1.0?** Make sure Antigravity can find Node.js 20 or later. Choose **Check for updates → Update now** in the original panel. Restart Antigravity and reopen the panel to finish. Your existing settings and local rules are preserved. If the old SHA-256 warning is still visible, check again. If GitHub rate-limits the check, retry later.
 
 ---
 
 ## 6 Core Switches
 
-Open the right-hand **agy-cmd** panel (`sidecar://agy-cmd/panel/`) to toggle switches (saved to `plugin_data/agy-cmd/settings.v5.json`):
+The **agy-cmd** panel (`sidecar://agy-cmd/panel/`) previews the exact text of each rule. The preview reflects the saved reviewer and executor settings in `plugin_data/agy-cmd/settings.v5.json`.
 
 1. **Reproduce Before Fix**: reproduce runtime bugs with isolated evidence before editing.
 2. **Anti-Bloat Guard**: reuse existing tests, avoid low-frequency special cases, and review full diffs before delivery.
-3. **Confirm Requirements First**: restate goal and scope in plain language before editing files or delegating.
-4. **External Cross-Model Review**: read-only review before finalizing plans and after post-edit verification (`auto` / `codex` / `claude` / `orca` / `custom`); see [external-review.md](skills/agy-cmd/references/external-review.md).
+3. **Confirm Requirements First**. Restate the goal and scope and wait for confirmation before editing files, delegating or requesting a review.
+4. **External Cross-Model Review**. Request feedback on the draft plan and during verification. Reviewers can run isolated tests. See [the review guide](skills/agy-cmd/references/external-review.md) for `auto`, `codex`, `claude`, `orca` and `custom` options.
 5. **Plan-High · Execute-Light**: dispatch built-in 1× `self` lightweight models (`flash` / `flash_lite` / `same_low`) after plan approval while the main session verifies all changes.
 6. **Plain-Language Final Reply**: keep full technical depth during analysis and coding, and summarize the final reply in plain everyday language.
 

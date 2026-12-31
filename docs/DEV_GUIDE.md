@@ -6,6 +6,16 @@
 - Sidecar panel (`sidecars/panel/`) serves 6 core switches, version check, and unconditional Ed25519 + SHA-256 verified self-update with atomic rollback.
 - Single universal release archive: `agy-cmd-node-v<VER>.zip`.
 
+## v4.1.0 panel upgrades
+
+Keep the signed `latest.json`, Node ZIP and `SHA256SUMS.txt` dedicated to v5.
+Legacy panels also need seven v4-shaped ZIPs on the same stable GitHub Release.
+When `main/latest.json` changes, the [compatibility workflow](../.github/workflows/v4-bridge.yml)
+verifies the signature and archive, exports the pinned v4 bridge source, tests
+migration and uploads only missing archives. It uses no signing key. Packages
+supplied with the original release stay in place. Check the workflow and
+`SHA256SUMS-bridge.txt` before announcing the upgrade to v4 users.
+
 ## Directory Boundaries
 - `hooks/`: `bootstrap.mjs`, `session-start.mjs`, and `hooks/lib/{paths,fs-atomic,settings,rules}.mjs`.
 - `rules/AGENTS.md`: End-user always-on routing prefix; must stay within `prefix:budget`. Never put repo dev notes here.
