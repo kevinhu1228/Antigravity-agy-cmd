@@ -8,7 +8,7 @@
 
 **Google Antigravity 桌面端 / IDE 极简工程规则与路由插件（v5 · 纯 Node.js 20+）**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd) <sub>旧版 MCP 服务</sub>
 
 [快速安装](#快速安装) · [6 个核心开关](#6-个核心开关) · [怎么更新](#怎么更新) · [命令行管理](#命令行管理)
 

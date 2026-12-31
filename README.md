@@ -8,7 +8,7 @@
 
 **Minimalist engineering-rule & auto-router plugin for Google Antigravity Desktop / IDE (v5 · pure Node.js 20+)**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE)
+[![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd) <sub>Legacy MCP server</sub>
 
 [Quick Install](#quick-install) · [6 Core Switches](#6-core-switches) · [How to Update](#how-to-update) · [CLI Management](#cli-management)
 
