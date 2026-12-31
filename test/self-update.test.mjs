@@ -25,6 +25,7 @@ import {
   verifyArchiveSha256
 } from "../sidecars/panel/update-archive.mjs";
 import {
+  buildVersionCheckCandidates,
   compareVersions,
   createVersionChecker,
   parseStaticReleaseManifest,
@@ -602,6 +603,25 @@ test("Background auto-update: check=true && install=false still checks without i
     resetUpdateRuntimeFlags();
     fs.rmSync(stateDir, { recursive: true, force: true });
   }
+});
+
+test("v5 updates use a dedicated signed channel for both sources and reject other majors", async () => {
+  for (const source of ["official", "cn"]) {
+    const manifests = buildVersionCheckCandidates({ source }).filter((c) => c.kind === "manifest");
+    assert.equal(new URL(manifests[0].url).hostname, source === "cn" ? "cdn.jsdelivr.net" : "raw.githubusercontent.com");
+    for (const { url } of manifests) assert.match(url, /(?:@|\/)main\/updates\/v5\/latest\.json$/);
+  }
+
+  const otherMajor = makeSignedRelease(NEXT_MAJOR_VERSION, Buffer.from("other major"));
+  const check = createVersionChecker({
+    getCurrentVersion: () => REPO_VERSION,
+    useStaticManifest: true,
+    manifestPublicKeys: TEST_PUBLIC_KEYS,
+    fetchImpl: async (url) => Response.json(url.endsWith("/releases/latest")
+      ? { tag_name: otherMajor.releaseTag }
+      : { ...otherMajor, version: otherMajor.latestVersion, tag: otherMajor.releaseTag })
+  });
+  assert.equal((await check("manual")).reason, "invalidRelease");
 });
 
 test("version-check: GitHub API fallback returns display-only manifestVerified=false", async () => {

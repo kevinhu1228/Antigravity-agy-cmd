@@ -6,8 +6,11 @@ import { MANIFEST_SIGNING_PUBLIC_KEYS, verifyManifestSignature } from "./manifes
 export const REPO = "zou172866/Antigravity-agy-cmd";
 export const RELEASES_URL = `https://github.com/${REPO}/releases`;
 export const LATEST_RELEASE_API = `https://api.github.com/repos/${REPO}/releases/latest`;
-export const LATEST_MANIFEST_RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/latest.json`;
-export const LATEST_MANIFEST_JSDELIVR_URL = `https://cdn.jsdelivr.net/gh/${REPO}@main/latest.json`;
+// The root latest.json stays available for already installed v5.0.0–v5.0.3 panels.
+const CHANNEL_MAJOR = "5";
+export const UPDATE_MANIFEST_PATH = `updates/v${CHANNEL_MAJOR}/latest.json`;
+export const LATEST_MANIFEST_RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/${UPDATE_MANIFEST_PATH}`;
+export const LATEST_MANIFEST_JSDELIVR_URL = `https://cdn.jsdelivr.net/gh/${REPO}@main/${UPDATE_MANIFEST_PATH}`;
 export const CN_MIRROR_PREFIXES = Object.freeze([
   "https://ghfast.top/",
   "https://gh-proxy.com/"
@@ -91,7 +94,7 @@ export function parseStaticReleaseManifest(data, { publicKeys = MANIFEST_SIGNING
   const rawTag = typeof data.tag === "string" ? data.tag.trim() : "";
   const rawVer = typeof data.version === "string" ? data.version.trim() : rawTag;
   const parsed = parseVersion(rawVer);
-  if (!parsed || parsed.pre.length > 0) return null;
+  if (!parsed || parsed.core[0] !== CHANNEL_MAJOR || parsed.pre.length > 0) return null;
   const releaseTag = rawTag || `v${parsed.version}`;
   const parsedTag = parseVersion(releaseTag);
   if (!parsedTag || parsedTag.version !== parsed.version) return null;
@@ -430,7 +433,7 @@ export function createVersionChecker({
 
         const data = await res.json();
         const latest = parseVersion(data?.tag_name);
-        if (!latest || latest.pre.length > 0 || data?.draft || data?.prerelease) {
+        if (!latest || latest.core[0] !== CHANNEL_MAJOR || latest.pre.length > 0 || data?.draft || data?.prerelease) {
           return makeError("invalidRelease");
         }
         const releaseTag = data.tag_name.trim();

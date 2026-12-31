@@ -12,7 +12,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifyManifestSignature } from "../sidecars/panel/manifest-signature.mjs";
-import { releaseAssetNameForVersion, REPO } from "../sidecars/panel/version-check.mjs";
+import { releaseAssetNameForVersion, REPO, UPDATE_MANIFEST_PATH } from "../sidecars/panel/version-check.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, "..");
@@ -113,9 +113,13 @@ function buildTargets(version) {
 function validateLatestManifest(expectedVersion, { requireVersionMatch = false, requireSignature = false } = {}) {
   const latestPath = path.join(REPO_ROOT, "latest.json");
   if (!fs.existsSync(latestPath)) return ["Missing latest.json"];
+  const channelPath = path.join(REPO_ROOT, UPDATE_MANIFEST_PATH);
+  if (!fs.existsSync(channelPath)) return [`Missing ${UPDATE_MANIFEST_PATH}`];
+  const raw = readUtf8("latest.json");
+  if (readUtf8(UPDATE_MANIFEST_PATH) !== raw) return [`${UPDATE_MANIFEST_PATH} differs from latest.json`];
   let data;
   try {
-    data = JSON.parse(fs.readFileSync(latestPath, "utf8").replace(/^\uFEFF/, ""));
+    data = JSON.parse(raw.replace(/^\uFEFF/, ""));
   } catch (err) {
     return [`Invalid JSON in latest.json: ${err.message}`];
   }

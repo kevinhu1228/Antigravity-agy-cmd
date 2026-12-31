@@ -6,9 +6,18 @@
 - Sidecar panel (`sidecars/panel/`) serves 6 core switches, version check, and unconditional Ed25519 + SHA-256 verified self-update with atomic rollback.
 - Single universal release archive: `agy-cmd-node-v<VER>.zip`.
 
+## Signed update channels
+
+Starting with v5.0.4 the panel checks `updates/v5/latest.json` on the
+main branch, including through mirrors. It accepts only stable 5.x releases.
+The GitHub API fallback can display a same-major release but cannot authorize installation.
+Keep `latest.json` at the root for v5.0.0 through v5.0.3. Publish both files
+in one commit with the same signed Node ZIP metadata and refresh both CDN paths.
+For a future major version, use a separate path and keep both v5 feeds available.
+
 ## v4.1.0 panel upgrades
 
-Keep the signed `latest.json`, Node ZIP and `SHA256SUMS.txt` dedicated to v5.
+Keep the Node ZIP and `SHA256SUMS.txt` dedicated to v5.
 Legacy panels also need seven v4-shaped ZIPs on the same stable GitHub Release.
 When `main/latest.json` changes, the [compatibility workflow](../.github/workflows/v4-bridge.yml)
 verifies the signature and archive, exports the pinned v4 bridge source, tests

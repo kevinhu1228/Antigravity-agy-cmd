@@ -18,7 +18,7 @@
 
 ## Highlights in v5.0.0
 
-- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.3.zip`).
+- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.4.zip`).
 - **Single `SessionStart` hook**: zero per-tool or per-turn hot-path hooks, zero session state machines or transcript scans, zero token overhead when all switches are off.
 - **6 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
 - **Mandatory Ed25519 + SHA-256 verified self-update**: both manual and scheduled background same-major updates enforce manifest signature and archive digest verification with atomic rollback.
@@ -31,17 +31,17 @@ Requires **Node.js 20+**. Restart Antigravity after installation.
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.3/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.4/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.3/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.4/install.sh | sh
 ```
 
-- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.3.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.3.zip --checksums .\SHA256SUMS.txt`
-  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.3.zip --checksums ./SHA256SUMS.txt`
+- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.4.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
+  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.4.zip --checksums .\SHA256SUMS.txt`
+  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.4.zip --checksums ./SHA256SUMS.txt`
 - **Upgrading from v4.1.0?** Make sure Antigravity can find Node.js 20 or later. Choose **Check for updates → Update now** in the original panel. Restart Antigravity and reopen the panel to finish. Your existing settings and local rules are preserved. If the old SHA-256 warning is still visible, check again. If GitHub rate-limits the check, retry later.
 
 ---
@@ -62,6 +62,8 @@ The **agy-cmd** panel (`sidecar://agy-cmd/panel/`) previews the exact text of ea
 ---
 
 ## How to Update
+
+Starting with v5.0.4, the panel uses a dedicated 5.x update channel. If you have v5.0.0 through v5.0.3, update from your existing panel. Your update source and automatic installation preferences carry over.
 
 - **In-panel update**: click **Check Update** in the right-hand panel and click **Update Now** when a signed release is available (supports Auto / Official / CN Mirror and opt-in silent same-major auto-install).
 - **CLI upgrade**: re-run the one-line installer from [Quick Install](#quick-install).
