@@ -1,14 +1,14 @@
 {
-  "version": "5.0.4",
-  "tag": "v5.0.4",
-  "publishedAt": "2026-12-31T13:56:54Z",
-  "assetName": "agy-cmd-node-v5.0.4.zip",
-  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v5.0.4/agy-cmd-node-v5.0.4.zip",
-  "assetSha256": "781a110ca04910e77480a597d5c7b4bbf3bb28ceffa6729b85ea8389686e9631",
+  "version": "5.0.5",
+  "tag": "v5.0.5",
+  "publishedAt": "2027-01-01T07:46:34Z",
+  "assetName": "agy-cmd-node-v5.0.5.zip",
+  "assetUrl": "https://github.com/zou172866/Antigravity-agy-cmd/releases/download/v5.0.5/agy-cmd-node-v5.0.5.zip",
+  "assetSha256": "583d973e972938b8c05a6b30343a030623c88c7ce3e29ba87db13ac25b78e40c",
   "assetFormat": "zip",
   "signature": {
     "alg": "ed25519",
     "keyId": "agy-cmd-release-2026-01",
-    "value": "jeiXAIq9s3/eLt2JivaaQ4jShBp/AbeJsDcCJvOisTcLkmc4R7/Ig1H3hFtYAPwgxZobNCOoEyne5RX+soOvAQ=="
+    "value": "THrMIspu4S3YcBVotOFzQOwErq/zIcl1x1QYL+NyOFueNgV3J0s/QaLyKdlieE9tk1T8GmosLUEXW/gilH2ZAA=="
   }
 }
