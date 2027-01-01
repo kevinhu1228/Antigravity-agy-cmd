@@ -18,7 +18,7 @@
 
 ## v5.0.0 极简重构亮点
 
-- **纯 Node.js 20+ 单源**：移除 Go 双端构建与 6 平台原生包，统一发行单个通用包 `agy-cmd-node-v5.0.5.zip`。
+- **纯 Node.js 20+ 单源**：移除 Go 双端构建与 6 平台原生包，统一发行单个通用包 `agy-cmd-node-v5.0.6.zip`。
 - **仅 1 个 `SessionStart` 钩子**：零每步工具/轮次拦截，零会话状态机与日志尾扫，全关时零 Token 开销。
 - **7 个清晰可控的工程开关**：全默认关闭，右侧边栏面板（`sidecar://agy-cmd/panel/`）一键开关，新主会话生效。
 - **统一强制 Ed25519 + SHA-256 验签自更新**：支持手动点击更新与后台定时查新 / 同主版静默安装，失败自动回滚。
@@ -31,17 +31,17 @@
 
 ```powershell
 # Windows（PowerShell 一行直装）
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.5/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.6/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux（一行直装）
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.5/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.6/install.sh | sh
 ```
 
-- **离线稳定包（校验 SHA-256）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载 `agy-cmd-node-v5.0.5.zip` 与 `SHA256SUMS.txt`：
-  - Windows：`.\install.ps1 --archive .\agy-cmd-node-v5.0.5.zip --checksums .\SHA256SUMS.txt`
-  - macOS / Linux：`sh ./install.sh --archive ./agy-cmd-node-v5.0.5.zip --checksums ./SHA256SUMS.txt`
+- **离线稳定包（校验 SHA-256）**：从 [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest) 下载 `agy-cmd-node-v5.0.6.zip` 与 `SHA256SUMS.txt`：
+  - Windows：`.\install.ps1 --archive .\agy-cmd-node-v5.0.6.zip --checksums .\SHA256SUMS.txt`
+  - macOS / Linux：`sh ./install.sh --archive ./agy-cmd-node-v5.0.6.zip --checksums ./SHA256SUMS.txt`
 - **从 v4.1.0 升级** 请先确认 Antigravity 能找到 Node.js 20 或更高版本。在原面板点击 **检查更新 → 立即更新**，重启 Antigravity 后再打开面板，插件会自动完成切换并保留本地规则和已有设置。若还看到缺少 SHA-256 的旧提示，先点 **重新检查**。GitHub 限流时请稍后再试。
 
 ---

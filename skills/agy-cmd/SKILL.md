@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 自动路由与斜杠指令参谋：管理 7 个工程规则开关，查 /grill-me、/plan、/swarm、/run-workflow、/compact、外部协作复核、开发工作树与桌面端指令差异。
 ---
 
-# agy-cmd：高阶能力路由与指令参谋（v5.0.5）
+# agy-cmd：高阶能力路由与指令参谋（v5.0.6）
 
 组成：常驻规则（`rules/AGENTS.md`）、单钩子（`SessionStart`）、7 开关面板（`sidecar://agy-cmd/panel/`）与按需参考卡。
 
