@@ -46,16 +46,17 @@
 # 安装 / 原地升级插件并注册到 config.json（自动保留原 enabled 状态）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --install
 
-# 查看安装状态、插件版本与当前 6 个开关配置
+# 查看安装状态、插件版本与当前开关配置
 node skills/agy-cmd/scripts/setup-auto-router.mjs --status
 
 # 停用插件（在 config.json 设 enabled: false，不删除用户配置）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --remove
 
-# 开关 6 条工程规则（on / off，写入 plugin_data/agy-cmd/settings.v5.json）
+# 开关 7 条工程规则（on / off，写入 plugin_data/agy-cmd/settings.v5.json）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --repro-before-fix on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --anti-bloat-guard on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --dev-worktree on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer codex --external-review-effort codex_63_ultra
 node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer custom --external-reviewer-custom "用本地异构 CLI 审 diff 并在隔离目录跑复现测试"
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor on --light-executor-model flash

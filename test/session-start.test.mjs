@@ -35,7 +35,7 @@ function makeEnv(stateDir, extra = {}) {
   };
 }
 
-test("SessionStart: all 6 switches default off returns {} with zero overhead", async () => {
+test("SessionStart: all 7 switches default off returns {} with zero overhead", async () => {
   const dir = makeTmpDir();
   try {
     const out = await runSessionStart({ conversationId: "main-1" }, makeEnv(dir));
@@ -45,7 +45,7 @@ test("SessionStart: all 6 switches default off returns {} with zero overhead", a
   }
 });
 
-test("SessionStart: single switch and all 6 switches emit natural-language rules", async () => {
+test("SessionStart: single switch and all 7 switches emit natural-language rules", async () => {
   const dir = makeTmpDir();
   try {
     updateSettings(dir, { plainExplainReminderEnabled: true });
@@ -53,14 +53,15 @@ test("SessionStart: single switch and all 6 switches emit natural-language rules
     assert.equal(single.injectSteps?.length, 1);
     const singleMsg = single.injectSteps[0].systemMessage.systemMessage;
     assert.match(singleMsg, /\[agy-cmd 大白话回复\]/);
-    assert.doesNotMatch(singleMsg, /缺陷先复现|反过度设计|外部跨模型复核/);
+    assert.doesNotMatch(singleMsg, /缺陷先复现|反过度设计|开发自动建工作树|外部跨模型协作与复核/);
 
     updateSettings(dir, {
       reproBeforeFixEnabled: true,
       antiBloatGuardEnabled: true,
       confirmRequirementsEnabled: true,
+      devWorktreeEnabled: true,
       externalReviewEnabled: true,
-      externalReviewer: "codex",
+      externalReviewer: "orca",
       externalReviewEffort: "codex_63_ultra",
       lightExecutorEnabled: true,
       lightExecutorModel: "same_low",
@@ -71,20 +72,22 @@ test("SessionStart: single switch and all 6 switches emit natural-language rules
     assert.match(msg, /\[agy-cmd 缺陷先复现\] 发现的bug必须在隔离环境中测试实证，有证据再报告。/);
     assert.match(msg, /\[agy-cmd 反过度设计\] 优先复用现有测试，不给低频低危场景堆特例；新增分支和用例要有明确依据，否则删并；交付前逐块复核全量改动并说明删减点。/);
     assert.match(msg, /\[agy-cmd 动工前先复述需求\]/);
-    assert.match(
-      msg,
-      /\[agy-cmd 外部跨模型复核\].*Codex · Codex 6\.3 Ultra.*支持只读初审，改后终审或缺陷复现须在隔离 worktree（可附临时分支）或独立副本内实证测试（禁碰主工作区与本机配置，测完清理）.*按原话一并传给外部模型.*禁派工\/外审.*external-review\.md/
-    );
+    assert.match(msg, /\[agy-cmd 开发自动建工作树\].*git worktree.*不动主工作区.*经用户确认再合并回主分支并清理.*external-review\.md/);
+    assert.match(msg, /\[agy-cmd 外部跨模型协作与复核\].*Orca（优先 Codex） · Codex 6\.3 Ultra（仅 Codex）/);
+    assert.match(msg, /初审只读.*终审\/复现允许在隔离分支\/副本实测完清理.*禁碰主工作区与本机配置/);
+    assert.match(msg, /仅用户确认含外部协作的方案后.*经 Orca 优先调 Codex.*唯一写手.*成果合并后再清/);
+    assert.match(msg, /按原话透传遵循.*纯问答\/禁派工\/子任务跳过.*external-review\.md/);
     assert.match(msg, /\[agy-cmd 强规划·轻执行\].*禁原样传 same_low/);
     assert.match(msg, /\[agy-cmd 大白话回复\]/);
 
-    // External review reference card must embed both verbatim rule bodies
+    // External review reference card must embed both verbatim rule bodies and drop --force cleanup example
     const extDoc = fs.readFileSync(
       path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills", "agy-cmd", "references", "external-review.md"),
       "utf8"
     );
     assert.ok(extDoc.includes(REPRO_BEFORE_FIX_RULE.replace(/^\[agy-cmd 缺陷先复现\] /, "")));
     assert.ok(extDoc.includes(ANTI_BLOAT_GUARD_RULE.replace(/^\[agy-cmd 反过度设计\] /, "")));
+    assert.doesNotMatch(extDoc, /git worktree remove --force/);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -162,11 +165,8 @@ test("settings.v5.json: custom external reviewer validation and disk-corrupted e
     assert.equal(saved.externalReviewerCustom, "用本地异构模型审边界并在隔离目录跑复现测试");
     const rules = buildSessionStartRules(saved);
     assert.equal(rules.length, 1);
-    assert.match(rules[0], /自定义偏好：用本地异构模型审边界并在隔离目录跑复现测试/);
-    assert.match(
-      rules[0],
-      /支持只读初审，改后终审或缺陷复现须在隔离 worktree（可附临时分支）或独立副本内实证测试（禁碰主工作区与本机配置，测完清理）.*按原话一并传给外部模型/
-    );
+    assert.match(rules[0], /\[agy-cmd 外部跨模型协作与复核\].*自定义偏好：用本地异构模型审边界并在隔离目录跑复现测试/);
+    assert.match(rules[0], /初审只读.*终审\/复现允许在隔离分支\/副本实测完清理.*禁碰主工作区与本机配置.*按原话透传遵循/);
     assert.doesNotMatch(rules[0], /自定义只读偏好/);
 
     // Manually corrupted disk file with custom="" -> hook skips external review rule cleanly in 1 line
@@ -216,6 +216,7 @@ test("v4 read-only whitelist inheritance: preserves settings.json, enforces requ
     assert.equal(inherited.reproBeforeFixEnabled, true);
     assert.equal(inherited.antiBloatGuardEnabled, true);
     assert.equal(inherited.confirmRequirementsEnabled, true);
+    assert.equal(inherited.devWorktreeEnabled, false);
     assert.equal(inherited.externalReviewEnabled, true);
     assert.equal(inherited.externalReviewer, "codex");
     assert.equal(inherited.externalReviewEffort, "codex_63_ultra");
@@ -226,6 +227,15 @@ test("v4 read-only whitelist inheritance: preserves settings.json, enforces requ
     assert.equal(inherited.autoUpdateInstall, true);
     assert.equal(inherited.updateSource, "cn");
     assert.equal(fs.existsSync(getSettingsFilePath(dir)), false);
+
+    // Legacy claude channel remains readable and renders rule cleanly
+    const claudeRules = buildSessionStartRules({
+      externalReviewEnabled: true,
+      externalReviewer: "claude",
+      externalReviewEffort: "max"
+    });
+    assert.equal(claudeRules.length, 1);
+    assert.match(claudeRules[0], /通道：Claude · 尽量最高思考/);
 
     // First partial save merges inherited fields atomically into settings.v5.json without modifying settings.json
     const afterFirstSave = updateSettings(dir, { plainExplainReminderEnabled: false });

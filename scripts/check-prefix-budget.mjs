@@ -2,7 +2,7 @@
 /**
  * UTF-8 byte budget guard for agy-cmd v5:
  * Verifies always-on `rules/AGENTS.md`, `SKILL.md`, on-demand reference cards,
- * and actual `SessionStart` output (all-6-on default and worst-case 160-char custom).
+ * and actual `SessionStart` output (all-7-on default and worst-case 160-char custom).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -19,8 +19,8 @@ export const BUDGETS = Object.freeze({
   skillMdBytes: 4500,
   multiPlaybooksStubBytes: 700,
   maxRefCardBytes: 12600,
-  sessionStartAllDefaultBytes: 1750,
-  sessionStartAllCustomMaxBytes: 2250
+  sessionStartAllDefaultBytes: 2150,
+  sessionStartAllCustomMaxBytes: 2650
 });
 
 export const EXPECTED_REF_FILES = Object.freeze([
@@ -88,47 +88,52 @@ async function runBudgetCheck() {
     }
   }
 
-  // SessionStart actual output checks: all-off (0 B), all-6-on default, all-6-on worst-case 160-char CJK custom
+  // SessionStart actual output checks: all-off (0 B), all-7-on default, all-7-on worst-case 160-char CJK custom
   const allOffRules = buildSessionStartRules(createDefaultSettings());
   if (allOffRules.length !== 0) {
     failures.push(`Default all-off settings must emit 0 SessionStart rules (got ${allOffRules.length})`);
   }
 
-  const allDefaultText = buildSessionStartRules({
+  const allSevenBase = {
     reproBeforeFixEnabled: true,
     antiBloatGuardEnabled: true,
     confirmRequirementsEnabled: true,
+    devWorktreeEnabled: true,
     externalReviewEnabled: true,
-    externalReviewer: "codex",
-    externalReviewEffort: "codex_63_ultra",
     lightExecutorEnabled: true,
     lightExecutorModel: "same_low",
     plainExplainReminderEnabled: true
-  }).join("\n\n");
-  const allDefaultBytes = utf8Bytes(allDefaultText);
-  rows.push(["SessionStart all-6-on (default)", allDefaultBytes, BUDGETS.sessionStartAllDefaultBytes]);
+  };
+
+  const allDefaultRules = buildSessionStartRules({
+    ...allSevenBase,
+    externalReviewer: "orca",
+    externalReviewEffort: "codex_63_ultra"
+  });
+  if (allDefaultRules.length !== 7) {
+    failures.push(`All-7-on max non-custom must emit 7 SessionStart rules (got ${allDefaultRules.length})`);
+  }
+  const allDefaultBytes = utf8Bytes(allDefaultRules.join("\n\n"));
+  rows.push(["SessionStart all-7-on (max non-custom)", allDefaultBytes, BUDGETS.sessionStartAllDefaultBytes]);
   if (allDefaultBytes > BUDGETS.sessionStartAllDefaultBytes) {
     failures.push(
-      `SessionStart all-6-on default (${allDefaultBytes} B) exceeds budget (${BUDGETS.sessionStartAllDefaultBytes} B)`
+      `SessionStart all-7-on max non-custom (${allDefaultBytes} B) exceeds budget (${BUDGETS.sessionStartAllDefaultBytes} B)`
     );
   }
 
-  const worstCustomText = buildSessionStartRules({
-    reproBeforeFixEnabled: true,
-    antiBloatGuardEnabled: true,
-    confirmRequirementsEnabled: true,
-    externalReviewEnabled: true,
+  const worstCustomRules = buildSessionStartRules({
+    ...allSevenBase,
     externalReviewer: "custom",
-    externalReviewerCustom: "审".repeat(MAX_EXTERNAL_REVIEWER_CUSTOM_LEN),
-    lightExecutorEnabled: true,
-    lightExecutorModel: "same_low",
-    plainExplainReminderEnabled: true
-  }).join("\n\n");
-  const worstCustomBytes = utf8Bytes(worstCustomText);
-  rows.push(["SessionStart all-6-on (160 CJK custom)", worstCustomBytes, BUDGETS.sessionStartAllCustomMaxBytes]);
+    externalReviewerCustom: "审".repeat(MAX_EXTERNAL_REVIEWER_CUSTOM_LEN)
+  });
+  if (worstCustomRules.length !== 7) {
+    failures.push(`All-7-on custom max must emit 7 SessionStart rules (got ${worstCustomRules.length})`);
+  }
+  const worstCustomBytes = utf8Bytes(worstCustomRules.join("\n\n"));
+  rows.push(["SessionStart all-7-on (160 CJK custom)", worstCustomBytes, BUDGETS.sessionStartAllCustomMaxBytes]);
   if (worstCustomBytes > BUDGETS.sessionStartAllCustomMaxBytes) {
     failures.push(
-      `SessionStart all-6-on custom max (${worstCustomBytes} B) exceeds budget (${BUDGETS.sessionStartAllCustomMaxBytes} B)`
+      `SessionStart all-7-on custom max (${worstCustomBytes} B) exceeds budget (${BUDGETS.sessionStartAllCustomMaxBytes} B)`
     );
   }
 

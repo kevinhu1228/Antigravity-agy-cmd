@@ -464,7 +464,6 @@
     .row-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
     .row-text b { font-size: 12.5px; font-weight: 700; color: var(--text-primary); }
     .row-text small { font-size: 11.5px; color: var(--text-muted); line-height: 1.4; }
-    .row-text small[data-rule] { white-space: pre-wrap; overflow-wrap: anywhere; }
 
     input[role="switch"] {
       appearance: none;
@@ -508,7 +507,6 @@
 
     .seg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
     .seg-grid-2 { display: grid; grid-template-columns: repeat(2, 1fr); gap: 6px; }
-    .seg-btn-wide { grid-column: 1 / -1; }
 
     .seg-btn {
       border: 1px solid var(--border);
@@ -589,6 +587,25 @@
     .update-source-fold > summary:hover { background: rgba(127, 127, 127, 0.1); }
     .update-source-fold .fold-arrow { display: inline-block; font-size: 10px; transition: transform 0.15s ease; }
     .update-source-fold[open] .fold-arrow { transform: rotate(90deg); }
+    .rule-raw-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-top: 8px;
+      padding: 8px 10px;
+      border-radius: 9px;
+      background: var(--bg-subtle);
+      border: 1px solid var(--border);
+    }
+    .rule-raw-item { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+    .rule-raw-item b { font-size: 11.5px; color: var(--text-primary); }
+    .rule-raw-item small {
+      font-size: 11px;
+      color: var(--text-muted);
+      line-height: 1.45;
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
     .update-source-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; padding-left: 14px; }
     .update-source-pill {
       border: 1px solid rgba(127, 127, 127, 0.28);
@@ -947,133 +964,154 @@
       </div>
     </section>
 
-    <!-- 卡片 1：工程规则与协作开关 -->
+    <!-- 卡片 1：干活习惯开关 -->
     <section class="card" aria-label="核心规则开关">
       <div class="card-head">
-        <h2 class="card-title">1. 工程规则与协作开关</h2>
+        <h2 class="card-title">1. 干活习惯开关</h2>
       </div>
-      <p class="card-sub">下方显示每条规则的原文。默认全部关闭，开启后在下次新主会话生效。</p>
+      <p class="card-sub">默认全部关闭，按需打开，下次新开对话生效。</p>
 
       <div class="toggle-list">
         <label class="toggle-row">
           <div class="row-text">
-            <b>缺陷先复现</b>
-            <small data-rule="reproBeforeFixEnabled"></small>
+            <b>修 Bug 先复现</b>
+            <small>先在隔离环境把问题真跑出来，有证据再动手改，不靠猜。</small>
           </div>
-          <input id="chk-repro" type="checkbox" role="switch" aria-label="开关缺陷先复现">
+          <input id="chk-repro" type="checkbox" role="switch" aria-label="开关修 Bug 先复现">
         </label>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>反过度设计</b>
-            <small data-rule="antiBloatGuardEnabled"></small>
+            <b>别写多余代码</b>
+            <small>优先复用老测试，不乱堆复杂补丁；改完逐块检查，多余的直接删。</small>
           </div>
-          <input id="chk-antibloat" type="checkbox" role="switch" aria-label="开关反过度设计">
+          <input id="chk-antibloat" type="checkbox" role="switch" aria-label="开关别写多余代码">
         </label>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>动工前先复述需求</b>
-            <small data-rule="confirmRequirementsEnabled"></small>
+            <b>动手前先跟我对一遍</b>
+            <small>真正改文件或找外援前，先用大白话复述目标和范围，我点头再干。</small>
           </div>
-          <input id="chk-confirm" type="checkbox" role="switch" aria-label="开关动工前先复述需求">
+          <input id="chk-confirm" type="checkbox" role="switch" aria-label="开关动手前先跟我对一遍">
         </label>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>外部跨模型复核</b>
-            <small data-rule="externalReviewEnabled"></small>
+            <b>改代码先拉隔离副本</b>
+            <small>改代码前自动用 Git 拉一份独立副本在里面开发测试，你验收点头后再合并回来，不弄乱当前目录。</small>
           </div>
-          <input id="chk-ext-review" type="checkbox" role="switch" aria-label="开关外部跨模型复核">
+          <input id="chk-dev-worktree" type="checkbox" role="switch" aria-label="开关改代码先拉隔离副本">
+        </label>
+
+        <label class="toggle-row">
+          <div class="row-text">
+            <b>叫别的 AI 一起审和干活</b>
+            <small>出方案和改完后叫外部 AI 审稿，允许它在隔离分支/副本里跑临时测试，并自动带上上面开启的两条规矩；方案同意后也可经 Orca 叫 Codex 协作。</small>
+          </div>
+          <input id="chk-ext-review" type="checkbox" role="switch" aria-label="开关叫别的 AI 一起审和干活">
         </label>
 
         <div id="ext-review-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">外部复核通道</div>
-          <div class="seg-grid-2" role="radiogroup" aria-label="外部复核通道">
-            <button type="button" class="seg-btn" data-reviewer="auto">
-              <strong>自动探测（推荐）</strong>
-              <span>优先 Orca，否则本机 CLI</span>
+          <div class="gate-cmd-label">叫谁来帮忙</div>
+          <div class="seg-grid-2" role="radiogroup" aria-label="叫谁来帮忙">
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-reviewer="codex">
+              <strong>直连 Codex（推荐）</strong>
+              <span>直接调本机 Codex，最省上下文</span>
             </button>
-            <button type="button" class="seg-btn" data-reviewer="codex">
-              <strong>Codex</strong>
-              <span>CLI 或 Orca · 支持只读审查与隔离环境实测</span>
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-reviewer="auto">
+              <strong>自动选择</strong>
+              <span>优先本机 CLI，没有再找 Orca</span>
             </button>
-            <button type="button" class="seg-btn" data-reviewer="claude">
-              <strong>Claude</strong>
-              <span>CLI 或 Orca · 支持只读审查与隔离环境实测</span>
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-reviewer="orca">
+              <strong>通过 Orca</strong>
+              <span>走 Orca 叫 Codex，适合边聊边改</span>
             </button>
-            <button type="button" class="seg-btn" data-reviewer="orca">
-              <strong>Orca 编排</strong>
-              <span>动态选异构审查员 · 支持只读审查与隔离环境实测</span>
-            </button>
-            <button type="button" class="seg-btn seg-btn-wide" data-reviewer="custom">
-              <strong>自定义偏好</strong>
-              <span>纯文本偏好（≤ 160 字）· 支持只读审查与隔离环境实测</span>
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-reviewer="custom">
+              <strong>自己写要求</strong>
+              <span>填一句偏好（160 字内）</span>
             </button>
           </div>
+          <div id="ext-legacy-hint" class="gate-sub-hint" hidden></div>
 
           <div id="ext-effort-wrap">
-            <div class="gate-cmd-label" style="margin-top:4px;">复核思考深度</div>
-            <div class="seg-grid" role="radiogroup" aria-label="外部复核思考深度" style="margin-top:6px;">
-              <button type="button" class="seg-btn" data-effort="max">
-                <strong>尽量最高思考</strong>
-                <span>自动探测最高档</span>
+            <div class="gate-cmd-label" style="margin-top:4px;">想多深</div>
+            <div class="seg-grid" role="radiogroup" aria-label="外援思考深度" style="margin-top:6px;">
+              <button type="button" role="radio" aria-checked="false" class="seg-btn" data-effort="max">
+                <strong>往最深里想</strong>
+                <span>自动选最高档</span>
               </button>
-              <button type="button" class="seg-btn" data-effort="default">
-                <strong>跟随默认</strong>
-                <span>按默认更省额度</span>
+              <button type="button" role="radio" aria-checked="false" class="seg-btn" data-effort="default">
+                <strong>省着点用</strong>
+                <span>按默认配置</span>
               </button>
-              <button type="button" class="seg-btn" data-effort="codex_63_ultra">
+              <button type="button" role="radio" aria-checked="false" class="seg-btn" data-effort="codex_63_ultra">
                 <strong>Codex 6.3 Ultra</strong>
-                <span>指定 6.3 Ultra</span>
+                <span>叫 Codex 时上 Ultra</span>
               </button>
             </div>
           </div>
 
           <div id="ext-custom-wrap" hidden>
-            <div class="gate-cmd-label" style="margin-top:4px;">自定义审查与实测偏好（≤ 160 字）</div>
+            <div class="gate-cmd-label" style="margin-top:4px;">写一句你的要求（160 字内）</div>
             <div class="cmd-row" style="margin-top:6px;">
-              <input id="inp-ext-custom" class="cmd-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 审边界并在隔离目录跑复现测试">
+              <input id="inp-ext-custom" class="cmd-input" type="text" maxlength="160" placeholder="例：用本机别的 AI 帮我审边界，并在隔离目录跑复现测试">
               <button id="btn-save-ext-custom" type="button" class="cmd-btn">保存</button>
             </div>
-            <div class="gate-sub-hint" style="margin-top:4px;">仅作为纯文本偏好写入提示词，支持只读审查与隔离环境实测；严禁改主工作区与本机配置、不拼入 shell 命令、不支持换行。</div>
+            <div class="gate-sub-hint" style="margin-top:4px;">只会当成文字要求传给 AI，不会拼进命令行，也不允许改你主目录和本机配置（不能换行）。</div>
           </div>
         </div>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>强规划·轻执行</b>
-            <small data-rule="lightExecutorEnabled"></small>
+            <b>大事强模型，写码省着用</b>
+            <small>方案定好后，把写代码和跑测试交给更省额度的轻量小助手，主 AI 负责最后把关。</small>
           </div>
-          <input id="chk-light-exec" type="checkbox" role="switch" aria-label="开关强规划·轻执行">
+          <input id="chk-light-exec" type="checkbox" role="switch" aria-label="开关大事强模型，写码省着用">
         </label>
 
         <div id="light-exec-box" class="gate-box" hidden>
-          <div class="gate-cmd-label">轻量助手档位（内置 <code>self</code>，1× 原价）</div>
-          <div class="seg-grid" role="radiogroup" aria-label="轻执行模型档位">
-            <button type="button" class="seg-btn" data-light-model="flash">
+          <div class="gate-cmd-label">省额度小助手档位</div>
+          <div class="seg-grid" role="radiogroup" aria-label="省额度小助手档位">
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-light-model="flash">
               <strong>flash（推荐）</strong>
-              <span>写码与测试更稳</span>
+              <span>写码跑测更稳</span>
             </button>
-            <button type="button" class="seg-btn" data-light-model="flash_lite">
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-light-model="flash_lite">
               <strong>flash_lite</strong>
-              <span>仅限简单机械活</span>
+              <span>适合简单机械活</span>
             </button>
-            <button type="button" class="seg-btn" data-light-model="same_low">
-              <strong>同系列 Low 档</strong>
-              <span>找不到时由主会话完成</span>
+            <button type="button" role="radio" aria-checked="false" class="seg-btn" data-light-model="same_low">
+              <strong>同系列轻档</strong>
+              <span>找不到就自己干</span>
             </button>
           </div>
         </div>
 
         <label class="toggle-row">
           <div class="row-text">
-            <b>大白话回复</b>
-            <small data-rule="plainExplainReminderEnabled"></small>
+            <b>最后用大白话回复</b>
+            <small>干活依然保持专业深度，只是最后跟我汇报时说通俗大白话。</small>
           </div>
-          <input id="chk-plain" type="checkbox" role="switch" aria-label="开关大白话回复">
+          <input id="chk-plain" type="checkbox" role="switch" aria-label="开关最后用大白话回复">
         </label>
       </div>
+
+      <details id="rule-preview-fold" class="update-source-fold">
+        <summary>
+          <span class="fold-arrow" aria-hidden="true">▸</span>
+          <span>查看发给 AI 的完整规则原文</span>
+        </summary>
+        <div class="rule-raw-list">
+          <div class="rule-raw-item"><b>缺陷先复现</b><small data-rule="reproBeforeFixEnabled"></small></div>
+          <div class="rule-raw-item"><b>反过度设计</b><small data-rule="antiBloatGuardEnabled"></small></div>
+          <div class="rule-raw-item"><b>动工前先复述需求</b><small data-rule="confirmRequirementsEnabled"></small></div>
+          <div class="rule-raw-item"><b>开发自动建工作树</b><small data-rule="devWorktreeEnabled"></small></div>
+          <div class="rule-raw-item"><b>外部跨模型协作与复核</b><small data-rule="externalReviewEnabled"></small></div>
+          <div class="rule-raw-item"><b>强规划·轻执行</b><small data-rule="lightExecutorEnabled"></small></div>
+          <div class="rule-raw-item"><b>大白话回复</b><small data-rule="plainExplainReminderEnabled"></small></div>
+        </div>
+      </details>
     </section>
 
     <!-- 卡片 2：状态与安全自更新 -->
@@ -1108,9 +1146,9 @@
           <span>更新源：<strong id="lbl-update-source-current">自动</strong></span>
         </summary>
         <div class="update-source-pills" role="radiogroup" aria-label="更新源">
-          <button type="button" class="update-source-pill" data-update-source="auto">自动（按语言）</button>
-          <button type="button" class="update-source-pill" data-update-source="official">官方直连</button>
-          <button type="button" class="update-source-pill" data-update-source="cn">国内镜像</button>
+          <button type="button" role="radio" aria-checked="false" class="update-source-pill" data-update-source="auto">自动（按语言）</button>
+          <button type="button" role="radio" aria-checked="false" class="update-source-pill" data-update-source="official">官方直连</button>
+          <button type="button" role="radio" aria-checked="false" class="update-source-pill" data-update-source="cn">国内镜像</button>
         </div>
       </details>
 
@@ -1228,8 +1266,10 @@
       const chkRepro = $("chk-repro");
       const chkAntiBloat = $("chk-antibloat");
       const chkConfirm = $("chk-confirm");
+      const chkDevWorktree = $("chk-dev-worktree");
       const chkExtReview = $("chk-ext-review");
       const extReviewBox = $("ext-review-box");
+      const extLegacyHint = $("ext-legacy-hint");
       const extEffortWrap = $("ext-effort-wrap");
       const extCustomWrap = $("ext-custom-wrap");
       const inpExtCustom = $("inp-ext-custom");
@@ -1253,6 +1293,7 @@
       let lastData = null;
       let currentVersion = "";
       let customDraftMode = false;
+      let customDraftSeq = 0;
       let customInputDirty = false;
       let customInputVersion = 0;
       let mutSeq = 0;
@@ -1488,13 +1529,30 @@
         versionDismissBtn.hidden = !showDismiss;
       }
 
+      const LEGACY_REVIEWER_LABELS = { claude: "Claude" };
+
+      function syncRadioGroup(btns, activeVal, key) {
+        btns.forEach((b) => {
+          const on = b.dataset[key] === activeVal;
+          b.classList.toggle("active", on);
+          b.setAttribute?.("aria-checked", String(on));
+        });
+      }
+
       function renderReviewerControls(settings) {
         const activeReviewer = customDraftMode ? "custom" : (settings.externalReviewer || "auto");
-        reviewerBtns.forEach((b) => b.classList.toggle("active", b.dataset.reviewer === activeReviewer));
-        effortBtns.forEach((b) => b.classList.toggle("active", b.dataset.effort === (settings.externalReviewEffort || "max")));
+        syncRadioGroup(reviewerBtns, activeReviewer, "reviewer");
+        syncRadioGroup(effortBtns, settings.externalReviewEffort || "max", "effort");
         const isCustom = activeReviewer === "custom";
         extEffortWrap.hidden = isCustom;
         extCustomWrap.hidden = !isCustom;
+        if (extLegacyHint) {
+          const legacyLabel = LEGACY_REVIEWER_LABELS[activeReviewer] || "";
+          extLegacyHint.textContent = legacyLabel
+            ? `你之前选的是旧版「${legacyLabel}」，还能继续用；点上面任意按钮就能切换。`
+            : "";
+          extLegacyHint.hidden = !legacyLabel;
+        }
       }
 
       const UPDATE_SOURCE_LABELS = { auto: "自动", official: "官方直连", cn: "国内镜像" };
@@ -1508,6 +1566,7 @@
         chkRepro.checked = s.reproBeforeFixEnabled === true;
         chkAntiBloat.checked = s.antiBloatGuardEnabled === true;
         chkConfirm.checked = s.confirmRequirementsEnabled === true;
+        chkDevWorktree.checked = s.devWorktreeEnabled === true;
         chkExtReview.checked = s.externalReviewEnabled === true;
         chkLightExec.checked = s.lightExecutorEnabled === true;
         chkPlain.checked = s.plainExplainReminderEnabled === true;
@@ -1516,14 +1575,15 @@
           chkRepro.checked,
           chkAntiBloat.checked,
           chkConfirm.checked,
+          chkDevWorktree.checked,
           chkExtReview.checked,
           chkLightExec.checked,
           chkPlain.checked
         ].filter(Boolean).length;
         if (lblSummary) {
           lblSummary.textContent = enabledCount
-            ? `已开启 ${enabledCount} / 6 项工程规则（下次新主会话生效）`
-            : "当前 6 项工程规则均关闭（零额外 Token 开销）";
+            ? `已开启 ${enabledCount} / 7 个开关（下次新开对话生效）`
+            : "当前 7 个开关均关闭（不额外消耗额度）";
         }
 
         extReviewBox.hidden = !chkExtReview.checked;
@@ -1533,7 +1593,7 @@
         }
 
         lightExecBox.hidden = !chkLightExec.checked;
-        lightModelBtns.forEach((b) => b.classList.toggle("active", b.dataset.lightModel === (s.lightExecutorModel || "flash")));
+        syncRadioGroup(lightModelBtns, s.lightExecutorModel || "flash", "lightModel");
 
         const checkEnvLock = data.autoUpdateCheckOverrideReason === "env_disabled" || data.autoUpdateCheckOverrideReason === "env_enabled";
         const installEnvLock = data.autoUpdateInstallOverrideReason === "env_disabled" || data.autoUpdateInstallOverrideReason === "env_enabled";
@@ -1550,6 +1610,7 @@
           const on = b.dataset.updateSource === srcVal;
           b.classList.toggle("active", on);
           b.classList.toggle("is-active", on);
+          b.setAttribute?.("aria-checked", String(on));
         });
       }
 
@@ -1598,6 +1659,7 @@
       function savePatch(patch, toastText = "设置已保存（下次新主会话生效）", { lockEl = null } = {}) {
         const seq = ++mutSeq;
         const customVerAtSubmit = customInputVersion;
+        const draftSeqAtSubmit = customDraftSeq;
         if (lockEl === chkAutoInstall) {
           autoInstallPending += 1;
           chkAutoInstall.disabled = true;
@@ -1622,7 +1684,7 @@
               ? res.data
               : { ...res.data, autoCheckRelease: lastData?.autoCheckRelease ?? null };
             lastData = nextData;
-            if (Object.hasOwn(patch, "externalReviewer")) {
+            if (Object.hasOwn(patch, "externalReviewer") && draftSeqAtSubmit === customDraftSeq) {
               customDraftMode = false;
             }
             if (Object.hasOwn(patch, "externalReviewerCustom") && customVerAtSubmit === customInputVersion) {
@@ -1731,6 +1793,7 @@
       chkRepro.addEventListener("change", () => savePatch({ reproBeforeFixEnabled: chkRepro.checked }));
       chkAntiBloat.addEventListener("change", () => savePatch({ antiBloatGuardEnabled: chkAntiBloat.checked }));
       chkConfirm.addEventListener("change", () => savePatch({ confirmRequirementsEnabled: chkConfirm.checked }));
+      chkDevWorktree.addEventListener("change", () => savePatch({ devWorktreeEnabled: chkDevWorktree.checked }));
       chkExtReview.addEventListener("change", () => savePatch({ externalReviewEnabled: chkExtReview.checked }));
       chkLightExec.addEventListener("change", () => savePatch({ lightExecutorEnabled: chkLightExec.checked }));
       chkPlain.addEventListener("change", () => savePatch({ plainExplainReminderEnabled: chkPlain.checked }));
@@ -1752,17 +1815,33 @@
           if (val === "custom") {
             const saved = (lastData?.settings?.externalReviewerCustom || "").trim();
             if (saved) {
-              savePatch({ externalReviewer: "custom" });
-            } else {
-              customDraftMode = true;
-              renderReviewerControls(lastData?.settings || {});
-              inpExtCustom.focus();
-              showToast("请输入自定义外审偏好后点击保存");
+              return savePatch({ externalReviewer: "custom" });
             }
-            return;
+            customDraftMode = true;
+            const draftSeq = ++customDraftSeq;
+            renderReviewerControls(lastData?.settings || {});
+            inpExtCustom.focus();
+            if (pendingMutations > 0) {
+              return mutationQueue.catch(() => {}).then(() => {
+                if (!customDraftMode || draftSeq !== customDraftSeq) return false;
+                if ((lastData?.settings?.externalReviewerCustom || "").trim()) {
+                  customDraftMode = false;
+                  if (lastData.settings.externalReviewer !== "custom") {
+                    return savePatch({ externalReviewer: "custom" });
+                  }
+                  renderReviewerControls(lastData.settings);
+                  return true;
+                }
+                showToast("请输入自定义外审偏好后点击保存");
+                return false;
+              });
+            }
+            showToast("请输入自定义外审偏好后点击保存");
+            return false;
           }
           customDraftMode = false;
-          savePatch({ externalReviewer: val });
+          customDraftSeq += 1;
+          return savePatch({ externalReviewer: val });
         });
       });
 
@@ -1780,9 +1859,10 @@
         if (!val) {
           showToast("自定义偏好不能为空");
           inpExtCustom.focus();
-          return;
+          return false;
         }
-        savePatch({ externalReviewer: "custom", externalReviewerCustom: val }, "自定义外审偏好已保存");
+        customDraftSeq += 1;
+        return savePatch({ externalReviewer: "custom", externalReviewerCustom: val }, "自定义外审偏好已保存");
       };
       btnSaveExtCustom.addEventListener("click", saveCustomReviewer);
       inpExtCustom.addEventListener("keydown", (ev) => {

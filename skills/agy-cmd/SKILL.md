@@ -1,11 +1,11 @@
 ---
 name: agy-cmd
-description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程规则开关，查 /grill-me、/plan、/swarm、/run-workflow、/compact、外部跨模型复核与桌面端指令差异。
+description: Antigravity 自动路由与斜杠指令参谋：管理 7 个工程规则开关，查 /grill-me、/plan、/swarm、/run-workflow、/compact、外部协作复核、开发工作树与桌面端指令差异。
 ---
 
 # agy-cmd：高阶能力路由与指令参谋（v5.0.5）
 
-组成：常驻规则（`rules/AGENTS.md`）、单钩子（`SessionStart`）、6 开关面板（`sidecar://agy-cmd/panel/`）与按需参考卡。
+组成：常驻规则（`rules/AGENTS.md`）、单钩子（`SessionStart`）、7 开关面板（`sidecar://agy-cmd/panel/`）与按需参考卡。
 
 ## 关键不变量与边界
 
@@ -14,16 +14,17 @@ description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程�
 3. **禁推 CLI 专属指令**：桌面端无 `/undo` `/rewind` `/branch` `/fork` `/clear` `/new` `/resume` `/switch` `/effort` `/codesearch` `/diff` `/statusline` `/title` `/voice` `/exit`（替代见 [commands.md](references/commands.md)）。
 4. **面板链接**：仅引导调参或要求开面板时附 `[agy-cmd 自动路由](sidecar://agy-cmd/panel/)`，纯查指令勿附。
 
-## 一、6 个核心开关（默认全关，新主会话生效）
+## 一、7 个核心开关（默认全关，新主会话生效）
 
-在右侧 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 或 `node skills/agy-cmd/scripts/setup-auto-router.mjs --status` 调节（保存于 `plugin_data/agy-cmd/settings.v5.json`）：
+在右侧 **[agy-cmd 自动路由](sidecar://agy-cmd/panel/)** 或按 [commands.md](references/commands.md) 调节（保存于 `plugin_data/agy-cmd/settings.v5.json`）：
 
 1. **缺陷先复现**：发现的 bug 必须在隔离环境中测试实证，有证据再报告。
 2. **反过度设计**：复用现有测试，不给低频低危场景堆特例，交付前逐块复核全量改动并说明删减点。
-3. **动工前先复述需求**：改文件或派工/外审前，先用大白话复述用户需求、目标与改/不改范围，等确认再继续。
-4. **外部跨模型复核**：方案初稿与改后验证时请外部模型复核，支持只读初审与隔离 worktree（可附临时分支）或独立副本实证测试（禁碰主工作区与本机配置，已开启的前两条标准按原话传入；`auto`/`codex`/`claude`/`orca`/`custom`），主会话复核验收，细则见 [external-review.md](references/external-review.md)。
-5. **强规划 · 轻执行**：方案确认后派内置 1× `self` 轻量模型（`flash`/`flash_lite`/`same_low`）写码跑测，主会话核对验收。
-6. **最终回复用大白话**：专业排查写码，仅最终回复考虑用户宝宝可能听不懂。
+3. **动工前先复述需求**：改文件或派工/外审前，先用大白话复述目标与范围，等确认再继续。
+4. **开发自动建工作树**：改代码前用纯 Git `git worktree` 建隔离树开发跑测，验收经确认后再合并清理。
+5. **外部跨模型协作与复核**：只读初审、隔离分支/副本复现终审，及确认方案后经 Orca 调 Codex 协作（`codex`/`auto`/`orca`/`custom`，兼容 `claude`），见 [external-review.md](references/external-review.md)。
+6. **强规划 · 轻执行**：方案确认后派内置 1× `self` 轻模型（`flash`/`flash_lite`/`same_low`）写码跑测，主会话验收。
+7. **最终回复用大白话**：专业排查写码，仅最终回复考虑用户宝宝可能听不懂。
 
 ## 二、日常开发路由速览
 
@@ -40,7 +41,7 @@ description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程�
 ## 三、按需参考卡
 
 - [commands.md](references/commands.md)（指令对照与 v5 CLI）
-- [external-review.md](references/external-review.md)（外部跨模型复核双档流程、隔离实测与标准协同细则）
+- [external-review.md](references/external-review.md)（外部跨模型协作/复核三档流程、薄化 Orca 规范与纯 Git 开发工作树）
 - [swarm-playbook.md](references/swarm-playbook.md)（Swarm 拆并行判据、选模与模板）
 - [workflow-playbook.md](references/workflow-playbook.md)（Workflow 菱形/猎错模板与顺序分批）
 - [multi-agent-playbooks.md](references/multi-agent-playbooks.md)（多智能体索引）

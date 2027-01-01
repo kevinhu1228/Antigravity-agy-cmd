@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd) <sub>旧版 MCP 服务</sub>
 
-[快速安装](#快速安装) · [6 个核心开关](#6-个核心开关) · [怎么更新](#怎么更新) · [命令行管理](#命令行管理)
+[快速安装](#快速安装) · [7 个核心开关](#7-个核心开关) · [怎么更新](#怎么更新) · [命令行管理](#命令行管理)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 - **纯 Node.js 20+ 单源**：移除 Go 双端构建与 6 平台原生包，统一发行单个通用包 `agy-cmd-node-v5.0.5.zip`。
 - **仅 1 个 `SessionStart` 钩子**：零每步工具/轮次拦截，零会话状态机与日志尾扫，全关时零 Token 开销。
-- **6 个清晰可控的工程开关**：全默认关闭，右侧边栏面板（`sidecar://agy-cmd/panel/`）一键开关，新主会话生效。
+- **7 个清晰可控的工程开关**：全默认关闭，右侧边栏面板（`sidecar://agy-cmd/panel/`）一键开关，新主会话生效。
 - **统一强制 Ed25519 + SHA-256 验签自更新**：支持手动点击更新与后台定时查新 / 同主版静默安装，失败自动回滚。
 
 ---
@@ -46,16 +46,17 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.
 
 ---
 
-## 6 个核心开关
+## 7 个核心开关
 
-右侧边栏 **agy-cmd 自动路由** 面板（`sidecar://agy-cmd/panel/`）会显示每条规则的原文。保存外审偏好或切换轻量模型后，预览会同步变化。设置保存在 `plugin_data/agy-cmd/settings.v5.json`。
+右侧边栏 **agy-cmd 自动路由** 面板（`sidecar://agy-cmd/panel/`）用通俗大白话展示开关说明，并在底部折叠栏实时同步发给 AI 的规则原文。设置保存在 `plugin_data/agy-cmd/settings.v5.json`。
 
-1. **缺陷先复现**：修运行时问题前先在授权内实测复现留证，证据不足先核查不瞎改。
+1. **缺陷先复现**：发现的 bug 必须在隔离环境中测试实证，有证据再报告。
 2. **反过度设计**：优先复用现有测试，不给低频低危场景堆特例，交付前逐块复核全量 diff 并说明删减点。
-3. **动工前先复述需求** 可先只读查看代码。改文件、派工或发起外审前先复述目标和范围，等用户确认再继续。
-4. **外部跨模型复核** 在方案初稿和改后验证时请外部模型复核，支持只读初审以及在隔离 worktree（可附临时分支）或独立副本中跑真实测试复现（禁碰主工作区与本机配置，已开启的前两条标准按原话传入）。支持 `auto`、`codex`、`claude`、`orca` 和 `custom`，详见[外审操作细则](skills/agy-cmd/references/external-review.md)。
-5. **强规划 · 轻执行**：方案确认后直接用内置 1× `self` 轻量模型（`flash` / `flash_lite` / `same_low`）写码跑测，主会话核对全量改动并验收。
-6. **大白话回复** 思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清。
+3. **动工前先复述需求**：可先只读查看代码；改文件、派工或发起外审前先复述目标和范围，等用户确认再继续。
+4. **开发自动建工作树**：正式改代码前用纯 Git `git worktree` 建隔离工作树开发跑测，不动主工作区；验收汇报并经用户确认后再合并回主分支并清理。
+5. **外部跨模型协作与复核**：支持方案只读初审、修前隔离复现与改后隔离终审，并仅在用户确认包含外部协作写码/排查的方案后，经 Orca 优先调 Codex 在隔离工作树协作（面板提供 `codex` / `auto` / `orca` / `custom` 四个通道，兼容旧 `claude` 配置），详见[外部协作与工作树细则](skills/agy-cmd/references/external-review.md)。
+6. **强规划 · 轻执行**：方案确认后直接用内置 1× `self` 轻量模型（`flash` / `flash_lite` / `same_low`）写码跑测，主会话核对全量改动并验收。
+7. **大白话回复**：思考、排查、写码与验证保持完整专业深度，仅最终回复用通俗大白话讲清。
 
 > **能力边界说明**：v5 移除了 `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop` 钩子及 `transcript.jsonl` 扫描，不再提供逐次工具硬拦截或自动续跑状态机；子智能体与 Worker 自动跳过。
 
@@ -78,7 +79,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --status
 
 # 开关工程规则（示例）
 node skills/agy-cmd/scripts/setup-auto-router.mjs --repro-before-fix on --anti-bloat-guard on
-node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on --plain-explain on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on --dev-worktree on --plain-explain on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer codex --external-review-effort codex_63_ultra
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor on --light-executor-model flash
 

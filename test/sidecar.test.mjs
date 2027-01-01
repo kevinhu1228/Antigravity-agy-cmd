@@ -38,7 +38,7 @@ function makeTmpDir(prefix = "agy-cmd-v5-sc-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409", async () => {
+test("Sidecar SDK route registration, 7 switches API, invalid 400 & corrupt 409", async () => {
   resetUpdateRuntimeFlags();
   const dir = makeTmpDir();
   try {
@@ -77,7 +77,18 @@ test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409"
     assert.equal(initial.settings.reproBeforeFixEnabled, false);
 
     const rows = [...html.matchAll(/<b>([^<]+)<\/b>\s*<small data-rule="(\w+)">/g)];
-    assert.equal(rows.length, 6);
+    assert.deepEqual(
+      rows.map(([, , key]) => key),
+      [
+        "reproBeforeFixEnabled",
+        "antiBloatGuardEnabled",
+        "confirmRequirementsEnabled",
+        "devWorktreeEnabled",
+        "externalReviewEnabled",
+        "lightExecutorEnabled",
+        "plainExplainReminderEnabled"
+      ]
+    );
     const allOn = Object.fromEntries(rows.map(([, , key]) => [key, true]));
     function checkPreviews(state) {
       const prompts = buildSessionStartRules({ ...state.settings, ...allOn });
@@ -91,6 +102,7 @@ test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409"
 
     const updated = apis.get("POST /api/settings")({
       reproBeforeFixEnabled: true,
+      devWorktreeEnabled: true,
       externalReviewEnabled: true,
       externalReviewer: "custom",
       externalReviewerCustom: "用本地异构模型审边界并在隔离目录跑测",
@@ -99,6 +111,7 @@ test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409"
     });
     assert.equal(updated.ok, true);
     assert.equal(updated.settings.reproBeforeFixEnabled, true);
+    assert.equal(updated.settings.devWorktreeEnabled, true);
     assert.equal(updated.settings.externalReviewer, "custom");
     assert.equal(updated.settings.externalReviewerCustom, "用本地异构模型审边界并在隔离目录跑测");
     checkPreviews(updated);
@@ -145,16 +158,16 @@ test("Panel index.html: strict Source Han Sans CN font compliance, valid script,
 
   const rendered = renderPanelHtml();
   assert.ok(rendered.includes(`<span class="ver-pill">v${REPO_VERSION}</span>`));
-  for (const reviewer of ["codex", "claude", "orca", "custom"]) {
-    assert.match(
-      rendered,
-      new RegExp(
-        `<button\\b[^>]*data-reviewer="${reviewer}"[^>]*>(?:(?!</button>)[\\s\\S])*?支持只读审查与隔离环境实测(?:(?!</button>)[\\s\\S])*?</button>`
-      ),
-      `panel ${reviewer} channel must describe read-only + isolated testing`
-    );
-  }
-  assert.match(rendered, /<div class="gate-sub-hint"[^>]*>[^<]*支持只读审查与隔离环境实测[^<]*<\/div>/);
+  const renderedReviewers = [...rendered.matchAll(/data-reviewer="([^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual(renderedReviewers, ["codex", "auto", "orca", "custom"]);
+  assert.doesNotMatch(rendered, /seg-btn-wide/, "unused wide reviewer button style must be removed");
+  assert.match(rendered, /id="chk-dev-worktree"/);
+  assert.match(rendered, /id="ext-legacy-hint"/);
+  assert.match(rendered, /<details id="rule-preview-fold" class="update-source-fold">/);
+  assert.doesNotMatch(rendered, /\.row-text small\[data-rule\]/, "stale rule-preview selector must be removed");
+  assert.match(rendered, /\.rule-raw-item small \{[\s\S]*?white-space: pre-wrap;[\s\S]*?overflow-wrap: anywhere;/);
+  assert.match(rendered, /role="radio" aria-checked="false" class="seg-btn" data-reviewer="codex"/);
+  assert.match(rendered, /<div class="gate-sub-hint"[^>]*>[^<]*不会拼进命令行[^<]*不允许改你主目录和本机配置[^<]*<\/div>/);
   assert.doesNotMatch(
     rendered,
     /只读 CLI 或 Orca|只读工具集或 Orca|异构只读审查员|纯文本只读审查偏好|自定义只读审查偏好|自定义只读偏好/,
@@ -209,17 +222,17 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
     "version-banner", "version-status-text", "version-detail-text",
     "version-update-btn", "version-release-link", "version-dismiss-btn",
     "version-check-btn", "version-check-dot", "version-check-label",
-    "chk-repro", "chk-antibloat", "chk-confirm", "chk-ext-review",
-    "ext-review-box", "ext-effort-wrap", "ext-custom-wrap",
+    "chk-repro", "chk-antibloat", "chk-confirm", "chk-dev-worktree", "chk-ext-review",
+    "ext-review-box", "ext-legacy-hint", "ext-effort-wrap", "ext-custom-wrap",
     "inp-ext-custom", "btn-save-ext-custom",
     "chk-light-exec", "light-exec-box", "chk-plain",
-    "chk-auto-check", "chk-auto-install", "toast"
+    "chk-auto-check", "chk-auto-install", "lbl-summary", "toast"
   ]) {
     makeEl(id);
   }
   const verPill = makeEl("ver-pill");
   const reviewPreview = makeEl("", { dataset: { rule: "externalReviewEnabled" } });
-  const reviewerBtns = ["auto", "codex", "claude", "orca", "custom"].map((v) => makeEl("", { dataset: { reviewer: v } }));
+  const reviewerBtns = ["codex", "auto", "orca", "custom"].map((v) => makeEl("", { dataset: { reviewer: v } }));
   const effortBtns = ["max", "default", "codex_63_ultra"].map((v) => makeEl("", { dataset: { effort: v } }));
   const lightModelBtns = ["flash", "flash_lite", "same_low"].map((v) => makeEl("", { dataset: { lightModel: v } }));
   const updateSourceBtns = ["auto", "official", "cn"].map((v) => makeEl("", { dataset: { updateSource: v } }));
@@ -229,6 +242,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
     reproBeforeFixEnabled: false,
     antiBloatGuardEnabled: false,
     confirmRequirementsEnabled: false,
+    devWorktreeEnabled: false,
     externalReviewEnabled: true,
     externalReviewer: "custom",
     externalReviewEffort: "max",
@@ -244,6 +258,7 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   const settingsOrder = [];
   let mode = "queue";
   let failNextRepro = false;
+  let failNextCustomReviewer = false;
   let failNextSettings409 = false;
   let delayNextSettingsMs = 0;
   let delayNextStateMs = 0;
@@ -303,6 +318,13 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
         failNextSettings409 = false;
         return { ok: false, status: 409, json: async () => ({ ok: false, code: "SETTINGS_CORRUPT", error: "settings broken" }) };
       }
+      if (failNextCustomReviewer && body.externalReviewer === "custom" && !Object.hasOwn(body, "externalReviewerCustom")) {
+        failNextCustomReviewer = false;
+        return { ok: false, status: 503, json: async () => ({ ok: false, error: "settings lock timeout" }) };
+      }
+      if (typeof body.externalReviewerCustom === "string" && /[\t\r\n]/.test(body.externalReviewerCustom)) {
+        return { ok: false, status: 400, json: async () => ({ ok: false, error: "自定义外审偏好不能包含换行或控制字符。" }) };
+      }
       if (failNextRepro && Object.hasOwn(body, "reproBeforeFixEnabled")) {
         failNextRepro = false;
         return { ok: false, status: 500, json: async () => ({ ok: false, error: "disk error" }) };
@@ -360,7 +382,46 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   vm.runInNewContext(scriptCode, sandbox);
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(colorScheme, "dark", "legacy --surface-bg dark host variable must activate dark theme");
-  assert.equal(`[agy-cmd 外部跨模型复核] ${reviewPreview.textContent}`, buildExternalReviewRule(backendSettings));
+  assert.equal(`[agy-cmd 外部跨模型协作与复核] ${reviewPreview.textContent}`, buildExternalReviewRule(backendSettings));
+  assert.match(elements.get("lbl-summary").textContent, /已开启 1 \/ 7 个开关/);
+
+  // 0. Toggling devWorktreeEnabled updates backend and 7-switch summary counter cleanly
+  const chkDevWorktree = elements.get("chk-dev-worktree");
+  chkDevWorktree.checked = true;
+  await chkDevWorktree.trigger("change");
+  assert.equal(backendSettings.devWorktreeEnabled, true);
+  assert.match(elements.get("lbl-summary").textContent, /已开启 2 \/ 7 个开关/);
+  chkDevWorktree.checked = false;
+  await chkDevWorktree.trigger("change");
+  assert.equal(backendSettings.devWorktreeEnabled, false);
+
+  // 0b. Legacy claude channel shows compatibility hint & effort buttons; clicking empty custom hides hint in draft mode
+  // Also verifies entering empty custom draft while an earlier reviewer save is in flight stays in draft mode
+  backendSettings.externalReviewer = "claude";
+  backendSettings.externalReviewerCustom = "";
+  pollFn();
+  await new Promise((r) => setTimeout(r, 10));
+  const legacyHint = elements.get("ext-legacy-hint");
+  assert.equal(legacyHint.hidden, false);
+  assert.match(legacyHint.textContent, /Claude/);
+  assert.equal(elements.get("ext-effort-wrap").hidden, false);
+  delayNextSettingsMs = 25;
+  const pSlowOrca = reviewerBtns.find((b) => b.dataset.reviewer === "orca").trigger("click");
+  const customBtnInitial = reviewerBtns.find((b) => b.dataset.reviewer === "custom");
+  const pDraftCheck = customBtnInitial.trigger("click");
+  assert.equal(legacyHint.hidden, true, "custom draft mode must hide legacy reviewer hint");
+  assert.equal(elements.get("ext-custom-wrap").hidden, false);
+  assert.equal(elements.get("ext-effort-wrap").hidden, true);
+  await Promise.all([pSlowOrca, pDraftCheck]);
+  assert.equal(elements.get("ext-custom-wrap").hidden, false, "in-flight reviewer save must not kick user out of custom draft");
+  assert.equal(legacyHint.hidden, true);
+  // Restore custom saved state and clear settingsOrder before test 1
+  backendSettings.externalReviewer = "custom";
+  backendSettings.externalReviewerCustom = "旧偏好";
+  pollFn();
+  await new Promise((r) => setTimeout(r, 10));
+  await customBtnInitial.trigger("click");
+  settingsOrder.length = 0;
 
   // 1. Rapid ON -> OFF on autoUpdateInstall: serialized queue ensures backend ends FALSE
   const chkInstall = elements.get("chk-auto-install");
@@ -384,12 +445,12 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   chkInstall.checked = true;
   const pInstallOk = chkInstall.trigger("change");
   const customBtn = reviewerBtns.find((b) => b.dataset.reviewer === "custom");
-  await customBtn.trigger("click");
+  const pCustomDraft = customBtn.trigger("click");
   assert.equal(chkInstall.disabled, true, "clicking custom reviewer mid-save must keep chkInstall disabled");
   const chkRepro = elements.get("chk-repro");
   chkRepro.checked = true;
   const pReproFail = chkRepro.trigger("change");
-  await Promise.all([pInstallOk, pReproFail]);
+  await Promise.all([pInstallOk, pCustomDraft, pReproFail]);
   assert.equal(backendSettings.autoUpdateInstall, true);
   assert.equal(chkInstall.checked, true);
   assert.equal(chkRepro.checked, false);
@@ -405,29 +466,67 @@ test("Panel index.html runtime: serializes rapid toggles, recovers from fetch th
   inpCustom.value = "提交期间继续输入的新草稿";
   await inpCustom.trigger("input");
   await pSaveOld;
-  await new Promise((r) => setTimeout(r, 45));
   chkRepro.checked = true;
   await chkRepro.trigger("change");
   assert.equal(inpCustom.value, "提交期间继续输入的新草稿");
   assert.match(reviewPreview.textContent, /正在提交的旧草稿/);
 
-  // 2b. Rapid B -> Codex -> Custom switch MUST NOT overwrite newly saved B with stale A
-  backendSettings.externalReviewer = "custom";
-  backendSettings.externalReviewerCustom = "偏好A";
+  // 2b. Rapid B -> Orca -> Custom switch (both existing preference A and first-time empty preference) keeps Custom + B
+  const orcaBtn = reviewerBtns.find((b) => b.dataset.reviewer === "orca");
+  for (const [initReviewer, initCustom] of [["custom", "偏好A"], ["auto", ""]]) {
+    backendSettings.externalReviewer = initReviewer;
+    backendSettings.externalReviewerCustom = initCustom;
+    pollFn();
+    await new Promise((r) => setTimeout(r, 10));
+    if (!initCustom) await customBtn.trigger("click");
+    inpCustom.value = "偏好B";
+    await inpCustom.trigger("input");
+    delayNextSettingsMs = 30;
+    const pSaveB = btnSaveCustom.trigger("click");
+    const pOrca = orcaBtn.trigger("click");
+    const pCustomBack = customBtn.trigger("click");
+    await Promise.all([pSaveB, pOrca, pCustomBack]);
+    assert.equal(backendSettings.externalReviewer, "custom", `init=${initReviewer} must land on custom`);
+    assert.equal(backendSettings.externalReviewerCustom, "偏好B");
+    assert.equal(inpCustom.value, "偏好B");
+  }
+
+  // 2c. Failed follow-up rolls UI back to saved Orca; queued new save cancels stale follow-up so failure toast survives
+  backendSettings.externalReviewer = "auto";
+  backendSettings.externalReviewerCustom = "";
   pollFn();
   await new Promise((r) => setTimeout(r, 10));
+  await customBtn.trigger("click");
   inpCustom.value = "偏好B";
   await inpCustom.trigger("input");
-  delayNextSettingsMs = 30;
-  const pSaveB = btnSaveCustom.trigger("click");
-  const codexBtn = reviewerBtns.find((b) => b.dataset.reviewer === "codex");
-  const pCodex = codexBtn.trigger("click");
-  const pCustomBack = customBtn.trigger("click");
-  await Promise.all([pSaveB, pCodex, pCustomBack]);
-  await new Promise((r) => setTimeout(r, 60));
-  assert.equal(backendSettings.externalReviewer, "custom");
+  delayNextSettingsMs = 25;
+  failNextCustomReviewer = true;
+  const pFailFollowSave = btnSaveCustom.trigger("click");
+  const pFailFollowOrca = orcaBtn.trigger("click");
+  const pFailFollowCustom = customBtn.trigger("click");
+  await Promise.all([pFailFollowSave, pFailFollowOrca, pFailFollowCustom]);
+  assert.equal(backendSettings.externalReviewer, "orca");
+  assert.equal(orcaBtn.classList.contains("active"), true, "failed follow-up must roll UI back to orca");
+  assert.equal(customBtn.classList.contains("active"), false);
+
+  backendSettings.externalReviewer = "auto";
+  backendSettings.externalReviewerCustom = "";
+  pollFn();
+  await new Promise((r) => setTimeout(r, 10));
+  await customBtn.trigger("click");
+  inpCustom.value = "偏好B";
+  await inpCustom.trigger("input");
+  delayNextSettingsMs = 25;
+  const pCancelB = btnSaveCustom.trigger("click");
+  const pCancelOrca = orcaBtn.trigger("click");
+  const pCancelCustom = customBtn.trigger("click");
+  inpCustom.value = "bad\tval";
+  await inpCustom.trigger("input");
+  const pCancelC = btnSaveCustom.trigger("click");
+  await Promise.all([pCancelB, pCancelOrca, pCancelCustom, pCancelC]);
+  assert.equal(backendSettings.externalReviewer, "orca", "cancelled follow-up must not overwrite failed save");
   assert.equal(backendSettings.externalReviewerCustom, "偏好B");
-  assert.equal(inpCustom.value, "偏好B");
+  assert.match(elements.get("toast").textContent, /保存失败/);
 
   // 3. After update to 5.0.1, checking again for 5.0.2 resets updated state (no false "已安全更新至 v5.0.2")
   const btnCheck = elements.get("version-check-btn");

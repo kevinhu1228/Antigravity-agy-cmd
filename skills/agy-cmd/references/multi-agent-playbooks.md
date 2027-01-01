@@ -4,5 +4,5 @@
 
 - **Swarm 拆并行判据、选模、协议与实战模板** → [swarm-playbook.md](swarm-playbook.md)
 - **Workflow 菱形/猎错模板与顺序分批** → [workflow-playbook.md](workflow-playbook.md)
-- **外部跨模型复核双档流程、通道与隔离实测红线** → [external-review.md](external-review.md)
+- **外部跨模型协作/复核三档流程、薄化 Orca 规范与纯 Git 开发工作树** → [external-review.md](external-review.md)
 - **桌面端 / IDE 指令速查矩阵与 v5 CLI 管理** → [commands.md](commands.md)

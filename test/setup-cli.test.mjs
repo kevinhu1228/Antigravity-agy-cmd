@@ -266,7 +266,7 @@ test("Migration from old Go/Node plugin dir: replaces cleanly, preserves enabled
   }
 });
 
-test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero error", () => {
+test("CLI flags: updates 7 switches, preserves legacy reviewer compat, rejects retired v4 flags with non-zero error", () => {
   const base = makeTmpDir();
   const configDir = path.join(base, "config");
   const stateDir = path.join(base, "state");
@@ -278,12 +278,14 @@ test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero erro
       stateDir,
       "--repro-before-fix",
       "on",
+      "--dev-worktree",
+      "on",
       "--external-review",
       "on",
       "--external-reviewer",
-      "custom",
-      "--external-reviewer-custom",
-      "本地异构模型审边界并在隔离目录跑测",
+      "orca",
+      "--external-review-effort",
+      "codex_63_ultra",
       "--light-executor",
       "on",
       "--light-executor-model",
@@ -295,12 +297,26 @@ test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero erro
     assert.equal(out.ok, true);
     const s = readSettings(stateDir, { strict: true });
     assert.equal(s.reproBeforeFixEnabled, true);
+    assert.equal(s.devWorktreeEnabled, true);
     assert.equal(s.externalReviewEnabled, true);
-    assert.equal(s.externalReviewer, "custom");
-    assert.equal(s.externalReviewerCustom, "本地异构模型审边界并在隔离目录跑测");
+    assert.equal(s.externalReviewer, "orca");
+    assert.equal(s.externalReviewEffort, "codex_63_ultra");
     assert.equal(s.lightExecutorEnabled, true);
     assert.equal(s.lightExecutorModel, "flash_lite");
     assert.equal(s.plainExplainReminderEnabled, true);
+
+    // Custom reviewer & legacy claude channel both remain valid
+    runCli([
+      "--state-dir",
+      stateDir,
+      "--external-reviewer",
+      "custom",
+      "--external-reviewer-custom",
+      "本地异构模型审边界并在隔离目录跑测"
+    ]);
+    assert.equal(readSettings(stateDir, { strict: true }).externalReviewerCustom, "本地异构模型审边界并在隔离目录跑测");
+    runCli(["--state-dir", stateDir, "--external-reviewer", "claude"]);
+    assert.equal(readSettings(stateDir, { strict: true }).externalReviewer, "claude");
 
     const helpLines = [];
     const origLog = console.log;
@@ -311,6 +327,8 @@ test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero erro
       console.log = origLog;
     }
     const helpOut = helpLines.join("\n");
+    assert.match(helpOut, /--dev-worktree/);
+    assert.match(helpOut, /<codex\|auto\|orca\|custom>/);
     assert.match(helpOut, /自定义外审偏好/);
     assert.doesNotMatch(helpOut, /自定义只读审查偏好/);
 

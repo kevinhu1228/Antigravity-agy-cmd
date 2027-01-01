@@ -3,7 +3,7 @@
 ## Architecture
 - Pure Node.js 20+ ESM, zero third-party npm dependencies.
 - Single lifecycle hook (`SessionStart` via `hooks/bootstrap.mjs` -> `hooks/session-start.mjs`) reading `plugin_data/agy-cmd/settings.v5.json` (read-only whitelist fallback from legacy `settings.json` when `settings.v5.json` does not exist).
-- Sidecar panel (`sidecars/panel/`) serves 6 core switches, version check, and unconditional Ed25519 + SHA-256 verified self-update with atomic rollback.
+- Sidecar panel (`sidecars/panel/`) serves opt-in core switches, version check, and unconditional Ed25519 + SHA-256 verified self-update with atomic rollback.
 - Single universal release archive: `agy-cmd-node-v<VER>.zip`.
 
 ## Signed update channels
@@ -29,7 +29,7 @@ supplied with the original release stay in place. Check the workflow and
 - `hooks/`: `bootstrap.mjs`, `session-start.mjs`, and `hooks/lib/{paths,fs-atomic,settings,rules}.mjs`.
 - `rules/AGENTS.md`: End-user always-on routing prefix; must stay within `prefix:budget`. Never put repo dev notes here.
 - `skills/agy-cmd/`: On-demand advisor (`SKILL.md`), reference cards (`references/`), and thin CLI (`scripts/setup-auto-router.mjs`). Never add `agents/` (`#1890` 4× quota trap).
-- `sidecars/panel/`: Sidecar SDK runtime, 6-switch HTML UI, Ed25519 signature verifier, safe ZIP extractor, and rollback updater (`bundle-manifest.json` defines the strict release whitelist; `test/` is excluded).
+- `sidecars/panel/`: Sidecar SDK runtime, switch panel HTML UI, Ed25519 signature verifier, safe ZIP extractor, and rollback updater (`bundle-manifest.json` defines the strict release whitelist; `test/` is excluded).
 - `scripts/`: `sync-version.mjs`, `check-prefix-budget.mjs`, `pack-release.mjs`, `sign-manifest.mjs`, `installer-zip-helper.mjs` (never bundled into release ZIP).
 - `test/`: Pure-Node tests (`node --test`); always run in isolated temp directories and never touch `~/.gemini/config/`.
 

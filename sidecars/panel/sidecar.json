@@ -3,7 +3,7 @@
   "args": ["server.mjs"],
   "restart_policy": "always",
   "display_name": "agy-cmd 自动路由",
-  "description": "管理 agy-cmd 的 6 个工程规则开关（缺陷先复现、反过度设计、动工前先复述需求、外部跨模型复核、强规划·轻执行、最终回复大白话）与安全在线自更新。",
+  "description": "管理 agy-cmd 的工程规则开关（缺陷先复现、反过度设计、动工前先复述需求、开发自动建工作树、外部跨模型协作与复核、强规划·轻执行、最终回复大白话）与安全在线自更新。",
   "has_web_ui": true,
   "agent_permissions": {
     "allows_user_interactions": true

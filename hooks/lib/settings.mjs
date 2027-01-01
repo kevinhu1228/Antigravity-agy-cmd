@@ -22,6 +22,7 @@ const BOOLEAN_KEYS = Object.freeze([
   "reproBeforeFixEnabled",
   "antiBloatGuardEnabled",
   "confirmRequirementsEnabled",
+  "devWorktreeEnabled",
   "externalReviewEnabled",
   "lightExecutorEnabled",
   "plainExplainReminderEnabled",
@@ -69,6 +70,7 @@ export function createDefaultSettings() {
     reproBeforeFixEnabled: false,
     antiBloatGuardEnabled: false,
     confirmRequirementsEnabled: false,
+    devWorktreeEnabled: false,
     externalReviewEnabled: false,
     externalReviewer: "auto",
     externalReviewEffort: "max",
@@ -161,6 +163,7 @@ export function normalizeSettings(raw = {}) {
     reproBeforeFixEnabled: src.reproBeforeFixEnabled === true,
     antiBloatGuardEnabled: src.antiBloatGuardEnabled === true,
     confirmRequirementsEnabled: src.confirmRequirementsEnabled === true,
+    devWorktreeEnabled: src.devWorktreeEnabled === true,
     externalReviewEnabled: src.externalReviewEnabled === true,
     externalReviewer: VALID_EXTERNAL_REVIEWERS.has(src.externalReviewer)
       ? src.externalReviewer

@@ -4,7 +4,7 @@
  *   --install  Install/upgrade plugin bundle with 4 safety guards & .bak rollback
  *   --remove   Disable plugin in config.json (never deletes settings files)
  *   --status   Show plugin install state and current settings.v5.json
- *   6 switches & update preferences (single-source via hooks/lib/settings.mjs)
+ *   opt-in switches & update preferences (single-source via hooks/lib/settings.mjs)
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -390,6 +390,7 @@ const ON_OFF_FLAGS = new Map([
   ["--repro-before-fix", "reproBeforeFixEnabled"],
   ["--anti-bloat-guard", "antiBloatGuardEnabled"],
   ["--confirm-requirements", "confirmRequirementsEnabled"],
+  ["--dev-worktree", "devWorktreeEnabled"],
   ["--external-review", "externalReviewEnabled"],
   ["--light-executor", "lightExecutorEnabled"],
   ["--plain-explain", "plainExplainReminderEnabled"],
@@ -424,12 +425,13 @@ function printHelp() {
   --remove                           在 config.json 停用插件（不删除用户配置文件）
   --json                             以 JSON 格式输出结果
 
-6 个开关与更新选项:
+7 个开关与更新选项:
   --repro-before-fix <on|off>        缺陷先复现
   --anti-bloat-guard <on|off>        反过度设计
   --confirm-requirements <on|off>    动工前先复述需求
-  --external-review <on|off>         外部跨模型复核
-  --external-reviewer <auto|codex|claude|orca|custom>
+  --dev-worktree <on|off>            开发自动建工作树（纯 Git worktree）
+  --external-review <on|off>         外部跨模型协作与复核
+  --external-reviewer <codex|auto|orca|custom>  （兼容旧值 claude）
   --external-review-effort <max|default|codex_63_ultra>
   --external-reviewer-custom <文本>  自定义外审偏好（≤160字，无控制字符）
   --light-executor <on|off>          强规划 · 轻执行
@@ -525,7 +527,7 @@ export function runCli(argv = process.argv.slice(2), env = process.env) {
     if (result.backupCleanupWarning) {
       console.warn(`[agy-cmd] 注意：${result.backupCleanupWarning}`);
     }
-    console.log("[agy-cmd] 请重启 Antigravity 生效，右侧【agy-cmd 自动路由】面板可按需开启 6 个工程开关。");
+    console.log("[agy-cmd] 请重启 Antigravity 生效，右侧【agy-cmd 自动路由】面板可按需开启工程规则开关。");
   } else if (action === "--remove") {
     console.log(`[agy-cmd] 已在 ${result.configPath} 停用插件（原有配置未删除）。`);
   } else if (hasPatch) {

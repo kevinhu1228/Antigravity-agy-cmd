@@ -10,7 +10,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-10b981.svg)](LICENSE) [![Glama MCP](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd/badges/score.svg)](https://glama.ai/mcp/servers/zou172866/Antigravity-agy-cmd) <sub>Legacy MCP server</sub>
 
-[Quick Install](#quick-install) · [6 Core Switches](#6-core-switches) · [How to Update](#how-to-update) · [CLI Management](#cli-management)
+[Quick Install](#quick-install) · [7 Core Switches](#7-core-switches) · [How to Update](#how-to-update) · [CLI Management](#cli-management)
 
 </div>
 
@@ -20,7 +20,7 @@
 
 - **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.5.zip`).
 - **Single `SessionStart` hook**: zero per-tool or per-turn hot-path hooks, zero session state machines or transcript scans, zero token overhead when all switches are off.
-- **6 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
+- **7 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
 - **Mandatory Ed25519 + SHA-256 verified self-update**: both manual and scheduled background same-major updates enforce manifest signature and archive digest verification with atomic rollback.
 
 ---
@@ -46,16 +46,17 @@ curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.
 
 ---
 
-## 6 Core Switches
+## 7 Core Switches
 
-The **agy-cmd** panel (`sidecar://agy-cmd/panel/`) previews the exact text of each rule. The preview reflects the saved reviewer and executor settings in `plugin_data/agy-cmd/settings.v5.json`.
+The **agy-cmd** panel (`sidecar://agy-cmd/panel/`) displays plain-language switch descriptions with a collapsible preview of the exact rules injected into the model. Settings are saved in `plugin_data/agy-cmd/settings.v5.json`.
 
 1. **Reproduce Before Fix**: reproduce runtime bugs with isolated evidence before editing.
-2. **Anti-Bloat Guard**: reuse existing tests, avoid low-frequency special cases, and review full diffs before delivery.
-3. **Confirm Requirements First**. Restate the goal and scope and wait for confirmation before editing files, delegating or requesting a review.
-4. **External Cross-Model Review**. Request feedback on the draft plan and during verification, supporting read-only static review and real verification tests in an isolated worktree (optionally on a temp branch) or independent temp copy (never touching the main workspace or local config; forwards enabled first two rules verbatim). See [the review guide](skills/agy-cmd/references/external-review.md) for `auto`, `codex`, `claude`, `orca`, and `custom` options.
-5. **Plan-High · Execute-Light**: dispatch built-in 1× `self` lightweight models (`flash` / `flash_lite` / `same_low`) after plan approval while the main session verifies all changes.
-6. **Plain-Language Final Reply**: keep full technical depth during analysis and coding, and summarize the final reply in plain everyday language.
+2. **Anti-Bloat Guard**: reuse existing tests, avoid low-frequency, low-risk special cases, and review full diffs before delivery.
+3. **Confirm Requirements First**: restate the goal and scope and wait for confirmation before editing files, delegating, or requesting a review.
+4. **Auto Dev Worktree**: create an isolated pure-Git `git worktree` before coding edits so the main workspace stays untouched; report verification evidence and merge back only after user confirmation.
+5. **External Cross-Model Collaboration & Review**: read-only draft review, isolated pre-fix reproduction and post-change verification, plus (only after the user explicitly approves a plan that includes external coding/debugging collaboration) Orca-routed Codex collaboration in an isolated worktree. Panel provides 4 direct channels (`codex` / `auto` / `orca` / `custom`) with backward compatibility for legacy `claude` configs; see [the guide](skills/agy-cmd/references/external-review.md).
+6. **Plan-High · Execute-Light**: dispatch built-in 1× `self` lightweight models (`flash` / `flash_lite` / `same_low`) after plan approval while the main session verifies all changes.
+7. **Plain-Language Final Reply**: keep full technical depth during analysis and coding, and summarize the final reply in plain everyday language.
 
 > **Scope note**: v5 removes `PreToolUse` / `PostToolUse` / `PreInvocation` / `Stop` hooks and `transcript.jsonl` scanning, so it does not perform per-tool hard blocks or Stop auto-retry loops. Subagents and workers are automatically skipped.
 
@@ -78,7 +79,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --status
 
 # Toggle switches
 node skills/agy-cmd/scripts/setup-auto-router.mjs --repro-before-fix on --anti-bloat-guard on
-node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on --plain-explain on
+node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on --dev-worktree on --plain-explain on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer codex --external-review-effort codex_63_ultra
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor on --light-executor-model flash
 

@@ -4,6 +4,7 @@ import { getUpdateMarkerStatus, UPDATE_MARKER_NAME } from "../../hooks/lib/fs-at
 import {
   ANTI_BLOAT_GUARD_RULE,
   CONFIRM_REQUIREMENTS_RULE,
+  DEV_WORKTREE_RULE,
   PLAIN_EXPLAIN_RULE,
   REPRO_BEFORE_FIX_RULE,
   buildExternalReviewRule,
@@ -216,6 +217,7 @@ export function buildPanelStatePayload(
       reproBeforeFixEnabled: REPRO_BEFORE_FIX_RULE,
       antiBloatGuardEnabled: ANTI_BLOAT_GUARD_RULE,
       confirmRequirementsEnabled: CONFIRM_REQUIREMENTS_RULE,
+      devWorktreeEnabled: DEV_WORKTREE_RULE,
       externalReviewEnabled: buildExternalReviewRule(settings),
       lightExecutorEnabled: buildLightExecutorRule(settings),
       plainExplainReminderEnabled: PLAIN_EXPLAIN_RULE

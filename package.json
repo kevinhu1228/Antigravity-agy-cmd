@@ -4,7 +4,7 @@
   "license": "MIT",
   "private": true,
   "type": "module",
-  "description": "Pure Node 20+ Google Antigravity Desktop/IDE plugin: concise routing rules, single SessionStart hook with 6 opt-in engineering rule switches, right-hand panel, and Ed25519 + SHA-256 verified self-update.",
+  "description": "Pure Node 20+ Google Antigravity Desktop/IDE plugin: concise routing rules, single SessionStart hook with opt-in engineering rule switches, right-hand panel, and Ed25519 + SHA-256 verified self-update.",
   "homepage": "https://github.com/zou172866/Antigravity-agy-cmd#readme",
   "repository": {
     "type": "git",
