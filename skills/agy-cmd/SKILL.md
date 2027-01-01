@@ -3,7 +3,7 @@ name: agy-cmd
 description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程规则开关，查 /grill-me、/plan、/swarm、/run-workflow、/compact、外部跨模型复核与桌面端指令差异。
 ---
 
-# agy-cmd：高阶能力路由与指令参谋（v5.0.4）
+# agy-cmd：高阶能力路由与指令参谋（v5.0.5）
 
 组成：常驻规则（`rules/AGENTS.md`）、单钩子（`SessionStart`）、6 开关面板（`sidecar://agy-cmd/panel/`）与按需参考卡。
 
@@ -21,7 +21,7 @@ description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程�
 1. **缺陷先复现**：发现的 bug 必须在隔离环境中测试实证，有证据再报告。
 2. **反过度设计**：复用现有测试，不给低频低危场景堆特例，交付前逐块复核全量改动并说明删减点。
 3. **动工前先复述需求**：改文件或派工/外审前，先用大白话复述用户需求、目标与改/不改范围，等确认再继续。
-4. **外部跨模型复核**：方案初稿与改后验证时请外部模型复核，允许隔离环境测试（`auto`/`codex`/`claude`/`orca`/`custom`），主会话对意见复核验收，细则见 [external-review.md](references/external-review.md)。
+4. **外部跨模型复核**：方案初稿与改后验证时请外部模型复核，支持只读初审与隔离 worktree（可附临时分支）或独立副本实证测试（禁碰主工作区与本机配置，已开启的前两条标准按原话传入；`auto`/`codex`/`claude`/`orca`/`custom`），主会话复核验收，细则见 [external-review.md](references/external-review.md)。
 5. **强规划 · 轻执行**：方案确认后派内置 1× `self` 轻量模型（`flash`/`flash_lite`/`same_low`）写码跑测，主会话核对验收。
 6. **最终回复用大白话**：专业排查写码，仅最终回复考虑用户宝宝可能听不懂。
 
@@ -40,7 +40,7 @@ description: Antigravity 自动路由与斜杠指令参谋：管理 6 个工程�
 ## 三、按需参考卡
 
 - [commands.md](references/commands.md)（指令对照与 v5 CLI）
-- [external-review.md](references/external-review.md)（外部跨模型复核与隔离测试细则）
+- [external-review.md](references/external-review.md)（外部跨模型复核双档流程、隔离实测与标准协同细则）
 - [swarm-playbook.md](references/swarm-playbook.md)（Swarm 拆并行判据、选模与模板）
 - [workflow-playbook.md](references/workflow-playbook.md)（Workflow 菱形/猎错模板与顺序分批）
 - [multi-agent-playbooks.md](references/multi-agent-playbooks.md)（多智能体索引）

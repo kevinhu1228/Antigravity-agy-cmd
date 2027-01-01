@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { runBootstrap } from "../hooks/bootstrap.mjs";
 import { UPDATE_MARKER_NAME } from "../hooks/lib/fs-atomic.mjs";
-import { buildSessionStartRules } from "../hooks/lib/rules.mjs";
+import { ANTI_BLOAT_GUARD_RULE, buildSessionStartRules, REPRO_BEFORE_FIX_RULE } from "../hooks/lib/rules.mjs";
 import {
   createDefaultSettings,
   getLegacySettingsFilePath,
@@ -68,12 +68,23 @@ test("SessionStart: single switch and all 6 switches emit natural-language rules
     });
     const allOn = await runSessionStart({ conversationId: "main-3" }, makeEnv(dir));
     const msg = allOn.injectSteps[0].systemMessage.systemMessage;
-    assert.match(msg, /\[agy-cmd 缺陷先复现\]/);
-    assert.match(msg, /\[agy-cmd 反过度设计\]/);
+    assert.match(msg, /\[agy-cmd 缺陷先复现\] 发现的bug必须在隔离环境中测试实证，有证据再报告。/);
+    assert.match(msg, /\[agy-cmd 反过度设计\] 优先复用现有测试，不给低频低危场景堆特例；新增分支和用例要有明确依据，否则删并；交付前逐块复核全量改动并说明删减点。/);
     assert.match(msg, /\[agy-cmd 动工前先复述需求\]/);
-    assert.match(msg, /\[agy-cmd 外部跨模型复核\].*Codex · Codex 6\.3 Ultra.*external-review\.md/);
+    assert.match(
+      msg,
+      /\[agy-cmd 外部跨模型复核\].*Codex · Codex 6\.3 Ultra.*支持只读初审，改后终审或缺陷复现须在隔离 worktree（可附临时分支）或独立副本内实证测试（禁碰主工作区与本机配置，测完清理）.*按原话一并传给外部模型.*禁派工\/外审.*external-review\.md/
+    );
     assert.match(msg, /\[agy-cmd 强规划·轻执行\].*禁原样传 same_low/);
     assert.match(msg, /\[agy-cmd 大白话回复\]/);
+
+    // External review reference card must embed both verbatim rule bodies
+    const extDoc = fs.readFileSync(
+      path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "skills", "agy-cmd", "references", "external-review.md"),
+      "utf8"
+    );
+    assert.ok(extDoc.includes(REPRO_BEFORE_FIX_RULE.replace(/^\[agy-cmd 缺陷先复现\] /, "")));
+    assert.ok(extDoc.includes(ANTI_BLOAT_GUARD_RULE.replace(/^\[agy-cmd 反过度设计\] /, "")));
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -146,12 +157,17 @@ test("settings.v5.json: custom external reviewer validation and disk-corrupted e
     const saved = updateSettings(dir, {
       externalReviewEnabled: true,
       externalReviewer: "custom",
-      externalReviewerCustom: "  用本地异构模型只读审查边界  "
+      externalReviewerCustom: "  用本地异构模型审边界并在隔离目录跑复现测试  "
     });
-    assert.equal(saved.externalReviewerCustom, "用本地异构模型只读审查边界");
+    assert.equal(saved.externalReviewerCustom, "用本地异构模型审边界并在隔离目录跑复现测试");
     const rules = buildSessionStartRules(saved);
     assert.equal(rules.length, 1);
-    assert.match(rules[0], /自定义只读偏好：用本地异构模型只读审查边界/);
+    assert.match(rules[0], /自定义偏好：用本地异构模型审边界并在隔离目录跑复现测试/);
+    assert.match(
+      rules[0],
+      /支持只读初审，改后终审或缺陷复现须在隔离 worktree（可附临时分支）或独立副本内实证测试（禁碰主工作区与本机配置，测完清理）.*按原话一并传给外部模型/
+    );
+    assert.doesNotMatch(rules[0], /自定义只读偏好/);
 
     // Manually corrupted disk file with custom="" -> hook skips external review rule cleanly in 1 line
     fs.writeFileSync(

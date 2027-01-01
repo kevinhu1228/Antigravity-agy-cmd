@@ -283,7 +283,7 @@ test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero erro
       "--external-reviewer",
       "custom",
       "--external-reviewer-custom",
-      "本地异构模型只读审查",
+      "本地异构模型审边界并在隔离目录跑测",
       "--light-executor",
       "on",
       "--light-executor-model",
@@ -297,10 +297,22 @@ test("CLI flags: updates 6 switches, rejects retired v4 flags with non-zero erro
     assert.equal(s.reproBeforeFixEnabled, true);
     assert.equal(s.externalReviewEnabled, true);
     assert.equal(s.externalReviewer, "custom");
-    assert.equal(s.externalReviewerCustom, "本地异构模型只读审查");
+    assert.equal(s.externalReviewerCustom, "本地异构模型审边界并在隔离目录跑测");
     assert.equal(s.lightExecutorEnabled, true);
     assert.equal(s.lightExecutorModel, "flash_lite");
     assert.equal(s.plainExplainReminderEnabled, true);
+
+    const helpLines = [];
+    const origLog = console.log;
+    console.log = (...args) => helpLines.push(args.join(" "));
+    try {
+      assert.deepEqual(runCli(["--help"]), { ok: true, help: true });
+    } finally {
+      console.log = origLog;
+    }
+    const helpOut = helpLines.join("\n");
+    assert.match(helpOut, /自定义外审偏好/);
+    assert.doesNotMatch(helpOut, /自定义只读审查偏好/);
 
     // Retired v4 flags, conflicting actions, and invalid settings on --install must be rejected cleanly
     for (const legacyFlag of ["--auto-retry", "--plan-tier", "--boost", "--standalone", "--tier"]) {

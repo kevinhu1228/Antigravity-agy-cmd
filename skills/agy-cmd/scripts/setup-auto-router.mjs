@@ -431,7 +431,7 @@ function printHelp() {
   --external-review <on|off>         外部跨模型复核
   --external-reviewer <auto|codex|claude|orca|custom>
   --external-review-effort <max|default|codex_63_ultra>
-  --external-reviewer-custom <文本>  自定义只读审查偏好（≤160字，无控制字符）
+  --external-reviewer-custom <文本>  自定义外审偏好（≤160字，无控制字符）
   --light-executor <on|off>          强规划 · 轻执行
   --light-executor-model <flash|flash_lite|same_low>
   --plain-explain <on|off>           最终回复用大白话

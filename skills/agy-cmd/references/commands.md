@@ -57,7 +57,7 @@ node skills/agy-cmd/scripts/setup-auto-router.mjs --repro-before-fix on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --anti-bloat-guard on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --confirm-requirements on
 node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer codex --external-review-effort codex_63_ultra
-node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer custom --external-reviewer-custom "用本地异构 CLI 只读审 diff"
+node skills/agy-cmd/scripts/setup-auto-router.mjs --external-review on --external-reviewer custom --external-reviewer-custom "用本地异构 CLI 审 diff 并在隔离目录跑复现测试"
 node skills/agy-cmd/scripts/setup-auto-router.mjs --light-executor on --light-executor-model flash
 node skills/agy-cmd/scripts/setup-auto-router.mjs --plain-explain on
 

@@ -18,7 +18,7 @@
 
 ## Highlights in v5.0.0
 
-- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.4.zip`).
+- **Pure Node.js 20+ single source**: drops Go dual-runtime builds and 6-platform archives in favor of one universal package (`agy-cmd-node-v5.0.5.zip`).
 - **Single `SessionStart` hook**: zero per-tool or per-turn hot-path hooks, zero session state machines or transcript scans, zero token overhead when all switches are off.
 - **6 opt-in engineering switches**: all default-off, toggled live in the right-hand Sidecar panel (`sidecar://agy-cmd/panel/`) and active on the next main session.
 - **Mandatory Ed25519 + SHA-256 verified self-update**: both manual and scheduled background same-major updates enforce manifest signature and archive digest verification with atomic rollback.
@@ -31,17 +31,17 @@ Requires **Node.js 20+**. Restart Antigravity after installation.
 
 ```powershell
 # Windows (PowerShell)
-irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.4/install.ps1 | iex
+irm https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.5/install.ps1 | iex
 ```
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.4/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/zou172866/Antigravity-agy-cmd/v5.0.5/install.sh | sh
 ```
 
-- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.4.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
-  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.4.zip --checksums .\SHA256SUMS.txt`
-  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.4.zip --checksums ./SHA256SUMS.txt`
+- **Offline SHA-256 ZIP**: download `agy-cmd-node-v5.0.5.zip` and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/zou172866/Antigravity-agy-cmd/releases/latest):
+  - Windows: `.\install.ps1 --archive .\agy-cmd-node-v5.0.5.zip --checksums .\SHA256SUMS.txt`
+  - macOS / Linux: `sh ./install.sh --archive ./agy-cmd-node-v5.0.5.zip --checksums ./SHA256SUMS.txt`
 - **Upgrading from v4.1.0?** Make sure Antigravity can find Node.js 20 or later. Choose **Check for updates → Update now** in the original panel. Restart Antigravity and reopen the panel to finish. Your existing settings and local rules are preserved. If the old SHA-256 warning is still visible, check again. If GitHub rate-limits the check, retry later.
 
 ---
@@ -53,7 +53,7 @@ The **agy-cmd** panel (`sidecar://agy-cmd/panel/`) previews the exact text of ea
 1. **Reproduce Before Fix**: reproduce runtime bugs with isolated evidence before editing.
 2. **Anti-Bloat Guard**: reuse existing tests, avoid low-frequency special cases, and review full diffs before delivery.
 3. **Confirm Requirements First**. Restate the goal and scope and wait for confirmation before editing files, delegating or requesting a review.
-4. **External Cross-Model Review**. Request feedback on the draft plan and during verification. Reviewers can run isolated tests. See [the review guide](skills/agy-cmd/references/external-review.md) for `auto`, `codex`, `claude`, `orca` and `custom` options.
+4. **External Cross-Model Review**. Request feedback on the draft plan and during verification, supporting read-only static review and real verification tests in an isolated worktree (optionally on a temp branch) or independent temp copy (never touching the main workspace or local config; forwards enabled first two rules verbatim). See [the review guide](skills/agy-cmd/references/external-review.md) for `auto`, `codex`, `claude`, `orca`, and `custom` options.
 5. **Plan-High · Execute-Light**: dispatch built-in 1× `self` lightweight models (`flash` / `flash_lite` / `same_low`) after plan approval while the main session verifies all changes.
 6. **Plain-Language Final Reply**: keep full technical depth during analysis and coding, and summarize the final reply in plain everyday language.
 

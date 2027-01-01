@@ -30,13 +30,13 @@ function formatExternalReviewRule(s) {
   if (s.externalReviewer === "custom") {
     const custom = typeof s.externalReviewerCustom === "string" ? s.externalReviewerCustom.trim() : "";
     if (!custom || CONTROL_CHAR_RE.test(custom)) return "";
-    channel = `自定义只读偏好：${custom}`;
+    channel = `自定义偏好：${custom}`;
   } else {
     const toolLabel = REVIEWER_LABELS[s.externalReviewer] || REVIEWER_LABELS.auto;
     const effortLabel = EFFORT_LABELS[s.externalReviewEffort] || EFFORT_LABELS.max;
     channel = `${toolLabel} · ${effortLabel}`;
   }
-  return `[agy-cmd 外部跨模型复核] 方案初稿与改后验证时，请外部模型复核，允许隔离环境测试（通道：${channel}），主会话对意见复核验收；纯问答、禁外审或子任务跳过，不可用如实说明。详见 skills/agy-cmd/references/external-review.md。`;
+  return `[agy-cmd 外部跨模型复核] 方案初稿与改后验证时，请外部模型复核（通道：${channel}）；支持只读初审，改后终审或缺陷复现须在隔离 worktree（可附临时分支）或独立副本内实证测试（禁碰主工作区与本机配置，测完清理）；已开启的「缺陷先复现」「反过度设计」须按原话一并传给外部模型作审核与提议标准，主会话复核验收；纯问答、禁派工/外审或子任务跳过，不可用如实说明。详见 skills/agy-cmd/references/external-review.md。`;
 }
 
 function formatLightExecutorRule(s) {

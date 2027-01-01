@@ -919,7 +919,7 @@
           <span id="version-check-dot" class="ver-dot" aria-hidden="true" hidden></span>
           <span id="version-check-label">检查更新</span>
         </button>
-        <span class="ver-pill">v5.0.4</span>
+        <span class="ver-pill">v5.0.5</span>
       </div>
     </header>
 
@@ -996,19 +996,19 @@
             </button>
             <button type="button" class="seg-btn" data-reviewer="codex">
               <strong>Codex</strong>
-              <span>只读 CLI 或 Orca Codex</span>
+              <span>CLI 或 Orca · 支持只读审查与隔离环境实测</span>
             </button>
             <button type="button" class="seg-btn" data-reviewer="claude">
               <strong>Claude</strong>
-              <span>只读工具集或 Orca Claude</span>
+              <span>CLI 或 Orca · 支持只读审查与隔离环境实测</span>
             </button>
             <button type="button" class="seg-btn" data-reviewer="orca">
               <strong>Orca 编排</strong>
-              <span>动态选异构只读审查员</span>
+              <span>动态选异构审查员 · 支持只读审查与隔离环境实测</span>
             </button>
             <button type="button" class="seg-btn seg-btn-wide" data-reviewer="custom">
               <strong>自定义偏好</strong>
-              <span>填入纯文本只读审查偏好（≤ 160 字）</span>
+              <span>纯文本偏好（≤ 160 字）· 支持只读审查与隔离环境实测</span>
             </button>
           </div>
 
@@ -1031,12 +1031,12 @@
           </div>
 
           <div id="ext-custom-wrap" hidden>
-            <div class="gate-cmd-label" style="margin-top:4px;">自定义只读审查偏好（≤ 160 字）</div>
+            <div class="gate-cmd-label" style="margin-top:4px;">自定义审查与实测偏好（≤ 160 字）</div>
             <div class="cmd-row" style="margin-top:6px;">
-              <input id="inp-ext-custom" class="cmd-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 只读检查边界与回归风险">
+              <input id="inp-ext-custom" class="cmd-input" type="text" maxlength="160" placeholder="例：用本机异构 CLI 审边界并在隔离目录跑复现测试">
               <button id="btn-save-ext-custom" type="button" class="cmd-btn">保存</button>
             </div>
-            <div class="gate-sub-hint" style="margin-top:4px;">仅作为纯文本只读偏好写入提示词，不赋予写权限、不拼入 shell 命令，不支持换行。</div>
+            <div class="gate-sub-hint" style="margin-top:4px;">仅作为纯文本偏好写入提示词，支持只读审查与隔离环境实测；严禁改主工作区与本机配置、不拼入 shell 命令、不支持换行。</div>
           </div>
         </div>
 
@@ -1757,7 +1757,7 @@
               customDraftMode = true;
               renderReviewerControls(lastData?.settings || {});
               inpExtCustom.focus();
-              showToast("请输入自定义只读偏好后点击保存");
+              showToast("请输入自定义外审偏好后点击保存");
             }
             return;
           }

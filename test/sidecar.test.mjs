@@ -93,14 +93,14 @@ test("Sidecar SDK route registration, 6 switches API, invalid 400 & corrupt 409"
       reproBeforeFixEnabled: true,
       externalReviewEnabled: true,
       externalReviewer: "custom",
-      externalReviewerCustom: "用本地异构模型只读审查",
+      externalReviewerCustom: "用本地异构模型审边界并在隔离目录跑测",
       lightExecutorModel: "same_low",
       autoUpdateInstall: true
     });
     assert.equal(updated.ok, true);
     assert.equal(updated.settings.reproBeforeFixEnabled, true);
     assert.equal(updated.settings.externalReviewer, "custom");
-    assert.equal(updated.settings.externalReviewerCustom, "用本地异构模型只读审查");
+    assert.equal(updated.settings.externalReviewerCustom, "用本地异构模型审边界并在隔离目录跑测");
     checkPreviews(updated);
     assert.equal(autoTriggered, 1);
 
@@ -145,6 +145,21 @@ test("Panel index.html: strict Source Han Sans CN font compliance, valid script,
 
   const rendered = renderPanelHtml();
   assert.ok(rendered.includes(`<span class="ver-pill">v${REPO_VERSION}</span>`));
+  for (const reviewer of ["codex", "claude", "orca", "custom"]) {
+    assert.match(
+      rendered,
+      new RegExp(
+        `<button\\b[^>]*data-reviewer="${reviewer}"[^>]*>(?:(?!</button>)[\\s\\S])*?支持只读审查与隔离环境实测(?:(?!</button>)[\\s\\S])*?</button>`
+      ),
+      `panel ${reviewer} channel must describe read-only + isolated testing`
+    );
+  }
+  assert.match(rendered, /<div class="gate-sub-hint"[^>]*>[^<]*支持只读审查与隔离环境实测[^<]*<\/div>/);
+  assert.doesNotMatch(
+    rendered,
+    /只读 CLI 或 Orca|只读工具集或 Orca|异构只读审查员|纯文本只读审查偏好|自定义只读审查偏好|自定义只读偏好/,
+    "panel HTML must not retain stale read-only-locked reviewer wording"
+  );
 });
 
 test("Panel index.html runtime: serializes rapid toggles, recovers from fetch throws, resets updated state on recheck, and preserves custom draft", async () => {
